@@ -130,7 +130,7 @@ mod splice {
 
     /// The write plan, run over a file held in memory.
     fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
-        crate::container::splice(data, crate::container::Format::Png, tiff)
+        crate::container::splice(data, tiff)
     }
     use crate::container::Slice;
 

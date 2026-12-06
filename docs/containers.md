@@ -43,7 +43,8 @@ What we do differently from this design:
   `remove_exif` refuses TIFF, since its metadata is the file's structure.
 - **JPEG:** an Exif block over 65,527 bytes is `Error::TooLarge`. We never
   shrink it silently. Duplicate Exif APP1 segments are kept on write (only
-  the first is replaced) and removed by `remove_exif`. MPF offsets are
+  the first is replaced) and removed by `remove_exif`, including those
+  after the scan or between the scans of a progressive JPEG (up to EOI). MPF offsets are
   patched only when the Exif segment changes size behind the MPF
   segment.
 - **PNG:** writing keeps a single `eXIf`. Extra `eXIf` chunks and the
@@ -105,9 +106,19 @@ Exif).
 **Read**
 
 - Walk the markers from SOI. Read each segment's 2-byte length and skip
-  it. **Stop at SOS** (0xFFDA), because metadata never comes after the
-  scan in practice. Skip fill bytes (`FF FF …`). RST0–7, SOI and EOI
-  have no length field.
+  it. Skip fill bytes (`FF FF …`). TEM, RST0–7, SOI and EOI have no
+  length field.
+- **Past SOS, up to EOI.** Metadata usually comes before the scan, but an
+  Exif APP1 may follow it, or sit between the scans of a progressive
+  JPEG, and other readers find it there. So the walk goes on through the
+  entropy-coded data: there `FF 00` is a stuffed data byte and RST0–7
+  belong to the scan, so any other `FF xx` is a real marker. The data is
+  read in 64 KiB blocks. An Exif APP1 found there is reported as
+  `ExifAfterImageData`, and used only if there is none before the scan
+  (otherwise it is a `DuplicateExif`). This reads the whole file, so
+  `ReadOptions::scan_image_data(false)` turns it off: `read_from` then
+  reads only the marker headers before SOS. Data after EOI (secondary
+  MPF images) is not this image's and is not walked.
 - The first APP1 whose payload starts with `Exif\0\0` is the Exif block.
   **quirk:** also accept `Exif\0\xFF` and `Exif` followed directly by the
   TIFF header, and report a diagnostic.
@@ -121,8 +132,9 @@ Exif).
 
 **Write**
 
-- Replace the payload of the existing Exif APP1 in place. If there is
-  none, insert a new APP1 **right after SOI, or right after APP0 JFIF**
+- Replace the payload of the existing Exif APP1 in place. If the only
+  one is after the scan, drop it and write the new one in the usual place
+  instead. If there is none, insert a new APP1 **right after SOI, or right after APP0 JFIF**
   if one is there (JFIF requires APP0 to come first). The Exif spec says
   "immediately after SOI", so for files with JFIF we break that rule and
   keep JFIF's.

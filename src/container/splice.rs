@@ -2,42 +2,78 @@
 //! format's plan of copied ranges and new bytes.
 
 use super::pieces::Pieces;
-use super::{Format, Input, Slice};
+use super::{Format, Input, Located, Slice};
+use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 
-/// Plans putting a new TIFF block into a JPEG, PNG or WebP file, or
-/// removing the Exif data when `tiff` is `None`. Only the Exif segment or
-/// chunk (and the container fields that depend on it) changes; everything
-/// else is a range copied from the original.
-pub(crate) fn plan(input: &mut impl Input, format: Format, tiff: Option<&[u8]>) -> Result<Pieces> {
-    let _ = (&input, tiff);
-    match format {
+/// A file walked once for writing: where its Exif data is, the writer's
+/// source, and what the plan needs, so that writing does not walk the
+/// file a second time. That matters for JPEG, where finding every Exif
+/// segment means searching the whole scan for markers.
+pub(crate) struct Prepared {
+    /// Where the file keeps its Exif data.
+    pub(crate) located: Located,
+    layout: Layout,
+}
+
+/// What a format's plan keeps from the walk.
+enum Layout {
+    #[cfg(feature = "jpeg")]
+    Jpeg(super::jpeg::Layout),
+    /// Walked again by the plan: only headers, which is cheap.
+    Other,
+}
+
+impl Prepared {
+    /// Detects the format of `input` and walks it.
+    pub(crate) fn new(input: &mut impl Input) -> Result<Self> {
+        let format = Format::of(input)?;
         #[cfg(feature = "jpeg")]
-        Format::Jpeg => {
+        if format == Format::Jpeg {
             let len = length(input)?;
-            super::jpeg::plan(input, len, tiff)
+            let layout = super::jpeg::Layout::new(input, len)?;
+            return Ok(Self {
+                located: Located::raw(format, layout.exif()),
+                layout: Layout::Jpeg(layout),
+            });
         }
-        #[cfg(feature = "png")]
-        Format::Png => {
-            let len = length(input)?;
-            super::png::plan(input, len, tiff)
+        Ok(Self {
+            located: format.locate(input, &mut Diagnostics::default(), true)?,
+            layout: Layout::Other,
+        })
+    }
+
+    /// Plans putting a new TIFF block into the file, or removing its Exif
+    /// data when `tiff` is `None`. Only the Exif segment, chunk or box (and
+    /// the container fields that depend on it) changes; everything else is
+    /// a range copied from the original.
+    pub(crate) fn plan(&self, input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let _ = (&input, tiff);
+        match (&self.layout, self.located.format) {
+            #[cfg(feature = "jpeg")]
+            (Layout::Jpeg(layout), _) => layout.plan(input, tiff),
+            #[cfg(feature = "png")]
+            (Layout::Other, Format::Png) => {
+                let len = length(input)?;
+                super::png::plan(input, len, tiff)
+            }
+            #[cfg(feature = "webp")]
+            (Layout::Other, Format::WebP) => {
+                let len = length(input)?;
+                super::webp::plan(input, len, tiff)
+            }
+            #[cfg(feature = "jxl")]
+            (Layout::Other, Format::Jxl) => {
+                let len = length(input)?;
+                super::jxl::plan(input, len, tiff)
+            }
+            (_, Format::Tiff) => Err(Error::Unsupported {
+                what: "removing Exif from a TIFF file (its metadata is the file's structure)",
+            }),
+            _ => Err(Error::Unsupported {
+                what: "writing this format (not supported, or its feature is disabled)",
+            }),
         }
-        #[cfg(feature = "webp")]
-        Format::WebP => {
-            let len = length(input)?;
-            super::webp::plan(input, len, tiff)
-        }
-        #[cfg(feature = "jxl")]
-        Format::Jxl => {
-            let len = length(input)?;
-            super::jxl::plan(input, len, tiff)
-        }
-        Format::Tiff => Err(Error::Unsupported {
-            what: "removing Exif from a TIFF file (its metadata is the file's structure)",
-        }),
-        _ => Err(Error::Unsupported {
-            what: "writing this format (not supported, or its feature is disabled)",
-        }),
     }
 }
 
@@ -49,12 +85,10 @@ fn length(input: &mut impl Input) -> Result<u64> {
     })
 }
 
-/// [`plan`] applied to a file held in memory.
-pub(crate) fn splice(
-    data: &[u8],
-    format: Format,
-    tiff: Option<&[u8]>,
-) -> Result<alloc::vec::Vec<u8>> {
+/// [`Prepared::plan`] applied to a file held in memory.
+pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(data);
-    plan(&mut input, format, tiff)?.to_vec(&mut input)
+    Prepared::new(&mut input)?
+        .plan(&mut input, tiff)?
+        .to_vec(&mut input)
 }

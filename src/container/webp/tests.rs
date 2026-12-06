@@ -69,7 +69,7 @@ mod splice {
 
     /// The write plan, run over a file held in memory.
     fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
-        crate::container::splice(data, crate::container::Format::WebP, tiff)
+        crate::container::splice(data, tiff)
     }
 
     const TIFF: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";

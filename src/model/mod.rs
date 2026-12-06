@@ -292,14 +292,30 @@ pub struct ReadOptions {
     pub limits: Limits,
     /// Extract the IFD1 JPEG thumbnail. Default: `true`.
     pub load_thumbnail: bool,
+    /// Look for a JPEG's Exif segment past the start of the image data, up
+    /// to EOI. Default: `true`.
+    ///
+    /// Metadata usually comes before the scan, but an Exif APP1 segment may
+    /// also follow it (or sit between the scans of a progressive JPEG), and
+    /// other readers find it there. Such a segment is reported as
+    /// [`DiagnosticKind::ExifAfterImageData`],
+    /// and read if the file has no Exif before the scan.
+    ///
+    /// Finding it means reading the whole file. Set this to `false` to read
+    /// only the marker headers before the scan, which keeps
+    /// [`Exif::read_from`] fast on large files but misses such a segment.
+    /// Other formats ignore it.
+    pub scan_image_data: bool,
 }
 
 impl ReadOptions {
-    /// The default options: lenient, default limits, thumbnail loaded.
+    /// The default options: lenient, default limits, thumbnail loaded,
+    /// JPEG image data scanned for Exif.
     pub const DEFAULT: Self = Self {
         strict: false,
         limits: Limits::DEFAULT,
         load_thumbnail: true,
+        scan_image_data: true,
     };
 
     /// Sets [`ReadOptions::strict`].
@@ -320,6 +336,13 @@ impl ReadOptions {
     #[must_use]
     pub const fn load_thumbnail(mut self, load: bool) -> Self {
         self.load_thumbnail = load;
+        self
+    }
+
+    /// Sets [`ReadOptions::scan_image_data`].
+    #[must_use]
+    pub const fn scan_image_data(mut self, scan: bool) -> Self {
+        self.scan_image_data = scan;
         self
     }
 }

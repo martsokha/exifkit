@@ -37,7 +37,7 @@ fn find(data: &[u8]) -> (Located, Diagnostics) {
 
 /// The write plan, run over a file held in memory.
 fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
-    crate::container::splice(data, crate::container::Format::Jxl, tiff)
+    crate::container::splice(data, tiff)
 }
 
 fn tiff_at(data: &[u8], located: &Located) -> Vec<u8> {
