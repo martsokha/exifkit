@@ -22,14 +22,23 @@ use serde_json::Value as Json;
 mod common;
 
 /// Runs ExifTool on `file` and returns its standard output. These tests
-/// are run on purpose, so ExifTool missing from PATH fails them.
-fn exiftool(args: &[&str], file: &Path) -> Vec<u8> {
-    std::process::Command::new("exiftool")
+/// are run on purpose, so ExifTool missing from PATH fails them. A failed
+/// run is an error only when it printed nothing, so output ExifTool still
+/// produced for a partly readable file is kept.
+fn exiftool(args: &[&str], file: &Path) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new("exiftool")
         .args(args)
         .arg(file)
         .output()
-        .unwrap_or_else(|err| panic!("running exiftool (is it on PATH?): {err}"))
-        .stdout
+        .unwrap_or_else(|err| panic!("running exiftool (is it on PATH?): {err}"));
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err(format!(
+            "exiftool {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
 }
 
 /// Tags read from one file, keyed by `family0:family1:name`.
@@ -39,7 +48,7 @@ type Tags = std::collections::BTreeMap<String, Vec<(String, Json)>>;
 /// `family0:family1:name` with copy numbers removed, as sorted `(id, value)`
 /// lists (one per copy).
 fn exiftool_tags(file: &Path) -> Result<Tags, String> {
-    let output = exiftool(&["-j", "-D", "-n", "-a", "-u", "-G0:1:4"], file);
+    let output = exiftool(&["-j", "-D", "-n", "-a", "-u", "-G0:1:4"], file)?;
     let parsed: Json = serde_json::from_slice(&output)
         .map_err(|err| format!("exiftool -j output is not JSON: {err}"))?;
     let object = parsed
@@ -68,7 +77,7 @@ fn exiftool_tags(file: &Path) -> Result<Tags, String> {
 /// `exiftool -validate` warnings, one per occurrence (`[x3]` counts three),
 /// with numbers masked so the same warning at another offset still matches.
 fn validate(file: &Path) -> Result<Vec<String>, String> {
-    let output = exiftool(&["-validate", "-warning", "-a", "-s3"], file);
+    let output = exiftool(&["-validate", "-warning", "-a", "-s3"], file)?;
     let text = String::from_utf8(output)
         .map_err(|err| format!("exiftool -validate output is not UTF-8: {err}"))?;
     let mask = |s: &str| {
@@ -284,9 +293,9 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
 }
 
 /// `exiftool -b -<tag>`: the raw bytes ExifTool extracts, or `None`.
-fn exiftool_binary(file: &Path, tag: &str) -> Option<Vec<u8>> {
-    let output = exiftool(&["-b", &format!("-{tag}")], file);
-    (!output.is_empty()).then_some(output)
+fn exiftool_binary(file: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
+    let output = exiftool(&["-b", &format!("-{tag}")], file)?;
+    Ok((!output.is_empty()).then_some(output))
 }
 
 /// The XMP packet and ICC profile exifkit extracts match ExifTool's, byte
@@ -319,7 +328,13 @@ fn xmp_and_icc_match_exiftool() {
                 &mut icc,
             ),
         ] {
-            let theirs = exiftool_binary(&file, tag);
+            let theirs = match exiftool_binary(&file, tag) {
+                Ok(theirs) => theirs,
+                Err(err) => {
+                    let _ = writeln!(report, "{name}: {tag}: {err}");
+                    continue;
+                }
+            };
             match (ours, theirs) {
                 (Ok(Some(ours)), Some(theirs)) if *ours == *theirs => *count += 1,
                 // JPEG XL keeps its ICC profile in the codestream, which
