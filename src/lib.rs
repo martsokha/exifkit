@@ -13,10 +13,10 @@ mod model;
 mod read;
 mod write;
 
+pub mod codec;
 pub mod container;
 pub mod diagnostic;
 pub mod ifd;
-pub mod options;
 pub mod tag;
 pub mod tiff;
 pub mod value;

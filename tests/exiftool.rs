@@ -3,8 +3,8 @@
 //! match ExifTool's. Ignored by default: needs `exiftool` on PATH and the
 //! downloaded samples.
 
-// A test harness over trusted, pinned inputs: the library's no-panic lints
-// (docs/architecture.md#safety-model) do not apply here.
+// A test harness over trusted, pinned inputs: the no-panic lints the
+// library keeps for untrusted input do not apply here.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{fixture, goldens, root};
-use exifkit::Exif;
+use exifkit::container::{Reader, Writer};
 use exifkit::tag::Tag;
 use exifkit::value::{FromValue, Value};
 use serde_json::Value as Json;
@@ -162,7 +162,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         let Some(data) = fixture(&original) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = Reader::new().read(&data) else {
             continue;
         };
         // An edit that forces relocation: a long new value in IFD0. It must
@@ -181,7 +181,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         // description does not fit (a JPEG APP1 segment is at most 64 KiB; a
         // JXL file with `jbrd` keeps its Exif size). Any other failure is a
         // regression.
-        let file = match edited.write_into(&data) {
+        let file = match Writer::new().write(&edited, &data) {
             Ok(file) => file,
             Err(exifkit::Error::Unsupported { .. } | exifkit::Error::TooLarge { .. }) => continue,
             Err(err) => {

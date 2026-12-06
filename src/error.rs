@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::options::Limit;
+use crate::codec::Limit;
 
 /// A [`Result`](core::result::Result) whose error defaults to this crate's
 /// [`Error`].

@@ -5,26 +5,28 @@
 #![no_main]
 
 use exifkit::tag::Role;
+use exifkit::codec::Decoder;
 use exifkit::Exif;
 use exifkit::value::Value;
-use exifkit::options::{MakerNotePolicy, WriteOptions};
+use exifkit::codec::{MakerNotePolicy, Encoder};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok((exif, _)) = Exif::from_tiff(data) else {
+    let Ok((exif, _)) = Decoder::new().decode(data) else {
         return;
     };
+    // Each encoder, and whether it writes against the source block.
     let options = [
-        WriteOptions::DEFAULT,
-        WriteOptions::DEFAULT.source(data),
-        WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move),
+        (Encoder::new(), false),
+        (Encoder::new().source(data), true),
+        (Encoder::new().maker_note(MakerNotePolicy::Move), false),
     ];
-    for options in options {
-        let Ok(bytes) = options.to_tiff(&exif) else {
+    for (options, with_source) in options {
+        let Ok(bytes) = options.encode(&exif) else {
             continue;
         };
         assert_eq!(options.encoded_len(&exif).ok(), Some(bytes.len()));
-        let (back, _) = Exif::from_tiff(&bytes).expect("writer output must be a valid block");
+        let (back, _) = Decoder::new().decode(&bytes).expect("writer output must be a valid block");
 
         // Every writable entry survives with its value, in its IFD. With a
         // source, data references that dangled in it are dropped on purpose.
@@ -34,7 +36,7 @@ fuzz_target!(|data: &[u8]| {
                     .tag()
                     .info()
                     .is_some_and(|i| matches!(i.role, Role::DataOffset | Role::DataLength));
-                if matches!(entry.value(), Value::Unknown { .. }) || (data_ref && options.source.is_some()) {
+                if matches!(entry.value(), Value::Unknown { .. }) || (data_ref && with_source) {
                     continue;
                 }
                 let found = back.ifd(ifd.kind()).and_then(|i| i.entry(entry.tag()));
@@ -46,8 +48,8 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // Stable: writing it again changes nothing.
-        if options.source.is_none() {
-            assert_eq!(options.to_tiff(&back).ok(), Some(bytes));
+        if !with_source {
+            assert_eq!(options.encode(&back).ok(), Some(bytes));
         }
     }
 });

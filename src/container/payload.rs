@@ -11,10 +11,10 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::Result;
 
 /// Most bytes a decoded metadata block may inflate to where no
-/// [`Limits`](crate::options::Limits) are passed in (`xmp`, `icc_profile`, sizing a
-/// JPEG XL Exif box): [`Limits::max_metadata`](crate::options::Limits::max_metadata)'s default.
+/// [`Limits`](crate::codec::Limits) are passed in (`xmp`, `icc_profile`, sizing a
+/// JPEG XL Exif box): [`Limits::max_metadata`](crate::codec::Limits::max_metadata)'s default.
 #[cfg(feature = "jxl")]
-pub(crate) const METADATA_LIMIT: usize = crate::options::Limits::DEFAULT.max_metadata;
+pub(crate) const METADATA_LIMIT: usize = crate::codec::Limits::DEFAULT.max_metadata;
 
 /// Decodes a Brotli-compressed JPEG XL Exif payload straight from `range` of
 /// `input`: the compressed data is streamed into the decompressor, never held
@@ -29,6 +29,7 @@ pub(crate) fn decode_brob(
 }
 
 /// Whether this build can decode a payload stored this way.
+#[cfg(any(feature = "std", feature = "container"))]
 pub(crate) const fn decodable(encoding: Encoding) -> bool {
     match encoding {
         Encoding::Raw => true,

@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use super::walk::MAX_BAD_ENTRIES;
 use super::*;
+use crate::codec::{Decoder, Encoder, Limit};
 use crate::diagnostic::Severity;
-use crate::options::Limit;
 use crate::tag::Orientation;
 use crate::tiff::Type;
 use crate::value::Rational;
@@ -67,7 +67,7 @@ fn inline(bytes: [u8; 4]) -> u32 {
 }
 
 fn read(data: &[u8]) -> (Exif, Diagnostics) {
-    Exif::from_tiff(data).expect("header is valid")
+    Decoder::new().decode(data).expect("header is valid")
 }
 
 fn kinds(diagnostics: &Diagnostics) -> Vec<DiagnosticKind> {
@@ -196,7 +196,7 @@ fn out_of_bounds_value_is_dropped() {
     assert!(exif.entry(Tag::MAKE).is_none());
     assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(1)));
 
-    let strict = Exif::from_tiff_with(&data, &ReadOptions::DEFAULT.strict(true));
+    let strict = Decoder::new().strict(true).decode(&data);
     assert!(matches!(
         strict,
         Err(Error::Malformed { offset: 10_000, .. })
@@ -316,8 +316,8 @@ fn thumbnail_over_a_limit_keeps_its_tags() {
             ..Limits::DEFAULT
         },
     ] {
-        let options = ReadOptions::DEFAULT.limits(limits);
-        let (exif, diagnostics) = Exif::from_tiff_with(&data, &options).unwrap();
+        let options = Decoder::new().limits(limits);
+        let (exif, diagnostics) = options.decode(&data).unwrap();
         assert_eq!(exif.thumbnail(), None);
         let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
         assert!(
@@ -334,11 +334,11 @@ fn a_value_over_max_metadata_is_skipped_before_it_is_read() {
     let mut t = Tiff::new();
     let blob = t.blob(&[7; 64]);
     let ifd0 = t.ifd(&[(0x9286, UNDEFINED, 64, blob), (0x0112, SHORT, 1, 1)], 0);
-    let options = ReadOptions::DEFAULT.limits(Limits {
+    let options = Decoder::new().limits(Limits {
         max_metadata: 32,
         ..Limits::DEFAULT
     });
-    let (exif, diagnostics) = Exif::from_tiff_with(&t.root(ifd0), &options).unwrap();
+    let (exif, diagnostics) = options.decode(&t.root(ifd0)).unwrap();
     assert!(exif.entry(Tag::USER_COMMENT).is_none());
     assert!(
         exif.entry(Tag::ORIENTATION).is_some(),
@@ -444,10 +444,10 @@ fn allocation_budget_stops_the_walk() {
     let ifd0 = t.ifd(&[(0x9286, UNDEFINED, 512, blob), (0x0112, SHORT, 1, 1)], 0);
     let mut limits = Limits::DEFAULT;
     limits.max_alloc = Some(256);
-    let options = ReadOptions::DEFAULT.limits(limits);
-    let (_, diagnostics) = Exif::from_tiff_with(&t.root(ifd0), &options).unwrap();
+    let options = Decoder::new().limits(limits);
+    let (_, diagnostics) = options.decode(&t.root(ifd0)).unwrap();
     assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
-    let strict = Exif::from_tiff_with(&camera(), &options.strict(true));
+    let strict = options.strict(true).decode(&camera());
     assert!(matches!(strict, Err(Error::LimitExceeded(Limit::Alloc))));
 }
 
@@ -457,10 +457,10 @@ fn invalid_ifd0_is_lenient_by_default() {
     let (exif, diagnostics) = read(&data);
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidIfdOffset]);
     assert!(exif.ifds().is_empty());
-    assert!(Exif::from_tiff_with(&data, &ReadOptions::DEFAULT.strict(true)).is_err());
+    assert!(Decoder::new().strict(true).decode(&data).is_err());
     // An IFD0 overlapping the header is a broken header, not a broken IFD.
     assert!(matches!(
-        Exif::from_tiff(&Tiff::new().root(4)),
+        Decoder::new().decode(&Tiff::new().root(4)),
         Err(Error::InvalidHeader)
     ));
 }
@@ -468,10 +468,13 @@ fn invalid_ifd0_is_lenient_by_default() {
 #[test]
 fn invalid_header_is_an_error() {
     assert!(matches!(
-        Exif::from_tiff(b"nope"),
+        Decoder::new().decode(b"nope"),
         Err(Error::InvalidHeader)
     ));
-    assert!(matches!(Exif::from_tiff(&[]), Err(Error::InvalidHeader)));
+    assert!(matches!(
+        Decoder::new().decode(&[]),
+        Err(Error::InvalidHeader)
+    ));
 }
 
 #[test]
@@ -493,14 +496,14 @@ fn diagnostics_display() {
 fn survives_every_single_byte_mutation_and_truncation() {
     let original = camera();
     let check = |data: &[u8]| {
-        if let Ok((exif, diagnostics)) = Exif::from_tiff(data) {
+        if let Ok((exif, diagnostics)) = Decoder::new().decode(data) {
             for (_, entry) in exif.entries() {
                 let _ = entry.to_string();
             }
             for diagnostic in &diagnostics {
                 let _ = diagnostic.to_string();
             }
-            let strict = Exif::from_tiff_with(data, &ReadOptions::DEFAULT.strict(true));
+            let strict = Decoder::new().strict(true).decode(data);
             assert_eq!(strict.is_ok(), diagnostics.first_error().is_none());
         }
     };
@@ -535,7 +538,7 @@ fn sub_ifds_are_numbered_canonically() {
         .filter(|k| matches!(k, IfdKind::SubIfd(_)))
         .collect();
     assert_eq!(subs, [IfdKind::SubIfd(0)]);
-    let back = read(&exif.to_tiff().unwrap()).0;
+    let back = read(&Encoder::new().encode(&exif).unwrap()).0;
     assert_eq!(back, exif);
 }
 
@@ -556,10 +559,10 @@ fn only_the_kept_maker_note_is_tracked() {
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let (exif, _) = read(&t.root(ifd0));
     assert_eq!(exif.maker_note_offset(), None);
-    let once = exif.to_tiff().unwrap();
+    let once = Encoder::new().encode(&exif).unwrap();
     let back = read(&once).0;
     assert_eq!(back.offset_schema(), None);
-    assert_eq!(back.to_tiff().unwrap(), once);
+    assert_eq!(Encoder::new().encode(&back).unwrap(), once);
 }
 
 #[test]
@@ -576,13 +579,12 @@ fn tracked_maker_note_follows_sub_ifd_renumbering() {
     let list = t.blob(&offsets);
     let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
     let (exif, _) = read(&t.root(ifd0));
-    let options =
-        crate::options::WriteOptions::DEFAULT.maker_note(crate::options::MakerNotePolicy::Move);
-    let once = exif.to_tiff_with(&options).unwrap();
+    let options = crate::codec::Encoder::new().maker_note(crate::codec::MakerNotePolicy::Move);
+    let once = options.encode(&exif).unwrap();
     let back = read(&once).0;
     assert!(back.offset_schema().is_some(), "the move is recorded");
     assert_eq!(
-        back.to_tiff_with(&options).unwrap(),
+        options.encode(&back).unwrap(),
         once,
         "and writing again is stable"
     );
@@ -604,8 +606,8 @@ fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
     );
     let mut limits = Limits::DEFAULT;
     limits.max_sub_ifds = 2;
-    let options = ReadOptions::DEFAULT.limits(limits);
-    let (exif, diagnostics) = Exif::from_tiff_with(&t.root(ifd0), &options).unwrap();
+    let options = Decoder::new().limits(limits);
+    let (exif, diagnostics) = options.decode(&t.root(ifd0)).unwrap();
     assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::SubIfds)));
     let subs = exif
         .ifds()
@@ -613,7 +615,9 @@ fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
         .filter(|i| matches!(i.kind(), IfdKind::SubIfd(_)))
         .count();
     assert_eq!(subs, 2);
-    let (back, _) = Exif::from_tiff_with(&exif.to_tiff().unwrap(), &options).unwrap();
+    let (back, _) = options
+        .decode(&Encoder::new().encode(&exif).unwrap())
+        .unwrap();
     assert_eq!(back, exif);
 }
 
@@ -639,7 +643,7 @@ fn duplicate_sub_ifd_pointers_number_by_discovery() {
         .filter_map(|e| u16::from_value(e.value()).ok())
         .collect();
     assert_eq!(widths, [1, 2, 3]);
-    let back = read(&exif.to_tiff().unwrap()).0;
+    let back = read(&Encoder::new().encode(&exif).unwrap()).0;
     assert_eq!(back, exif);
 }
 

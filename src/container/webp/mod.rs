@@ -3,8 +3,10 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::dispatch::Container;
+use super::extras::payload::Payload;
 use super::pieces::Pieces;
-use super::{Input, malformed, truncated};
+use super::{Format, Input, Located, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 
@@ -295,6 +297,30 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
     out.extend(body);
     out.copy(rest..len);
     Ok(out)
+}
+
+/// WebP: Exif in an `EXIF` chunk.
+pub(crate) struct WebP;
+
+impl Container for WebP {
+    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+        locate(input, diagnostics).map(|exif| Located::raw(Format::WebP, exif))
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        plan(input, len, tiff)
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        Ok(chunk_range(input, len, b"XMP ")?.map(Payload::plain))
+    }
+
+    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        Ok(chunk_range(input, len, b"ICCP")?.map(Payload::plain))
+    }
 }
 
 #[cfg(test)]

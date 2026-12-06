@@ -18,15 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IntoValue`, `ValueError`, and the typed `DateTime`, `Offset`, `SubSec`,
   `Gps`, `Altitude`, `AltitudeDatum`, `EncodedText`, `TextEncoding`,
   `Copyright`). The hidden `prelude` is gone.
-- Every item's summary fits one line in the rendered docs, and the docs no
-  longer point to the repository's `docs/` folder.
-- **Breaking:** options are applied by calling on them. `ReadOptions` has
-  `read`, `read_from` and `from_tiff`, and `WriteOptions` has `write_into`,
-  `write_stream`, `to_tiff` and `encoded_len`, each taking the `Exif`. The
-  `Exif` methods (`read`, `read_from`, `from_tiff`, `write_into`,
-  `write_stream`, `to_tiff`, `encoded_len`) use the defaults; `read_with`,
-  `read_from_with`, `from_tiff_with`, `write_into_with` and `to_tiff_with` are
-  gone, and `write_stream` and `encoded_len` no longer take options.
+- Every item's summary fits one line in the rendered docs.
+- **Breaking:** `Exif` is the data model only. Encoding moved to the new
+  `codec` module: `Decoder` (was `ReadOptions`, `Exif::from_tiff`) decodes an
+  Exif block, and `Encoder` (was `WriteOptions`, `Exif::to_tiff`,
+  `Exif::encoded_len`) encodes one, both as builders. Files are read and
+  written by `container::Reader` (was `Exif::read`, `Exif::read_from`; it holds
+  a `Decoder` and the JPEG `scan_image_data` setting) and `container::Writer`
+  (was `Exif::write_into`, `Exif::write_stream`; it holds an `Encoder`). The
+  `options` module is gone (`Limits` and `Limit` are in `codec`).
+  `Exif::set_byte_order` is `Encoder::byte_order`; `Exif::maker_note_offset`
+  and `Exif::offset_schema` are internal.
 - **Breaking:** `Ifd::get` is `Ifd::entry` (as `Exif::entry`), and
   `Gps::coordinates` returns `Result<Option<(f64, f64)>, ValueError>`, like
   `Gps::latitude` and `Gps::longitude`.
@@ -124,7 +126,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place, where other readers still found it. Reading reports it as
   `DiagnosticKind::ExifAfterImageData` and uses it only if there is no Exif
   before the scan; writing moves it there. This reads the whole file, so the
-  new `ReadOptions::scan_image_data(false)` restores the header-only
+  new `Reader::scan_image_data(false)` restores the header-only
   `read_from`. (#13)
 - JPEG: writing now updates the primary image's size in the MPF index (it
   counts from SOI to EOI) when the write changes it. Before, any Exif edit
@@ -211,4 +213,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A real-world sample corpus (`data/fixtures.toml`, downloaded by
   `cargo xtask fixtures`) with ExifTool goldens. exifkit matches ExifTool on
   every compared tag.
-- Design documents in `docs/`.

@@ -5,22 +5,26 @@
 //! [`blocks`] and [`strip`] list and remove every metadata block.
 //! [`remove_exif`] removes only the Exif data.
 //!
-//! Each format's scanner works over an internal `Input` trait, so the same
-//! code reads a byte slice in place or a `Read + Seek` stream without
-//! loading the file.
+//! Each format implements one internal trait, so every function treats every
+//! format alike, and each format's walk works over an internal `Input`
+//! trait, so the same code reads a byte slice in place or a `Read + Seek`
+//! stream without loading the file.
 
 mod blocks;
 #[cfg(feature = "jxl")]
 mod bmff;
+pub(crate) mod dispatch;
 mod extras;
 mod input;
 #[cfg(feature = "jpeg")]
-mod jpeg;
+pub(crate) mod jpeg;
 #[cfg(feature = "jxl")]
-mod jxl;
+pub(crate) mod jxl;
 mod payload;
 mod pieces;
 mod splice;
+#[cfg(feature = "tiff")]
+pub(crate) mod tiff;
 
 pub use self::blocks::{Block, BlockKind, blocks, strip};
 #[cfg(feature = "std")]
@@ -30,11 +34,14 @@ pub use self::extras::{icc_profile, xmp};
 pub use self::extras::{icc_profile_from, xmp_from};
 #[cfg(feature = "jxl")]
 pub(crate) use self::payload::METADATA_LIMIT;
+#[cfg(any(feature = "std", feature = "container"))]
+pub(crate) use self::payload::decodable;
 #[cfg(feature = "jxl-brob")]
 pub(crate) use self::payload::decode_brob;
-pub(crate) use self::payload::{decodable, tiff_payload};
-pub(crate) use self::pieces::{Pieces, read_range};
-pub(crate) use self::splice::Prepared;
+pub(crate) use self::payload::tiff_payload;
+pub(crate) use self::pieces::Pieces;
+#[cfg(feature = "container")]
+pub(crate) use self::pieces::read_range;
 pub use self::splice::remove_exif;
 #[cfg(feature = "std")]
 pub use self::splice::remove_exif_stream;
@@ -43,14 +50,17 @@ pub use self::splice::remove_exif_stream;
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
 pub(crate) use self::splice::splice;
+pub use crate::read::Reader;
+pub use crate::write::Writer;
 #[cfg(feature = "png")]
-mod png;
+pub(crate) mod png;
 #[cfg(feature = "webp")]
-mod webp;
+pub(crate) mod webp;
 
 use core::fmt;
 use core::ops::Range;
 
+use self::dispatch::dispatch;
 #[cfg(feature = "std")]
 pub(crate) use self::input::Stream;
 pub(crate) use self::input::{Input, Slice};
@@ -195,10 +205,10 @@ pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics)> {
 }
 
 /// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
-/// walk go on past the scan (see [`ReadOptions::scan_image_data`]); other
+/// walk go on past the scan (see [`Decoder::scan_image_data`]); other
 /// formats ignore it.
 ///
-/// [`ReadOptions::scan_image_data`]: crate::options::ReadOptions::scan_image_data
+/// [`Decoder::scan_image_data`]: crate::codec::Decoder::scan_image_data
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
@@ -230,65 +240,9 @@ impl Format {
         diagnostics: &mut Diagnostics,
         scan_image_data: bool,
     ) -> Result<Located> {
-        #[cfg(not(feature = "jpeg"))]
-        let _ = scan_image_data;
-        match self {
-            Self::Tiff => {
-                #[cfg(feature = "tiff")]
-                {
-                    let len = input.len()?.ok_or(Error::Unsupported {
-                        what: "TIFF stream of unknown length",
-                    })?;
-                    Ok(Located::raw(self, Some(0..len)))
-                }
-                #[cfg(not(feature = "tiff"))]
-                {
-                    let _ = input;
-                    Err(Error::Unsupported {
-                        what: "TIFF (enable the `tiff` feature)",
-                    })
-                }
-            }
-            Self::Jpeg => {
-                #[cfg(feature = "jpeg")]
-                return jpeg::locate(input, diagnostics, scan_image_data)
-                    .map(|exif| Located::raw(self, exif));
-                #[cfg(not(feature = "jpeg"))]
-                return Err(Error::Unsupported {
-                    what: "JPEG (enable the `jpeg` feature)",
-                });
-            }
-            Self::Png => {
-                #[cfg(feature = "png")]
-                return png::locate(input, diagnostics);
-                #[cfg(not(feature = "png"))]
-                return Err(Error::Unsupported {
-                    what: "PNG (enable the `png` feature)",
-                });
-            }
-            Self::WebP => {
-                #[cfg(feature = "webp")]
-                return webp::locate(input, diagnostics).map(|exif| Located::raw(self, exif));
-                #[cfg(not(feature = "webp"))]
-                return Err(Error::Unsupported {
-                    what: "WebP (enable the `webp` feature)",
-                });
-            }
-            Self::Jxl => {
-                #[cfg(feature = "jxl")]
-                return jxl::locate(input, diagnostics);
-                #[cfg(not(feature = "jxl"))]
-                return Err(Error::Unsupported {
-                    what: "JPEG XL (enable the `jxl` feature)",
-                });
-            }
-            Self::Heif => {
-                let _ = diagnostics;
-                Err(Error::Unsupported {
-                    what: "HEIF is not readable yet",
-                })
-            }
-        }
+        #[cfg(not(feature = "container"))]
+        let _ = (input, diagnostics, scan_image_data);
+        dispatch!(self, C => C::locate(input, diagnostics, scan_image_data))
     }
 }
 

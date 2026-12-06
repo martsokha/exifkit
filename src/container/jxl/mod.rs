@@ -5,7 +5,8 @@
 use alloc::vec::Vec;
 
 use super::bmff::{self, BmffBox};
-use super::extras::Payload;
+use super::dispatch::Container;
+use super::extras::payload::Payload;
 use super::pieces::Pieces;
 use super::{Encoding, Format, Input, Located, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -352,7 +353,7 @@ pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
     let (boxes, _) = bmff::boxes(input, 0..len)?;
     for b in &boxes {
         match &b.kind {
-            b"xml " => return Ok(Some(Payload::Raw(b.data.clone()))),
+            b"xml " => return Ok(Some(Payload::plain(b.data.clone()))),
             b"brob" if input.array::<4>(b.data.start)? == Some(*b"xml ") => {
                 let start = b.data.start.saturating_add(4);
                 return Ok(Some(Payload::Brotli(start..b.data.end)));
@@ -391,7 +392,7 @@ pub(super) fn decompress(
                 reason: "invalid Brotli data in JPEG XL brob box",
             })?;
         if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
-            return Err(Error::LimitExceeded(crate::options::Limit::Metadata));
+            return Err(Error::LimitExceeded(crate::codec::Limit::Metadata));
         }
         Ok(out)
     }
@@ -428,6 +429,33 @@ impl<I: Input> std::io::Read for RangeReader<'_, I> {
             Ok(false) => Err(std::io::ErrorKind::UnexpectedEof.into()),
             Err(err) => Err(std::io::Error::other(err)),
         }
+    }
+}
+
+/// JPEG XL: Exif in an `Exif` box, or a Brotli-compressed `brob` box.
+pub(crate) struct Jxl;
+
+impl Container for Jxl {
+    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+        locate(input, diagnostics)
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        plan(input, len, tiff)
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        xmp(input, len)
+    }
+
+    /// The color encoding is in the codestream header, which would need a
+    /// codestream decoder to reach.
+    fn icc(_: &mut impl Input) -> Result<Option<Payload>> {
+        Err(Error::Unsupported {
+            what: "the ICC profile of a JPEG XL file (it is in the codestream)",
+        })
     }
 }
 

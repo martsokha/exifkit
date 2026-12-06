@@ -1,7 +1,7 @@
 # Third-party sample images used by the corpus tests (tests/goldens.rs,
 # tests/roundtrip.rs, tests/exiftool.rs). They are NOT committed:
 # `cargo xtask fixtures` downloads them, pinned by commit and checked by SHA-256,
-# into tests/fixtures/external/ (gitignored). See docs/roadmap.md#testing.
+# into tests/fixtures/external/ (gitignored).
 #
 # Licensing: these files are not redistributed by this repository. Their
 # licenses vary per file; see each source's own notes.

@@ -24,6 +24,5 @@ which is how allocation-amplification bugs show up. Don't cap total RSS
 tightly: AddressSanitizer's quarantine and shadow memory grow over a long
 run regardless of what exifkit allocates. When a run
 finds a crash, minimize it (`cargo fuzz tmin`) and commit the input as a
-regression test: every bug fix adds a fixture or a corpus entry
-(see `docs/roadmap.md`). Seed `read_any` and `write_into` with whole sample files, and `tiff_parse`
+regression test: every bug fix adds a fixture or a corpus entry. Seed `read_any` and `write_into` with whole sample files, and `tiff_parse`
 and `roundtrip` with TIFF blocks extracted from them.

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::value::{encode, put32};
-use super::{MakerNotePolicy, WriteOptions};
+use super::{Encoder, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
 use crate::ifd::IfdKind;
@@ -101,7 +101,7 @@ impl Source for &[u8] {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 impl Source for crate::tiff::Paged<'_> {
     fn len(&self) -> u64 {
         crate::tiff::Paged::len(self)
@@ -289,7 +289,7 @@ impl Allocator {
 }
 
 impl<'a> Plan<'a> {
-    pub(super) fn new(exif: &'a Exif, options: &WriteOptions<'a>) -> Result<Self> {
+    pub(super) fn new(exif: &'a Exif, options: &Encoder<'a>) -> Result<Self> {
         Self::with_source(
             exif,
             options,
@@ -297,11 +297,11 @@ impl<'a> Plan<'a> {
         )
     }
 
-    /// Plans with `source` instead of [`WriteOptions::source`], which may be
+    /// Plans with `source` instead of [`Encoder::source`], which may be
     /// a stream. The plan keeps no reference to it: copies are ranges.
     pub(crate) fn with_source(
         exif: &'a Exif,
-        options: &WriteOptions<'_>,
+        options: &Encoder<'_>,
         source: Option<&dyn Source>,
     ) -> Result<Self> {
         let order = options.byte_order.unwrap_or(exif.byte_order());
@@ -354,7 +354,7 @@ impl<'a> Plan<'a> {
             (None, _) if has_data_refs => {
                 return Err(Error::Unsupported {
                     what: "image data referenced by offset (strips, tiles or an unextracted \
-                           thumbnail) needs WriteOptions::source",
+                           thumbnail) needs Encoder::source",
                 });
             }
             (None, _) => Vec::new(),
@@ -646,6 +646,7 @@ impl<'a> Plan<'a> {
     /// [`Error::Unsupported`] if the output byte order cannot carry it
     /// (RW2 and ORF `IIRS` are little-endian only): such a header would be
     /// unreadable, and writing 42 would silently change the format.
+    #[cfg(feature = "tiff")]
     pub(crate) fn with_magic(mut self, magic: u16) -> Result<Self> {
         if !Header::is_known(self.order, magic) {
             return Err(Error::Unsupported {

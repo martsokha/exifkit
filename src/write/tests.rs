@@ -5,16 +5,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
+use crate::codec::{Decoder, Encoder};
 use crate::error::Error;
 use crate::ifd::IfdKind;
 use crate::model::Entry;
 use crate::model::tests_support::exif_with;
 use crate::tag::{Namespace, Tag};
-use crate::tiff::{Header, RawIfd, Reader};
+use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};
 
 fn read(data: &[u8]) -> Exif {
-    let (exif, diagnostics) = Exif::from_tiff(data).expect("writer output is a valid TIFF block");
+    let (exif, diagnostics) = Decoder::new()
+        .decode(data)
+        .expect("writer output is a valid TIFF block");
     assert!(
         diagnostics.is_empty(),
         "writer output has diagnostics: {diagnostics:?}"
@@ -44,7 +47,7 @@ fn camera() -> Exif {
 
 #[test]
 fn empty_model_is_a_valid_block() {
-    let bytes = Exif::new().to_tiff().unwrap();
+    let bytes = Encoder::new().encode(&Exif::new()).unwrap();
     assert_eq!(bytes.len(), Header::LEN + 6);
     let exif = read(&bytes);
     assert_eq!(exif.ifds().len(), 1);
@@ -54,21 +57,24 @@ fn empty_model_is_a_valid_block() {
 #[test]
 fn round_trips_in_both_byte_orders() {
     for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
-        let mut exif = camera();
-        exif.set_byte_order(order);
-        let bytes = exif.to_tiff().unwrap();
-        assert_eq!(exif.encoded_len().unwrap(), bytes.len());
-        assert_eq!(read(&bytes), exif);
-        // Writing what was read gives the same bytes again.
-        assert_eq!(read(&bytes).to_tiff().unwrap(), bytes);
+        let exif = camera();
+        let encoder = Encoder::new().byte_order(order);
+        let bytes = encoder.encode(&exif).unwrap();
+        assert_eq!(encoder.encoded_len(&exif).unwrap(), bytes.len());
+        let back = read(&bytes);
+        assert_eq!(back.byte_order(), order);
+        assert_eq!(back.ifds(), exif.ifds());
+        // Writing what was read gives the same bytes again: the model keeps
+        // the order it was read in.
+        assert_eq!(Encoder::new().encode(&back).unwrap(), bytes);
     }
 }
 
 #[test]
 fn byte_order_can_be_changed_on_write() {
     let exif = camera();
-    let options = WriteOptions::DEFAULT.byte_order(ByteOrder::BigEndian);
-    let back = read(&options.to_tiff(&exif).unwrap());
+    let options = Encoder::new().byte_order(ByteOrder::BigEndian);
+    let back = read(&options.encode(&exif).unwrap());
     assert_eq!(back.byte_order(), ByteOrder::BigEndian);
     assert_eq!(back.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
 }
@@ -76,15 +82,15 @@ fn byte_order_can_be_changed_on_write() {
 #[test]
 fn missing_parents_are_created() {
     let exif = exif_with(&[(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98"))]);
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     let kinds: Vec<IfdKind> = back.ifds().iter().map(|i| i.kind()).collect();
     assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Interop]);
 }
 
 #[test]
 fn tables_are_sorted_aligned_and_padded() {
-    let bytes = camera().to_tiff().unwrap();
-    let reader = Reader::new(&bytes, ByteOrder::LittleEndian);
+    let bytes = Encoder::new().encode(&camera()).unwrap();
+    let reader = View::new(&bytes, ByteOrder::LittleEndian);
     let ifd0 = RawIfd::parse(reader, Header::parse(&bytes).unwrap().ifd0_offset).unwrap();
     let ids: Vec<u16> = ifd0.entries().map(|e| e.tag).collect();
     let mut sorted = ids.clone();
@@ -114,8 +120,8 @@ fn with_maker_note() -> (Exif, u32) {
         Value::Undefined((0..40).collect()),
     ))
     .unwrap();
-    let options = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move);
-    let back = read(&options.to_tiff(&exif).unwrap());
+    let options = Encoder::new().maker_note(MakerNotePolicy::Move);
+    let back = read(&options.encode(&exif).unwrap());
     let original = back.maker_note_offset().expect("MakerNote is out of line");
     (back, original)
 }
@@ -129,7 +135,7 @@ fn maker_note_keeps_its_offset_when_tags_are_added() {
         Value::ascii(&"x".repeat(300)),
     ))
     .unwrap();
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert_eq!(back.maker_note_offset(), Some(original));
     assert_eq!(back.offset_schema(), None);
     assert_eq!(
@@ -150,8 +156,8 @@ fn moved_maker_note_records_offset_schema() {
         Value::ascii(&"x".repeat(300)),
     ))
     .unwrap();
-    let options = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move);
-    let back = read(&options.to_tiff(&exif).unwrap());
+    let options = Encoder::new().maker_note(MakerNotePolicy::Move);
+    let back = read(&options.encode(&exif).unwrap());
     let moved = back.maker_note_offset().unwrap();
     assert_ne!(moved, original);
     let distance = i64::from(moved) - i64::from(original);
@@ -159,8 +165,9 @@ fn moved_maker_note_records_offset_schema() {
 
     // Moving it again accumulates the schema.
     let again = read(
-        &back
-            .to_tiff_with(&WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move))
+        &Encoder::new()
+            .maker_note(MakerNotePolicy::Move)
+            .encode(&back)
             .unwrap(),
     );
     let total = i64::from(again.maker_note_offset().unwrap()) - i64::from(original);
@@ -171,18 +178,18 @@ fn moved_maker_note_records_offset_schema() {
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
     exif.maker_note_offset = Some(4); // inside the header: cannot anchor there
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
         "Anchor falls back to moving"
     );
-    let required = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::RequireAnchored);
+    let required = Encoder::new().maker_note(MakerNotePolicy::RequireAnchored);
     assert!(matches!(
-        required.to_tiff(&exif),
+        required.encode(&exif),
         Err(Error::Unsupported { .. })
     ));
-    let dropped = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Drop);
-    let back = read(&dropped.to_tiff(&exif).unwrap());
+    let dropped = Encoder::new().maker_note(MakerNotePolicy::Drop);
+    let back = read(&dropped.encode(&exif).unwrap());
     assert!(back.entry(Tag::MAKER_NOTE).is_none());
     assert_eq!(back.offset_schema(), None);
 }
@@ -213,13 +220,14 @@ fn tiff_with_strip() -> Vec<u8> {
 fn image_data_needs_the_source_and_stays_in_place() {
     let source = tiff_with_strip();
     let mut exif = read(&source);
-    assert!(matches!(exif.to_tiff(), Err(Error::Unsupported { .. })));
+    assert!(matches!(
+        Encoder::new().encode(&exif),
+        Err(Error::Unsupported { .. })
+    ));
 
     exif.insert(Entry::new(Tag::ARTIST, Value::ascii(&"y".repeat(200))))
         .unwrap();
-    let out = exif
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&source))
-        .unwrap();
+    let out = Encoder::new().source(&source).encode(&exif).unwrap();
     assert_eq!(&out[100..116], &source[100..116], "strip copied in place");
     let back = read(&out);
     assert_eq!(back, exif);
@@ -238,7 +246,7 @@ fn unwritable_entries_are_dropped() {
         },
     ));
     exif.ifd_mut(IfdKind::Primary).normalize();
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert!(back.entry(Tag::new(Namespace::Main, 0xC000)).is_none());
     assert_eq!(back.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
 }
@@ -246,11 +254,11 @@ fn unwritable_entries_are_dropped() {
 #[test]
 fn thumbnail_round_trips_and_can_be_removed() {
     let mut exif = camera();
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert_eq!(back.thumbnail(), exif.thumbnail());
     exif.set_thumbnail(None);
     exif.remove_ifd(IfdKind::Thumbnail);
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert!(back.thumbnail().is_none());
     assert!(back.ifd(IfdKind::Thumbnail).is_none());
 }
@@ -283,7 +291,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
     exif.offset_schema = Some(-12);
-    let back = read(&exif.to_tiff().unwrap());
+    let back = read(&Encoder::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
 
@@ -304,7 +312,7 @@ fn written_camera() -> (Vec<u8>, Exif) {
         ]),
     ))
     .unwrap();
-    let bytes = exif.to_tiff().unwrap();
+    let bytes = Encoder::new().encode(&exif).unwrap();
     let back = read(&bytes);
     (bytes, back)
 }
@@ -322,9 +330,7 @@ fn unchanged_values_keep_their_offsets() {
     .unwrap();
     exif.insert(Entry::new(Tag::ARTIST, Value::ascii(&"z".repeat(64))))
         .unwrap();
-    let out = exif
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&source))
-        .unwrap();
+    let out = Encoder::new().source(&source).encode(&exif).unwrap();
     let after = read(&out);
     for (tag, offset) in before {
         if tag == Tag::MAKE || offset.is_none() {
@@ -342,9 +348,7 @@ fn removed_values_do_not_leak_into_the_output() {
     assert!(source.windows(6).any(|w| w == b"SECRET"));
     exif.remove(Tag::IMAGE_DESCRIPTION);
     exif.remove_ifd(IfdKind::Gps);
-    let out = exif
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&source))
-        .unwrap();
+    let out = Encoder::new().source(&source).encode(&exif).unwrap();
     assert!(
         !out.windows(6).any(|w| w == b"SECRET"),
         "removed text survived"
@@ -363,249 +367,263 @@ fn dangling_data_references_are_dropped_with_the_source() {
     // back unchanged it pointed at unrelated bytes of a larger output).
     let mut source = tiff_with_strip();
     source.truncate(100);
-    let (exif, _) = Exif::from_tiff(&source).unwrap();
+    let (exif, _) = Decoder::new().decode(&source).unwrap();
     assert!(exif.entry(Tag::STRIP_OFFSETS).is_some());
-    let out = exif
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&source))
-        .unwrap();
+    let out = Encoder::new().source(&source).encode(&exif).unwrap();
     let back = read(&out);
     assert!(back.entry(Tag::STRIP_OFFSETS).is_none());
     assert!(back.entry(Tag::STRIP_BYTE_COUNTS).is_none());
     assert_eq!(back.get::<u16>(Tag::IMAGE_WIDTH), Ok(Some(4)));
 }
 
-#[test]
-#[cfg(all(feature = "png", feature = "std"))]
-fn an_oversized_source_block_fails_on_both_paths() {
-    // A PNG whose eXIf chunk holds a TIFF block bigger than `max_metadata`.
-    let crc = |kind: &[u8], data: &[u8]| {
-        // CRC-32 (ISO 3309), bitwise.
-        let mut c = 0xFFFF_FFFFu32;
-        for &b in kind.iter().chain(data) {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = if c & 1 == 1 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
+/// Writing into image files: TIFF, and JPEG and PNG streams.
+#[cfg(any(
+    feature = "tiff",
+    all(feature = "std", any(feature = "jpeg", feature = "png"))
+))]
+mod files {
+    use super::*;
+    use crate::container::{Reader, Writer};
+
+    #[test]
+    #[cfg(all(feature = "png", feature = "std"))]
+    fn an_oversized_source_block_fails_on_both_paths() {
+        // A PNG whose eXIf chunk holds a TIFF block bigger than `max_metadata`.
+        let crc = |kind: &[u8], data: &[u8]| {
+            // CRC-32 (ISO 3309), bitwise.
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in kind.iter().chain(data) {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
             }
+            !c
+        };
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc(kind, data).to_be_bytes());
+            out
+        };
+        let mut tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+        tiff.resize(4096, 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]));
+        png.extend(chunk(b"eXIf", &tiff));
+        png.extend(chunk(b"IDAT", b"x"));
+        png.extend(chunk(b"IEND", b""));
+        let (exif, _) = Reader::new().read(&png).unwrap();
+        let tight = Encoder::new().limits(crate::codec::Limits {
+            max_metadata: 1024,
+            ..crate::codec::Limits::DEFAULT
+        });
+        let limit = |r: crate::Result<()>| {
+            matches!(
+                r,
+                Err(crate::Error::LimitExceeded(crate::codec::Limit::Metadata))
+            )
+        };
+        assert!(limit(
+            Writer::new().encoder(tight).write(&exif, &png).map(drop)
+        ));
+        assert!(limit(Writer::new().encoder(tight).write_stream(
+            &exif,
+            std::io::Cursor::new(&png),
+            &mut Vec::new()
+        )));
+        // Within the limit, both paths agree.
+        let mut streamed = Vec::new();
+        Writer::new()
+            .write_stream(&exif, std::io::Cursor::new(&png), &mut streamed)
+            .unwrap();
+        assert_eq!(streamed, Writer::new().write(&exif, &png).unwrap());
+    }
+
+    /// A `Read + Seek` that counts the bytes read through it.
+    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
+    struct Counting<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        read: std::rc::Rc<core::cell::Cell<u64>>,
+    }
+
+    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
+    impl std::io::Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = std::io::Read::read(&mut self.inner, buf)?;
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
         }
-        !c
-    };
-    let chunk = |kind: &[u8; 4], data: &[u8]| {
-        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc(kind, data).to_be_bytes());
-        out
-    };
-    let mut tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
-    tiff.resize(4096, 0);
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]));
-    png.extend(chunk(b"eXIf", &tiff));
-    png.extend(chunk(b"IDAT", b"x"));
-    png.extend(chunk(b"IEND", b""));
-    let (exif, _) = Exif::read(&png).unwrap();
-    let tight = WriteOptions::DEFAULT.limits(crate::options::Limits {
-        max_metadata: 1024,
-        ..crate::options::Limits::DEFAULT
-    });
-    let limit = |r: crate::Result<()>| {
-        matches!(
-            r,
-            Err(crate::Error::LimitExceeded(crate::options::Limit::Metadata))
-        )
-    };
-    assert!(limit(tight.write_into(&exif, &png).map(drop)));
-    assert!(limit(tight.write_stream(
-        &exif,
-        std::io::Cursor::new(&png),
-        &mut Vec::new()
-    )));
-    // Within the limit, both paths agree.
-    let mut streamed = Vec::new();
-    exif.write_stream(std::io::Cursor::new(&png), &mut streamed)
-        .unwrap();
-    assert_eq!(streamed, exif.write_into(&png).unwrap());
-}
-
-/// A `Read + Seek` that counts the bytes read through it.
-#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-struct Counting<'a> {
-    inner: std::io::Cursor<&'a [u8]>,
-    read: std::rc::Rc<core::cell::Cell<u64>>,
-}
-
-#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-impl std::io::Read for Counting<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = std::io::Read::read(&mut self.inner, buf)?;
-        self.read.set(self.read.get() + n as u64);
-        Ok(n)
     }
-}
 
-#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-impl std::io::Seek for Counting<'_> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        std::io::Seek::seek(&mut self.inner, pos)
+    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
+    impl std::io::Seek for Counting<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.inner, pos)
+        }
     }
-}
 
-#[test]
-#[cfg(all(feature = "jpeg", feature = "std"))]
-fn jpeg_streams_walk_the_scan_once() {
-    // An Exif APP1, then a 4 MB scan with no `FF` bytes in it.
-    const SCAN: usize = 4 << 20;
-    let tiff = camera().to_tiff().unwrap();
-    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
-    jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
-    jpeg.extend_from_slice(b"Exif\0\0");
-    jpeg.extend_from_slice(&tiff);
-    jpeg.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
-    jpeg.resize(jpeg.len() + SCAN, 0x5A);
-    jpeg.extend_from_slice(&[0xFF, 0xD9]);
-    let counter = std::rc::Rc::new(core::cell::Cell::new(0));
-    let stream = || Counting {
-        inner: std::io::Cursor::new(&jpeg),
-        read: counter.clone(),
-    };
+    #[test]
+    #[cfg(all(feature = "jpeg", feature = "std"))]
+    fn jpeg_streams_walk_the_scan_once() {
+        // An Exif APP1, then a 4 MB scan with no `FF` bytes in it.
+        const SCAN: usize = 4 << 20;
+        let tiff = Encoder::new().encode(&camera()).unwrap();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
+        jpeg.resize(jpeg.len() + SCAN, 0x5A);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let counter = std::rc::Rc::new(core::cell::Cell::new(0));
+        let stream = || Counting {
+            inner: std::io::Cursor::new(&jpeg),
+            read: counter.clone(),
+        };
 
-    let (mut exif, _) = Exif::read_from(stream()).unwrap();
-    assert!(
-        counter.get() < SCAN as u64 + 64 * 1024,
-        "read_from read {} bytes",
-        counter.get()
-    );
-    counter.set(0);
-    let fast = crate::options::ReadOptions::DEFAULT.scan_image_data(false);
-    Exif::read_from_with(stream(), &fast).unwrap();
-    assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
+        let (mut exif, _) = Reader::new().read_from(stream()).unwrap();
+        assert!(
+            counter.get() < SCAN as u64 + 64 * 1024,
+            "read_from read {} bytes",
+            counter.get()
+        );
+        counter.set(0);
+        let fast = Reader::new().scan_image_data(false);
+        fast.read_from(stream()).unwrap();
+        assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
 
-    exif.set(Tag::ARTIST, "exifkit").unwrap();
-    counter.set(0);
-    let mut streamed = Vec::new();
-    exif.write_stream(stream(), &mut streamed).unwrap();
-    // The scan is read twice: once for the walk (source block and plan
-    // together), once to copy it through.
-    assert!(
-        counter.get() < 2 * SCAN as u64 + 128 * 1024,
-        "write_stream read {} bytes",
-        counter.get()
-    );
-    assert_eq!(streamed, exif.write_into(&jpeg).unwrap());
-}
-
-#[test]
-#[cfg(all(feature = "tiff", feature = "std"))]
-fn tiff_streams_read_metadata_not_image_data() {
-    // IFD0 { ImageWidth, StripOffsets, StripByteCounts, Make } with an 8 MB
-    // strip after it.
-    const STRIP: u32 = 8 << 20;
-    let mut tiff = b"II*\0\x08\0\0\0".to_vec();
-    let strip_at: u32 = 8 + 2 + 4 * 12 + 4 + 8;
-    tiff.extend_from_slice(&4u16.to_le_bytes());
-    for (tag, ty, count, value) in [
-        (0x0100u16, 4u16, 1u32, 64u32),
-        (0x010F, 2, 6, strip_at - 8),
-        (0x0111, 4, 1, strip_at),
-        (0x0117, 4, 1, STRIP),
-    ] {
-        tiff.extend_from_slice(&tag.to_le_bytes());
-        tiff.extend_from_slice(&ty.to_le_bytes());
-        tiff.extend_from_slice(&count.to_le_bytes());
-        tiff.extend_from_slice(&value.to_le_bytes());
+        exif.set(Tag::ARTIST, "exifkit").unwrap();
+        counter.set(0);
+        let mut streamed = Vec::new();
+        Writer::new()
+            .write_stream(&exif, stream(), &mut streamed)
+            .unwrap();
+        // The scan is read twice: once for the walk (source block and plan
+        // together), once to copy it through.
+        assert!(
+            counter.get() < 2 * SCAN as u64 + 128 * 1024,
+            "write_stream read {} bytes",
+            counter.get()
+        );
+        assert_eq!(streamed, Writer::new().write(&exif, &jpeg).unwrap());
     }
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(b"Canon\0\0\0");
-    tiff.extend((0..STRIP).map(|i| i as u8));
-    let counter = std::rc::Rc::new(core::cell::Cell::new(0));
-    let stream = || Counting {
-        inner: std::io::Cursor::new(&tiff),
-        read: counter.clone(),
-    };
 
-    let (exif, _) = Exif::read_from(stream()).unwrap();
-    assert!(
-        counter.get() < 64 * 1024,
-        "read_from read {} bytes",
-        counter.get()
-    );
-    assert_eq!(exif, Exif::read(&tiff).unwrap().0);
+    #[test]
+    #[cfg(all(feature = "tiff", feature = "std"))]
+    fn tiff_streams_read_metadata_not_image_data() {
+        // IFD0 { ImageWidth, StripOffsets, StripByteCounts, Make } with an 8 MB
+        // strip after it.
+        const STRIP: u32 = 8 << 20;
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        let strip_at: u32 = 8 + 2 + 4 * 12 + 4 + 8;
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        for (tag, ty, count, value) in [
+            (0x0100u16, 4u16, 1u32, 64u32),
+            (0x010F, 2, 6, strip_at - 8),
+            (0x0111, 4, 1, strip_at),
+            (0x0117, 4, 1, STRIP),
+        ] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(b"Canon\0\0\0");
+        tiff.extend((0..STRIP).map(|i| i as u8));
+        let counter = std::rc::Rc::new(core::cell::Cell::new(0));
+        let stream = || Counting {
+            inner: std::io::Cursor::new(&tiff),
+            read: counter.clone(),
+        };
 
-    let mut edited = exif.clone();
-    edited.set(Tag::ARTIST, "exifkit").unwrap();
-    counter.set(0);
-    let mut streamed = Vec::new();
-    edited.write_stream(stream(), &mut streamed).unwrap();
-    // The strip is read once, to copy it through; the plan reads only
-    // metadata.
-    assert!(
-        counter.get() < u64::from(STRIP) + 128 * 1024,
-        "write_stream read {} bytes",
-        counter.get()
-    );
-    assert_eq!(streamed, edited.write_into(&tiff).unwrap());
-}
+        let (exif, _) = Reader::new().read_from(stream()).unwrap();
+        assert!(
+            counter.get() < 64 * 1024,
+            "read_from read {} bytes",
+            counter.get()
+        );
+        assert_eq!(exif, Reader::new().read(&tiff).unwrap().0);
 
-#[test]
-#[cfg(feature = "tiff")]
-fn raw_magic_needs_a_byte_order_that_can_carry_it() {
-    // Found in review: RW2 and ORF `IIRS` exist only little-endian, so
-    // writing them big-endian would give a header no reader recognizes.
-    let mut tiff = b"IIU\0\x08\0\0\0\x01\0".to_vec();
-    tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
-    tiff.extend_from_slice(&[0; 4]);
-    let (exif, _) = Exif::read(&tiff).unwrap();
-    let out = exif.write_into(&tiff).unwrap();
-    assert_eq!(&out[..4], b"IIU\0");
-    let big_endian = WriteOptions::DEFAULT.byte_order(crate::tiff::ByteOrder::BigEndian);
-    assert!(matches!(
-        big_endian.write_into(&exif, &tiff),
-        Err(Error::Unsupported { .. })
-    ));
-    // ORF has a big-endian form, so it converts.
-    let mut orf = tiff.clone();
-    orf[2..4].copy_from_slice(b"RO");
-    let (exif, _) = Exif::read(&orf).unwrap();
-    let out = big_endian.write_into(&exif, &orf).unwrap();
-    assert_eq!(&out[..4], b"MMOR");
-    assert_eq!(Exif::read(&out).unwrap().0.entries().count(), 1);
-}
-
-#[test]
-#[cfg(feature = "tiff")]
-fn values_sharing_source_bytes_are_written_once() {
-    // Found in review: Make and Model pointing at the same bytes, and
-    // Software at a suffix of them, all kept in place by the writer.
-    let mut tiff = b"II*\0\x08\0\0\0\x03\0".to_vec();
-    let text_at: u32 = 8 + 2 + 3 * 12 + 4;
-    for (tag, count, at) in [
-        (0x010Fu16, 8u32, text_at),
-        (0x0110, 8, text_at),
-        (0x0131, 5, text_at + 3),
-    ] {
-        tiff.extend_from_slice(&tag.to_le_bytes());
-        tiff.extend_from_slice(&2u16.to_le_bytes());
-        tiff.extend_from_slice(&count.to_le_bytes());
-        tiff.extend_from_slice(&at.to_le_bytes());
+        let mut edited = exif.clone();
+        edited.set(Tag::ARTIST, "exifkit").unwrap();
+        counter.set(0);
+        let mut streamed = Vec::new();
+        Writer::new()
+            .write_stream(&edited, stream(), &mut streamed)
+            .unwrap();
+        // The strip is read once, to copy it through; the plan reads only
+        // metadata.
+        assert!(
+            counter.get() < u64::from(STRIP) + 128 * 1024,
+            "write_stream read {} bytes",
+            counter.get()
+        );
+        assert_eq!(streamed, Writer::new().write(&edited, &tiff).unwrap());
     }
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(b"ACME Co\0");
-    let (exif, _) = Exif::read(&tiff).unwrap();
-    let out = exif
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&tiff))
-        .unwrap();
-    assert_eq!(Exif::from_tiff(&out).unwrap().0, exif);
-    // Unchanged, they all stay where they were: the block is the same.
-    assert_eq!(out, tiff);
-    // An edit to one of them still moves only that one.
-    let mut edited = exif.clone();
-    edited.set(Tag::MODEL, "Widget 3000").unwrap();
-    let out = edited
-        .to_tiff_with(&WriteOptions::DEFAULT.source(&tiff))
-        .unwrap();
-    assert_eq!(Exif::from_tiff(&out).unwrap().0, edited);
+
+    #[test]
+    #[cfg(feature = "tiff")]
+    fn raw_magic_needs_a_byte_order_that_can_carry_it() {
+        // Found in review: RW2 and ORF `IIRS` exist only little-endian, so
+        // writing them big-endian would give a header no reader recognizes.
+        let mut tiff = b"IIU\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        tiff.extend_from_slice(&[0; 4]);
+        let (exif, _) = Reader::new().read(&tiff).unwrap();
+        let out = Writer::new().write(&exif, &tiff).unwrap();
+        assert_eq!(&out[..4], b"IIU\0");
+        let big_endian = Encoder::new().byte_order(crate::tiff::ByteOrder::BigEndian);
+        assert!(matches!(
+            Writer::new().encoder(big_endian).write(&exif, &tiff),
+            Err(Error::Unsupported { .. })
+        ));
+        // ORF has a big-endian form, so it converts.
+        let mut orf = tiff.clone();
+        orf[2..4].copy_from_slice(b"RO");
+        let (exif, _) = Reader::new().read(&orf).unwrap();
+        let out = Writer::new()
+            .encoder(big_endian)
+            .write(&exif, &orf)
+            .unwrap();
+        assert_eq!(&out[..4], b"MMOR");
+        assert_eq!(Reader::new().read(&out).unwrap().0.entries().count(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "tiff")]
+    fn values_sharing_source_bytes_are_written_once() {
+        // Found in review: Make and Model pointing at the same bytes, and
+        // Software at a suffix of them, all kept in place by the writer.
+        let mut tiff = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        let text_at: u32 = 8 + 2 + 3 * 12 + 4;
+        for (tag, count, at) in [
+            (0x010Fu16, 8u32, text_at),
+            (0x0110, 8, text_at),
+            (0x0131, 5, text_at + 3),
+        ] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&2u16.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&at.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(b"ACME Co\0");
+        let (exif, _) = Reader::new().read(&tiff).unwrap();
+        let out = Encoder::new().source(&tiff).encode(&exif).unwrap();
+        assert_eq!(Decoder::new().decode(&out).unwrap().0, exif);
+        // Unchanged, they all stay where they were: the block is the same.
+        assert_eq!(out, tiff);
+        // An edit to one of them still moves only that one.
+        let mut edited = exif.clone();
+        edited.set(Tag::MODEL, "Widget 3000").unwrap();
+        let out = Encoder::new().source(&tiff).encode(&edited).unwrap();
+        assert_eq!(Decoder::new().decode(&out).unwrap().0, edited);
+    }
 }

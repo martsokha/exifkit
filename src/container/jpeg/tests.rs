@@ -364,8 +364,11 @@ mod splice {
         original.splice(eoi..eoi, tail);
         let out = splice(&original, None).unwrap();
         assert_eq!(out.len(), original.len() - exif(TIFF_A).len());
-        assert!(matches!(crate::Exif::read(&out), Err(Error::NoExif)));
-        assert!(crate::Exif::read(&original).is_ok());
+        assert!(matches!(
+            crate::container::Reader::new().read(&out),
+            Err(Error::NoExif)
+        ));
+        assert!(crate::container::Reader::new().read(&original).is_ok());
     }
 
     #[test]

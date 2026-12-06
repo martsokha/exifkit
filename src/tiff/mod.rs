@@ -7,14 +7,14 @@
 //! [`Value::ty`](crate::value::Value::ty).
 
 mod ifd;
-mod reader;
+mod view;
 
 use core::fmt;
 
 pub(crate) use self::ifd::{DataError, RawEntry, RawIfd};
 #[cfg(any(feature = "std", feature = "tiff"))]
-pub(crate) use self::reader::Paged;
-pub(crate) use self::reader::Reader;
+pub(crate) use self::view::Paged;
+pub(crate) use self::view::View;
 use crate::error::{Error, Result};
 
 /// Byte order of a TIFF structure: little-endian `II` or big-endian `MM`.
@@ -194,6 +194,7 @@ impl Header {
     /// recognize: TIFF in either order, ORF as `IIRO` or `MMOR`, and ORF
     /// `IIRS` and RW2 (`IIU\0`) little-endian only.
     #[must_use]
+    #[cfg(feature = "tiff")]
     pub(crate) const fn is_known(byte_order: ByteOrder, magic: u16) -> bool {
         matches!(
             (byte_order, magic),

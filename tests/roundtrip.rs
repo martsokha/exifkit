@@ -1,8 +1,8 @@
 //! Writing the sample corpus back: every file survives read, write, read,
 //! and writing into a file leaves every byte outside the Exif data alone.
 
-// A test harness over trusted, pinned inputs: the library's no-panic lints
-// (docs/architecture.md#safety-model) do not apply here.
+// A test harness over trusted, pinned inputs: the no-panic lints the
+// library keeps for untrusted input do not apply here.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -14,11 +14,26 @@ use std::fmt::Write as _;
 
 use common::{fixture, goldens, root};
 use exifkit::Exif;
+use exifkit::codec::{Decoder, Encoder};
+use exifkit::container::{Reader, Writer};
 use exifkit::ifd::IfdKind;
 use exifkit::tag::{Role, Tag};
 use exifkit::value::{FromValue, Value};
 
 mod common;
+
+/// The MakerNote's bytes, if the model has one.
+fn maker_note(exif: &Exif) -> Option<&[u8]> {
+    match exif.entry(Tag::MAKER_NOTE)?.value() {
+        Value::Undefined(bytes) if !bytes.is_empty() => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Where `needle` first occurs in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
 
 /// What the writer cannot keep: entries of unknown type and duplicates.
 fn writable(exif: &Exif) -> Exif {
@@ -94,7 +109,7 @@ fn writer_round_trips_the_corpus() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = Reader::new().read(&data) else {
             continue;
         };
         let expected = writable(&exif);
@@ -119,23 +134,24 @@ fn writer_round_trips_the_corpus() {
                 data.get(start..end)
             });
         if let Some(source) = source {
-            let options = exifkit::options::WriteOptions::DEFAULT.source(source);
-            match options.to_tiff(&exif) {
-                Ok(bytes) => match Exif::from_tiff(&bytes) {
+            let options = exifkit::codec::Encoder::new().source(source);
+            match options.encode(&exif) {
+                Ok(bytes) => match Decoder::new().decode(&bytes) {
                     Ok((back, _)) => {
                         preserved += 1;
                         if back != writable_with_source(&exif, source) {
                             let _ =
                                 writeln!(report, "{name}: preserving round trip changed the model");
                         }
-                        if exif.maker_note_offset().is_some() {
+                        // Anchored: the MakerNote's bytes sit where they were,
+                        // so offsets inside it still point at the right data.
+                        if let Some(note) = maker_note(&exif) {
                             anchored += 1;
-                            if back.maker_note_offset() != exif.maker_note_offset() {
+                            let (was, now) = (find(source, note), find(&bytes, note));
+                            if was != now {
                                 let _ = writeln!(
                                     report,
-                                    "{name}: MakerNote moved from {:?} to {:?}",
-                                    exif.maker_note_offset(),
-                                    back.maker_note_offset()
+                                    "{name}: MakerNote moved from {was:?} to {now:?}"
                                 );
                             }
                         }
@@ -151,8 +167,8 @@ fn writer_round_trips_the_corpus() {
         }
 
         // Without the source: compact, unless image data is referenced.
-        match exif.to_tiff() {
-            Ok(bytes) => match Exif::from_tiff(&bytes) {
+        match Encoder::new().encode(&exif) {
+            Ok(bytes) => match Decoder::new().decode(&bytes) {
                 Ok((back, _)) => {
                     compact += 1;
                     if back != expected {
@@ -196,11 +212,11 @@ fn write_into_round_trips_and_keeps_image_data() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = Reader::new().read(&data) else {
             continue;
         };
         let name = rel.display();
-        let out = match exif.write_into(&data) {
+        let out = match Writer::new().write(&exif, &data) {
             Ok(out) => out,
             Err(exifkit::Error::Unsupported { .. }) => {
                 refused += 1;
@@ -225,7 +241,7 @@ fn write_into_round_trips_and_keeps_image_data() {
             Some(source) => writable_with_source(&exif, source),
             None => writable(&exif),
         };
-        match Exif::read(&out) {
+        match Reader::new().read(&out) {
             Ok((back, _)) if back == expected => {}
             Ok(_) => {
                 let _ = writeln!(report, "{name}: model changed");
@@ -236,7 +252,7 @@ fn write_into_round_trips_and_keeps_image_data() {
         }
         // Streaming gives exactly the same file.
         let mut streamed = Vec::new();
-        match exif.write_stream(std::io::Cursor::new(&data), &mut streamed) {
+        match Writer::new().write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {
             Ok(()) if streamed == out => {}
             Ok(()) => {
                 let _ = writeln!(report, "{name}: write_stream differs from write_into");
@@ -344,7 +360,7 @@ fn strip_leaves_only_rendering_blocks() {
             if out != expected {
                 let _ = writeln!(report, "{name}: output is not the input minus its blocks");
             }
-        } else if let Err(err) = Exif::read(&out) {
+        } else if let Err(err) = Reader::new().read(&out) {
             let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
         }
         // Stripping again finds nothing.

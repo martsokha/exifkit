@@ -4,12 +4,13 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::blocks::{Block, BlockKind};
-use super::extras::Payload;
+use super::dispatch::Container;
+use super::extras::payload::Payload;
 use super::pieces::{Pieces, read_range};
-use super::{Input, malformed, truncated};
+use super::{Format, Input, Located, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
-use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, Reader};
+use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
 
 const SOI: [u8; 2] = [0xFF, 0xD8];
 const APP0: u8 = 0xE0;
@@ -713,7 +714,7 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
     let mp = segment.get(mp_start..)?;
     let header = TiffHeader::parse(mp).ok()?;
     let order = header.byte_order;
-    let reader = Reader::new(mp, order);
+    let reader = View::new(mp, order);
     let ifd = RawIfd::parse(reader, header.ifd0_offset)?;
     let entry = ifd.entries().find(|e| e.tag == MP_ENTRY)?;
     let at = usize::try_from(entry.data_offset().ok()?).ok()?;
@@ -763,7 +764,7 @@ pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
     for segment in &segments {
         if segment.kind(input)? == Some(BlockKind::Xmp) {
             let start = segment.payload().saturating_add(XMP_SIGNATURE.len() as u64);
-            return Ok(Some(Payload::Raw(start..segment.end)));
+            return Ok(Some(Payload::plain(start..segment.end)));
         }
     }
     Ok(None)
@@ -804,9 +805,56 @@ pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
             "ICC_PROFILE segments are missing or inconsistent",
         ));
     }
-    Ok(Some(Payload::Joined(
+    Ok(Some(Payload::Plain(
         chunks.into_iter().map(|(_, _, body, _)| body).collect(),
     )))
+}
+
+/// JPEG: Exif in an APP1 segment.
+pub(crate) struct Jpeg;
+
+impl Container for Jpeg {
+    fn locate(
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        scan_image_data: bool,
+    ) -> Result<Located> {
+        locate(input, diagnostics, scan_image_data).map(|exif| Located::raw(Format::Jpeg, exif))
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        Layout::new(input, len)?.plan(input, tiff)
+    }
+
+    /// The file is walked once, to EOI: the same walk gives the old Exif
+    /// block (the writer's source) and the plan.
+    fn write(
+        exif: &crate::Exif,
+        input: &mut impl Input,
+        options: &crate::codec::Encoder<'_>,
+    ) -> Result<Pieces> {
+        let len = input.known_len()?;
+        let layout = Layout::new(input, len)?;
+        let located = Located::raw(Format::Jpeg, layout.exif());
+        let tiff = crate::write::block_for(exif, input, &located, options)?;
+        layout.plan(input, Some(&tiff))
+    }
+
+    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
+        let len = input.known_len()?;
+        blocks(input, len)
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        xmp(input, len)
+    }
+
+    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        icc(input, len)
+    }
 }
 
 #[cfg(test)]

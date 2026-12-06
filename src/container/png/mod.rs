@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::blocks::{Block, BlockKind};
-use super::extras::Payload;
+use super::dispatch::Container;
+use super::extras::payload::Payload;
 use super::pieces::Pieces;
 use super::{Encoding, Format, Input, Located, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -252,8 +253,8 @@ pub(super) fn decode_raw_profile(
     compressed: bool,
     limit: usize,
 ) -> Result<alloc::vec::Vec<u8>> {
+    use crate::codec::Limit;
     use crate::error::Error;
-    use crate::options::Limit;
 
     let malformed = |reason| Error::Malformed { offset: 0, reason };
     let inflated;
@@ -297,7 +298,7 @@ pub(super) fn decode_raw_profile(
 pub(super) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).map_err(|e| {
         if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-            Error::LimitExceeded(crate::options::Limit::Metadata)
+            Error::LimitExceeded(crate::codec::Limit::Metadata)
         } else {
             Error::Malformed {
                 offset: 0,
@@ -349,7 +350,7 @@ pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
             .saturating_add(u64::try_from(header).unwrap_or(u64::MAX));
         let range = start..span.data().end;
         return Ok(Some(match flag {
-            0 => Payload::Raw(range),
+            0 => Payload::plain(range),
             _ => Payload::Zlib {
                 range,
                 what: "compressed PNG XMP (enable the `inflate` feature)",
@@ -654,6 +655,35 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
     }
     out.copy(rest..len);
     Ok(out)
+}
+
+/// PNG: Exif in an `eXIf` chunk, or a legacy raw-profile text chunk.
+pub(crate) struct Png;
+
+impl Container for Png {
+    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+        locate(input, diagnostics)
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        plan(input, len, tiff)
+    }
+
+    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
+        let len = input.known_len()?;
+        blocks(input, len)
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        xmp(input, len)
+    }
+
+    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        icc(input, len)
+    }
 }
 
 #[cfg(test)]

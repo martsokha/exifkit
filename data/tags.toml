@@ -1,6 +1,5 @@
 # Tag table: the source of truth for `src/tag/generated.rs` and `src/tag/enums.rs`.
 # Regenerate with `cargo xtask codegen`. CI runs `cargo xtask codegen --check`.
-# Schema and conventions: docs/format.md §6 and docs/architecture.md#tag-table.
 #
 # [[enum]] fields:
 #   name      Rust type name.

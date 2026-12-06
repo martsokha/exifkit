@@ -3,15 +3,15 @@
 use alloc::borrow::Cow;
 use core::fmt;
 
-use super::{Reader, Type};
+use super::{Type, View};
 
 /// Size of one IFD entry, in bytes.
 const ENTRY_LEN: u32 = 12;
 
-/// One IFD, parsed lazily from a [`Reader`]: its entries and next offset.
+/// One IFD, parsed lazily from a [`View`]: its entries and next offset.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawIfd<'a> {
-    reader: Reader<'a>,
+    reader: View<'a>,
     offset: u32,
     declared: u16,
     available: u16,
@@ -22,7 +22,7 @@ impl<'a> RawIfd<'a> {
     /// out of bounds. Entries that run past the end of the data are dropped;
     /// see [`RawIfd::is_truncated`].
     #[must_use]
-    pub(crate) fn parse(reader: Reader<'a>, offset: u32) -> Option<Self> {
+    pub(crate) fn parse(reader: View<'a>, offset: u32) -> Option<Self> {
         let declared = reader.u16(offset)?;
         let room = u64::try_from(reader.len())
             .unwrap_or(u64::MAX)
@@ -106,7 +106,7 @@ impl<'a> RawIfd<'a> {
 /// One 12-byte IFD entry: tag, type, count, and the value or its offset.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawEntry<'a> {
-    reader: Reader<'a>,
+    reader: View<'a>,
     offset: u32,
     /// Tag id.
     pub tag: u16,
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn parses_entries_and_data() {
-        let reader = Reader::new(TIFF, ByteOrder::LittleEndian);
+        let reader = View::new(TIFF, ByteOrder::LittleEndian);
         let ifd = RawIfd::parse(reader, 8).unwrap();
         assert_eq!(ifd.len(), 2);
         assert!(!ifd.is_truncated());
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn truncated_ifd_keeps_what_fits() {
         let short = &TIFF[..30];
-        let ifd = RawIfd::parse(Reader::new(short, ByteOrder::LittleEndian), 8).unwrap();
+        let ifd = RawIfd::parse(View::new(short, ByteOrder::LittleEndian), 8).unwrap();
         assert_eq!(ifd.declared_len(), 2);
         assert_eq!(ifd.len(), 1);
         assert!(ifd.is_truncated());
@@ -241,7 +241,7 @@ mod tests {
     fn huge_counts_do_not_allocate_or_panic() {
         let mut data = TIFF.to_vec();
         data[14..18].copy_from_slice(&u32::MAX.to_le_bytes()); // count of entry 0
-        let ifd = RawIfd::parse(Reader::new(&data, ByteOrder::LittleEndian), 8).unwrap();
+        let ifd = RawIfd::parse(View::new(&data, ByteOrder::LittleEndian), 8).unwrap();
         let entry = ifd.entry(0).unwrap();
         assert_eq!(entry.byte_len(), Err(DataError::TooLarge));
         assert!(entry.data().is_err());

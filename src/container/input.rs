@@ -1,5 +1,7 @@
 //! Random-access input shared by the container scanners.
 
+#[cfg(feature = "container")]
+use crate::error::Error;
 use crate::error::Result;
 
 /// Random-access reads, implemented for byte slices and (with `std`) for
@@ -11,6 +13,18 @@ pub(crate) trait Input {
 
     /// The total length, if known.
     fn len(&mut self) -> Result<Option<u64>>;
+
+    /// The total length, which every container walk needs up front.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a stream of unknown length.
+    #[cfg(feature = "container")]
+    fn known_len(&mut self) -> Result<u64> {
+        self.len()?.ok_or(Error::Unsupported {
+            what: "stream of unknown length",
+        })
+    }
 
     /// Reads `N` bytes at `offset`, or `None` past the end.
     #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]

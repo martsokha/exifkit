@@ -2,6 +2,7 @@ use alloc::string::ToString;
 use alloc::vec;
 
 use super::*;
+use crate::codec::{Decoder, Encoder};
 use crate::tag::{FileSource, Orientation};
 use crate::value::{Offset, SubSec};
 
@@ -195,16 +196,23 @@ fn date_times_write_all_three_tags() {
 
 #[test]
 fn encoded_text_and_copyright_round_trip() {
-    let mut exif = Exif::new();
-    for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
-        exif.set_byte_order(order);
+    // A model read from a big-endian block keeps that order, which UTF-16
+    // text without a byte-order mark falls back to.
+    let big_endian = Decoder::new()
+        .decode(b"MM\0*\0\0\0\x08\0\0\0\0\0\0")
+        .unwrap()
+        .0;
+    for mut model in [Exif::new(), big_endian] {
+        let order = model.byte_order();
         for text in ["hello", "привіт 👋"] {
-            exif.set(Tag::USER_COMMENT, EncodedText::new(text, order))
+            model
+                .set(Tag::USER_COMMENT, EncodedText::new(text, order))
                 .unwrap();
-            let back = exif.user_comment().unwrap().unwrap();
+            let back = model.user_comment().unwrap().unwrap();
             assert_eq!(back.text().as_deref(), Some(text));
         }
     }
+    let mut exif = Exif::new();
     // Plain text gets the ASCII prefix, so the getter reads it back.
     exif.set(Tag::USER_COMMENT, "hi").unwrap();
     assert_eq!(
@@ -248,7 +256,9 @@ fn set_values_survive_writing() {
     exif.set(Tag::ORIENTATION, Orientation::Rotate180).unwrap();
     exif.set(Tag::X_RESOLUTION, 72u32).unwrap();
     exif.set(Tag::SUBJECT_AREA, [10u16, 20, 30]).unwrap();
-    let (back, diagnostics) = Exif::from_tiff(&exif.to_tiff().unwrap()).unwrap();
+    let (back, diagnostics) = Decoder::new()
+        .decode(&Encoder::new().encode(&exif).unwrap())
+        .unwrap();
     assert_eq!(back, exif);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

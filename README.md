@@ -27,8 +27,9 @@ Read, edit and write Exif metadata in pure Rust.
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
   not left behind. Rationals are stored exactly.
-- **Streaming**: `read_from` reads only the metadata from any `Read + Seek`,
-  and `write_stream` copies image data through without holding it in memory.
+- **Streaming**: `Reader::read_from` reads only the metadata from any
+  `Read + Seek`, and `Writer::write_stream` copies image data through without
+  holding it in memory.
 - **XMP and ICC**: the raw XMP packet and ICC profile are readable, and
   always preserved byte for byte.
 - **Metadata stripping**: list every metadata block of a JPEG, PNG or TIFF
@@ -38,15 +39,15 @@ Read, edit and write Exif metadata in pure Rust.
 ## Usage
 
 ```rust,no_run
-use exifkit::Exif;
+use exifkit::container::{Reader, Writer};
 use exifkit::ifd::IfdKind;
 use exifkit::tag::{Orientation, Tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // JPEG, TIFF, PNG or WebP; the format is detected. `Exif::read_from`
-    // takes any `Read + Seek` and reads only the metadata.
+    // JPEG, TIFF, PNG, WebP or JPEG XL; the format is detected.
+    // `Reader::read_from` takes any `Read + Seek` and reads only the metadata.
     let data = std::fs::read("photo.jpg")?;
-    let (exif, diagnostics) = Exif::read(&data)?;
+    let (exif, diagnostics) = Reader::new().read(&data)?;
 
     let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
     let taken = exif.date_time_original()?; // DateTimeOriginal + sub-seconds + offset
@@ -67,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
     exif.set(Tag::ORIENTATION, Orientation::Normal)?;
     exif.remove_ifd(IfdKind::Gps); // strip the location
-    std::fs::write("photo.jpg", exif.write_into(&data)?)?;
+    std::fs::write("photo.jpg", Writer::new().write(&exif, &data)?)?;
     Ok(())
 }
 ```

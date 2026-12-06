@@ -32,12 +32,15 @@ default = ["std", "jpeg", "tiff", "png", "webp", "heif", "jxl"]
 std = []
 
 # Containers.
-jpeg = []
-tiff = []
-png = []
-webp = []
+jpeg = ["container"]
+tiff = ["container"]
+png = ["container"]
+webp = ["container"]
 heif = []
-jxl = []
+jxl = ["container"]
+# Internal: the machinery the container formats share. Each format above
+# enables it; it is not meant to be enabled on its own.
+container = []
 
 # zlib inflate, for PNG's compressed chunks (`iCCP` profiles, compressed XMP).
 inflate = ["dep:miniz_oxide"]
@@ -52,12 +55,12 @@ jiff = []
 chrono = []
 
 [dependencies]
-# Optional dependencies are added as the features above are implemented
-# (see docs/architecture.md#cargo-features). The default build stays dependency-free.
+# Optional dependencies, each behind the feature that needs it. The default
+# build stays dependency-free.
 miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 brotli-decompressor = { version = "6", optional = true }
 
-# The corpus tests read every container and stream through `read_from`.
+# The corpus tests read every container, and stream through `Reader::read_from`.
 [[test]]
 name = "goldens"
 required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
@@ -79,7 +82,7 @@ missing_docs = "warn"
 unreachable_pub = "warn"
 
 [lints.clippy]
-# Input-derived data must never panic (docs/architecture.md#safety-model).
+# Input-derived data must never panic: files are untrusted input.
 indexing_slicing = "warn"
 unwrap_used = "warn"
 expect_used = "warn"

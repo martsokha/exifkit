@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// in memory borrow from it (no copy); reads from a stream return owned
 /// bytes.
 #[derive(Clone, Copy)]
-pub(crate) struct Reader<'a> {
+pub(crate) struct View<'a> {
     data: Data<'a>,
     order: ByteOrder,
 }
@@ -36,16 +36,16 @@ enum Data<'a> {
     Paged(&'a Paged<'a>),
 }
 
-impl fmt::Debug for Reader<'_> {
+impl fmt::Debug for View<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Reader")
+        f.debug_struct("View")
             .field("len", &self.len())
             .field("order", &self.order)
             .finish_non_exhaustive()
     }
 }
 
-impl<'a> Reader<'a> {
+impl<'a> View<'a> {
     /// Creates a reader over a whole TIFF block (header included).
     #[must_use]
     pub(crate) const fn new(data: &'a [u8], order: ByteOrder) -> Self {
@@ -150,7 +150,6 @@ impl<'a> Paged<'a> {
     }
 
     /// The length of the block.
-    #[cfg(feature = "std")]
     pub(crate) const fn len(&self) -> u64 {
         self.len
     }
@@ -243,7 +242,7 @@ mod tests {
 
     #[test]
     fn reads_are_bounds_checked() {
-        let r = Reader::new(&[1, 0, 2, 0], ByteOrder::LittleEndian);
+        let r = View::new(&[1, 0, 2, 0], ByteOrder::LittleEndian);
         assert_eq!(r.u16(0), Some(1));
         assert_eq!(r.u16(2), Some(2));
         assert_eq!(r.u16(3), None);
@@ -288,8 +287,8 @@ mod tests {
         let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
         let mut input = Slice(&data);
         let paged = Paged::new(&mut input, data.len() as u64);
-        let a = Reader::new(&data, ByteOrder::BigEndian);
-        let b = Reader::paged(&paged, ByteOrder::BigEndian);
+        let a = View::new(&data, ByteOrder::BigEndian);
+        let b = View::paged(&paged, ByteOrder::BigEndian);
         for (offset, len) in [
             (0, 8),
             (4090, 12),

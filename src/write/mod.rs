@@ -1,19 +1,24 @@
-//! Writing Exif back into image files, or removing it, and its options.
+//! Writing the model: as an Exif block, and into image files.
 //!
-//! [`Exif::write_into`](crate::Exif::write_into) rewrites a file's Exif data
-//! and copies the rest byte for byte,
-//! [`Exif::write_stream`](crate::Exif::write_stream) does the same between
-//! streams, and [`remove_exif`] deletes it. [`WriteOptions`] controls the
-//! layout.
+//! The [`Encoder`] writes the model as an Exif block, choosing its layout,
+//! and the [`Writer`] puts that block into an image file, copying the rest
+//! byte for byte, in memory or between streams.
 
 mod file;
 mod plan;
+#[cfg(feature = "container")]
+mod source;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "tiff")]
+mod tiff;
 mod value;
 
 use alloc::vec::Vec;
 
+pub use self::file::Writer;
+#[cfg(feature = "container")]
+pub(crate) use self::source::block_for;
 use crate::error::Result;
 use crate::model::Exif;
 use crate::tiff::ByteOrder;
@@ -41,73 +46,81 @@ pub enum MakerNotePolicy {
     Drop,
 }
 
-/// Options for writing: byte order, MakerNote policy, source and limits.
+/// Encodes the model as an Exif block, the TIFF structure Exif is stored as.
+///
+/// With a [`source`](Encoder::source), the block the model was read from,
+/// the new block is a minimal diff of it: unchanged values, the MakerNote
+/// and data the model does not understand keep their offsets.
+///
+/// ```
+/// use exifkit::Exif;
+/// use exifkit::codec::Encoder;
+/// use exifkit::tag::Tag;
+/// use exifkit::tiff::ByteOrder;
+///
+/// let mut exif = Exif::new();
+/// exif.set(Tag::ARTIST, "Jane Doe")?;
+/// let block = Encoder::new().byte_order(ByteOrder::BigEndian).encode(&exif)?;
+/// # Ok::<(), exifkit::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct WriteOptions<'a> {
-    /// Byte order of the output. `None` keeps [`Exif::byte_order`].
-    pub byte_order: Option<ByteOrder>,
-    /// What to do with the MakerNote.
-    pub maker_note: MakerNotePolicy,
-    /// The TIFF block the model was read from. With it, image data the model
-    /// only references by offset (strips, tiles, an unextracted thumbnail) is
-    /// kept at its original offsets and copied over. Without it, such
-    /// references cannot be written.
-    pub source: Option<&'a [u8]>,
-    /// Caps for decoding the file's own Exif block, which
-    /// [`Exif::write_into`] and [`Exif::write_stream`] use as the source:
-    /// [`Limits::max_metadata`](crate::options::Limits::max_metadata) bounds how much
-    /// of it is read and decoded.
-    pub limits: crate::options::Limits,
+pub struct Encoder<'a> {
+    pub(crate) byte_order: Option<ByteOrder>,
+    pub(crate) maker_note: MakerNotePolicy,
+    pub(crate) source: Option<&'a [u8]>,
+    pub(crate) limits: crate::codec::Limits,
 }
 
-impl<'a> WriteOptions<'a> {
-    /// The default options: keep the byte order, anchor the MakerNote, no source.
-    pub const DEFAULT: Self = Self {
-        byte_order: None,
-        maker_note: MakerNotePolicy::Anchor,
-        source: None,
-        limits: crate::options::Limits::DEFAULT,
-    };
+impl<'a> Encoder<'a> {
+    /// An encoder that keeps the model's byte order, anchors the MakerNote,
+    /// and has no source.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            byte_order: None,
+            maker_note: MakerNotePolicy::Anchor,
+            source: None,
+            limits: crate::codec::Limits::DEFAULT,
+        }
+    }
 
-    /// Sets [`WriteOptions::byte_order`].
+    /// The byte order of the output. Default: the model's
+    /// ([`Exif::byte_order`]).
     #[must_use]
     pub const fn byte_order(mut self, order: ByteOrder) -> Self {
         self.byte_order = Some(order);
         self
     }
 
-    /// Sets [`WriteOptions::maker_note`].
+    /// What to do with the MakerNote. Default: [`MakerNotePolicy::Anchor`].
     #[must_use]
     pub const fn maker_note(mut self, policy: MakerNotePolicy) -> Self {
         self.maker_note = policy;
         self
     }
 
-    /// Sets [`WriteOptions::limits`].
+    /// Caps for decoding a file's own Exif block, which a
+    /// [`Writer`](crate::container::Writer) uses as the source:
+    /// [`Limits::max_metadata`](crate::codec::Limits::max_metadata) bounds how
+    /// much of it is read and decoded. Default:
+    /// [`Limits::DEFAULT`](crate::codec::Limits::DEFAULT).
     #[must_use]
-    pub const fn limits(mut self, limits: crate::options::Limits) -> Self {
+    pub const fn limits(mut self, limits: crate::codec::Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Sets [`WriteOptions::source`].
+    /// The block the model was read from. With it, image data the model
+    /// only references by offset (strips, tiles, an unextracted thumbnail) is
+    /// kept at its original offsets and copied over; without it, such
+    /// references cannot be written. Default: none.
     #[must_use]
     pub const fn source(mut self, source: &'a [u8]) -> Self {
         self.source = Some(source);
         self
     }
-}
 
-impl Default for WriteOptions<'_> {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl Exif {
-    /// Writes the metadata as a TIFF block (what goes after `Exif\0\0` in a
-    /// JPEG), with the default [`WriteOptions`].
+    /// Encodes `exif` as an Exif block.
     ///
     /// Reading the result back gives an equal model, except for what cannot
     /// be written: entries of unknown type (their size is unknown) and
@@ -117,87 +130,27 @@ impl Exif {
     ///
     /// - [`Error::Unsupported`](crate::Error::Unsupported) if the model
     ///   references image data by offset and no source is given.
+    /// - [`Error::Malformed`](crate::Error::Malformed) if offsets the model
+    ///   keeps point outside the source.
     /// - [`Error::TooLarge`](crate::Error::TooLarge) above 4 GiB.
     /// - With [`MakerNotePolicy::RequireAnchored`], if the MakerNote cannot
     ///   stay where it was.
-    pub fn to_tiff(&self) -> Result<Vec<u8>> {
-        self.to_tiff_with(&WriteOptions::DEFAULT)
+    pub fn encode(&self, exif: &Exif) -> Result<Vec<u8>> {
+        plan::Plan::new(exif, self)?.serialize(self.source)
     }
 
-    /// Writes the metadata as a TIFF block.
+    /// The exact size [`Encoder::encode`] would produce, without encoding.
     ///
     /// # Errors
     ///
-    /// As [`Exif::to_tiff`], plus
-    /// [`Error::Malformed`](crate::Error::Malformed) if offsets the model
-    /// keeps point outside `options.source`.
-    pub(crate) fn to_tiff_with(&self, options: &WriteOptions<'_>) -> Result<Vec<u8>> {
-        plan::Plan::new(self, options)?.serialize(options.source)
-    }
-
-    /// The exact size [`Exif::to_tiff`] would produce, without writing.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::to_tiff`].
-    pub fn encoded_len(&self) -> Result<usize> {
-        self.encoded_len_with(&WriteOptions::DEFAULT)
-    }
-
-    /// [`Exif::encoded_len`] with `options`.
-    pub(crate) fn encoded_len_with(&self, options: &WriteOptions<'_>) -> Result<usize> {
-        Ok(plan::Plan::new(self, options)?.len())
+    /// As [`Encoder::encode`].
+    pub fn encoded_len(&self, exif: &Exif) -> Result<usize> {
+        Ok(plan::Plan::new(exif, self)?.len())
     }
 }
 
-impl WriteOptions<'_> {
-    /// Writes `exif` into `original` with these options: [`Exif::write_into`]
-    /// with options.
-    ///
-    /// If [`source`](Self::source) is unset, the file's own Exif block is
-    /// used, so the new block is a minimal diff of the old one.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::write_into`].
-    pub fn write_into(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>> {
-        exif.write_into_with(original, self)
-    }
-
-    /// Writes `exif` into the file read from `src`, writing the new file to
-    /// `dst`, with these options: [`Exif::write_stream`] with options.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::write_stream`].
-    #[cfg(feature = "std")]
-    pub fn write_stream<R, W>(&self, exif: &Exif, src: R, dst: W) -> Result<()>
-    where
-        R: std::io::Read + std::io::Seek,
-        W: std::io::Write,
-    {
-        exif.write_stream_with(src, dst, self)
-    }
-
-    /// Writes `exif` as a TIFF block with these options: [`Exif::to_tiff`]
-    /// with options.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::to_tiff`], plus
-    /// [`Error::Malformed`](crate::Error::Malformed) if offsets the model
-    /// keeps point outside [`source`](Self::source).
-    pub fn to_tiff(&self, exif: &Exif) -> Result<Vec<u8>> {
-        exif.to_tiff_with(self)
-    }
-
-    /// The exact size [`WriteOptions::to_tiff`] would produce, without
-    /// writing.
-    ///
-    /// # Errors
-    ///
-    /// As [`WriteOptions::to_tiff`].
-    pub fn encoded_len(&self, exif: &Exif) -> Result<usize> {
-        exif.encoded_len_with(self)
+impl Default for Encoder<'_> {
+    fn default() -> Self {
+        Self::new()
     }
 }

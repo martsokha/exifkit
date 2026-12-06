@@ -5,12 +5,12 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Entry, Exif, Ifd, ReadOptions, SourceLayout, default_parent, rank_of};
+use super::{Decoder, Entry, Exif, Ifd, SourceLayout, default_parent, rank_of};
+use crate::codec::Limit;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::ifd::IfdKind;
-use crate::options::Limit;
 use crate::tag::{Namespace, Role, Tag};
-use crate::tiff::{DataError, Header, RawEntry, RawIfd, Reader};
+use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
 use crate::value::{FromValue, Value};
 
 /// Bad entries after which the rest of an IFD is treated as garbage.
@@ -28,8 +28,8 @@ struct Task {
 /// Walks the IFD graph with an explicit stack, a visited set and resource
 /// limits, so it always terminates and memory stays linear in the input.
 pub(super) struct Walker<'a, 'o> {
-    reader: Reader<'a>,
-    options: &'o ReadOptions,
+    reader: View<'a>,
+    options: &'o Decoder,
     diagnostics: Diagnostics,
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
@@ -53,7 +53,7 @@ pub(super) struct Walker<'a, 'o> {
 }
 
 impl<'a, 'o> Walker<'a, 'o> {
-    pub(super) fn new(reader: Reader<'a>, options: &'o ReadOptions) -> Self {
+    pub(super) fn new(reader: View<'a>, options: &'o Decoder) -> Self {
         Self {
             reader,
             options,
