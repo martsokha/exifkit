@@ -155,7 +155,7 @@ impl Ifd {
 
     /// Returns the entry for `tag`, if present.
     #[must_use]
-    pub fn get(&self, tag: Tag) -> Option<&Entry> {
+    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
         self.entries
             .binary_search_by_key(&tag, |e| e.tag)
             .ok()
@@ -432,7 +432,10 @@ impl Exif {
     ///
     /// Fails if the TIFF header is invalid, or in strict mode on the first
     /// diagnostic of [`Severity::Error`](crate::diagnostic::Severity::Error).
-    pub fn from_tiff_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
+    pub(crate) fn from_tiff_with(
+        data: &[u8],
+        options: &ReadOptions,
+    ) -> Result<(Self, Diagnostics)> {
         let (exif, diagnostics) = Self::from_tiff_lenient(data, options)?;
         check_strict(&diagnostics, options)?;
         Ok((exif, diagnostics))
@@ -486,14 +489,14 @@ impl Exif {
     #[must_use]
     pub fn entry(&self, tag: Tag) -> Option<&Entry> {
         if let Some(info) = tag.info()
-            && let Some(entry) = self.ifd(info.ifd).and_then(|ifd| ifd.get(tag))
+            && let Some(entry) = self.ifd(info.ifd).and_then(|ifd| ifd.entry(tag))
         {
             return Some(entry);
         }
         self.ifds
             .iter()
             .filter(|ifd| ifd.namespace() == tag.namespace())
-            .find_map(|ifd| ifd.get(tag))
+            .find_map(|ifd| ifd.entry(tag))
     }
 
     /// Returns the value of `tag` converted to `T`, or `None` if absent.

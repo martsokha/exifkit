@@ -21,6 +21,6 @@ fuzz_target!(|data: &[u8]| {
     for diagnostic in &diagnostics {
         let _ = write!(sink, "{diagnostic}");
     }
-    let strict = Exif::from_tiff_with(data, &ReadOptions::DEFAULT.strict(true));
+    let strict = ReadOptions::DEFAULT.strict(true).from_tiff(data);
     assert_eq!(strict.is_ok(), diagnostics.first_error().is_none());
 });

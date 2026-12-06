@@ -65,10 +65,13 @@ impl Gps<'_> {
         self.coordinate(Tag::GPS_LONGITUDE, Tag::GPS_LONGITUDE_REF, b'E', b'W')
     }
 
-    /// Latitude and longitude, if both are present and valid.
-    #[must_use]
-    pub fn coordinates(&self) -> Option<(f64, f64)> {
-        Some((self.latitude().ok()??, self.longitude().ok()??))
+    /// Latitude and longitude, if both are present.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gps::latitude`] and [`Gps::longitude`].
+    pub fn coordinates(&self) -> Result<Option<(f64, f64)>, ValueError> {
+        Ok(self.latitude()?.zip(self.longitude()?))
     }
 
     /// Altitude and the datum it is measured from.
@@ -172,7 +175,7 @@ mod tests {
                 Value::Rational(vec![r(151, 1), r(12, 1), r(3, 1)]),
             ),
         ]);
-        let (lat, lon) = exif.gps().coordinates().unwrap();
+        let (lat, lon) = exif.gps().coordinates().unwrap().unwrap();
         assert!((lat - -33.8651).abs() < 1e-4, "{lat}");
         assert!((lon - 151.200_833).abs() < 1e-4, "{lon}");
     }
@@ -189,7 +192,8 @@ mod tests {
             two.gps().latitude(),
             Err(ValueError::WrongCount { found: 2 })
         );
-        assert_eq!(Exif::new().gps().coordinates(), None);
+        assert_eq!(Exif::new().gps().coordinates(), Ok(None));
+        assert_eq!(zero_den.gps().coordinates(), Err(ValueError::Invalid));
     }
 
     #[test]

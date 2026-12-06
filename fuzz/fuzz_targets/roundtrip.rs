@@ -20,10 +20,10 @@ fuzz_target!(|data: &[u8]| {
         WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move),
     ];
     for options in options {
-        let Ok(bytes) = exif.to_tiff_with(&options) else {
+        let Ok(bytes) = options.to_tiff(&exif) else {
             continue;
         };
-        assert_eq!(exif.encoded_len(&options).ok(), Some(bytes.len()));
+        assert_eq!(options.encoded_len(&exif).ok(), Some(bytes.len()));
         let (back, _) = Exif::from_tiff(&bytes).expect("writer output must be a valid block");
 
         // Every writable entry survives with its value, in its IFD. With a
@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
                 if matches!(entry.value(), Value::Unknown { .. }) || (data_ref && options.source.is_some()) {
                     continue;
                 }
-                let found = back.ifd(ifd.kind()).and_then(|i| i.get(entry.tag()));
+                let found = back.ifd(ifd.kind()).and_then(|i| i.entry(entry.tag()));
                 assert_eq!(found, Some(entry), "{:?} {}", ifd.kind(), entry.tag());
             }
         }
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
 
         // Stable: writing it again changes nothing.
         if options.source.is_none() {
-            assert_eq!(back.to_tiff_with(&options).ok(), Some(bytes));
+            assert_eq!(options.to_tiff(&back).ok(), Some(bytes));
         }
     }
 });

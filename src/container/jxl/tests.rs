@@ -283,6 +283,9 @@ fn broken_files_are_refused() {
 #[test]
 fn extracts_xmp() {
     let data = jxl(&[bx(b"xml ", b"<x/>"), bx(b"jxlc", &[0xFF, 0x0A])]);
-    assert_eq!(xmp(&data).unwrap().as_deref(), Some(&b"<x/>"[..]));
-    assert_eq!(xmp(&[0xFF, 0x0A]).unwrap(), None);
+    assert_eq!(
+        crate::container::xmp(&data).unwrap().as_deref(),
+        Some(&b"<x/>"[..])
+    );
+    assert_eq!(crate::container::xmp(&[0xFF, 0x0A]).unwrap(), None);
 }

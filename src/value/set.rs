@@ -505,7 +505,7 @@ impl Exif {
     fn require_version_3(&mut self) {
         let current = self
             .ifd(IfdKind::Exif)
-            .and_then(|ifd| ifd.get(Tag::EXIF_VERSION))
+            .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
             .and_then(|e| match e.value() {
                 Value::Undefined(v) => Some(v.clone()),
                 _ => None,

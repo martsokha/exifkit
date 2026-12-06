@@ -33,7 +33,7 @@ impl Exif {
     ///   [`Limits::max_metadata`](crate::options::Limits::max_metadata) (outside
     ///   TIFF), or [`Error::Unsupported`] when this build cannot decode it.
     ///   Writing without it would silently give a different file.
-    /// - Any error of [`Exif::to_tiff_with`].
+    /// - Any error of [`Exif::to_tiff`].
     pub fn write_into(&self, original: &[u8]) -> Result<Vec<u8>> {
         self.write_into_with(original, &WriteOptions::DEFAULT)
     }
@@ -44,7 +44,11 @@ impl Exif {
     /// # Errors
     ///
     /// As [`Exif::write_into`].
-    pub fn write_into_with(&self, original: &[u8], options: &WriteOptions<'_>) -> Result<Vec<u8>> {
+    pub(crate) fn write_into_with(
+        &self,
+        original: &[u8],
+        options: &WriteOptions<'_>,
+    ) -> Result<Vec<u8>> {
         let mut input = Slice(original);
         let prepared = container::Prepared::new(&mut input)?;
         if prepared.located.format == Format::Tiff {
@@ -62,7 +66,7 @@ impl Exif {
     }
 
     /// Writes the metadata into the file read from `src`, writing the new
-    /// file to `dst`. The result is the same as [`Exif::write_into_with`],
+    /// file to `dst`. The result is the same as [`Exif::write_into`],
     /// but streamed: only headers, small metadata chunks and the Exif block
     /// are read into memory, and the image data is copied through in 64 KiB
     /// blocks.
@@ -70,7 +74,7 @@ impl Exif {
     /// Memory use is bounded by the metadata, not the image: the file's own
     /// Exif block (the writer's source) is read only if this build can
     /// decode it, and at most [`Limits::max_metadata`](crate::options::Limits::max_metadata)
-    /// of it (64 MiB by default, set through [`WriteOptions::limits`]); a
+    /// of it (64 MiB by default; see [`WriteOptions::write_stream`]); a
     /// Brotli-compressed JPEG XL block is decompressed as it is read, with
     /// its output capped the same way. A TIFF or TIFF-based raw file is its
     /// own Exif block: the writer reads its IFDs and values on demand and
@@ -88,7 +92,7 @@ impl Exif {
     /// let (exif, _) = exifkit::Exif::read_from(File::open("photo.jpg")?)?;
     /// let tmp = "photo.jpg.tmp";
     /// let mut dst = BufWriter::new(File::create(tmp)?);
-    /// exif.write_stream(File::open("photo.jpg")?, &mut dst, &exifkit::options::WriteOptions::DEFAULT)?;
+    /// exif.write_stream(File::open("photo.jpg")?, &mut dst)?;
     /// dst.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     /// std::fs::rename(tmp, "photo.jpg")?;
     /// # Ok(())
@@ -100,8 +104,22 @@ impl Exif {
     /// As [`Exif::write_into`], plus [`Error::Io`] from either stream. On
     /// an error, `dst` may hold a partial file.
     #[cfg(feature = "std")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-    pub fn write_stream<R, W>(&self, src: R, mut dst: W, options: &WriteOptions<'_>) -> Result<()>
+    pub fn write_stream<R, W>(&self, src: R, dst: W) -> Result<()>
+    where
+        R: std::io::Read + std::io::Seek,
+        W: std::io::Write,
+    {
+        self.write_stream_with(src, dst, &WriteOptions::DEFAULT)
+    }
+
+    /// [`Exif::write_stream`] with `options`.
+    #[cfg(feature = "std")]
+    pub(crate) fn write_stream_with<R, W>(
+        &self,
+        src: R,
+        mut dst: W,
+        options: &WriteOptions<'_>,
+    ) -> Result<()>
     where
         R: std::io::Read + std::io::Seek,
         W: std::io::Write,

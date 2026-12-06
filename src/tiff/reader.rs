@@ -2,18 +2,18 @@
 //! from a stream.
 
 use alloc::borrow::Cow;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 use alloc::collections::BTreeMap;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 use alloc::vec::Vec;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 use core::cell::RefCell;
 use core::fmt;
 
 use super::ByteOrder;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 use crate::container::Input;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 use crate::error::{Error, Result};
 
 /// Bounds-checked access to a TIFF block, in memory or read from a stream.
@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 /// in memory borrow from it (no copy); reads from a stream return owned
 /// bytes.
 #[derive(Clone, Copy)]
-pub struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: Data<'a>,
     order: ByteOrder,
 }
@@ -31,8 +31,8 @@ pub struct Reader<'a> {
 #[derive(Clone, Copy)]
 enum Data<'a> {
     Slice(&'a [u8]),
-    /// Streams are only read through the `std` APIs.
-    #[cfg(feature = "std")]
+    /// Read on demand: streams, and the TIFF block walks.
+    #[cfg(any(feature = "std", feature = "tiff"))]
     Paged(&'a Paged<'a>),
 }
 
@@ -48,7 +48,7 @@ impl fmt::Debug for Reader<'_> {
 impl<'a> Reader<'a> {
     /// Creates a reader over a whole TIFF block (header included).
     #[must_use]
-    pub const fn new(data: &'a [u8], order: ByteOrder) -> Self {
+    pub(crate) const fn new(data: &'a [u8], order: ByteOrder) -> Self {
         Self {
             data: Data::Slice(data),
             order,
@@ -56,7 +56,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Creates a reader over a TIFF block read on demand from a stream.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "tiff"))]
     pub(crate) const fn paged(source: &'a Paged<'a>, order: ByteOrder) -> Self {
         Self {
             data: Data::Paged(source),
@@ -66,65 +66,59 @@ impl<'a> Reader<'a> {
 
     /// Returns the byte order.
     #[must_use]
-    pub const fn byte_order(&self) -> ByteOrder {
+    pub(crate) const fn byte_order(&self) -> ByteOrder {
         self.order
     }
 
     /// Returns the length of the block, in bytes.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self.data {
             Data::Slice(data) => data.len(),
-            #[cfg(feature = "std")]
+            #[cfg(any(feature = "std", feature = "tiff"))]
             Data::Paged(paged) => usize::try_from(paged.len).unwrap_or(usize::MAX),
         }
-    }
-
-    /// Returns whether the block is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Returns `len` bytes at `offset`, or `None` if they are out of bounds
     /// (or, for a stream, cannot be read: the caller then gets the I/O error).
     #[must_use]
-    pub fn bytes(&self, offset: u32, len: u32) -> Option<Cow<'a, [u8]>> {
+    pub(crate) fn bytes(&self, offset: u32, len: u32) -> Option<Cow<'a, [u8]>> {
         match self.data {
             Data::Slice(data) => {
                 let start = usize::try_from(offset).ok()?;
                 let end = start.checked_add(usize::try_from(len).ok()?)?;
                 data.get(start..end).map(Cow::Borrowed)
             }
-            #[cfg(feature = "std")]
+            #[cfg(any(feature = "std", feature = "tiff"))]
             Data::Paged(paged) => paged.get(u64::from(offset), u64::from(len)).map(Cow::Owned),
         }
     }
 
     /// Returns `N` bytes at `offset` as an array.
     #[must_use]
-    pub fn array<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
         let len = u32::try_from(N).ok()?;
         (*self.bytes(offset, len)?).try_into().ok()
     }
 
     /// Reads a `u16` at `offset`.
     #[must_use]
-    pub fn u16(&self, offset: u32) -> Option<u16> {
+    pub(crate) fn u16(&self, offset: u32) -> Option<u16> {
         self.array(offset).map(|b| self.order.u16(b))
     }
 
     /// Reads a `u32` at `offset`.
     #[must_use]
-    pub fn u32(&self, offset: u32) -> Option<u32> {
+    pub(crate) fn u32(&self, offset: u32) -> Option<u32> {
         self.array(offset).map(|b| self.order.u32(b))
     }
 }
 
 /// Size of a cached page.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 const PAGE: u64 = 4096;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 /// Most pages cached at once (1 MiB). The cache is dropped when full: IFD
 /// walks read in clusters, so a simple reset is enough.
 const MAX_PAGES: usize = 256;
@@ -135,7 +129,7 @@ const MAX_PAGES: usize = 256;
 /// the thumbnail, never the image data in between. Reads larger than a page
 /// bypass the cache. The first I/O error is kept for [`Paged::take_error`],
 /// and the failed read reports out of bounds, so parsing stops cleanly.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 pub(crate) struct Paged<'a> {
     input: RefCell<&'a mut dyn Input>,
     len: u64,
@@ -143,7 +137,7 @@ pub(crate) struct Paged<'a> {
     error: RefCell<Option<Error>>,
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 impl<'a> Paged<'a> {
     /// Wraps the first `len` bytes of `input`.
     pub(crate) fn new(input: &'a mut dyn Input, len: u64) -> Self {
@@ -156,6 +150,7 @@ impl<'a> Paged<'a> {
     }
 
     /// The length of the block.
+    #[cfg(feature = "std")]
     pub(crate) const fn len(&self) -> u64 {
         self.len
     }

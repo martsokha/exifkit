@@ -131,16 +131,73 @@ impl Exif {
     /// As [`Exif::to_tiff`], plus
     /// [`Error::Malformed`](crate::Error::Malformed) if offsets the model
     /// keeps point outside `options.source`.
-    pub fn to_tiff_with(&self, options: &WriteOptions<'_>) -> Result<Vec<u8>> {
+    pub(crate) fn to_tiff_with(&self, options: &WriteOptions<'_>) -> Result<Vec<u8>> {
         plan::Plan::new(self, options)?.serialize(options.source)
     }
 
-    /// The exact size [`Exif::to_tiff_with`] would produce, without writing.
+    /// The exact size [`Exif::to_tiff`] would produce, without writing.
     ///
     /// # Errors
     ///
-    /// As [`Exif::to_tiff_with`].
-    pub fn encoded_len(&self, options: &WriteOptions<'_>) -> Result<usize> {
+    /// As [`Exif::to_tiff`].
+    pub fn encoded_len(&self) -> Result<usize> {
+        self.encoded_len_with(&WriteOptions::DEFAULT)
+    }
+
+    /// [`Exif::encoded_len`] with `options`.
+    pub(crate) fn encoded_len_with(&self, options: &WriteOptions<'_>) -> Result<usize> {
         Ok(plan::Plan::new(self, options)?.len())
+    }
+}
+
+impl WriteOptions<'_> {
+    /// Writes `exif` into `original` with these options: [`Exif::write_into`]
+    /// with options.
+    ///
+    /// If [`source`](Self::source) is unset, the file's own Exif block is
+    /// used, so the new block is a minimal diff of the old one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::write_into`].
+    pub fn write_into(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>> {
+        exif.write_into_with(original, self)
+    }
+
+    /// Writes `exif` into the file read from `src`, writing the new file to
+    /// `dst`, with these options: [`Exif::write_stream`] with options.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::write_stream`].
+    #[cfg(feature = "std")]
+    pub fn write_stream<R, W>(&self, exif: &Exif, src: R, dst: W) -> Result<()>
+    where
+        R: std::io::Read + std::io::Seek,
+        W: std::io::Write,
+    {
+        exif.write_stream_with(src, dst, self)
+    }
+
+    /// Writes `exif` as a TIFF block with these options: [`Exif::to_tiff`]
+    /// with options.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::to_tiff`], plus
+    /// [`Error::Malformed`](crate::Error::Malformed) if offsets the model
+    /// keeps point outside [`source`](Self::source).
+    pub fn to_tiff(&self, exif: &Exif) -> Result<Vec<u8>> {
+        exif.to_tiff_with(self)
+    }
+
+    /// The exact size [`WriteOptions::to_tiff`] would produce, without
+    /// writing.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteOptions::to_tiff`].
+    pub fn encoded_len(&self, exif: &Exif) -> Result<usize> {
+        exif.encoded_len_with(self)
     }
 }

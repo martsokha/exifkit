@@ -49,7 +49,7 @@ fn writable_with_source(exif: &Exif, source: &[u8]) -> Exif {
         for (offsets_tag, lengths_tag) in pairs {
             let ifd = exif.ifd_mut(kind);
             let values = |tag| {
-                ifd.get(tag)
+                ifd.entry(tag)
                     .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
             };
             let Some(offsets) = values(offsets_tag) else {
@@ -120,7 +120,7 @@ fn writer_round_trips_the_corpus() {
             });
         if let Some(source) = source {
             let options = exifkit::options::WriteOptions::DEFAULT.source(source);
-            match exif.to_tiff_with(&options) {
+            match options.to_tiff(&exif) {
                 Ok(bytes) => match Exif::from_tiff(&bytes) {
                     Ok((back, _)) => {
                         preserved += 1;
@@ -236,11 +236,7 @@ fn write_into_round_trips_and_keeps_image_data() {
         }
         // Streaming gives exactly the same file.
         let mut streamed = Vec::new();
-        match exif.write_stream(
-            std::io::Cursor::new(&data),
-            &mut streamed,
-            &exifkit::options::WriteOptions::DEFAULT,
-        ) {
+        match exif.write_stream(std::io::Cursor::new(&data), &mut streamed) {
             Ok(()) if streamed == out => {}
             Ok(()) => {
                 let _ = writeln!(report, "{name}: write_stream differs from write_into");
@@ -286,7 +282,7 @@ fn write_into_round_trips_and_keeps_image_data() {
 /// PNG), and leaves a file that still reads.
 #[test]
 fn strip_leaves_only_rendering_blocks() {
-    use exifkit::container::{self, BlockKind, Format, StripOptions};
+    use exifkit::container::{self, Block, BlockKind, Format};
 
     let root = root();
     let mut paths = Vec::new();
@@ -309,8 +305,9 @@ fn strip_leaves_only_rendering_blocks() {
         }
         let name = rel.display();
         // A TIFF file's Exif is its structure: it is always kept.
-        let options = StripOptions::DEFAULT.keep_exif(format == Some(Format::Tiff));
-        let (out, removed) = match container::strip(&data, &options) {
+        let keep_exif = format == Some(Format::Tiff);
+        let keep = |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
+        let (out, removed) = match container::strip(&data, keep) {
             Ok(result) => result,
             // Files too broken to walk are refused, not half-stripped.
             Err(exifkit::Error::Malformed { .. }) => continue,
@@ -322,11 +319,7 @@ fn strip_leaves_only_rendering_blocks() {
         files += 1;
         removed_blocks += removed.len();
         let left = container::blocks(&out).unwrap();
-        let unwanted: Vec<_> = left
-            .iter()
-            .filter(|b| !(b.kind.is_rendering() || options.keep_exif && b.kind == BlockKind::Exif))
-            .map(|b| b.kind)
-            .collect();
+        let unwanted: Vec<_> = left.iter().filter(|b| !keep(b)).map(|b| b.kind).collect();
         if !unwanted.is_empty() {
             let _ = writeln!(report, "{name}: left {unwanted:?}");
         }
@@ -355,10 +348,86 @@ fn strip_leaves_only_rendering_blocks() {
             let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
         }
         // Stripping again finds nothing.
-        if !container::strip(&out, &options).unwrap().1.is_empty() {
+        if !container::strip(&out, keep).unwrap().1.is_empty() {
             let _ = writeln!(report, "{name}: a second strip removed more");
         }
     }
     eprintln!("strip: {files} files, {removed_blocks} blocks removed");
     assert!(report.is_empty(), "strip failures:\n{report}");
+}
+
+/// Every container function reads a stream exactly as it reads the same
+/// file in memory: the same blocks, the same stripped file, the same XMP
+/// and ICC profile, and the same errors.
+#[test]
+fn container_streams_match_slices() {
+    use std::io::Cursor;
+
+    use exifkit::container;
+
+    let root = root();
+    let mut paths = Vec::new();
+    goldens(&root.join("tests/golden"), &mut paths);
+    paths.sort();
+    let external = root.join("tests/fixtures/external");
+    let mut report = String::new();
+    let mut files = 0;
+    // Results compared by their output, or their error message.
+    fn show<T: std::fmt::Debug>(result: exifkit::Result<T>) -> String {
+        match result {
+            Ok(value) => format!("{value:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    }
+    for path in &paths {
+        let rel = path
+            .strip_prefix(root.join("tests/golden"))
+            .unwrap()
+            .with_extension("");
+        let Some(data) = fixture(&external.join(&rel)) else {
+            continue;
+        };
+        files += 1;
+        let name = rel.display();
+        let keep =
+            |b: &container::Block| b.kind.is_rendering() || b.kind == container::BlockKind::Exif;
+        let mut checks: Vec<(&str, String, String)> = vec![
+            (
+                "blocks",
+                show(container::blocks(&data)),
+                show(container::blocks_from(Cursor::new(&data))),
+            ),
+            (
+                "xmp",
+                show(container::xmp(&data).map(|x| x.map(|x| x.into_owned()))),
+                show(container::xmp_from(Cursor::new(&data))),
+            ),
+            (
+                "icc_profile",
+                show(container::icc_profile(&data).map(|x| x.map(|x| x.into_owned()))),
+                show(container::icc_profile_from(Cursor::new(&data))),
+            ),
+        ];
+        let mut streamed = Vec::new();
+        let stripped = container::strip_stream(Cursor::new(&data), &mut streamed, keep);
+        checks.push((
+            "strip",
+            show(container::strip(&data, keep)),
+            show(stripped.map(|removed| (streamed, removed))),
+        ));
+        let mut streamed = Vec::new();
+        let removed = container::remove_exif_stream(Cursor::new(&data), &mut streamed);
+        checks.push((
+            "remove_exif",
+            show(container::remove_exif(&data)),
+            show(removed.map(|()| streamed)),
+        ));
+        for (what, slice, stream) in checks {
+            if slice != stream {
+                let _ = writeln!(report, "{name}: {what} differs");
+            }
+        }
+    }
+    eprintln!("container streams: {files} files");
+    assert!(report.is_empty(), "stream mismatches:\n{report}");
 }

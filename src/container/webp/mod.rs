@@ -176,15 +176,17 @@ fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The data of the first chunk with this FourCC (`XMP `, `ICCP`).
-pub(super) fn chunk_data<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Result<Option<&'a [u8]>> {
-    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let (spans, _) = spans(&mut super::Slice(data), len)?;
-    let index = |o: u64| usize::try_from(o).unwrap_or(usize::MAX);
+/// Where the data of the first chunk with this FourCC (`XMP `, `ICCP`) is.
+pub(super) fn chunk_range(
+    input: &mut impl Input,
+    len: u64,
+    fourcc: &[u8; 4],
+) -> Result<Option<Range<u64>>> {
+    let (spans, _) = spans(input, len)?;
     Ok(spans
         .iter()
         .find(|s| &s.fourcc == fourcc)
-        .and_then(|s| data.get(index(s.data.start)..index(s.data.end))))
+        .map(|s| s.data.clone()))
 }
 
 /// Appends a chunk at an even offset. Only the file's last chunk can lack

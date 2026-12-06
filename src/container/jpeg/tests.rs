@@ -249,6 +249,7 @@ mod splice {
     use alloc::vec::Vec;
 
     use super::super::*;
+    use crate::container::Slice;
 
     /// The write plan, run over a file held in memory.
     fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -506,18 +507,26 @@ mod splice {
             icc(2, 2, b"world"),
             icc(1, 2, b"hello "),
         ]);
-        assert_eq!(xmp(&data).unwrap(), Some(&b"<x:xmpmeta/>"[..]));
         assert_eq!(
-            super::super::icc(&data).unwrap().as_deref(),
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
+        );
+        assert_eq!(
+            crate::container::icc_profile(&data).unwrap().as_deref(),
             Some(&b"hello world"[..])
         );
-        assert_eq!(xmp(&jpeg(&[jfif()])).unwrap(), None);
-        assert_eq!(super::super::icc(&jpeg(&[jfif()])).unwrap(), None);
+        assert_eq!(crate::container::xmp(&jpeg(&[jfif()])).unwrap(), None);
+        assert_eq!(
+            crate::container::icc_profile(&jpeg(&[jfif()])).unwrap(),
+            None
+        );
         // A missing or repeated segment is an error, not a corrupt profile.
         // 255 segments (the most a count byte allows) must not overflow.
         let all: Vec<_> = (1..=255).map(|seq| icc(seq, 255, b"x")).collect();
         assert_eq!(
-            super::super::icc(&jpeg(&all)).unwrap().map(|p| p.len()),
+            crate::container::icc_profile(&jpeg(&all))
+                .unwrap()
+                .map(|p| p.len()),
             Some(255)
         );
         for broken in [
@@ -526,15 +535,18 @@ mod splice {
             vec![icc(1, 1, b"a"), icc(2, 2, b"b")],
         ] {
             assert!(matches!(
-                super::super::icc(&jpeg(&broken)),
+                crate::container::icc_profile(&jpeg(&broken)),
                 Err(Error::Malformed { .. })
             ));
         }
         // Writing Exif leaves both alone.
         let written = splice(&data, Some(TIFF_B)).unwrap();
-        assert_eq!(xmp(&written).unwrap(), Some(&b"<x:xmpmeta/>"[..]));
         assert_eq!(
-            super::super::icc(&written).unwrap().as_deref(),
+            crate::container::xmp(&written).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
+        );
+        assert_eq!(
+            crate::container::icc_profile(&written).unwrap().as_deref(),
             Some(&b"hello world"[..])
         );
     }

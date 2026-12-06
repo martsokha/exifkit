@@ -22,9 +22,13 @@ mod payload;
 mod pieces;
 mod splice;
 
-pub use self::blocks::{Block, BlockKind, StripOptions, blocks, strip};
+pub use self::blocks::{Block, BlockKind, blocks, strip};
+#[cfg(feature = "std")]
+pub use self::blocks::{blocks_from, strip_stream};
 pub use self::extras::{icc_profile, xmp};
-#[cfg(any(all(feature = "png", feature = "inflate"), feature = "jxl"))]
+#[cfg(feature = "std")]
+pub use self::extras::{icc_profile_from, xmp_from};
+#[cfg(feature = "jxl")]
 pub(crate) use self::payload::METADATA_LIMIT;
 #[cfg(feature = "jxl-brob")]
 pub(crate) use self::payload::decode_brob;
@@ -32,6 +36,8 @@ pub(crate) use self::payload::{decodable, tiff_payload};
 pub(crate) use self::pieces::{Pieces, read_range};
 pub(crate) use self::splice::Prepared;
 pub use self::splice::remove_exif;
+#[cfg(feature = "std")]
+pub use self::splice::remove_exif_stream;
 #[cfg(all(
     test,
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")

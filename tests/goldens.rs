@@ -305,7 +305,7 @@ fn find<'a>(exif: &'a Exif, kinds: &[IfdKind], tag: u16, copy: usize) -> Option<
         let ifd = exif.ifd(kind)?;
         let tag = Tag::new(namespace(kind), tag);
         if copy == 0 {
-            ifd.get(tag)
+            ifd.entry(tag)
         } else {
             ifd.duplicates()
                 .iter()

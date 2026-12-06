@@ -22,13 +22,6 @@ pub(crate) struct BmffBox {
 }
 
 impl BmffBox {
-    /// The payload, from a file held in memory.
-    pub(crate) fn payload<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        let at = |o: u64| usize::try_from(o).unwrap_or(usize::MAX);
-        data.get(at(self.data.start)..at(self.data.end))
-            .unwrap_or_default()
-    }
-
     /// The payload length.
     pub(crate) const fn len(&self) -> u64 {
         self.data.end.saturating_sub(self.data.start)
@@ -151,9 +144,10 @@ mod tests {
         assert_eq!(broken, None);
         let kinds: Vec<_> = found.iter().map(|b| &b.kind).collect();
         assert_eq!(kinds, [b"ftyp", b"Exif", b"uuid", b"jxlc"]);
-        assert_eq!(found[1].payload(&data), &[1, 2, 3, 4]);
-        assert_eq!(found[2].payload(&data), &[9, 9]);
-        assert_eq!(found[3].payload(&data), b"codestream");
+        let payload = |b: &BmffBox| &data[b.data.start as usize..b.data.end as usize];
+        assert_eq!(payload(&found[1]), &[1, 2, 3, 4]);
+        assert_eq!(payload(&found[2]), &[9, 9]);
+        assert_eq!(payload(&found[3]), b"codestream");
     }
 
     #[test]

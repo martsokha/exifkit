@@ -168,7 +168,7 @@ fn data_ranges(exif: &Exif, source_len: u64, skip_thumbnail_refs: bool) -> Resul
             {
                 continue;
             }
-            let (Some(offsets), Some(lengths)) = (ifd.get(offsets_tag), ifd.get(lengths_tag))
+            let (Some(offsets), Some(lengths)) = (ifd.entry(offsets_tag), ifd.entry(lengths_tag))
             else {
                 continue;
             };
@@ -229,13 +229,13 @@ fn dangles(ifd: &crate::model::Ifd, tag: Tag, source_len: u64) -> bool {
         return false;
     };
     let Some(offsets) = ifd
-        .get(offsets_tag)
+        .entry(offsets_tag)
         .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
     else {
         return false;
     };
     let lengths = ifd
-        .get(lengths_tag)
+        .entry(lengths_tag)
         .and_then(|e| Vec::<u32>::from_value(e.value()).ok());
     offsets.iter().enumerate().any(|(i, &offset)| {
         let length = lengths
@@ -377,10 +377,10 @@ impl<'a> Plan<'a> {
                 // so it is only located, never anchored.
                 [IfdKind::Exif, IfdKind::Primary].into_iter().find(|&kind| {
                     exif.ifd(kind)
-                        .is_some_and(|ifd| ifd.get(Tag::MAKER_NOTE).is_some())
+                        .is_some_and(|ifd| ifd.entry(Tag::MAKER_NOTE).is_some())
                 })
             })
-            .and_then(|kind| Some((kind, exif.ifd(kind)?.get(Tag::MAKER_NOTE)?)));
+            .and_then(|kind| Some((kind, exif.ifd(kind)?.entry(Tag::MAKER_NOTE)?)));
         let maker_note = maker_note.filter(|_| options.maker_note != MakerNotePolicy::Drop);
         let maker_note_len = maker_note
             .and_then(|(_, e)| encode(e.value(), order))

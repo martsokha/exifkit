@@ -93,34 +93,39 @@ What we do differently from this design:
 
 `container::blocks` lists every metadata block of a JPEG, PNG or TIFF
 file by kind and byte range, changing nothing; `container::strip`
-removes every block but those an image needs to render, and returns the
-blocks it removed. The check after a strip is a check of the list, and
+removes every block a `keep` predicate does not keep, and returns the
+blocks it removed. The usual predicate is `BlockKind::is_rendering`,
+which keeps what the image needs to render; what it keeps and drops per
+format is below. A block inside a removed one (a JFIF thumbnail in its
+segment) goes with it. The check after a strip is a check of the list, and
 the list covers everything a strip can remove, so a caller that verifies
 its output fails closed.
 
 - **JPEG:** every APP*n* and COM segment, up to EOI (between the scans of
   a progressive JPEG too), then the bytes after EOI as a `Trailer`:
   secondary MPF images, an appended video. Kept: the JFIF APP0 without
-  its thumbnail, ICC APP2, Adobe APP14 and every structural segment; with
-  `keep_exif`, the Exif APP1. Dropped: a thumbnail inside the JFIF segment
+  its thumbnail, ICC APP2, Adobe APP14 and every structural segment.
+  Dropped: a thumbnail inside the JFIF segment
   (listed as its own block; the segment is rewritten as its bare 16-byte
   header with a 0×0 thumbnail), the JFXX APP0 (a thumbnail extension), XMP
-  and Extended XMP, MPF (with the images after EOI it indexes, so no offset
+  and Extended XMP, Exif, MPF (with the images after EOI it indexes, so no offset
   is left dangling), APP3–APP13 (Ducky, Photoshop/IPTC), APP15, other
   APP*n*, COM, and the trailer. Thumbnails go because they show the image
   as it was before any edit to its pixels.
 - **PNG:** every ancillary chunk, then the bytes after IEND. Kept: the
   critical chunks, `iCCP`, and `tRNS gAMA cHRM sRGB sBIT bKGD pHYs cICP
-  mDCv cLLi acTL fcTL fdAT`; with `keep_exif`, `eXIf` and Exif raw
-  profiles. Dropped: text chunks (XMP and raw profiles included), `tIME`,
+  mDCv cLLi acTL fcTL fdAT`. Dropped: `eXIf`, text chunks (XMP and raw profiles included), `tIME`,
   and any other or unknown ancillary chunk.
 - **TIFF:** the XMP (0x02BC), IPTC (0x83BB), Photoshop (0x8649) and ICC
   (0x8773) tags of every page, the Exif IFD and the SubIFDs, and the Exif
   and GPS IFDs (their entry tables). A strip removes the first three from
   every IFD and rewrites the file through the model, as `write_into` does;
   a file with an Exif or GPS IFD must keep Exif, its own structure.
-- **Orientation** is an Exif tag, so a strip without `keep_exif` loses it.
-  To keep it, keep Exif and reduce it before writing it back.
+- **Exif** is not a rendering block, so the usual policy drops it. In a
+  JPEG or PNG file the orientation goes with it: to keep it, keep Exif in
+  the predicate, then reduce Exif to what you need before writing it back.
+  In a TIFF file the orientation is in IFD0, the file's structure, and
+  always stays; a strip that would drop its Exif or GPS IFD is refused.
 - JPEG and PNG blocks are cut out byte for byte: the output is the input
   without the removed ranges, apart from the JFIF header's length and
   thumbnail size. On the corpus, every stripped JPEG decodes

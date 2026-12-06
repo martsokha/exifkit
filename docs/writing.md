@@ -35,7 +35,7 @@ from.
 
 ```rust
 let bytes = exif.to_tiff()?;                                   // no source: compact
-let bytes = exif.to_tiff_with(&WriteOptions::DEFAULT.source(&original))?; // minimal diff
+let bytes = WriteOptions::DEFAULT.source(&original).to_tiff(&exif)?; // minimal diff
 ```
 
 The planner decides every offset before writing anything, so serializing
@@ -173,7 +173,7 @@ tags.
 
 ## Size limits
 
-`Exif::encoded_len(&WriteOptions)` returns the exact output size without
+`Exif::encoded_len()` (or `WriteOptions::encoded_len`) returns the exact output size without
 writing anything, so a container can decide early whether the block fits
 (see JPEG in [`containers.md`](containers.md#jpeg)). With
 `shrink_to_fit`, the writer tries these in order:

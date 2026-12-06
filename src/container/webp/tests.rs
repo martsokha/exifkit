@@ -209,14 +209,28 @@ mod splice {
             vp8l(8, 8, false),
             raw(b"XMP ", b"<x/>"),
         ]);
-        assert_eq!(chunk_data(&data, b"ICCP").unwrap(), Some(&b"profile"[..]));
-        assert_eq!(chunk_data(&data, b"XMP ").unwrap(), Some(&b"<x/>"[..]));
-        let written = splice(&data, Some(TIFF)).unwrap();
         assert_eq!(
-            chunk_data(&written, b"ICCP").unwrap(),
+            crate::container::icc_profile(&data).unwrap().as_deref(),
             Some(&b"profile"[..])
         );
-        assert_eq!(chunk_data(&written, b"XMP ").unwrap(), Some(&b"<x/>"[..]));
-        assert_eq!(chunk_data(&webp(&[vp8(8, 8)]), b"XMP ").unwrap(), None);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x/>"[..])
+        );
+        let written = splice(&data, Some(TIFF)).unwrap();
+        assert_eq!(
+            crate::container::icc_profile(&written).unwrap().as_deref(),
+            Some(&b"profile"[..])
+        );
+        assert_eq!(
+            crate::container::xmp(&written).unwrap().as_deref(),
+            Some(&b"<x/>"[..])
+        );
+        assert_eq!(
+            crate::container::xmp(&webp(&[vp8(8, 8)]))
+                .unwrap()
+                .as_deref(),
+            None
+        );
     }
 }

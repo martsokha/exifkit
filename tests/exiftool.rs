@@ -236,7 +236,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         // of the file (stripped samples), so those may go missing.
         let dangling = exif.ifds().iter().any(|ifd| {
             [Tag::STRIP_OFFSETS, Tag::TILE_OFFSETS].iter().any(|&tag| {
-                ifd.get(tag)
+                ifd.entry(tag)
                     .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
                     .is_some_and(|offsets| offsets.iter().any(|&o| o as usize >= data.len()))
             })

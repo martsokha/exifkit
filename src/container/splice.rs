@@ -101,6 +101,30 @@ pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     splice(original, None)
 }
 
+/// Removes the Exif data from a file read from a stream, as [`remove_exif`].
+///
+/// The file read from `src` is written to `dst` without it. Only headers
+/// are read to plan the cut (in a JPEG, the scan data too, searched for
+/// markers); the rest is copied through in 64 KiB blocks. `dst` must not be
+/// the file `src` reads from.
+///
+/// # Errors
+///
+/// As [`remove_exif`], plus [`Error::Io`] from either stream. On an error,
+/// `dst` may hold a partial file.
+#[cfg(feature = "std")]
+pub fn remove_exif_stream<R, W>(src: R, mut dst: W) -> Result<()>
+where
+    R: std::io::Read + std::io::Seek,
+    W: std::io::Write,
+{
+    let mut input = super::Stream(src);
+    let prepared = Prepared::new(&mut input)?;
+    prepared
+        .plan(&mut input, None)?
+        .emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))
+}
+
 /// [`Prepared::plan`] applied to a file held in memory.
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(data);

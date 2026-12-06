@@ -2,10 +2,10 @@
 //! Brotli-compressed in a `brob` box whose payload starts with `Exif`. A bare
 //! codestream (`FF 0A`) has no boxes and so no Exif.
 
-use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::bmff::{self, BmffBox};
+use super::extras::Payload;
 use super::pieces::Pieces;
 use super::{Encoding, Format, Input, Located, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -343,22 +343,19 @@ fn reconstructable(tiff: Option<&[u8]>, size: u64) -> Result<Vec<u8>> {
     Ok(padded)
 }
 
-/// The XMP packet: the first `xml ` box. A Brotli-compressed one (`brob`
-/// wrapping `xml `) is decompressed with `jxl-brob`.
-pub(super) fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
-    if data.starts_with(&CODESTREAM) {
+/// Where the XMP packet is: the `xml ` box, or a `brob` box whose payload
+/// starts with `xml ` (Brotli-compressed). A bare codestream has no boxes.
+pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    if input.array::<2>(0)? == Some(CODESTREAM) {
         return Ok(None);
     }
-    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let (boxes, _) = bmff::boxes(&mut super::Slice(data), 0..len)?;
+    let (boxes, _) = bmff::boxes(input, 0..len)?;
     for b in &boxes {
-        let payload = b.payload(data);
-        match (&b.kind, payload.strip_prefix(b"xml ")) {
-            (b"xml ", _) => return Ok(Some(Cow::Borrowed(payload))),
-            (b"brob", Some(_)) => {
-                let range = b.data.start.saturating_add(4)..b.data.end;
-                return decompress(&mut super::Slice(data), range, super::METADATA_LIMIT)
-                    .map(|x| Some(Cow::Owned(x)));
+        match &b.kind {
+            b"xml " => return Ok(Some(Payload::Raw(b.data.clone()))),
+            b"brob" if input.array::<4>(b.data.start)? == Some(*b"xml ") => {
+                let start = b.data.start.saturating_add(4);
+                return Ok(Some(Payload::Brotli(start..b.data.end)));
             }
             _ => {}
         }
@@ -370,7 +367,7 @@ pub(super) fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 /// output bytes. Both sides are streamed: neither the compressed input nor
 /// more than `limit + 1` output bytes are ever held, so the cap holds
 /// against a Brotli bomb.
-fn decompress(
+pub(super) fn decompress(
     input: &mut impl Input,
     range: core::ops::Range<u64>,
     limit: usize,

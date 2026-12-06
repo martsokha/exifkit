@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
     let taken = exif.date_time_original()?; // DateTimeOriginal + sub-seconds + offset
-    let position = exif.gps().coordinates(); // decimal degrees
+    let position = exif.gps().coordinates()?; // decimal degrees
 
     println!("{orientation:?} {taken:?} {position:?}");
     for entry in exif.entries().map(|(_, entry)| entry) {

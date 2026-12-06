@@ -321,10 +321,10 @@ fn thumbnail_over_a_limit_keeps_its_tags() {
         assert_eq!(exif.thumbnail(), None);
         let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
         assert!(
-            ifd1.get(Tag::JPEG_INTERCHANGE_FORMAT).is_some(),
+            ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some(),
             "{limits:?}"
         );
-        assert!(ifd1.get(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some());
+        assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some());
         assert!(!diagnostics.contains(DiagnosticKind::InvalidThumbnail));
     }
 }
@@ -635,7 +635,7 @@ fn duplicate_sub_ifd_pointers_number_by_discovery() {
     );
     let (exif, _) = read(&t.root(ifd0));
     let widths: Vec<u16> = (0..3)
-        .filter_map(|n| exif.ifd(IfdKind::SubIfd(n))?.get(Tag::IMAGE_WIDTH))
+        .filter_map(|n| exif.ifd(IfdKind::SubIfd(n))?.entry(Tag::IMAGE_WIDTH))
         .filter_map(|e| u16::from_value(e.value()).ok())
         .collect();
     assert_eq!(widths, [1, 2, 3]);

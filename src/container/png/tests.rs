@@ -255,9 +255,18 @@ mod splice {
             itxt,
             chunk(b"IDAT", b"pixels"),
         ]);
-        assert_eq!(xmp(&data).unwrap().as_deref(), Some(&b"<x:xmpmeta/>"[..]));
-        assert_eq!(xmp(&png(&[chunk(b"IDAT", b"pixels")])).unwrap(), None);
-        assert_eq!(icc(&png(&[chunk(b"IDAT", b"pixels")])).unwrap(), None);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
+        );
+        assert_eq!(
+            crate::container::xmp(&png(&[chunk(b"IDAT", b"pixels")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::container::icc_profile(&png(&[chunk(b"IDAT", b"pixels")])).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -277,14 +286,26 @@ mod splice {
             chunk(b"iTXt", &itxt),
             chunk(b"IDAT", b"pixels"),
         ]);
-        assert_eq!(icc(&data).unwrap().as_deref(), Some(profile));
-        assert_eq!(xmp(&data).unwrap().as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+        assert_eq!(
+            crate::container::icc_profile(&data).unwrap().as_deref(),
+            Some(profile)
+        );
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
+        );
         // Writing Exif leaves both alone.
         let written = splice(&data, Some(TIFF)).unwrap();
-        assert_eq!(icc(&written).unwrap().as_deref(), Some(profile));
+        assert_eq!(
+            crate::container::icc_profile(&written).unwrap().as_deref(),
+            Some(profile)
+        );
         // A non-zlib method is refused.
         let data = png(&[chunk(b"iCCP", b"sRGB\0\x01junk"), chunk(b"IDAT", b"pixels")]);
-        assert!(matches!(icc(&data), Err(Error::Malformed { .. })));
+        assert!(matches!(
+            crate::container::icc_profile(&data),
+            Err(Error::Malformed { .. })
+        ));
     }
 
     #[test]
@@ -292,6 +313,9 @@ mod splice {
     fn reads_legacy_raw_profile_xmp() {
         let text = b"Raw profile type xmp\0\nxmp\n   4\n3c782f3e\n";
         let data = png(&[chunk(b"tEXt", text), chunk(b"IDAT", b"pixels")]);
-        assert_eq!(xmp(&data).unwrap().as_deref(), Some(&b"<x/>"[..]));
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x/>"[..])
+        );
     }
 }

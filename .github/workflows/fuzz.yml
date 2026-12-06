@@ -35,7 +35,6 @@ jobs:
           - roundtrip
           - read_any
           - tiff_parse
-          - tiff_header
           - tag_lookup
 
     steps:

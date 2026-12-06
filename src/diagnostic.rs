@@ -187,7 +187,7 @@ pub struct Diagnostic {
 impl Diagnostic {
     /// Creates a diagnostic.
     #[must_use]
-    pub const fn new(kind: DiagnosticKind) -> Self {
+    pub(crate) const fn new(kind: DiagnosticKind) -> Self {
         Self {
             kind,
             ifd: None,
@@ -198,21 +198,21 @@ impl Diagnostic {
 
     /// Sets the IFD.
     #[must_use]
-    pub const fn in_ifd(mut self, ifd: IfdKind) -> Self {
+    pub(crate) const fn in_ifd(mut self, ifd: IfdKind) -> Self {
         self.ifd = Some(ifd);
         self
     }
 
     /// Sets the tag.
     #[must_use]
-    pub const fn for_tag(mut self, tag: Tag) -> Self {
+    pub(crate) const fn for_tag(mut self, tag: Tag) -> Self {
         self.tag = Some(tag);
         self
     }
 
     /// Sets the offset.
     #[must_use]
-    pub fn at(mut self, offset: impl Into<u64>) -> Self {
+    pub(crate) fn at(mut self, offset: impl Into<u64>) -> Self {
         self.offset = Some(offset.into());
         self
     }

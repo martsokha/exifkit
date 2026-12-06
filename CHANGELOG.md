@@ -20,17 +20,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Copyright`). The hidden `prelude` is gone.
 - Every item's summary fits one line in the rendered docs, and the docs no
   longer point to the repository's `docs/` folder.
+- **Breaking:** options are applied by calling on them. `ReadOptions` has
+  `read`, `read_from` and `from_tiff`, and `WriteOptions` has `write_into`,
+  `write_stream`, `to_tiff` and `encoded_len`, each taking the `Exif`. The
+  `Exif` methods (`read`, `read_from`, `from_tiff`, `write_into`,
+  `write_stream`, `to_tiff`, `encoded_len`) use the defaults; `read_with`,
+  `read_from_with`, `from_tiff_with`, `write_into_with` and `to_tiff_with` are
+  gone, and `write_stream` and `encoded_len` no longer take options.
+- **Breaking:** `Ifd::get` is `Ifd::entry` (as `Exif::entry`), and
+  `Gps::coordinates` returns `Result<Option<(f64, f64)>, ValueError>`, like
+  `Gps::latitude` and `Gps::longitude`.
+- **Breaking:** the TIFF parse layer is internal: `tiff` keeps only
+  `ByteOrder` and `Type`. `Limits::metadata_budget`, `Limits::alloc_budget`
+  and `Diagnostic`'s builders (`new`, `in_ifd`, `for_tag`, `at`) are internal
+  too. The `tiff_header` fuzz target is gone; `tiff_parse` covers the header.
 
 ### Added
 
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file
-  (`Block { kind, range }`), and `container::strip` removes all but those an
-  image needs to render (`BlockKind::is_rendering`: ICC, JFIF without its
-  thumbnail, Adobe, and the PNG color, transparency and animation chunks; JFIF
-  thumbnails and JFXX segments go), keeping Exif with
-  `StripOptions::keep_exif`, and returns the removed blocks. JPEG and PNG
-  blocks are cut out byte for byte, including Exif after the scan and data
-  after EOI or IEND. (#14)
+  (`Block { kind, range }`), and `container::strip` removes every block a
+  `keep` predicate does not keep, returning the removed blocks. The usual
+  predicate, `BlockKind::is_rendering`, keeps what the image needs to render:
+  ICC, JFIF without its thumbnail, Adobe, and the PNG color, transparency and
+  animation chunks; JFIF thumbnails, JFXX and Exif go. JPEG and PNG blocks
+  are cut out byte for byte, including Exif after the scan and data after
+  EOI or IEND. (#14)
+- Stream versions of the container functions: `container::blocks_from`,
+  `strip_stream`, `remove_exif_stream`, `xmp_from` and `icc_profile_from` take
+  a `Read + Seek` (and `strip_stream` and `remove_exif_stream` a `Write`) and
+  read only what the slice versions would, giving the same results.
 
 - TIFF and TIFF-based raw files are streamed: `read_from` reads only their
   IFDs, values and thumbnail (through a small page cache), and `write_stream`
@@ -38,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget is charged before each value is read, and `Limits::max_metadata` caps
   any single value or thumbnail, so one bogus entry in a large file cannot
   make memory use grow with the file.
-- `tiff::Header::is_known`. Writing a raw format in a byte order it does not
+- Writing a raw format in a byte order it does not
   have (RW2 and ORF `IIRS` are little-endian only) is now `Error::Unsupported`
   rather than an unreadable header.
 

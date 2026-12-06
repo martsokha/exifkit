@@ -6,7 +6,7 @@ use crate::tag::{FileSource, Orientation};
 use crate::value::{Offset, SubSec};
 
 fn exif_version(exif: &Exif) -> Option<Vec<u8>> {
-    match exif.ifd(IfdKind::Exif)?.get(Tag::EXIF_VERSION)?.value() {
+    match exif.ifd(IfdKind::Exif)?.entry(Tag::EXIF_VERSION)?.value() {
         Value::Undefined(v) => Some(v.clone()),
         _ => None,
     }

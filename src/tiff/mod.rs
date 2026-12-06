@@ -1,18 +1,20 @@
-//! The TIFF structure under Exif: header, byte order, types and raw IFDs.
+//! The TIFF building blocks Exif is made of: byte order and field types.
 //!
-//! This is the zero-copy parse layer: [`Reader`] gives bounds-checked access to
-//! a TIFF block, and [`RawIfd`] / [`RawEntry`] walk one directory without
-//! allocating. The owned model in [`Exif`](crate::Exif) is built on top.
+//! Exif data is a TIFF structure. Its [`ByteOrder`] is chosen by the file
+//! (`II` or `MM`), and every entry has a field [`Type`], which sets how its
+//! value is stored. Both show up in the model, for example in
+//! [`Exif::byte_order`](crate::Exif::byte_order) and
+//! [`Value::ty`](crate::value::Value::ty).
 
 mod ifd;
 mod reader;
 
 use core::fmt;
 
-pub use self::ifd::{DataError, RawEntry, RawIfd};
-#[cfg(feature = "std")]
+pub(crate) use self::ifd::{DataError, RawEntry, RawIfd};
+#[cfg(any(feature = "std", feature = "tiff"))]
 pub(crate) use self::reader::Paged;
-pub use self::reader::Reader;
+pub(crate) use self::reader::Reader;
 use crate::error::{Error, Result};
 
 /// Byte order of a TIFF structure: little-endian `II` or big-endian `MM`.
@@ -166,7 +168,7 @@ impl fmt::Display for Type {
 
 /// The 8-byte header of a TIFF structure: byte order, magic and IFD0 offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Header {
+pub(crate) struct Header {
     /// Byte order of every multi-byte value in the structure.
     pub byte_order: ByteOrder,
     /// Offset of IFD0, relative to the start of the header.
@@ -178,21 +180,21 @@ pub struct Header {
 
 impl Header {
     /// Size of the header, in bytes.
-    pub const LEN: usize = 8;
+    pub(crate) const LEN: usize = 8;
     /// Olympus ORF (`IIRO` or `MMOR`).
-    pub const ORF: u16 = 0x4F52;
+    pub(crate) const ORF: u16 = 0x4F52;
     /// Olympus ORF from some models (`IIRS`).
-    pub const ORF_RS: u16 = 0x5352;
+    pub(crate) const ORF_RS: u16 = 0x5352;
     /// Panasonic RW2 and Leica RWL (`IIU\0`).
-    pub const RW2: u16 = 0x55;
+    pub(crate) const RW2: u16 = 0x55;
     /// Standard TIFF.
-    pub const TIFF: u16 = 42;
+    pub(crate) const TIFF: u16 = 42;
 
     /// Whether a header with this byte order and magic is one readers
     /// recognize: TIFF in either order, ORF as `IIRO` or `MMOR`, and ORF
     /// `IIRS` and RW2 (`IIU\0`) little-endian only.
     #[must_use]
-    pub const fn is_known(byte_order: ByteOrder, magic: u16) -> bool {
+    pub(crate) const fn is_known(byte_order: ByteOrder, magic: u16) -> bool {
         matches!(
             (byte_order, magic),
             (_, Self::TIFF | Self::ORF) | (ByteOrder::LittleEndian, Self::ORF_RS | Self::RW2)
@@ -201,7 +203,7 @@ impl Header {
 
     /// Creates a standard TIFF header.
     #[must_use]
-    pub const fn new(byte_order: ByteOrder, ifd0_offset: u32) -> Self {
+    pub(crate) const fn new(byte_order: ByteOrder, ifd0_offset: u32) -> Self {
         Self {
             byte_order,
             ifd0_offset,
@@ -218,7 +220,7 @@ impl Header {
     ///   byte-order mark or magic number is wrong, or IFD0 would overlap
     ///   the header. Besides 42, the ORF and RW2 magic numbers are accepted
     ///   (their structure is TIFF).
-    pub fn parse(data: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         let Some(&[b0, b1, m0, m1, o0, o1, o2, o3]) = data.first_chunk::<8>() else {
             return Err(Error::InvalidHeader);
         };
@@ -246,7 +248,7 @@ impl Header {
 
     /// Encodes the header.
     #[must_use]
-    pub const fn to_bytes(self) -> [u8; 8] {
+    pub(crate) const fn to_bytes(self) -> [u8; 8] {
         let (mark, magic, offset) = match self.byte_order {
             ByteOrder::LittleEndian => (
                 *b"II",

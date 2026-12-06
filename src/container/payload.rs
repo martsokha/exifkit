@@ -13,7 +13,7 @@ use crate::error::Result;
 /// Most bytes a decoded metadata block may inflate to where no
 /// [`Limits`](crate::options::Limits) are passed in (`xmp`, `icc_profile`, sizing a
 /// JPEG XL Exif box): [`Limits::max_metadata`](crate::options::Limits::max_metadata)'s default.
-#[cfg(any(all(feature = "png", feature = "inflate"), feature = "jxl"))]
+#[cfg(feature = "jxl")]
 pub(crate) const METADATA_LIMIT: usize = crate::options::Limits::DEFAULT.max_metadata;
 
 /// Decodes a Brotli-compressed JPEG XL Exif payload straight from `range` of

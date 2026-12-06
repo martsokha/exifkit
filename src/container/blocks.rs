@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{Format, Pieces, Slice};
+use super::{Format, Input, Pieces, Slice};
 use crate::error::{Error, Result};
 
 /// One metadata block in a file: what it holds, and the bytes it occupies.
@@ -61,7 +61,8 @@ pub enum BlockKind {
     /// Another JPEG application segment, APP*n* (0 to 15).
     JpegApp(u8),
     /// A PNG text chunk (`tEXt`, `zTXt`, `iTXt`) other than XMP or a raw
-    /// profile.
+    /// profile, or a `Raw profile type APP1` this build cannot decode (it
+    /// may hold Exif or XMP; see the `png-legacy` feature).
     Text,
     /// A PNG `tIME` chunk: when the image was last modified.
     Time,
@@ -95,31 +96,6 @@ impl BlockKind {
             Self::PngChunk(kind) => PNG_RENDERING.contains(&kind),
             _ => false,
         }
-    }
-}
-
-/// Options for [`strip`]: which blocks to keep beside those for rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub struct StripOptions {
-    /// Keep the Exif blocks. Default: `false`.
-    pub keep_exif: bool,
-}
-
-impl StripOptions {
-    /// The default options: Exif is removed too.
-    pub const DEFAULT: Self = Self { keep_exif: false };
-
-    /// Sets [`StripOptions::keep_exif`].
-    #[must_use]
-    pub const fn keep_exif(mut self, keep: bool) -> Self {
-        self.keep_exif = keep;
-        self
-    }
-
-    /// Whether [`strip`] keeps a block of this kind.
-    fn keeps(self, kind: BlockKind) -> bool {
-        (kind == BlockKind::Exif && self.keep_exif) || kind.is_rendering()
     }
 }
 
@@ -157,63 +133,181 @@ impl StripOptions {
 /// HEIF and formats whose feature is disabled, or [`Error::Malformed`] if
 /// the container cannot be walked.
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
-    let mut input = Slice(data);
-    match Format::of(&mut input)? {
+    blocks_in(&mut Slice(data))
+}
+
+/// Lists every metadata block of a file read from a stream, as [`blocks`].
+///
+/// Only the headers of segments and chunks are read, and in a JPEG the scan
+/// data, searched for markers.
+///
+/// # Errors
+///
+/// As [`blocks`], plus [`Error::Io`].
+#[cfg(feature = "std")]
+pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Block>> {
+    blocks_in(&mut super::Stream(reader))
+}
+
+/// [`blocks`] over any [`Input`].
+fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
+    let format = Format::of(input)?;
+    let len = input.len()?;
+    let _ = len;
+    match format {
         #[cfg(feature = "jpeg")]
-        Format::Jpeg => super::jpeg::blocks(&mut input, file_len(data)),
+        Format::Jpeg => super::jpeg::blocks(input, known(len)?),
         #[cfg(feature = "png")]
-        Format::Png => super::png::blocks(&mut input, file_len(data)),
+        Format::Png => super::png::blocks(input, known(len)?),
         #[cfg(feature = "tiff")]
-        Format::Tiff => tiff_blocks(data),
+        Format::Tiff => tiff_blocks(input),
         _ => Err(Error::Unsupported {
             what: "listing the metadata blocks of this format (JPEG, PNG and TIFF only)",
         }),
     }
 }
 
-/// Removes every metadata block an image does not need to render.
+/// The input's length, which a walk needs.
+#[cfg(any(feature = "jpeg", feature = "png"))]
+fn known(len: Option<u64>) -> Result<u64> {
+    len.ok_or(Error::Unsupported {
+        what: "stream of unknown length",
+    })
+}
+
+/// Removes every metadata block that `keep` rejects, and returns the rest.
 ///
-/// Returns the new file and the blocks removed, with their ranges in
-/// `data`. What stays is the image data, the structure around it, and the
-/// blocks for which [`BlockKind::is_rendering`] holds, plus Exif with
-/// [`StripOptions::keep_exif`]. A file with nothing to remove is returned
-/// unchanged.
+/// `keep` sees each block [`blocks`] lists, and returns `true` for those to
+/// keep. Returns the new file and the blocks removed, with their ranges in
+/// `data`; a file with nothing to remove comes back unchanged. The image
+/// data and the structure around it always stay.
 ///
-/// The image's orientation is an Exif tag, so it goes with Exif: a photo
-/// taken in portrait can then show sideways. To keep it, keep Exif and
-/// reduce it to what you need before writing it back (for example with
-/// [`Ifd::retain`](crate::ifd::Ifd::retain) and
-/// [`Exif::write_into`](crate::Exif::write_into)).
+/// [`BlockKind::is_rendering`] is the usual policy: it keeps what the image
+/// needs to render and removes the rest, Exif included.
+///
+/// ```no_run
+/// # fn main() -> exifkit::Result<()> {
+/// # let data = std::fs::read("photo.jpg")?;
+/// use exifkit::container::{BlockKind, strip};
+///
+/// // Everything but what the image needs to render.
+/// let (clean, removed) = strip(&data, |block| block.kind.is_rendering())?;
+/// // The same, keeping Exif.
+/// let (clean, removed) = strip(&data, |block| {
+///     block.kind.is_rendering() || block.kind == BlockKind::Exif
+/// })?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// In a JPEG or PNG file the image's orientation is an Exif tag, so it
+/// goes with Exif: a photo taken in portrait can then show sideways. To
+/// keep it, keep Exif and reduce it to what you need before writing it back
+/// (for example with [`Ifd::retain`](crate::ifd::Ifd::retain) and
+/// [`Exif::write_into`](crate::Exif::write_into)). In a TIFF file it is in
+/// IFD0, the file's structure, and always stays.
 ///
 /// JPEG and PNG blocks are cut out byte for byte; nothing else changes,
 /// except that a JFIF segment losing its thumbnail gets a thumbnail size of
-/// 0×0 and a new length. An MPF segment always goes together with the
-/// images after EOI it indexes.
-/// In a TIFF file the XMP, IPTC and Photoshop tags are removed from every
-/// IFD and the file is rewritten as
-/// [`Exif::write_into`](crate::Exif::write_into) does. Its Exif is its
-/// structure, so a TIFF file with an Exif or GPS IFD must keep Exif.
+/// 0×0 and a new length. A block inside a removed one (a JFIF thumbnail in
+/// its segment) goes with it, and is reported as removed. In a TIFF file
+/// the XMP, IPTC and Photoshop tags are removed from every IFD and the file
+/// is rewritten as [`Exif::write_into`](crate::Exif::write_into) does; its
+/// Exif is its structure, so a TIFF file with an Exif or GPS IFD must keep
+/// Exif.
 ///
 /// # Errors
 ///
-/// As [`blocks`], plus [`Error::Unsupported`] for a TIFF file with an Exif
-/// or GPS IFD and without [`StripOptions::keep_exif`], and the errors of
-/// reading and writing a TIFF file's metadata.
-pub fn strip(data: &[u8], options: &StripOptions) -> Result<(Vec<u8>, Vec<Block>)> {
-    let removed: Vec<Block> = blocks(data)?
-        .into_iter()
-        .filter(|block| !options.keeps(block.kind))
-        .collect();
+/// As [`blocks`], plus [`Error::Unsupported`] for a TIFF file whose Exif
+/// or GPS IFD `keep` would remove, and the errors of reading and writing a
+/// TIFF file's metadata.
+pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, Vec<Block>)> {
+    let mut input = Slice(data);
+    let (format, removed) = removed_in(&mut input, keep)?;
     if removed.is_empty() {
         return Ok((data.to_vec(), removed));
     }
     #[cfg(feature = "tiff")]
-    if Format::of(&mut Slice(data))? == Format::Tiff {
-        return Ok((tiff_strip(data, &removed)?, removed));
+    if format == Format::Tiff {
+        let (mut exif, diagnostics) = crate::Exif::read(data)?;
+        tiff_reduce(&mut exif, &diagnostics, &removed)?;
+        return Ok((exif.write_into(data)?, removed));
     }
+    let _ = format;
+    let out = cut(&removed, file_len(data)).to_vec(&mut input)?;
+    Ok((out, removed))
+}
+
+/// Removes every metadata block that `keep` rejects, between two streams.
+///
+/// The file read from `src` is written to `dst` without those blocks, as
+/// [`strip`] would, and the removed blocks are returned.
+///
+/// Only headers (and, in a JPEG, the scan data searched for markers) are
+/// read to plan the cut; the rest is copied through in 64 KiB blocks. A
+/// TIFF file is read and rewritten as [`Exif::read_from`](crate::Exif::read_from)
+/// and [`Exif::write_stream`](crate::Exif::write_stream) do. `dst` must not
+/// be the file `src` reads from.
+///
+/// # Errors
+///
+/// As [`strip`], plus [`Error::Io`] from either stream. On an error, `dst`
+/// may hold a partial file.
+#[cfg(feature = "std")]
+pub fn strip_stream<R, W>(
+    mut src: R,
+    mut dst: W,
+    keep: impl FnMut(&Block) -> bool,
+) -> Result<Vec<Block>>
+where
+    R: std::io::Read + std::io::Seek,
+    W: std::io::Write,
+{
+    let (format, removed) = removed_in(&mut super::Stream(&mut src), keep)?;
+    #[cfg(feature = "tiff")]
+    if format == Format::Tiff && !removed.is_empty() {
+        let (mut exif, diagnostics) = crate::Exif::read_from(&mut src)?;
+        tiff_reduce(&mut exif, &diagnostics, &removed)?;
+        exif.write_stream(&mut src, &mut dst)?;
+        return Ok(removed);
+    }
+    let _ = format;
+    let mut input = super::Stream(&mut src);
+    let len = input.len()?.unwrap_or(0);
+    cut(&removed, len).emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))?;
+    Ok(removed)
+}
+
+/// The format of `input`, and the blocks a strip with `keep` removes. A
+/// block inside a removed one goes with it, whatever `keep` says.
+fn removed_in(
+    input: &mut impl Input,
+    mut keep: impl FnMut(&Block) -> bool,
+) -> Result<(Format, Vec<Block>)> {
+    let blocks = blocks_in(input)?;
+    let format = Format::of(input)?;
+    let mut removed: Vec<Block> = Vec::new();
+    for block in blocks {
+        let inside_removed = removed
+            .last()
+            .is_some_and(|outer| block.range.end <= outer.range.end);
+        if inside_removed || !keep(&block) {
+            removed.push(block);
+        }
+    }
+    Ok((format, removed))
+}
+
+/// The pieces of a `len`-byte JPEG or PNG file without the `removed`
+/// blocks. A JFIF segment losing its thumbnail keeps its bare header.
+fn cut(removed: &[Block], len: u64) -> Pieces {
     let mut out = Pieces::default();
     let mut copied_to = 0u64;
-    for block in &removed {
+    for block in removed {
+        // Already cut, as part of the block it lies in.
+        if block.range.end <= copied_to {
+            continue;
+        }
         #[cfg(feature = "jpeg")]
         if block.kind == BlockKind::JfifThumbnail {
             // The JFIF segment stays, as its bare header: its length field
@@ -224,7 +318,7 @@ pub fn strip(data: &[u8], options: &StripOptions) -> Result<(Vec<u8>, Vec<Block>
             let length_at = thumbnail.saturating_sub(header).saturating_sub(2);
             let size_at = thumbnail.saturating_sub(2);
             out.copy(copied_to..length_at);
-            out.bytes((JFIF_SEGMENT_LEN).to_be_bytes());
+            out.bytes(JFIF_SEGMENT_LEN.to_be_bytes());
             out.copy(length_at.saturating_add(2)..size_at);
             out.bytes([0, 0]);
             copied_to = block.range.end;
@@ -233,8 +327,8 @@ pub fn strip(data: &[u8], options: &StripOptions) -> Result<(Vec<u8>, Vec<Block>
         out.copy(copied_to..block.range.start);
         copied_to = block.range.end;
     }
-    out.copy(copied_to..file_len(data));
-    Ok((out.to_vec(&mut Slice(data))?, removed))
+    out.copy(copied_to..len);
+    out
 }
 
 /// The length field of a JFIF segment without a thumbnail: the header and
@@ -255,6 +349,28 @@ const PHOTOSHOP: u16 = 0x8649;
 #[cfg(feature = "tiff")]
 const MAX_IFDS: usize = 1024;
 
+/// The offsets an IFD pointer entry holds, decoded by its type: LONG and
+/// IFD, or SHORT, which some writers use and the model accepts.
+#[cfg(feature = "tiff")]
+fn pointers(entry: &crate::tiff::RawEntry<'_>, order: crate::tiff::ByteOrder) -> Vec<u32> {
+    use crate::tiff::Type;
+
+    let Ok(data) = entry.data() else {
+        return Vec::new();
+    };
+    match entry.ty() {
+        Some(Type::Short) => {
+            let (values, _) = data.as_chunks::<2>();
+            values.iter().map(|&v| u32::from(order.u16(v))).collect()
+        }
+        Some(Type::Long | Type::Ifd) => {
+            let (values, _) = data.as_chunks::<4>();
+            values.iter().map(|&v| order.u32(v)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// SubIFDs tag: offsets of further image IFDs (DNG raw data, previews).
 #[cfg(feature = "tiff")]
 const SUB_IFDS: u16 = 0x014A;
@@ -263,31 +379,49 @@ const SUB_IFDS: u16 = 0x014A;
 /// of every IFD that can hold them (the IFD0 chain, so every page, the Exif
 /// IFD and SubIFDs), and the Exif and GPS IFDs.
 #[cfg(feature = "tiff")]
-fn tiff_blocks(data: &[u8]) -> Result<Vec<Block>> {
+fn tiff_blocks(input: &mut impl Input) -> Result<Vec<Block>> {
     use alloc::collections::BTreeSet;
 
     use crate::tag::Tag;
-    use crate::tiff::{Header, RawIfd, Reader};
+    use crate::tiff::{Header, Paged, RawIfd, Reader};
 
-    let header = Header::parse(data)?;
-    let reader = Reader::new(data, header.byte_order);
+    let len = input.len()?.unwrap_or(0);
+    let paged = Paged::new(input, len);
+    let header = Header::parse(&paged.header()?)?;
+    let reader = Reader::paged(&paged, header.byte_order);
     if RawIfd::parse(reader, header.ifd0_offset).is_none() {
+        if let Some(err) = paged.take_error() {
+            return Err(err);
+        }
         return Err(super::malformed(
             u64::from(header.ifd0_offset),
             "IFD0 is out of bounds",
         ));
     }
     let mut blocks = Vec::new();
+    // Offsets are recorded when queued, so each is queued once however
+    // often it is pointed to. Past MAX_IFDS the inventory would be
+    // incomplete, which is an error, not a shorter list.
     let mut queue = alloc::vec![header.ifd0_offset];
-    let mut visited = BTreeSet::new();
-    while let Some(offset) = queue.pop() {
-        if visited.len() >= MAX_IFDS || !visited.insert(offset) {
-            continue;
+    let mut seen = BTreeSet::from([header.ifd0_offset]);
+    let mut enqueue = |offset: u32, queue: &mut Vec<u32>| -> Result<()> {
+        if seen.contains(&offset) {
+            return Ok(());
         }
+        if seen.len() >= MAX_IFDS {
+            return Err(Error::LimitExceeded(crate::options::Limit::Ifds));
+        }
+        seen.insert(offset);
+        queue.push(offset);
+        Ok(())
+    };
+    while let Some(offset) = queue.pop() {
         let Some(ifd) = RawIfd::parse(reader, offset) else {
             continue;
         };
-        queue.extend(ifd.next());
+        if let Some(next) = ifd.next() {
+            enqueue(next, &mut queue)?;
+        }
         for entry in ifd.entries() {
             let kind = match entry.tag {
                 tag if tag == Tag::XML_PACKET.id() => BlockKind::Xmp,
@@ -297,12 +431,12 @@ fn tiff_blocks(data: &[u8]) -> Result<Vec<Block>> {
                 tag if tag == Tag::EXIF_IFD_POINTER.id()
                     || tag == Tag::GPS_INFO_IFD_POINTER.id() =>
                 {
-                    let Some(start) = reader.u32(entry.offset().saturating_add(8)) else {
+                    let Some(&start) = pointers(&entry, header.byte_order).first() else {
                         continue;
                     };
                     // The Exif IFD can hold the tags above; the GPS IFD cannot.
                     if tag == Tag::EXIF_IFD_POINTER.id() {
-                        queue.push(start);
+                        enqueue(start, &mut queue)?;
                     }
                     // The IFD's entry table: count, entries, next-IFD offset.
                     if let Some(count) = reader.u16(start) {
@@ -316,9 +450,8 @@ fn tiff_blocks(data: &[u8]) -> Result<Vec<Block>> {
                     continue;
                 }
                 SUB_IFDS => {
-                    if let Ok(offsets) = entry.data() {
-                        let (offsets, _) = offsets.as_chunks::<4>();
-                        queue.extend(offsets.iter().map(|&o| header.byte_order.u32(o)));
+                    for offset in pointers(&entry, header.byte_order) {
+                        enqueue(offset, &mut queue)?;
                     }
                     continue;
                 }
@@ -334,15 +467,28 @@ fn tiff_blocks(data: &[u8]) -> Result<Vec<Block>> {
             });
         }
     }
+    if let Some(err) = paged.take_error() {
+        return Err(err);
+    }
     blocks.sort_by_key(|block| (block.range.start, block.range.end));
     blocks.dedup();
     Ok(blocks)
 }
 
-/// Removes the XMP, IPTC and Photoshop tags from every IFD of a TIFF file
-/// and rewrites it.
+/// Removes the XMP, IPTC and Photoshop tags from every IFD of a TIFF file's
+/// model, refusing to remove its Exif.
+///
+/// The model must hold every copy the inventory found: a model read that
+/// stopped at a limit, or holds fewer copies of a tag than were listed,
+/// would leave bytes behind that the strip reports as removed (the writer
+/// keeps data it does not account for), so it is an error instead.
 #[cfg(feature = "tiff")]
-fn tiff_strip(data: &[u8], removed: &[Block]) -> Result<Vec<u8>> {
+fn tiff_reduce(
+    exif: &mut crate::Exif,
+    diagnostics: &crate::diagnostic::Diagnostics,
+    removed: &[Block],
+) -> Result<()> {
+    use crate::diagnostic::DiagnosticKind;
     use crate::tag::{Namespace, Tag};
 
     if removed.iter().any(|block| block.kind == BlockKind::Exif) {
@@ -350,17 +496,40 @@ fn tiff_strip(data: &[u8], removed: &[Block]) -> Result<Vec<u8>> {
             what: "removing Exif from a TIFF file (its metadata is the file's structure)",
         });
     }
-    let (mut exif, _) = crate::Exif::read(data)?;
-    for block in removed {
-        let tag = match block.kind {
-            BlockKind::Xmp => Tag::XML_PACKET,
-            BlockKind::Iptc => Tag::IPTC_NAA,
-            BlockKind::Photoshop => Tag::new(Namespace::Main, PHOTOSHOP),
-            _ => continue,
-        };
+    if let Some(limit) = diagnostics.iter().find_map(|d| match d.kind {
+        DiagnosticKind::LimitExceeded(limit) => Some(limit),
+        _ => None,
+    }) {
+        return Err(Error::LimitExceeded(limit));
+    }
+    for (kind, tag) in [
+        (BlockKind::Xmp, Tag::XML_PACKET),
+        (BlockKind::Iptc, Tag::IPTC_NAA),
+        (BlockKind::Photoshop, Tag::new(Namespace::Main, PHOTOSHOP)),
+    ] {
+        let listed = removed.iter().filter(|block| block.kind == kind).count();
+        if listed == 0 {
+            continue;
+        }
+        let held: usize = exif
+            .ifds()
+            .iter()
+            .map(|ifd| {
+                ifd.entries()
+                    .iter()
+                    .chain(ifd.duplicates())
+                    .filter(|entry| entry.tag() == tag)
+                    .count()
+            })
+            .sum();
+        if held < listed {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file whose model does not hold every IFD it lists",
+            });
+        }
         exif.remove(tag);
     }
-    exif.write_into(data)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -372,15 +541,23 @@ mod tests {
         blocks.iter().map(|block| block.kind).collect()
     }
 
-    /// The blocks left in a stripped file are only those it keeps.
+    /// The usual policy: what the image needs to render.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "tiff"))]
+    fn rendering(block: &Block) -> bool {
+        block.kind.is_rendering()
+    }
+
+    /// The usual policy, keeping Exif.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "tiff"))]
+    fn with_exif(block: &Block) -> bool {
+        block.kind.is_rendering() || block.kind == BlockKind::Exif
+    }
+
+    /// The blocks left in a stripped file are only those `keep` keeps.
     #[cfg(any(feature = "jpeg", feature = "png"))]
-    fn assert_clean(out: &[u8], options: StripOptions) {
+    fn assert_clean(out: &[u8], keep: fn(&Block) -> bool) {
         let left = blocks(out).unwrap();
-        assert!(
-            left.iter().all(|block| options.keeps(block.kind)),
-            "left: {:?}",
-            kinds(&left)
-        );
+        assert!(left.iter().all(keep), "left: {:?}", kinds(&left));
     }
 
     #[cfg(feature = "jpeg")]
@@ -470,7 +647,7 @@ mod tests {
             assert!(found[0].range.start < found[1].range.start);
             assert_eq!(found[0].range.end, found[1].range.end);
 
-            let (out, removed) = strip(&data, &StripOptions::DEFAULT).unwrap();
+            let (out, removed) = strip(&data, rendering).unwrap();
             assert_eq!(kinds(&removed), [JfifThumbnail, Jfxx]);
             let mut bare = header.to_vec();
             bare.extend_from_slice(&[0, 0]);
@@ -480,15 +657,28 @@ mod tests {
             expected.extend_from_slice(&[0xFF, 0xD9]);
             assert_eq!(out, expected);
             assert_eq!(kinds(&blocks(&out).unwrap()), [Jfif]);
+
+            // Dropping the JFIF segment takes its thumbnail with it, even if
+            // `keep` keeps the thumbnail; the segment is cut once.
+            let mut without = vec![0xFF, 0xD8];
+            without.extend_from_slice(SCAN);
+            without.extend_from_slice(&[0xFF, 0xD9]);
+            for keep_thumbnail in [true, false] {
+                let (out, removed) =
+                    strip(&data, |block| block.kind == JfifThumbnail && keep_thumbnail).unwrap();
+                assert_eq!(kinds(&removed), [Jfif, JfifThumbnail, Jfxx]);
+                assert_eq!(out, without);
+            }
         }
 
         #[test]
         fn strips_all_but_rendering_blocks() {
             let data = sample();
-            for options in [StripOptions::DEFAULT, StripOptions::DEFAULT.keep_exif(true)] {
-                let (out, removed) = strip(&data, &options).unwrap();
-                assert_clean(&out, options);
-                assert!(removed.iter().all(|block| !options.keeps(block.kind)));
+            for (keep, keeps_exif) in [(rendering as fn(&Block) -> bool, false), (with_exif, true)]
+            {
+                let (out, removed) = strip(&data, keep).unwrap();
+                assert_clean(&out, keep);
+                assert!(removed.iter().all(|block| !keep(block)));
                 let removed_len: u64 = removed.iter().map(|b| b.range.end - b.range.start).sum();
                 assert_eq!(out.len() as u64, data.len() as u64 - removed_len);
                 // The scans and the structure are untouched.
@@ -499,12 +689,12 @@ mod tests {
                         .unwrap()
                         .iter()
                         .any(|b| b.kind == BlockKind::Exif),
-                    options.keep_exif
+                    keeps_exif
                 );
             }
             // Nothing left to remove: the file comes back as it was.
-            let (out, _) = strip(&data, &StripOptions::DEFAULT).unwrap();
-            assert_eq!(strip(&out, &StripOptions::DEFAULT).unwrap(), (out, vec![]));
+            let (out, _) = strip(&data, rendering).unwrap();
+            assert_eq!(strip(&out, rendering).unwrap(), (out, vec![]));
         }
     }
 
@@ -548,6 +738,13 @@ mod tests {
         fn lists_and_strips_ancillary_chunks() {
             use BlockKind::*;
             let data = sample();
+            // `Raw profile type APP1` is XMP once decoded; without
+            // `png-legacy` it cannot be, and is just text.
+            let app1 = if cfg!(feature = "png-legacy") {
+                Xmp
+            } else {
+                Text
+            };
             assert_eq!(
                 kinds(&blocks(&data).unwrap()),
                 [
@@ -555,20 +752,20 @@ mod tests {
                     Exif,
                     Xmp,
                     Text,
-                    Xmp,
+                    app1,
                     Time,
                     PngChunk(*b"vpAg"),
                     Trailer
                 ]
             );
-            let (out, removed) = strip(&data, &StripOptions::DEFAULT).unwrap();
+            let (out, removed) = strip(&data, rendering).unwrap();
             assert_eq!(
                 kinds(&removed),
-                [Exif, Xmp, Text, Xmp, Time, PngChunk(*b"vpAg"), Trailer]
+                [Exif, Xmp, Text, app1, Time, PngChunk(*b"vpAg"), Trailer]
             );
-            assert_clean(&out, StripOptions::DEFAULT);
+            assert_clean(&out, rendering);
             assert!(out.ends_with(&chunk(b"IEND", &[])));
-            let (out, _) = strip(&data, &StripOptions::DEFAULT.keep_exif(true)).unwrap();
+            let (out, _) = strip(&data, with_exif).unwrap();
             assert_eq!(kinds(&blocks(&out).unwrap()), [PngChunk(*b"gAMA"), Exif]);
         }
     }
@@ -616,7 +813,7 @@ mod tests {
             let data = sample();
             assert_eq!(kinds(&blocks(&data).unwrap()), [Xmp, Iptc, Photoshop, Icc]);
             // No Exif IFD here, so there is no Exif to keep or refuse.
-            let (out, removed) = strip(&data, &StripOptions::DEFAULT).unwrap();
+            let (out, removed) = strip(&data, rendering).unwrap();
             assert_eq!(kinds(&removed), [Xmp, Iptc, Photoshop]);
             assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
             let (exif, _) = crate::Exif::read(&out).unwrap();
@@ -665,22 +862,100 @@ mod tests {
         }
 
         #[test]
+        fn short_pointers_are_followed() {
+            // Big-endian IFD0 with a GPS pointer stored as SHORT, to a GPS
+            // IFD with one entry (GPSVersionID).
+            let mut data = b"MM\0*\0\0\0\x08".to_vec();
+            data.extend_from_slice(&[0, 1, 0x88, 0x25, 0, 3, 0, 0, 0, 1, 0, 26, 0, 0, 0, 0, 0, 0]);
+            data.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 2, 3, 0, 0, 0, 0, 0, 0]);
+            let found = blocks(&data).unwrap();
+            assert_eq!(kinds(&found), [BlockKind::Exif]);
+            assert_eq!(found[0].range, 26..26 + 2 + 12 + 4);
+        }
+
+        #[test]
+        fn too_many_ifds_is_an_error_not_a_shorter_list() {
+            // 1,025 empty IFDs in a chain, the last holding XMP.
+            let mut data = b"II*\0\x08\0\0\0".to_vec();
+            for n in 0..MAX_IFDS {
+                let next = 8 + 6 * (n as u32 + 1);
+                data.extend_from_slice(&0u16.to_le_bytes());
+                data.extend_from_slice(&next.to_le_bytes());
+            }
+            data.extend(&chain(&[&[(0x02BC, 1, b"<x:x/>")]])[8..]);
+            assert!(matches!(
+                blocks(&data),
+                Err(Error::LimitExceeded(crate::options::Limit::Ifds))
+            ));
+        }
+
+        #[test]
+        fn repeated_sub_ifd_offsets_are_queued_once() {
+            // IFD0 whose SubIFDs list one empty IFD 100,000 times.
+            const COUNT: u32 = 100_000;
+            let mut data = b"II*\0\x08\0\0\0".to_vec();
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
+            data.extend_from_slice(&COUNT.to_le_bytes());
+            data.extend_from_slice(&26u32.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            let target = 26 + 4 * COUNT;
+            for _ in 0..COUNT {
+                data.extend_from_slice(&target.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            assert!(blocks(&data).unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_model_missing_ifds_is_not_stripped() {
+            // IFD0 with 65 SubIFDs, the last holding XMP: the model reads
+            // 64, so it could not remove that XMP.
+            const COUNT: u32 = 65;
+            let mut data = b"II*\0\x08\0\0\0".to_vec();
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
+            data.extend_from_slice(&COUNT.to_le_bytes());
+            data.extend_from_slice(&26u32.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            let first = 26 + 4 * COUNT;
+            for n in 0..COUNT {
+                data.extend_from_slice(&(first + 6 * n).to_le_bytes());
+            }
+            for _ in 0..COUNT - 1 {
+                data.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            }
+            // The last SubIFD: XMLPacket, 6 bytes right after it.
+            let at = first + 6 * (COUNT - 1);
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0]);
+            data.extend_from_slice(&(at + 18).to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(b"<x:x/>");
+            assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
+            assert!(matches!(
+                strip(&data, rendering),
+                Err(Error::LimitExceeded(crate::options::Limit::SubIfds))
+            ));
+        }
+
+        #[test]
         fn every_page_and_the_exif_ifd_are_walked() {
             use BlockKind::*;
             // XMP on page 2 is found and removed.
             let data = chain(&[&[(0x0100, 7, b"width!")], &[(0x02BC, 1, b"<x:x/>")]]);
             assert_eq!(kinds(&blocks(&data).unwrap()), [Xmp]);
-            let (out, removed) = strip(&data, &StripOptions::DEFAULT).unwrap();
+            let (out, removed) = strip(&data, rendering).unwrap();
             assert_eq!(kinds(&removed), [Xmp]);
             assert!(blocks(&out).unwrap().is_empty());
             // An Exif IFD is Exif: it must be kept, and its tags are walked.
             let data = chain(&[&[(0x8769, 4, b"")], &[(0x83BB, 7, b"iptc!!")]]);
             assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, Iptc]);
             assert!(matches!(
-                strip(&data, &StripOptions::DEFAULT),
+                strip(&data, rendering),
                 Err(Error::Unsupported { .. })
             ));
-            let (out, _) = strip(&data, &StripOptions::DEFAULT.keep_exif(true)).unwrap();
+            let (out, _) = strip(&data, with_exif).unwrap();
             assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
             // An IFD that points at itself is visited once.
             let mut looped = chain(&[&[(0x02BC, 1, b"<x:x/>")]]);

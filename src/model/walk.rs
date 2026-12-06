@@ -377,7 +377,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     fn is_sony_ilce(&self) -> bool {
         self.ifds
             .get(&IfdKind::Primary)
-            .and_then(|ifd| ifd.get(Tag::MODEL))
+            .and_then(|ifd| ifd.entry(Tag::MODEL))
             .and_then(|entry| entry.value().text())
             .is_some_and(|model| model.starts_with("ILCE"))
     }

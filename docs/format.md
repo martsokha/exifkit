@@ -205,7 +205,7 @@ write it whenever we move a MakerNote.
   datum: before `"0300"`, 0/1 mean sea level. Writing sea-level data
   always uses 2/3 and requires `ExifVersion ≥ "0300"`. **quirk:** the tag
   is sometimes stored as ASCII `"0"`/`"1"`. The reader accepts this.
-- Helpers: `Gps::coordinates() -> Option<(f64, f64)>` returns decimal
+- Helpers: `Gps::coordinates() -> Result<Option<(f64, f64)>, ValueError>` returns decimal
   degrees, and `Gps::set_coordinates(lat, lon)` encodes them with a
   configurable precision (default: seconds as `x/10000`).
 

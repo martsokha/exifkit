@@ -48,7 +48,7 @@ impl Limits {
     /// The cap for decoding a metadata block of a file of `input_len` bytes:
     /// the allocation budget, but never more than [`Limits::max_metadata`].
     #[must_use]
-    pub const fn metadata_budget(&self, input_len: usize) -> usize {
+    pub(crate) const fn metadata_budget(&self, input_len: usize) -> usize {
         let budget = self.alloc_budget(input_len);
         if budget < self.max_metadata {
             budget
@@ -59,7 +59,7 @@ impl Limits {
 
     /// Returns the allocation budget for an input of `input_len` bytes.
     #[must_use]
-    pub const fn alloc_budget(&self, input_len: usize) -> usize {
+    pub(crate) const fn alloc_budget(&self, input_len: usize) -> usize {
         match self.max_alloc {
             Some(max) => max,
             None => input_len.saturating_mul(4).saturating_add(64 * 1024),

@@ -21,7 +21,7 @@ for d in &diags { eprintln!("warning: {d}"); }
 // Typed access
 let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
 let taken = exif.date_time_original()?;            // Option<exifkit::value::DateTime>
-let (lat, lon) = exif.gps().coordinates().unwrap_or_default();
+let (lat, lon) = exif.gps().coordinates()?.unwrap_or_default();
 
 // Raw access
 if let Some(entry) = exif.entry(Tag::MAKE) {
@@ -184,7 +184,7 @@ impl Exif {
 ```
 
 - `get` looks in the tag's default IFD first, then in the others (to
-  handle the misplaced-tag quirk). `ifd(kind).get(tag)` looks in one IFD
+  handle the misplaced-tag quirk). `ifd(kind).entry(tag)` looks in one IFD
   only.
 - `FromValue` conversions are **lossless or an error**. A SHORT or a
   LONG becomes `u32`. A LONG becomes `u16` only if it fits. A RATIONAL
@@ -291,16 +291,30 @@ pub struct Block { pub kind: BlockKind, pub range: Range<u64> }
 pub enum BlockKind { Exif, Xmp, ExtendedXmp, Icc, Iptc, Photoshop, Mpf, Comment,
                      Jfif, Adobe, JpegApp(u8), Text, Time, PngChunk([u8; 4]), Trailer }
 impl BlockKind { pub fn is_rendering(&self) -> bool; }   // ICC, JFIF, Adobe, PNG color/transparency/animation
-pub struct StripOptions { pub keep_exif: bool }
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>, Error>;
-pub fn strip(data: &[u8], opts: &StripOptions) -> Result<(Vec<u8>, Vec<Block>), Error>;  // new file, removed blocks
+// Each container function has a stream version: blocks_from, strip_stream,
+// remove_exif_stream, xmp_from, icc_profile_from (Read + Seek in, Write out).
+pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool)
+    -> Result<(Vec<u8>, Vec<Block>), Error>;          // new file, removed blocks
+// strip(data, |b| b.kind.is_rendering())             the usual policy
 
 // Writing
 pub struct WriteOptions<'a> { pub byte_order: Option<ByteOrder>, pub maker_note: MakerNotePolicy, pub source: Option<&'a [u8]> }
 impl Exif {
     pub fn write_into(&self, original: &[u8]) -> Result<Vec<u8>, Error>;
-    pub fn write_into_with(&self, original: &[u8], opts: &WriteOptions) -> Result<Vec<u8>, Error>;
-    pub fn write_stream<R: Read + Seek, W: Write>(&self, src: R, dst: W, opts: &WriteOptions) -> Result<(), Error>;
+    pub fn write_stream<R: Read + Seek, W: Write>(&self, src: R, dst: W) -> Result<(), Error>;
+}
+// The same with options: calls are made on the options.
+impl WriteOptions<'_> {
+    pub fn write_into(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>, Error>;
+    pub fn write_stream<R: Read + Seek, W: Write>(&self, exif: &Exif, src: R, dst: W) -> Result<(), Error>;
+    pub fn to_tiff(&self, exif: &Exif) -> Result<Vec<u8>, Error>;
+    pub fn encoded_len(&self, exif: &Exif) -> Result<usize, Error>;
+}
+impl ReadOptions {
+    pub fn read(&self, data: &[u8]) -> Result<(Exif, Diagnostics), Error>;
+    pub fn read_from<R: Read + Seek>(&self, reader: R) -> Result<(Exif, Diagnostics), Error>;
+    pub fn from_tiff(&self, data: &[u8]) -> Result<(Exif, Diagnostics), Error>;
 }
 pub fn remove_exif(original: &[u8]) -> Result<Vec<u8>, Error>;   // delete the segment entirely
 ```

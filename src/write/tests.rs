@@ -57,10 +57,7 @@ fn round_trips_in_both_byte_orders() {
         let mut exif = camera();
         exif.set_byte_order(order);
         let bytes = exif.to_tiff().unwrap();
-        assert_eq!(
-            exif.encoded_len(&WriteOptions::DEFAULT).unwrap(),
-            bytes.len()
-        );
+        assert_eq!(exif.encoded_len().unwrap(), bytes.len());
         assert_eq!(read(&bytes), exif);
         // Writing what was read gives the same bytes again.
         assert_eq!(read(&bytes).to_tiff().unwrap(), bytes);
@@ -71,7 +68,7 @@ fn round_trips_in_both_byte_orders() {
 fn byte_order_can_be_changed_on_write() {
     let exif = camera();
     let options = WriteOptions::DEFAULT.byte_order(ByteOrder::BigEndian);
-    let back = read(&exif.to_tiff_with(&options).unwrap());
+    let back = read(&options.to_tiff(&exif).unwrap());
     assert_eq!(back.byte_order(), ByteOrder::BigEndian);
     assert_eq!(back.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
 }
@@ -118,7 +115,7 @@ fn with_maker_note() -> (Exif, u32) {
     ))
     .unwrap();
     let options = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move);
-    let back = read(&exif.to_tiff_with(&options).unwrap());
+    let back = read(&options.to_tiff(&exif).unwrap());
     let original = back.maker_note_offset().expect("MakerNote is out of line");
     (back, original)
 }
@@ -154,7 +151,7 @@ fn moved_maker_note_records_offset_schema() {
     ))
     .unwrap();
     let options = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Move);
-    let back = read(&exif.to_tiff_with(&options).unwrap());
+    let back = read(&options.to_tiff(&exif).unwrap());
     let moved = back.maker_note_offset().unwrap();
     assert_ne!(moved, original);
     let distance = i64::from(moved) - i64::from(original);
@@ -181,11 +178,11 @@ fn anchoring_falls_back_or_fails() {
     );
     let required = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::RequireAnchored);
     assert!(matches!(
-        exif.to_tiff_with(&required),
+        required.to_tiff(&exif),
         Err(Error::Unsupported { .. })
     ));
     let dropped = WriteOptions::DEFAULT.maker_note(MakerNotePolicy::Drop);
-    let back = read(&exif.to_tiff_with(&dropped).unwrap());
+    let back = read(&dropped.to_tiff(&exif).unwrap());
     assert!(back.entry(Tag::MAKER_NOTE).is_none());
     assert_eq!(back.offset_schema(), None);
 }
@@ -421,20 +418,16 @@ fn an_oversized_source_block_fails_on_both_paths() {
             Err(crate::Error::LimitExceeded(crate::options::Limit::Metadata))
         )
     };
-    assert!(limit(exif.write_into_with(&png, &tight).map(drop)));
-    assert!(limit(exif.write_stream(
+    assert!(limit(tight.write_into(&exif, &png).map(drop)));
+    assert!(limit(tight.write_stream(
+        &exif,
         std::io::Cursor::new(&png),
-        &mut Vec::new(),
-        &tight
+        &mut Vec::new()
     )));
     // Within the limit, both paths agree.
     let mut streamed = Vec::new();
-    exif.write_stream(
-        std::io::Cursor::new(&png),
-        &mut streamed,
-        &WriteOptions::DEFAULT,
-    )
-    .unwrap();
+    exif.write_stream(std::io::Cursor::new(&png), &mut streamed)
+        .unwrap();
     assert_eq!(streamed, exif.write_into(&png).unwrap());
 }
 
@@ -494,8 +487,7 @@ fn jpeg_streams_walk_the_scan_once() {
     exif.set(Tag::ARTIST, "exifkit").unwrap();
     counter.set(0);
     let mut streamed = Vec::new();
-    exif.write_stream(stream(), &mut streamed, &WriteOptions::DEFAULT)
-        .unwrap();
+    exif.write_stream(stream(), &mut streamed).unwrap();
     // The scan is read twice: once for the walk (source block and plan
     // together), once to copy it through.
     assert!(
@@ -547,9 +539,7 @@ fn tiff_streams_read_metadata_not_image_data() {
     edited.set(Tag::ARTIST, "exifkit").unwrap();
     counter.set(0);
     let mut streamed = Vec::new();
-    edited
-        .write_stream(stream(), &mut streamed, &WriteOptions::DEFAULT)
-        .unwrap();
+    edited.write_stream(stream(), &mut streamed).unwrap();
     // The strip is read once, to copy it through; the plan reads only
     // metadata.
     assert!(
@@ -573,14 +563,14 @@ fn raw_magic_needs_a_byte_order_that_can_carry_it() {
     assert_eq!(&out[..4], b"IIU\0");
     let big_endian = WriteOptions::DEFAULT.byte_order(crate::tiff::ByteOrder::BigEndian);
     assert!(matches!(
-        exif.write_into_with(&tiff, &big_endian),
+        big_endian.write_into(&exif, &tiff),
         Err(Error::Unsupported { .. })
     ));
     // ORF has a big-endian form, so it converts.
     let mut orf = tiff.clone();
     orf[2..4].copy_from_slice(b"RO");
     let (exif, _) = Exif::read(&orf).unwrap();
-    let out = exif.write_into_with(&orf, &big_endian).unwrap();
+    let out = big_endian.write_into(&exif, &orf).unwrap();
     assert_eq!(&out[..4], b"MMOR");
     assert_eq!(Exif::read(&out).unwrap().0.entries().count(), 1);
 }

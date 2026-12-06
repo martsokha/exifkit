@@ -30,7 +30,7 @@ impl Exif {
     ///
     /// As [`Exif::read`]; in strict mode also on the first diagnostic of
     /// [`Severity::Error`](crate::diagnostic::Severity::Error), including container ones.
-    pub fn read_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
+    pub(crate) fn read_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
         let located =
             container::locate_in(&mut Slice(data), &mut diagnostics, options.scan_image_data)?;
@@ -78,7 +78,6 @@ impl Exif {
     ///
     /// As [`Exif::read`], plus [`Error::Io`].
     #[cfg(feature = "std")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     pub fn read_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<(Self, Diagnostics)> {
         Self::read_from_with(reader, &ReadOptions::DEFAULT)
     }
@@ -87,10 +86,9 @@ impl Exif {
     ///
     /// # Errors
     ///
-    /// As [`Exif::read_with`], plus [`Error::Io`].
+    /// As [`ReadOptions::read`], plus [`Error::Io`].
     #[cfg(feature = "std")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-    pub fn read_from_with<R: std::io::Read + std::io::Seek>(
+    pub(crate) fn read_from_with<R: std::io::Read + std::io::Seek>(
         reader: R,
         options: &ReadOptions,
     ) -> Result<(Self, Diagnostics)> {
@@ -152,6 +150,45 @@ impl Exif {
             options,
             diagnostics,
         )
+    }
+}
+
+impl ReadOptions {
+    /// Reads the Exif metadata of an image file held in memory with these
+    /// options: [`Exif::read`] with options.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::read`]; in strict mode also on the first diagnostic of
+    /// [`Severity::Error`](crate::diagnostic::Severity::Error), including
+    /// container ones.
+    pub fn read(&self, data: &[u8]) -> Result<(Exif, Diagnostics)> {
+        Exif::read_with(data, self)
+    }
+
+    /// Reads the Exif metadata of an image file from a stream with these
+    /// options: [`Exif::read_from`] with options.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReadOptions::read`], plus [`Error::Io`].
+    #[cfg(feature = "std")]
+    pub fn read_from<R: std::io::Read + std::io::Seek>(
+        &self,
+        reader: R,
+    ) -> Result<(Exif, Diagnostics)> {
+        Exif::read_from_with(reader, self)
+    }
+
+    /// Reads a raw TIFF block with these options: [`Exif::from_tiff`] with
+    /// options.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the TIFF header is invalid, or in strict mode on the first
+    /// diagnostic of [`Severity::Error`](crate::diagnostic::Severity::Error).
+    pub fn from_tiff(&self, data: &[u8]) -> Result<(Exif, Diagnostics)> {
+        Exif::from_tiff_with(data, self)
     }
 }
 

@@ -17,7 +17,6 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 pub enum Error {
     /// An I/O error from the underlying reader or writer.
     #[cfg(feature = "std")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     Io(std::io::Error),
     /// The container format was not recognized.
     UnknownFormat,

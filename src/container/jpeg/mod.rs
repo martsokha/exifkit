@@ -4,8 +4,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::blocks::{Block, BlockKind};
+use super::extras::Payload;
 use super::pieces::{Pieces, read_range};
-use super::{Input, Slice, malformed, truncated};
+use super::{Input, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, Reader};
@@ -102,13 +103,6 @@ impl Segment {
     /// Where the payload starts, after the marker and its length.
     const fn payload(&self) -> u64 {
         self.marker_at.saturating_add(4)
-    }
-
-    /// The payload, from a file held in memory.
-    fn payload_bytes<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        let at = |o: u64| usize::try_from(o).unwrap_or(usize::MAX);
-        data.get(at(self.payload())..at(self.end))
-            .unwrap_or_default()
     }
 
     /// What metadata this segment holds, or `None` for a structural one.
@@ -761,37 +755,38 @@ const XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const XMP_EXTENSION: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const ICC_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
 
-/// The standard XMP packet: the first APP1 segment with the XMP signature.
-/// Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not merged in.
-pub(super) fn xmp(data: &[u8]) -> Result<Option<&[u8]>> {
-    let (segments, _) = segments(
-        &mut Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-        false,
-    )?;
-    Ok(segments
-        .iter()
-        .filter(|s| s.marker == APP1)
-        .find_map(|s| s.payload_bytes(data).strip_prefix(XMP_SIGNATURE)))
+/// Where the standard XMP packet is: the first APP1 segment with the XMP
+/// signature. Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not
+/// merged in.
+pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    let (segments, _) = segments(input, len, false)?;
+    for segment in &segments {
+        if segment.kind(input)? == Some(BlockKind::Xmp) {
+            let start = segment.payload().saturating_add(XMP_SIGNATURE.len() as u64);
+            return Ok(Some(Payload::Raw(start..segment.end)));
+        }
+    }
+    Ok(None)
 }
 
-/// The ICC profile: APP2 `ICC_PROFILE` segments, each with a 1-based
-/// sequence number and the total count, joined in sequence order.
-pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let (segments, _) = segments(
-        &mut Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-        false,
-    )?;
-    let mut chunks: Vec<(u8, u8, &[u8], u64)> = Vec::new();
-    for segment in segments.iter().filter(|s| s.marker == APP2) {
-        let Some(rest) = segment.payload_bytes(data).strip_prefix(ICC_SIGNATURE) else {
+/// Where the ICC profile is: APP2 `ICC_PROFILE` segments, each with a
+/// 1-based sequence number and the total count, joined in sequence order.
+pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    let (segments, _) = segments(input, len, false)?;
+    let mut chunks: Vec<(u8, u8, Range<u64>, u64)> = Vec::new();
+    for segment in &segments {
+        if segment.kind(input)? != Some(BlockKind::Icc) {
             continue;
+        }
+        let at = segment.payload().saturating_add(ICC_SIGNATURE.len() as u64);
+        let header = match at.saturating_add(2) <= segment.end {
+            true => input.array::<2>(at)?,
+            false => None,
         };
-        let &[seq, count, ref body @ ..] = rest else {
+        let Some([seq, count]) = header else {
             return Err(malformed(segment.start, "truncated ICC_PROFILE segment"));
         };
-        chunks.push((seq, count, body, segment.start));
+        chunks.push((seq, count, at.saturating_add(2)..segment.end, segment.start));
     }
     let Some(&(_, count, _, first)) = chunks.first() else {
         return Ok(None);
@@ -809,12 +804,9 @@ pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
             "ICC_PROFILE segments are missing or inconsistent",
         ));
     }
-    Ok(Some(
-        chunks
-            .iter()
-            .flat_map(|&(_, _, body, _)| body.iter().copied())
-            .collect(),
-    ))
+    Ok(Some(Payload::Joined(
+        chunks.into_iter().map(|(_, _, body, _)| body).collect(),
+    )))
 }
 
 #[cfg(test)]

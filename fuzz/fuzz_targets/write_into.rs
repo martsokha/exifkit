@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut streamed = Vec::new();
-    exif.write_stream(std::io::Cursor::new(data), &mut streamed, &exifkit::options::WriteOptions::DEFAULT)
+    exif.write_stream(std::io::Cursor::new(data), &mut streamed)
         .expect("write_stream must succeed where write_into does");
     assert!(streamed == out, "write_stream and write_into disagree");
     let (back, _) = Exif::read(&out).expect("a written file must read back");
@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
             if matches!(entry.value(), Value::Unknown { .. }) || data_ref {
                 continue;
             }
-            let found = back.ifd(ifd.kind()).and_then(|i| i.get(entry.tag()));
+            let found = back.ifd(ifd.kind()).and_then(|i| i.entry(entry.tag()));
             assert_eq!(found, Some(entry), "{:?} {}", ifd.kind(), entry.tag());
         }
     }
