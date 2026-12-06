@@ -365,10 +365,10 @@ mod splice {
         let out = splice(&original, None).unwrap();
         assert_eq!(out.len(), original.len() - exif(TIFF_A).len());
         assert!(matches!(
-            crate::container::Reader::new().read(&out),
+            crate::ExifReader::new().read(&out),
             Err(Error::NoExif)
         ));
-        assert!(crate::container::Reader::new().read(&original).is_ok());
+        assert!(crate::ExifReader::new().read(&original).is_ok());
     }
 
     #[test]

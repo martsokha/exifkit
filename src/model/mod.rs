@@ -3,10 +3,10 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::codec::Limits;
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::ifd::IfdKind;
+use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{ByteOrder, Header, View};
 use crate::value::{FromValue, Value, ValueError};
@@ -279,78 +279,6 @@ pub(crate) const fn namespace_of(kind: IfdKind) -> Namespace {
     }
 }
 
-/// Decodes an Exif block, the TIFF structure Exif is stored as, into the model.
-///
-/// Decoding is lenient by default: problems that do not stop it are
-/// reported as [`Diagnostics`] beside a partial result.
-///
-/// ```
-/// use exifkit::codec::Decoder;
-///
-/// let block = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
-/// let (exif, diagnostics) = Decoder::new().strict(true).decode(block)?;
-/// # Ok::<(), exifkit::Error>(())
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Decoder {
-    pub(crate) strict: bool,
-    pub(crate) limits: Limits,
-    pub(crate) load_thumbnail: bool,
-}
-
-impl Decoder {
-    /// A lenient decoder with the default limits, which loads the thumbnail.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            strict: false,
-            limits: Limits::DEFAULT,
-            load_thumbnail: true,
-        }
-    }
-
-    /// Fail on the first diagnostic of
-    /// [`Severity::Error`](crate::diagnostic::Severity::Error) instead of
-    /// returning a partial result. Default: `false`.
-    #[must_use]
-    pub const fn strict(mut self, strict: bool) -> Self {
-        self.strict = strict;
-        self
-    }
-
-    /// The resource caps. Default: [`Limits::DEFAULT`].
-    #[must_use]
-    pub const fn limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    /// Extract the IFD1 JPEG thumbnail. Default: `true`.
-    #[must_use]
-    pub const fn load_thumbnail(mut self, load: bool) -> Self {
-        self.load_thumbnail = load;
-        self
-    }
-
-    /// Decodes an Exif block: the TIFF structure, starting at its header.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the TIFF header is invalid, or in strict mode on the first
-    /// diagnostic of [`Severity::Error`](crate::diagnostic::Severity::Error).
-    pub fn decode(&self, block: &[u8]) -> Result<(Exif, Diagnostics)> {
-        let (exif, diagnostics) = Exif::from_tiff_lenient(block, self)?;
-        check_strict(&diagnostics, self)?;
-        Ok((exif, diagnostics))
-    }
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Exif metadata: a tree of IFDs and their entries, with typed access.
 ///
 /// Equality compares content: byte order, IFDs and thumbnail. Where things
@@ -413,25 +341,28 @@ impl Exif {
         }
     }
 
-    /// Reads a TIFF block, ignoring [`Decoder::strict`](Decoder::strict).
-    pub(crate) fn from_tiff_lenient(data: &[u8], options: &Decoder) -> Result<(Self, Diagnostics)> {
+    /// Reads a TIFF block, ignoring [`ExifReader::strict`](ExifReader::strict).
+    pub(crate) fn from_tiff_lenient(
+        data: &[u8],
+        options: &ExifReader,
+    ) -> Result<(Self, Diagnostics)> {
         let header = Header::parse(data)?;
         let reader = View::new(data, header.byte_order);
         Ok(Self::from_reader(reader, header.ifd0_offset, options))
     }
 
     /// Walks the IFDs behind `reader`, starting at IFD0, ignoring
-    /// [`Decoder::strict`].
+    /// [`ExifReader::strict`].
     pub(crate) fn from_reader(
         reader: View<'_>,
         ifd0: u32,
-        options: &Decoder,
+        options: &ExifReader,
     ) -> (Self, Diagnostics) {
         walk::Walker::new(reader, options).run(ifd0)
     }
 
     /// The byte order the block was read in. An
-    /// [`Encoder`](crate::codec::Encoder) keeps it unless told otherwise.
+    /// [`ExifWriter`](crate::ExifWriter) keeps it unless told otherwise.
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
         self.byte_order
@@ -571,7 +502,7 @@ impl Exif {
 }
 
 /// In strict mode, turns the first error diagnostic into an [`Error`].
-pub(crate) fn check_strict(diagnostics: &Diagnostics, options: &Decoder) -> Result<()> {
+pub(crate) fn check_strict(diagnostics: &Diagnostics, options: &ExifReader) -> Result<()> {
     if !options.strict {
         return Ok(());
     }

@@ -1,7 +1,7 @@
 //! Image containers: where the Exif and other metadata sit in each format.
 //!
-//! [`locate`] finds the Exif data of a JPEG, TIFF, PNG, WebP or JPEG XL file.
-//! [`xmp`] and [`icc_profile`] read the other metadata as stored, and
+//! [`exif`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
+//! [`xmp`] and [`icc_profile`] the other metadata as stored, and
 //! [`blocks`] and [`strip`] list and remove every metadata block.
 //! [`remove_exif`] removes only the Exif data.
 //!
@@ -34,14 +34,12 @@ pub use self::extras::{icc_profile, xmp};
 pub use self::extras::{icc_profile_from, xmp_from};
 #[cfg(feature = "jxl")]
 pub(crate) use self::payload::METADATA_LIMIT;
-#[cfg(any(feature = "std", feature = "container"))]
+#[cfg(feature = "container")]
 pub(crate) use self::payload::decodable;
 #[cfg(feature = "jxl-brob")]
 pub(crate) use self::payload::decode_brob;
-pub(crate) use self::payload::tiff_payload;
-pub(crate) use self::pieces::Pieces;
-#[cfg(feature = "container")]
-pub(crate) use self::pieces::read_range;
+pub(crate) use self::payload::{read_tiff, tiff_payload};
+pub(crate) use self::pieces::{Pieces, read_range};
 pub use self::splice::remove_exif;
 #[cfg(feature = "std")]
 pub use self::splice::remove_exif_stream;
@@ -50,8 +48,6 @@ pub use self::splice::remove_exif_stream;
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
 pub(crate) use self::splice::splice;
-pub use crate::read::Reader;
-pub use crate::write::Writer;
 #[cfg(feature = "png")]
 pub(crate) mod png;
 #[cfg(feature = "webp")]
@@ -61,9 +57,9 @@ use core::fmt;
 use core::ops::Range;
 
 use self::dispatch::dispatch;
-#[cfg(feature = "std")]
-pub(crate) use self::input::Stream;
 pub(crate) use self::input::{Input, Slice};
+#[cfg(feature = "std")]
+pub(crate) use self::input::{Skip, Stream};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 
@@ -159,15 +155,16 @@ pub fn detect(prefix: &[u8]) -> Option<Format> {
 
 /// How the Exif payload is stored in its container: raw, Brotli or hex text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Encoding {
+pub(crate) enum Encoding {
     /// The bytes at [`Located::exif`] are the TIFF block itself.
     Raw,
     /// JPEG XL `brob` box wrapping an `Exif` box: Brotli-compressed.
     /// [`Located::exif`] is the compressed data (feature `jxl-brob`).
+    #[cfg(feature = "jxl")]
     Brotli,
     /// PNG legacy text chunk ("Raw profile type exif"): hex text, and
     /// zlib-compressed when `compressed`. [`Located::exif`] is the chunk data.
+    #[cfg(feature = "png")]
     PngRawProfile {
         /// Whether the text is zlib-compressed (`zTXt`, compressed `iTXt`).
         compressed: bool,
@@ -178,37 +175,76 @@ pub enum Encoding {
 
 /// Where a file keeps its Exif data: its format, byte range and encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Located {
+pub(crate) struct Located {
     /// The file format.
-    pub format: Format,
+    pub(crate) format: Format,
     /// Byte range of the Exif payload in the file, if there is one.
-    pub exif: Option<Range<u64>>,
+    pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
-    pub encoding: Encoding,
+    pub(crate) encoding: Encoding,
 }
 
-/// Finds where a file held in memory keeps its Exif data, and how it is
-/// stored.
+/// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
+/// structure.
 ///
-/// Non-fatal problems (a second Exif block, a CRC mismatch, …) are returned
-/// as [`Diagnostics`].
+/// These are the bytes [`ExifReader`](crate::ExifReader) decodes: as stored,
+/// without the `Exif\0\0` some formats put before them, or decoded if the
+/// file keeps them compressed (JPEG XL `brob`) or as hex text (legacy PNG
+/// chunks). A TIFF file is its own Exif block, so it is all of the file.
+/// Returns `None` if there is none.
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`] if the format is not recognized, or
-/// [`Error::Unsupported`] for a recognized format this build cannot read.
-pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics)> {
+/// As [`xmp`], plus [`Error::Unsupported`] for a block this build cannot
+/// decode, and [`Error::LimitExceeded`] for one that decodes to more than
+/// [`Limits::max_metadata`](crate::Limits::max_metadata)'s default.
+pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     let mut diagnostics = Diagnostics::default();
     let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
-    Ok((located, diagnostics))
+    let Some(range) = located.exif else {
+        return Ok(None);
+    };
+    let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+    let end = usize::try_from(range.end)
+        .unwrap_or(usize::MAX)
+        .min(data.len());
+    let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
+    let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
+    let (tiff, _) = tiff_payload(payload, located.encoding, limit, &mut diagnostics)?;
+    Ok(Some(tiff))
+}
+
+/// [`exif`], read from a stream: only the walk and the block are read.
+///
+/// # Errors
+///
+/// As [`exif`], plus [`Error::Io`], and [`Error::LimitExceeded`] for a
+/// block stored over [`Limits::max_metadata`](crate::Limits::max_metadata)'s
+/// default, which a TIFF file usually is.
+#[cfg(feature = "std")]
+pub fn exif_from<R: std::io::Read + std::io::Seek>(
+    reader: R,
+) -> Result<Option<alloc::vec::Vec<u8>>> {
+    let mut input = Stream(reader);
+    let mut diagnostics = Diagnostics::default();
+    let located = locate_in(&mut input, &mut diagnostics, true)?;
+    let limits = crate::Limits::DEFAULT;
+    let limit = limits.metadata_budget(usize::MAX);
+    let read = read_tiff(
+        &mut input,
+        &located,
+        limit,
+        limits.max_metadata,
+        &mut diagnostics,
+    )?;
+    Ok(read.map(|(tiff, _)| tiff))
 }
 
 /// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
-/// walk go on past the scan (see [`Decoder::scan_image_data`]); other
+/// walk go on past the scan (see [`ExifReader::scan_image_data`]); other
 /// formats ignore it.
 ///
-/// [`Decoder::scan_image_data`]: crate::codec::Decoder::scan_image_data
+/// [`ExifReader::scan_image_data`]: crate::ExifReader::scan_image_data
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
@@ -297,10 +333,7 @@ mod tests {
     #[test]
     fn heif_and_jxl_are_reported_as_unsupported() {
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
-        assert!(matches!(locate(heic), Err(Error::Unsupported { .. })));
-        assert!(matches!(
-            locate(b"GIF89a......."),
-            Err(Error::UnknownFormat)
-        ));
+        assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
+        assert!(matches!(exif(b"GIF89a......."), Err(Error::UnknownFormat)));
     }
 }

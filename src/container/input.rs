@@ -77,6 +77,35 @@ impl<R: std::io::Read + std::io::Seek> Input for Stream<R> {
     }
 }
 
+/// An [`Input`] seen from `by` bytes in: what a bare Exif block looks like
+/// after the `Exif\0\0` it starts with in a JPEG.
+#[cfg(feature = "std")]
+pub(crate) struct Skip<I> {
+    inner: I,
+    by: u64,
+}
+
+#[cfg(feature = "std")]
+impl<I: Input> Skip<I> {
+    pub(crate) const fn new(inner: I, by: u64) -> Self {
+        Self { inner, by }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<I: Input> Input for Skip<I> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+        match offset.checked_add(self.by) {
+            Some(offset) => self.inner.read_at(offset, buf),
+            None => Ok(false),
+        }
+    }
+
+    fn len(&mut self) -> Result<Option<u64>> {
+        Ok(self.inner.len()?.map(|len| len.saturating_sub(self.by)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

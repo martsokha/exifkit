@@ -27,8 +27,8 @@ Read, edit and write Exif metadata in pure Rust.
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
   not left behind. Rationals are stored exactly.
-- **Streaming**: `Reader::read_from` reads only the metadata from any
-  `Read + Seek`, and `Writer::write_stream` copies image data through without
+- **Streaming**: `ExifReader::read_from` reads only the metadata from any
+  `Read + Seek`, and `ExifWriter::write_stream` copies image data through without
   holding it in memory.
 - **XMP and ICC**: the raw XMP packet and ICC profile are readable, and
   always preserved byte for byte.
@@ -39,15 +39,15 @@ Read, edit and write Exif metadata in pure Rust.
 ## Usage
 
 ```rust,no_run
-use exifkit::container::{Reader, Writer};
+use exifkit::{ExifReader, ExifWriter};
 use exifkit::ifd::IfdKind;
 use exifkit::tag::{Orientation, Tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // JPEG, TIFF, PNG, WebP or JPEG XL; the format is detected.
-    // `Reader::read_from` takes any `Read + Seek` and reads only the metadata.
+    // `ExifReader::read_from` takes any `Read + Seek` and reads only the metadata.
     let data = std::fs::read("photo.jpg")?;
-    let (exif, diagnostics) = Reader::new().read(&data)?;
+    let (exif, diagnostics) = ExifReader::new().read(&data)?;
 
     let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
     let taken = exif.date_time_original()?; // DateTimeOriginal + sub-seconds + offset
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
     exif.set(Tag::ORIENTATION, Orientation::Normal)?;
     exif.remove_ifd(IfdKind::Gps); // strip the location
-    std::fs::write("photo.jpg", Writer::new().write(&exif, &data)?)?;
+    std::fs::write("photo.jpg", ExifWriter::new().write(&exif, &data)?)?;
     Ok(())
 }
 ```
@@ -86,7 +86,7 @@ It is copyrighted, so it is not included in this repository.
 |--------------|---------|------------------------------------------------------|
 | `std`        | yes     | `Read + Seek` APIs and `std::error::Error`           |
 | `jpeg`       | yes     | JPEG container                                       |
-| `tiff`       | yes     | TIFF container, and TIFF-based raw files (DNG, ORF, RW2…) |
+| `tiff`       | yes     | Writing TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
 | `heif`       | yes     | HEIF/HEIC/AVIF container (detected, not yet read)    |

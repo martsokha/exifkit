@@ -16,9 +16,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{fixture, goldens, root};
-use exifkit::container::{Reader, Writer};
 use exifkit::tag::Tag;
 use exifkit::value::{FromValue, Value};
+use exifkit::{ExifReader, ExifWriter};
 use serde_json::Value as Json;
 
 mod common;
@@ -162,7 +162,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         let Some(data) = fixture(&original) else {
             continue;
         };
-        let Ok((exif, _)) = Reader::new().read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         // An edit that forces relocation: a long new value in IFD0. It must
@@ -181,7 +181,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         // description does not fit (a JPEG APP1 segment is at most 64 KiB; a
         // JXL file with `jbrd` keeps its Exif size). Any other failure is a
         // regression.
-        let file = match Writer::new().write(&edited, &data) {
+        let file = match ExifWriter::new().write(&edited, &data) {
             Ok(file) => file,
             Err(exifkit::Error::Unsupported { .. } | exifkit::Error::TooLarge { .. }) => continue,
             Err(err) => {

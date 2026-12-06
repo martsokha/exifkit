@@ -253,7 +253,7 @@ pub(super) fn decode_raw_profile(
     compressed: bool,
     limit: usize,
 ) -> Result<alloc::vec::Vec<u8>> {
-    use crate::codec::Limit;
+    use crate::diagnostic::Limit;
     use crate::error::Error;
 
     let malformed = |reason| Error::Malformed { offset: 0, reason };
@@ -298,7 +298,7 @@ pub(super) fn decode_raw_profile(
 pub(super) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).map_err(|e| {
         if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-            Error::LimitExceeded(crate::codec::Limit::Metadata)
+            Error::LimitExceeded(crate::diagnostic::Limit::Metadata)
         } else {
             Error::Malformed {
                 offset: 0,

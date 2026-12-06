@@ -1,8 +1,8 @@
 //! Writing the model: as an Exif block, and into image files.
 //!
-//! The [`Encoder`] writes the model as an Exif block, choosing its layout,
-//! and the [`Writer`] puts that block into an image file, copying the rest
-//! byte for byte, in memory or between streams.
+//! [`ExifWriter`] encodes the model as an Exif block, choosing its layout,
+//! and puts that block into an image file, copying the rest byte for byte,
+//! in memory or between streams.
 
 mod file;
 mod plan;
@@ -16,7 +16,6 @@ mod value;
 
 use alloc::vec::Vec;
 
-pub use self::file::Writer;
 #[cfg(feature = "container")]
 pub(crate) use self::source::block_for;
 use crate::error::Result;
@@ -46,33 +45,37 @@ pub enum MakerNotePolicy {
     Drop,
 }
 
-/// Encodes the model as an Exif block, the TIFF structure Exif is stored as.
+/// Writes Exif data into image files, or encodes it as a bare Exif block.
 ///
-/// With a [`source`](Encoder::source), the block the model was read from,
-/// the new block is a minimal diff of it: unchanged values, the MakerNote
-/// and data the model does not understand keep their offsets.
+/// It writes into JPEG, TIFF, PNG, WebP and JPEG XL files. Writing into a
+/// file changes only its Exif data: the image data and every
+/// other segment, chunk or box are copied byte for byte. The new block is
+/// a minimal diff of the file's own: unchanged values, the MakerNote and
+/// data the model does not understand keep their offsets. Configure it
+/// once and write any number of files with it.
 ///
-/// ```
-/// use exifkit::Exif;
-/// use exifkit::codec::Encoder;
+/// ```no_run
+/// # fn main() -> exifkit::Result<()> {
+/// use exifkit::{ExifReader, ExifWriter};
 /// use exifkit::tag::Tag;
-/// use exifkit::tiff::ByteOrder;
 ///
-/// let mut exif = Exif::new();
+/// let data = std::fs::read("photo.jpg")?;
+/// let (mut exif, _) = ExifReader::new().read(&data)?;
 /// exif.set(Tag::ARTIST, "Jane Doe")?;
-/// let block = Encoder::new().byte_order(ByteOrder::BigEndian).encode(&exif)?;
-/// # Ok::<(), exifkit::Error>(())
+/// std::fs::write("photo.jpg", ExifWriter::new().write(&exif, &data)?)?;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Encoder<'a> {
+pub struct ExifWriter<'a> {
     pub(crate) byte_order: Option<ByteOrder>,
     pub(crate) maker_note: MakerNotePolicy,
     pub(crate) source: Option<&'a [u8]>,
-    pub(crate) limits: crate::codec::Limits,
+    pub(crate) limits: crate::Limits,
 }
 
-impl<'a> Encoder<'a> {
-    /// An encoder that keeps the model's byte order, anchors the MakerNote,
+impl<'a> ExifWriter<'a> {
+    /// A writer that keeps the model's byte order, anchors the MakerNote,
     /// and has no source.
     #[must_use]
     pub const fn new() -> Self {
@@ -80,7 +83,7 @@ impl<'a> Encoder<'a> {
             byte_order: None,
             maker_note: MakerNotePolicy::Anchor,
             source: None,
-            limits: crate::codec::Limits::DEFAULT,
+            limits: crate::Limits::DEFAULT,
         }
     }
 
@@ -99,28 +102,30 @@ impl<'a> Encoder<'a> {
         self
     }
 
-    /// Caps for decoding a file's own Exif block, which a
-    /// [`Writer`](crate::container::Writer) uses as the source:
-    /// [`Limits::max_metadata`](crate::codec::Limits::max_metadata) bounds how
+    /// Caps for decoding a file's own Exif block, which
+    /// [`ExifWriter::write`] uses as the source:
+    /// [`Limits::max_metadata`](crate::Limits::max_metadata) bounds how
     /// much of it is read and decoded. Default:
-    /// [`Limits::DEFAULT`](crate::codec::Limits::DEFAULT).
+    /// [`Limits::DEFAULT`](crate::Limits::DEFAULT).
     #[must_use]
-    pub const fn limits(mut self, limits: crate::codec::Limits) -> Self {
+    pub const fn limits(mut self, limits: crate::Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// The block the model was read from. With it, image data the model
-    /// only references by offset (strips, tiles, an unextracted thumbnail) is
-    /// kept at its original offsets and copied over; without it, such
-    /// references cannot be written. Default: none.
+    /// The block the model was read from, for [`ExifWriter::encode`]. With
+    /// it, image data the model only references by offset (strips, tiles, an
+    /// unextracted thumbnail) is kept at its original offsets and copied
+    /// over; without it, such references cannot be written. Writing into a
+    /// file uses the file's own block unless this is set. Default: none.
     #[must_use]
     pub const fn source(mut self, source: &'a [u8]) -> Self {
         self.source = Some(source);
         self
     }
 
-    /// Encodes `exif` as an Exif block.
+    /// Encodes `exif` as a bare Exif block: the TIFF structure, without the
+    /// `Exif\0\0` a JPEG puts before it.
     ///
     /// Reading the result back gives an equal model, except for what cannot
     /// be written: entries of unknown type (their size is unknown) and
@@ -139,17 +144,17 @@ impl<'a> Encoder<'a> {
         plan::Plan::new(exif, self)?.serialize(self.source)
     }
 
-    /// The exact size [`Encoder::encode`] would produce, without encoding.
+    /// The exact size [`ExifWriter::encode`] would produce, without encoding.
     ///
     /// # Errors
     ///
-    /// As [`Encoder::encode`].
+    /// As [`ExifWriter::encode`].
     pub fn encoded_len(&self, exif: &Exif) -> Result<usize> {
         Ok(plan::Plan::new(exif, self)?.len())
     }
 }
 
-impl Default for Encoder<'_> {
+impl Default for ExifWriter<'_> {
     fn default() -> Self {
         Self::new()
     }

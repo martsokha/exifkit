@@ -2,9 +2,8 @@
 //!
 //! [`Limits`] caps sizes, counts and nesting depth while parsing, so a hostile
 //! file cannot make exifkit allocate or loop without bound. Going past one is
-//! an error or a diagnostic that names the [`Limit`].
-
-use core::fmt;
+//! an error or a diagnostic that names the
+//! [`Limit`](crate::diagnostic::Limit).
 
 /// Resource caps applied while parsing untrusted input: sizes, counts, depth.
 ///
@@ -70,38 +69,6 @@ impl Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self::DEFAULT
-    }
-}
-
-/// Which [`Limits`] field a file exceeded, as errors and diagnostics report
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Limit {
-    /// [`Limits::max_depth`].
-    Depth,
-    /// [`Limits::max_ifds`].
-    Ifds,
-    /// [`Limits::max_entries`].
-    Entries,
-    /// [`Limits::max_sub_ifds`].
-    SubIfds,
-    /// [`Limits::max_alloc`].
-    Alloc,
-    /// [`Limits::max_metadata`].
-    Metadata,
-}
-
-impl fmt::Display for Limit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Depth => "ifd nesting depth",
-            Self::Ifds => "number of ifds",
-            Self::Entries => "entries per ifd",
-            Self::SubIfds => "sub-ifds per ifd",
-            Self::Alloc => "allocation budget",
-            Self::Metadata => "metadata block size",
-        })
     }
 }
 

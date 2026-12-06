@@ -392,7 +392,7 @@ pub(super) fn decompress(
                 reason: "invalid Brotli data in JPEG XL brob box",
             })?;
         if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
-            return Err(Error::LimitExceeded(crate::codec::Limit::Metadata));
+            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata));
         }
         Ok(out)
     }

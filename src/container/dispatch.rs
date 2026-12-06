@@ -19,7 +19,7 @@ use super::extras::payload::Payload;
 #[cfg(feature = "container")]
 use super::{Block, Input, Located, Pieces};
 #[cfg(feature = "container")]
-use crate::codec::Encoder;
+use crate::ExifWriter;
 #[cfg(feature = "container")]
 use crate::diagnostic::Diagnostics;
 use crate::error::Error;
@@ -48,7 +48,7 @@ pub(crate) trait Container {
     /// Plans the file with `exif` written into it. The default locates the
     /// old payload, builds the new block against it (so it is a minimal
     /// diff), and plans the splice.
-    fn write(exif: &Exif, input: &mut impl Input, options: &Encoder<'_>) -> Result<Pieces> {
+    fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
         let located = Self::locate(input, &mut Diagnostics::default(), true)?;
         let tiff = crate::write::block_for(exif, input, &located, options)?;
         Self::plan(input, Some(&tiff))

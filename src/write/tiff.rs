@@ -2,7 +2,7 @@
 //! written against the file (or a caller's source), keeping its magic
 //! number, and the image data is copied through by range.
 
-use super::Encoder;
+use super::ExifWriter;
 use super::plan::{Plan, Source};
 use crate::container::Pieces;
 use crate::error::Result;
@@ -13,7 +13,7 @@ impl Exif {
     /// format's own). The pieces copy image data from `source` by range.
     pub(crate) fn tiff_pieces(
         &self,
-        options: &Encoder<'_>,
+        options: &ExifWriter<'_>,
         source: &dyn Source,
         magic: u16,
     ) -> Result<Pieces> {

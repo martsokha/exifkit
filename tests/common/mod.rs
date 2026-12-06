@@ -39,3 +39,16 @@ pub(crate) fn fixture(path: &Path) -> Option<Vec<u8>> {
         Err(err) => panic!("reading {}: {err}", path.display()),
     }
 }
+
+/// A file's Exif block as stored, and where it starts in the file: `None`
+/// without one, or when it is stored encoded (compressed, or as hex text)
+/// and so has no bytes of its own there.
+#[allow(dead_code, reason = "not every corpus test uses it")]
+pub(crate) fn stored_exif(data: &[u8]) -> Option<(usize, &[u8])> {
+    match exifkit::container::exif(data).ok()?? {
+        std::borrow::Cow::Borrowed(block) => {
+            Some((block.as_ptr() as usize - data.as_ptr() as usize, block))
+        }
+        std::borrow::Cow::Owned(_) => None,
+    }
+}

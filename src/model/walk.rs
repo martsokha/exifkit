@@ -5,10 +5,10 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Decoder, Entry, Exif, Ifd, SourceLayout, default_parent, rank_of};
-use crate::codec::Limit;
-use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
+use super::{Entry, Exif, Ifd, SourceLayout, default_parent, rank_of};
+use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::ifd::IfdKind;
+use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
 use crate::value::{FromValue, Value};
@@ -29,7 +29,7 @@ struct Task {
 /// limits, so it always terminates and memory stays linear in the input.
 pub(super) struct Walker<'a, 'o> {
     reader: View<'a>,
-    options: &'o Decoder,
+    options: &'o ExifReader,
     diagnostics: Diagnostics,
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
@@ -53,7 +53,7 @@ pub(super) struct Walker<'a, 'o> {
 }
 
 impl<'a, 'o> Walker<'a, 'o> {
-    pub(super) fn new(reader: View<'a>, options: &'o Decoder) -> Self {
+    pub(super) fn new(reader: View<'a>, options: &'o ExifReader) -> Self {
         Self {
             reader,
             options,

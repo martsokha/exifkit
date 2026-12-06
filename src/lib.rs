@@ -13,7 +13,6 @@ mod model;
 mod read;
 mod write;
 
-pub mod codec;
 pub mod container;
 pub mod diagnostic;
 pub mod ifd;
@@ -22,4 +21,7 @@ pub mod tiff;
 pub mod value;
 
 pub use crate::error::{Error, Result};
+pub use crate::limits::Limits;
 pub use crate::model::Exif;
+pub use crate::read::ExifReader;
+pub use crate::write::{ExifWriter, MakerNotePolicy};

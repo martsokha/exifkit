@@ -5,8 +5,9 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::codec::{Limit, Limits};
+use crate::Limits;
 use crate::container::{Input, Slice, read_range};
+use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
 
 /// Most bytes a payload may decode to: [`Limits::max_metadata`]'s default.

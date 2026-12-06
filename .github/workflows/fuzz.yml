@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         target:
-          - write_into
+          - write
           - roundtrip
           - read_any
           - tiff_parse

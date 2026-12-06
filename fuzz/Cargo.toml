@@ -16,8 +16,8 @@ exifkit = { path = "..", features = ["png-legacy", "jxl-brob"] }
 libfuzzer-sys = { version = "0.4" }
 
 [[bin]]
-name = "write_into"
-path = "fuzz_targets/write_into.rs"
+name = "write"
+path = "fuzz_targets/write.rs"
 test = false
 doc = false
 bench = false

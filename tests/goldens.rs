@@ -18,13 +18,12 @@
 
 use std::fmt::Write as _;
 
-use common::{fixture, goldens, root};
-use exifkit::Exif;
-use exifkit::container::Reader;
+use common::{fixture, goldens, root, stored_exif};
 use exifkit::ifd::{Entry, IfdKind};
 use exifkit::tag::{Namespace, Tag};
 use exifkit::tiff::ByteOrder;
 use exifkit::value::{EncodedText, Rational, SRational, Value};
+use exifkit::{Exif, ExifReader};
 use serde_json::Value as Json;
 
 mod common;
@@ -322,19 +321,17 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
     let entries = golden["entries"].as_array().cloned().unwrap_or_default();
     let mut problems = Vec::new();
     // ExifTool reports data offsets relative to the file; find where the
-    // TIFF block starts so they can be compared.
-    let base = match exifkit::container::locate(data) {
-        Ok((located, _)) => located.exif.map_or(0.0, |r| r.start as f64),
-        Err(_) => 0.0,
-    };
+    // TIFF block starts so they can be compared. A decoded block has no
+    // position in the file.
+    let base = stored_exif(data).map_or(0.0, |(start, _)| start as f64);
     // The streaming reader must agree with the in-memory one exactly.
-    let streamed = Reader::new().read_from(std::io::Cursor::new(data));
-    match (&streamed, Reader::new().read(data)) {
+    let streamed = ExifReader::new().read_from(std::io::Cursor::new(data));
+    match (&streamed, ExifReader::new().read(data)) {
         (Ok(a), Ok(b)) if *a == b => {}
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
         (a, b) => problems.push(format!("read_from and read disagree: {a:?} vs {b:?}")),
     }
-    let (exif, _diagnostics) = match Reader::new().read(data) {
+    let (exif, _diagnostics) = match ExifReader::new().read(data) {
         Ok(read) => read,
         Err(exifkit::Error::Unsupported { what }) if what.contains("enable the `") => {
             // Needs an optional feature this build lacks (`png-legacy` for

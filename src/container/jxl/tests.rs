@@ -179,7 +179,7 @@ fn reconstruction_data_pins_the_exif_size() {
     let out = splice(&data, None).unwrap();
     assert_eq!(out.len(), data.len());
     let tiff = tiff_at(&out, &find(&out).0);
-    let (exif, _) = crate::codec::Decoder::new().decode(&tiff).unwrap();
+    let (exif, _) = crate::ExifReader::new().read(&tiff).unwrap();
     assert_eq!(exif.entries().count(), 0);
 }
 

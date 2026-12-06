@@ -7,11 +7,11 @@ use std::fmt::Write;
 
 use exifkit::Exif;
 
-use exifkit::codec::Decoder;
+use exifkit::ExifReader;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok((exif, diagnostics)) = Decoder::new().decode(data) else {
+    let Ok((exif, diagnostics)) = ExifReader::new().read(data) else {
         return;
     };
     let mut sink = String::new();
@@ -21,6 +21,6 @@ fuzz_target!(|data: &[u8]| {
     for diagnostic in &diagnostics {
         let _ = write!(sink, "{diagnostic}");
     }
-    let strict = Decoder::new().strict(true).decode(data);
+    let strict = ExifReader::new().strict(true).read(data);
     assert_eq!(strict.is_ok(), diagnostics.first_error().is_none());
 });

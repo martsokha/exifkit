@@ -10,12 +10,12 @@ use alloc::vec::Vec;
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::{Block, BlockKind, Format, Input, Located, Pieces, Slice};
-use crate::codec::{Decoder, Encoder};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::model::Exif;
 use crate::tag::Tag;
 use crate::tiff::{Header, Paged, View};
+use crate::{ExifReader, ExifWriter};
 
 /// TIFF, including the raw formats built on it (DNG, NEF, CR2, ORF, RW2…).
 pub(crate) struct Tiff;
@@ -39,7 +39,7 @@ impl Container for Tiff {
     /// The file is rewritten through the model, with itself as the source:
     /// unchanged values keep their offsets and the strips and tiles are
     /// copied through. A caller's source replaces it, image data included.
-    fn write(exif: &Exif, input: &mut impl Input, options: &Encoder<'_>) -> Result<Pieces> {
+    fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
         let magic = magic(input)?;
         if let Some(source) = options.source {
             let bytes = exif
@@ -72,9 +72,9 @@ impl Container for Tiff {
             let header = Header::parse(&paged.header()?)?;
             let reader = View::paged(&paged, header.byte_order);
             let (mut exif, diagnostics) =
-                Exif::from_reader(reader, header.ifd0_offset, &Decoder::new());
+                Exif::from_reader(reader, header.ifd0_offset, &ExifReader::new());
             reduce(&mut exif, &diagnostics, removed)?;
-            exif.tiff_pieces(&Encoder::new(), &paged, header.magic)
+            exif.tiff_pieces(&ExifWriter::new(), &paged, header.magic)
         })();
         if let Some(err) = paged.take_error() {
             return Err(err);
@@ -163,7 +163,7 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
             return Ok(());
         }
         if seen.len() >= MAX_IFDS {
-            return Err(Error::LimitExceeded(crate::codec::Limit::Ifds));
+            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Ifds));
         }
         seen.insert(offset);
         queue.push(offset);

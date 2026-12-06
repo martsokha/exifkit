@@ -5,28 +5,28 @@
 #![no_main]
 
 use exifkit::tag::Role;
-use exifkit::codec::Decoder;
+use exifkit::ExifReader;
 use exifkit::Exif;
 use exifkit::value::Value;
-use exifkit::codec::{MakerNotePolicy, Encoder};
+use exifkit::{MakerNotePolicy, ExifWriter};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok((exif, _)) = Decoder::new().decode(data) else {
+    let Ok((exif, _)) = ExifReader::new().read(data) else {
         return;
     };
     // Each encoder, and whether it writes against the source block.
     let options = [
-        (Encoder::new(), false),
-        (Encoder::new().source(data), true),
-        (Encoder::new().maker_note(MakerNotePolicy::Move), false),
+        (ExifWriter::new(), false),
+        (ExifWriter::new().source(data), true),
+        (ExifWriter::new().maker_note(MakerNotePolicy::Move), false),
     ];
     for (options, with_source) in options {
         let Ok(bytes) = options.encode(&exif) else {
             continue;
         };
         assert_eq!(options.encoded_len(&exif).ok(), Some(bytes.len()));
-        let (back, _) = Decoder::new().decode(&bytes).expect("writer output must be a valid block");
+        let (back, _) = ExifReader::new().read(&bytes).expect("writer output must be a valid block");
 
         // Every writable entry survives with its value, in its IFD. With a
         // source, data references that dangled in it are dropped on purpose.

@@ -187,7 +187,7 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// goes with Exif: a photo taken in portrait can then show sideways. To
 /// keep it, keep Exif and reduce it to what you need before writing it back
 /// (for example with [`Ifd::retain`](crate::ifd::Ifd::retain) and
-/// [`Writer::write`](super::Writer::write)). In a TIFF file it is in
+/// [`ExifWriter::write`](crate::ExifWriter::write)). In a TIFF file it is in
 /// IFD0, the file's structure, and always stays.
 ///
 /// JPEG and PNG blocks are cut out byte for byte; nothing else changes,
@@ -195,7 +195,7 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// 0×0 and a new length. A block inside a removed one (a JFIF thumbnail in
 /// its segment) goes with it, and is reported as removed. In a TIFF file
 /// the XMP, IPTC and Photoshop tags are removed from every IFD and the file
-/// is rewritten as [`Writer::write`](super::Writer::write) does; its
+/// is rewritten as [`ExifWriter::write`](crate::ExifWriter::write) does; its
 /// Exif is its structure, so a TIFF file with an Exif or GPS IFD must keep
 /// Exif.
 ///
@@ -217,8 +217,8 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 ///
 /// Only headers (and, in a JPEG, the scan data searched for markers) are
 /// read to plan the cut; the rest is copied through in 64 KiB blocks. A
-/// TIFF file is read and rewritten as [`Reader::read_from`](super::Reader::read_from)
-/// and [`Writer::write_stream`](super::Writer::write_stream) do. `dst` must not
+/// TIFF file is read and rewritten as [`ExifReader::read_from`](crate::ExifReader::read_from)
+/// and [`ExifWriter::write_stream`](crate::ExifWriter::write_stream) do. `dst` must not
 /// be the file `src` reads from.
 ///
 /// # Errors
@@ -592,7 +592,7 @@ mod tests {
             let (out, removed) = strip(&data, rendering).unwrap();
             assert_eq!(kinds(&removed), [Xmp, Iptc, Photoshop]);
             assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
-            let (exif, _) = crate::container::Reader::new().read(&out).unwrap();
+            let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
             assert_eq!(exif.get::<u32>(Tag::IMAGE_WIDTH), Ok(Some(64)));
             assert_eq!(
                 super::super::super::icc_profile(&out).unwrap().as_deref(),
@@ -661,7 +661,7 @@ mod tests {
             data.extend(&chain(&[&[(0x02BC, 1, b"<x:x/>")]])[8..]);
             assert!(matches!(
                 blocks(&data),
-                Err(Error::LimitExceeded(crate::codec::Limit::Ifds))
+                Err(Error::LimitExceeded(crate::diagnostic::Limit::Ifds))
             ));
         }
 
@@ -711,7 +711,7 @@ mod tests {
             assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
             assert!(matches!(
                 strip(&data, rendering),
-                Err(Error::LimitExceeded(crate::codec::Limit::SubIfds))
+                Err(Error::LimitExceeded(crate::diagnostic::Limit::SubIfds))
             ));
         }
 

@@ -146,7 +146,7 @@ pub enum Role {
     /// The length of image or thumbnail data. Computed by the writer.
     DataLength,
     /// The vendor MakerNote blob, placed as
-    /// [`MakerNotePolicy`](crate::codec::MakerNotePolicy) says.
+    /// [`MakerNotePolicy`](crate::MakerNotePolicy) says.
     MakerNote,
     /// Another value the writer computes, such as `OffsetSchema`.
     Computed,

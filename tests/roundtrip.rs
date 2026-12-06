@@ -12,13 +12,11 @@
 
 use std::fmt::Write as _;
 
-use common::{fixture, goldens, root};
-use exifkit::Exif;
-use exifkit::codec::{Decoder, Encoder};
-use exifkit::container::{Reader, Writer};
+use common::{fixture, goldens, root, stored_exif};
 use exifkit::ifd::IfdKind;
 use exifkit::tag::{Role, Tag};
 use exifkit::value::{FromValue, Value};
+use exifkit::{Exif, ExifReader, ExifWriter};
 
 mod common;
 
@@ -109,7 +107,7 @@ fn writer_round_trips_the_corpus() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Reader::new().read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         let expected = writable(&exif);
@@ -123,20 +121,11 @@ fn writer_round_trips_the_corpus() {
         });
 
         // With the source TIFF block (not available for decoded PNG text).
-        let source = exifkit::container::locate(&data)
-            .ok()
-            .and_then(|(located, _)| {
-                let range = located
-                    .exif
-                    .filter(|_| located.encoding == exifkit::container::Encoding::Raw)?;
-                let start = usize::try_from(range.start).ok()?;
-                let end = usize::try_from(range.end).ok()?.min(data.len());
-                data.get(start..end)
-            });
+        let source = stored_exif(&data).map(|(_, block)| block);
         if let Some(source) = source {
-            let options = exifkit::codec::Encoder::new().source(source);
+            let options = exifkit::ExifWriter::new().source(source);
             match options.encode(&exif) {
-                Ok(bytes) => match Decoder::new().decode(&bytes) {
+                Ok(bytes) => match ExifReader::new().read(&bytes) {
                     Ok((back, _)) => {
                         preserved += 1;
                         if back != writable_with_source(&exif, source) {
@@ -167,8 +156,8 @@ fn writer_round_trips_the_corpus() {
         }
 
         // Without the source: compact, unless image data is referenced.
-        match Encoder::new().encode(&exif) {
-            Ok(bytes) => match Decoder::new().decode(&bytes) {
+        match ExifWriter::new().encode(&exif) {
+            Ok(bytes) => match ExifReader::new().read(&bytes) {
                 Ok((back, _)) => {
                     compact += 1;
                     if back != expected {
@@ -196,7 +185,7 @@ fn writer_round_trips_the_corpus() {
 /// every byte outside the Exif data is untouched: stripping Exif from the
 /// original and from the rewrite gives identical files.
 #[test]
-fn write_into_round_trips_and_keeps_image_data() {
+fn writer_keeps_image_data_and_round_trips() {
     let root = root();
     let mut paths = Vec::new();
     goldens(&root.join("tests/golden"), &mut paths);
@@ -212,36 +201,28 @@ fn write_into_round_trips_and_keeps_image_data() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Reader::new().read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         let name = rel.display();
-        let out = match Writer::new().write(&exif, &data) {
+        let out = match ExifWriter::new().write(&exif, &data) {
             Ok(out) => out,
             Err(exifkit::Error::Unsupported { .. }) => {
                 refused += 1;
                 continue;
             }
             Err(err) => {
-                let _ = writeln!(report, "{name}: write_into failed: {err}");
+                let _ = writeln!(report, "{name}: write failed: {err}");
                 continue;
             }
         };
         written += 1;
-        let source = exifkit::container::locate(&data)
-            .ok()
-            .and_then(|(located, _)| {
-                let range = located
-                    .exif
-                    .filter(|_| located.encoding == exifkit::container::Encoding::Raw)?;
-                let block = data.get(range.start as usize..(range.end as usize).min(data.len()))?;
-                Some(block.strip_prefix(b"Exif\0\0").unwrap_or(block).to_vec())
-            });
+        let source = stored_exif(&data).map(|(_, block)| block.to_vec());
         let expected = match &source {
             Some(source) => writable_with_source(&exif, source),
             None => writable(&exif),
         };
-        match Reader::new().read(&out) {
+        match ExifReader::new().read(&out) {
             Ok((back, _)) if back == expected => {}
             Ok(_) => {
                 let _ = writeln!(report, "{name}: model changed");
@@ -252,10 +233,10 @@ fn write_into_round_trips_and_keeps_image_data() {
         }
         // Streaming gives exactly the same file.
         let mut streamed = Vec::new();
-        match Writer::new().write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {
+        match ExifWriter::new().write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {
             Ok(()) if streamed == out => {}
             Ok(()) => {
-                let _ = writeln!(report, "{name}: write_stream differs from write_into");
+                let _ = writeln!(report, "{name}: write_stream differs from write");
             }
             Err(err) => {
                 let _ = writeln!(report, "{name}: write_stream failed: {err}");
@@ -290,7 +271,7 @@ fn write_into_round_trips_and_keeps_image_data() {
     eprintln!(
         "corpus: wrote {written} files back ({untouched} checked byte for byte outside Exif); {refused} unsupported"
     );
-    assert!(report.is_empty(), "write_into failures:\n{report}");
+    assert!(report.is_empty(), "write failures:\n{report}");
 }
 
 /// Stripping every JPEG, PNG and TIFF sample leaves only the blocks it
@@ -360,7 +341,7 @@ fn strip_leaves_only_rendering_blocks() {
             if out != expected {
                 let _ = writeln!(report, "{name}: output is not the input minus its blocks");
             }
-        } else if let Err(err) = Reader::new().read(&out) {
+        } else if let Err(err) = ExifReader::new().read(&out) {
             let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
         }
         // Stripping again finds nothing.

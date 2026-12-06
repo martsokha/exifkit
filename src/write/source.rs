@@ -5,10 +5,9 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use super::Encoder;
-use crate::codec::Limit;
+use super::ExifWriter;
 use crate::container::{self, Input, Located};
-use crate::diagnostic::Diagnostics;
+use crate::diagnostic::{Diagnostics, Limit};
 use crate::error::{Error, Result};
 use crate::model::Exif;
 
@@ -19,7 +18,7 @@ pub(crate) fn block_for(
     exif: &Exif,
     input: &mut impl Input,
     located: &Located,
-    options: &Encoder<'_>,
+    options: &ExifWriter<'_>,
 ) -> Result<Vec<u8>> {
     let own = source_in(input, located, options)?;
     let mut options = *options;
@@ -33,7 +32,7 @@ pub(crate) fn block_for(
 ///
 /// Memory stays bounded by the metadata: a block this build cannot decode
 /// fails before it is read; a raw block over
-/// [`Limits::max_metadata`](crate::codec::Limits::max_metadata) is refused; a
+/// [`Limits::max_metadata`](crate::Limits::max_metadata) is refused; a
 /// compressed one is decompressed as it is read, output capped the same way.
 ///
 /// # Errors
@@ -44,7 +43,7 @@ pub(crate) fn block_for(
 fn source_in(
     input: &mut impl Input,
     located: &Located,
-    options: &Encoder<'_>,
+    options: &ExifWriter<'_>,
 ) -> Result<Option<Vec<u8>>> {
     let (Some(range), None) = (&located.exif, options.source) else {
         return Ok(None);

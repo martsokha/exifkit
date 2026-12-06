@@ -2,13 +2,12 @@
 //!
 //! Reading is lenient: an offset out of bounds, a cycle or a truncated value
 //! is skipped and reported as a [`Diagnostic`], and the rest of the file is
-//! still read. [`Decoder::strict`](crate::codec::Decoder::strict) makes
+//! still read. [`ExifReader::strict`](crate::ExifReader::strict) makes
 //! the first error-level diagnostic fail the read instead.
 
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::codec::Limit;
 use crate::ifd::IfdKind;
 use crate::tag::Tag;
 use crate::tiff::Type;
@@ -19,7 +18,7 @@ pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
     /// Some data could not be read and is missing from the result.
-    /// With [`Decoder::strict`](crate::codec::Decoder::strict) this fails the read.
+    /// With [`ExifReader::strict`](crate::ExifReader::strict) this fails the read.
     Error,
 }
 
@@ -176,11 +175,9 @@ pub struct Diagnostic {
     pub ifd: Option<IfdKind>,
     /// The tag it concerns, if any.
     pub tag: Option<Tag>,
-    /// The byte offset involved, if any. From a
-    /// [`Reader`](crate::container::Reader) it is relative to the start of
-    /// the file, except inside a decoded legacy PNG text chunk, where it is
-    /// relative to the decoded TIFF block. From a
-    /// [`Decoder`](crate::codec::Decoder) it is relative to the Exif block.
+    /// The byte offset involved, if any: relative to the start of the file,
+    /// or of the TIFF structure when reading a bare Exif block or a decoded
+    /// one (a compressed JPEG XL box, a legacy PNG text chunk).
     pub offset: Option<u64>,
 }
 
@@ -319,5 +316,37 @@ impl IntoIterator for Diagnostics {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+/// Which [`Limits`](crate::Limits) field a file exceeded, as errors and diagnostics report
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Limit {
+    /// [`Limits::max_depth`](crate::Limits::max_depth).
+    Depth,
+    /// [`Limits::max_ifds`](crate::Limits::max_ifds).
+    Ifds,
+    /// [`Limits::max_entries`](crate::Limits::max_entries).
+    Entries,
+    /// [`Limits::max_sub_ifds`](crate::Limits::max_sub_ifds).
+    SubIfds,
+    /// [`Limits::max_alloc`](crate::Limits::max_alloc).
+    Alloc,
+    /// [`Limits::max_metadata`](crate::Limits::max_metadata).
+    Metadata,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Depth => "ifd nesting depth",
+            Self::Ifds => "number of ifds",
+            Self::Entries => "entries per ifd",
+            Self::SubIfds => "sub-ifds per ifd",
+            Self::Alloc => "allocation budget",
+            Self::Metadata => "metadata block size",
+        })
     }
 }

@@ -832,7 +832,7 @@ impl Container for Jpeg {
     fn write(
         exif: &crate::Exif,
         input: &mut impl Input,
-        options: &crate::codec::Encoder<'_>,
+        options: &crate::ExifWriter<'_>,
     ) -> Result<Pieces> {
         let len = input.known_len()?;
         let layout = Layout::new(input, len)?;
