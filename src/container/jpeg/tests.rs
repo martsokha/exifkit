@@ -126,6 +126,68 @@ mod locate {
         assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
     }
 
+    /// [`next_marker`] over `data` from `from`, with a fresh block.
+    fn search(data: &[u8], from: usize) -> Option<u64> {
+        next_marker(
+            &mut Slice(data),
+            &mut Block::default(),
+            from as u64,
+            data.len() as u64,
+        )
+        .unwrap()
+    }
+
+    /// A slice that counts the bytes read through it.
+    struct Counting<'a> {
+        data: Slice<'a>,
+        read: usize,
+    }
+
+    impl Input for Counting<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+            self.read += buf.len();
+            self.data.read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> Result<Option<u64>> {
+            self.data.len()
+        }
+    }
+
+    #[test]
+    fn segments_between_scans_do_not_reread_the_scan() {
+        // 16,384 empty COM segments between two scans, then a block of scan
+        // data: each search for a marker must reuse the block already read.
+        let com = [0xFF, 0xFE, 0, 2];
+        let mut data = SOI.to_vec();
+        data.extend_from_slice(&[0xFF, SOS, 0, 2, 0x11]);
+        for _ in 0..16_384 {
+            data.extend_from_slice(&com);
+        }
+        data.extend_from_slice(&[0xFF, SOS, 0, 2]);
+        data.resize(data.len() + SCAN_BLOCK, 0x11);
+        data.extend(segment(APP1, EXIF));
+        data.extend_from_slice(&[0xFF, EOI]);
+        let mut input = Counting {
+            data: Slice(&data),
+            read: 0,
+        };
+        let mut diagnostics = Diagnostics::default();
+        assert!(
+            locate(&mut input, &mut diagnostics, true)
+                .unwrap()
+                .is_some()
+        );
+        // The scan blocks cover the file about once; marker and length
+        // headers add a few bytes per segment.
+        assert!(
+            input.read < 2 * data.len() + 16 * 16_384,
+            "read {} bytes of {}",
+            input.read,
+            data.len()
+        );
+    }
+
     #[test]
     fn markers_are_found_across_scan_blocks() {
         // Entropy data longer than a block, with an `FF 00` and a run of
@@ -140,18 +202,18 @@ mod locate {
             data.extend_from_slice(&[0xFF, EOI]);
             let marker = data.len() - 2 - segment(APP1, EXIF).len() - 3;
             assert_eq!(
-                next_marker(&mut Slice(&data), start as u64).unwrap(),
+                search(&data, start),
                 Some(marker as u64),
                 "split at {split}"
             );
             assert!(find(&data).0.is_some(), "split at {split}");
         }
         // A file ending in entropy data or `FF` bytes has no next marker.
-        assert_eq!(next_marker(&mut Slice(&[1, 2, 0xFF]), 0).unwrap(), None);
-        assert_eq!(next_marker(&mut Slice(&[0xFF; 3]), 0).unwrap(), None);
-        assert_eq!(next_marker(&mut Slice(&[0xFF, 0x00]), 0).unwrap(), None);
+        assert_eq!(search(&[1, 2, 0xFF], 0), None);
+        assert_eq!(search(&[0xFF; 3], 0), None);
+        assert_eq!(search(&[0xFF, 0x00], 0), None);
         let all_ff = vec![0xFF; 2 * SCAN_BLOCK + 3];
-        assert_eq!(next_marker(&mut Slice(&all_ff), 0).unwrap(), None);
+        assert_eq!(search(&all_ff, 0), None);
     }
 
     #[test]
@@ -315,17 +377,18 @@ mod splice {
     }
 
     #[test]
-    fn mpf_offsets_follow_removal_after_the_scan() {
+    fn mpf_follows_removal_after_the_scan() {
+        let exif_len = exif(TIFF_A).len() as u32;
         let original = progressive(&[mpf(1000)], &[], &[exif(TIFF_A)]);
         assert_eq!(
-            mpf_offset(&splice(&original, None).unwrap()),
-            1000 - exif(TIFF_A).len() as u32
+            mpf_fields(&splice(&original, None).unwrap()),
+            (PRIMARY - exif_len, 1000 - exif_len)
         );
         // Moved to the front, ahead of the MPF segment: only the removal
-        // behind it counts.
+        // behind it moves the offset, and the primary image keeps its size.
         assert_eq!(
-            mpf_offset(&splice(&original, Some(TIFF_A)).unwrap()),
-            1000 - exif(TIFF_A).len() as u32
+            mpf_fields(&splice(&original, Some(TIFF_A)).unwrap()),
+            (PRIMARY, 1000 - exif_len)
         );
     }
 
@@ -340,16 +403,20 @@ mod splice {
         assert!(splice(&original, Some(&big[..MAX_TIFF])).is_ok());
     }
 
-    /// An MPF segment whose MP Index lists the primary image (offset 0) and
-    /// one secondary image at `offset`.
+    /// The primary image size an [`mpf`] segment records.
+    const PRIMARY: u32 = 5000;
+
+    /// An MPF segment whose MP Index lists the primary image (offset 0,
+    /// [`PRIMARY`] bytes) and one secondary image at `offset`.
     fn mpf(offset: u32) -> Vec<u8> {
         let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
         tiff.extend_from_slice(&1u16.to_be_bytes());
         // MPEntry: UNDEFINED, 32 bytes at offset 26.
         tiff.extend_from_slice(&[0xB0, 0x02, 0, 7, 0, 0, 0, 32, 0, 0, 0, 26]);
         tiff.extend_from_slice(&0u32.to_be_bytes());
-        for entry_offset in [0u32, offset] {
-            tiff.extend_from_slice(&[0; 8]);
+        for (size, entry_offset) in [(PRIMARY, 0u32), (0, offset)] {
+            tiff.extend_from_slice(&[0; 4]);
+            tiff.extend_from_slice(&size.to_be_bytes());
             tiff.extend_from_slice(&entry_offset.to_be_bytes());
             tiff.extend_from_slice(&[0; 4]);
         }
@@ -358,7 +425,9 @@ mod splice {
         segment(APP2, &payload)
     }
 
-    fn mpf_offset(data: &[u8]) -> u32 {
+    /// The primary image size and the secondary image offset the MPF
+    /// segment of `data` records.
+    fn mpf_fields(data: &[u8]) -> (u32, u32) {
         let mut input = Slice(data);
         let segments = segments(&mut input, data.len() as u64, true).unwrap();
         let s = segments
@@ -366,23 +435,44 @@ mod splice {
             .find(|s| s.is_mpf(&mut input).unwrap())
             .unwrap();
         let mp = &data[s.marker_at as usize + 8..s.end as usize];
-        u32::from_be_bytes(mp[26 + 16 + 8..26 + 16 + 12].try_into().unwrap())
+        let u32_at = |at: usize| u32::from_be_bytes(mp[at..at + 4].try_into().unwrap());
+        (u32_at(26 + 4), u32_at(26 + 16 + 8))
     }
 
     #[test]
-    fn mpf_offsets_follow_exif_growth_behind_them() {
-        // Exif after MPF: the secondary image moves, so its offset changes.
+    fn mpf_follows_exif_changes() {
+        let exif_len = exif(TIFF_A).len() as u32;
+        // Exif after MPF: the secondary image moves, so its offset changes,
+        // and the primary image grows or shrinks with it.
         let original = jpeg(&[mpf(1000), exif(TIFF_A)]);
         let bigger = [TIFF_A, &[0u8; 10]].concat();
         let out = splice(&original, Some(&bigger)).unwrap();
-        assert_eq!(mpf_offset(&out), 1010);
+        assert_eq!(mpf_fields(&out), (PRIMARY + 10, 1010));
         assert_eq!(
-            mpf_offset(&splice(&original, None).unwrap()),
-            1000 - exif(TIFF_A).len() as u32
+            mpf_fields(&splice(&original, None).unwrap()),
+            (PRIMARY - exif_len, 1000 - exif_len)
         );
-        // Exif before MPF: both move together, so nothing changes.
+        // Exif before MPF: both move together, so the offset stays, but the
+        // primary image still grows.
         let original = jpeg(&[exif(TIFF_A), mpf(1000)]);
-        assert_eq!(mpf_offset(&splice(&original, Some(&bigger)).unwrap()), 1000);
+        let out = splice(&original, Some(&bigger)).unwrap();
+        assert_eq!(mpf_fields(&out), (PRIMARY + 10, 1000));
+        // Inserted where there was none.
+        let original = jpeg(&[mpf(1000)]);
+        let out = splice(&original, Some(TIFF_A)).unwrap();
+        assert_eq!(mpf_fields(&out), (PRIMARY + exif_len, 1000));
+        // A primary size that cannot shrink that far is left alone; the
+        // offset is still fixed.
+        let mut tiny = jpeg(&[mpf(1000), exif(TIFF_A)]);
+        let size_at = tiny
+            .windows(4)
+            .position(|w| w == PRIMARY.to_be_bytes())
+            .unwrap();
+        tiny[size_at..size_at + 4].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            mpf_fields(&splice(&tiny, None).unwrap()),
+            (1, 1000 - exif_len)
+        );
     }
 
     #[test]

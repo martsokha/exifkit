@@ -58,9 +58,14 @@ What we do differently from this design:
   through the same `Input` trait the reader uses. `write_into` and
   `remove_exif` run it over a slice, `write_stream` over a `Read + Seek`,
   so both give identical output (checked on the corpus and by the
-  `write_into` fuzz target). Only marker and chunk headers, Exif headers,
-  the MPF segment, text-chunk keywords, the `VP8X` flags and the first
-  bytes of a WebP bitstream are read. The file's own Exif block is read as
+  `write_into` fuzz target). Planning reads only marker and chunk headers,
+  Exif headers, the MPF segment, text-chunk keywords, the `VP8X` flags and
+  the first bytes of a WebP bitstream, except in a JPEG: there it also
+  searches the scan data for the markers after it, up to EOI, reading each
+  byte once (in 64 KiB blocks). So `write_stream` reads a JPEG twice, once
+  to plan and once to copy it, and other formats about once. The plan is
+  made in a single walk, which also finds the writer's source block. The
+  file's own Exif block is read as
   the writer's source only if this build can decode it, at most 64 MiB of
   it (`Limits::max_metadata`), growing as bytes arrive rather than preallocated
   from a length field. A `brob` block is decompressed straight from the
@@ -146,14 +151,15 @@ Exif).
   `Error::TooLarge`. We never write a truncated or wrapped length. There
   is no standard way to split Exif across several APP1 segments, and we
   will not invent one.
-- **MPF caution:** MPF (APP2) stores the offsets of the secondary images
-  (for example a depth map or a gain map) relative to its own position
-  in the file. When the Exif APP1 changes size, everything after it
-  moves, but those offsets are relative to the MPF marker, which moves by
-  the same amount, so they stay valid as long as the MPF segment comes
-  after the Exif segment. If an MPF segment comes *before* the Exif APP1
-  (rare), we report a diagnostic and shift its stored offsets by the
-  size change. This needs a minimal MPF index parser, `container/jpeg/mpf.rs`.
+- **MPF:** the MPF segment (APP2) records each image's size and offset.
+  The offsets of the secondary images (a depth map, a gain map) are
+  relative to the MPF header, so they move only by what changes between
+  the MPF segment and them: nothing when the Exif segment comes first, as
+  it usually does. The primary image's entry (offset 0) records its size
+  from SOI to EOI, which changes by every byte the write adds or removes.
+  Both are patched when they change; an MPF segment we cannot parse is
+  copied unchanged, and a primary size that would go out of range stays
+  as it was.
 
 ## TIFF (and TIFF-based raw files)
 

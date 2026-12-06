@@ -185,6 +185,9 @@ struct Walk<'a, I> {
     at: u64,
     after_scan: bool,
     end: Option<End>,
+    /// The input's length, read once at SOI (`Stream::len` seeks).
+    len: Option<u64>,
+    block: Block,
 }
 
 impl<'a, I: Input> Walk<'a, I> {
@@ -195,6 +198,11 @@ impl<'a, I: Input> Walk<'a, I> {
             at: 0,
             after_scan: false,
             end: None,
+            len: None,
+            block: Block {
+                data: Vec::new(),
+                at: 0,
+            },
         }
     }
 
@@ -215,12 +223,18 @@ impl<'a, I: Input> Walk<'a, I> {
             if self.input.array::<2>(0)? != Some(SOI) {
                 return Ok(broken(0, "not a JPEG", false));
             }
+            self.len = self.input.len()?;
             self.at = 2;
         }
         loop {
             let after_scan = self.after_scan;
             if after_scan {
-                match next_marker(self.input, self.at)? {
+                let next = match self.len {
+                    Some(len) => next_marker(self.input, &mut self.block, self.at, len)?,
+                    // A scan of unknown length cannot be searched.
+                    None => None,
+                };
+                match next {
                     Some(next) => self.at = next,
                     None => {
                         return Ok(Err(End::Eof {
@@ -315,32 +329,67 @@ const fn is_standalone(marker: u8) -> bool {
     matches!(marker, 0x01 | 0xD0..=0xD8)
 }
 
+/// The scan data a [`Walk`] read last. A search for the next marker starts
+/// where the previous segment ended, usually inside this block, so keeping
+/// it means each byte of the scan is read once, however many segments sit
+/// between the scans.
+#[derive(Default)]
+struct Block {
+    data: Vec<u8>,
+    /// Where `data` starts in the file.
+    at: u64,
+}
+
+impl Block {
+    /// The bytes from `from` on: those already held, or a new block read
+    /// there. `None` at the end of the `len`-byte input.
+    fn from(&mut self, input: &mut impl Input, from: u64, len: u64) -> Result<Option<&[u8]>> {
+        let held = from
+            .checked_sub(self.at)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset < self.data.len());
+        let offset = match held {
+            Some(offset) => offset,
+            None => {
+                let left = len.saturating_sub(from);
+                if left == 0 {
+                    return Ok(None);
+                }
+                let n = usize::try_from(left).map_or(SCAN_BLOCK, |n| n.min(SCAN_BLOCK));
+                self.data.resize(n, 0);
+                self.at = from;
+                if !input.read_at(from, &mut self.data)? {
+                    self.data.clear();
+                    return Ok(None);
+                }
+                0
+            }
+        };
+        Ok(self.data.get(offset..))
+    }
+}
+
 /// Finds the next marker at or after `from` in entropy-coded data: the
 /// first `FF` (or run of `FF` fill bytes) followed by a byte that is not
 /// `00` (a stuffed `FF` data byte) or RST0-7 (which belong to the scan).
-/// Returns where the `FF` run starts, or `None` if the input ends first.
+/// Returns where the `FF` run starts, or `None` if the `len`-byte input
+/// ends first.
 ///
-/// Reads the data in blocks, so a stream is read sequentially rather than
-/// byte by byte. A run of `FF` bytes may straddle two blocks.
-fn next_marker(input: &mut impl Input, from: u64) -> Result<Option<u64>> {
-    let Some(len) = input.len()? else {
-        return Ok(None);
-    };
-    let mut buf = alloc::vec![0u8; SCAN_BLOCK];
+/// Reads the data through `block`, in blocks, so a stream is read
+/// sequentially and only once. A run of `FF` bytes may straddle two blocks.
+fn next_marker(
+    input: &mut impl Input,
+    block: &mut Block,
+    from: u64,
+    len: u64,
+) -> Result<Option<u64>> {
     // Where the current run of `FF` bytes started, if we are in one.
     let mut run: Option<u64> = None;
     let mut at = from;
-    while at < len {
-        let n = usize::try_from(len.saturating_sub(at)).map_or(SCAN_BLOCK, |n| n.min(SCAN_BLOCK));
-        let Some(block) = buf.get_mut(..n) else {
-            break;
-        };
-        if !input.read_at(at, block)? {
-            break;
-        }
+    while let Some(bytes) = block.from(input, at, len)? {
         let offset = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
         let mut i = 0;
-        while let Some(rest) = block.get(i..).filter(|rest| !rest.is_empty()) {
+        while let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) {
             match run {
                 None => {
                     let Some(ff) = rest.iter().position(|&b| b == 0xFF) else {
@@ -362,7 +411,7 @@ fn next_marker(input: &mut impl Input, from: u64) -> Result<Option<u64>> {
                 }
             }
         }
-        at = offset(n);
+        at = offset(bytes.len());
     }
     Ok(None)
 }
@@ -475,29 +524,40 @@ impl Layout {
             .as_ref()
             .map_or(0, |s| u64::try_from(s.len()).unwrap_or(u64::MAX));
 
-        // How much the data behind the MPF segment moves.
+        // How each segment changes size; the new segment, if inserted, adds
+        // its length at `insert_at`.
         let size = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let changes: Vec<i64> = segments
+            .iter()
+            .zip(&fates)
+            .map(|(segment, fate)| {
+                let original = segment.end.saturating_sub(segment.start);
+                let now = match fate {
+                    Fate::Keep => original,
+                    Fate::Replace => new_len,
+                    Fate::Drop => 0,
+                };
+                size(now).saturating_sub(size(original))
+            })
+            .collect();
+        let growth = |from: usize| {
+            let inserted = match insert_at {
+                Some(at) if at >= from => size(new_len),
+                _ => 0,
+            };
+            changes
+                .iter()
+                .skip(from)
+                .fold(inserted, |sum, &change| sum.saturating_add(change))
+        };
+        // The MPF segment records where the secondary images are, relative to
+        // itself (they move by what changes behind it), and the primary
+        // image's size (which changes by everything up to EOI).
         let patched_mpf = match self.mpf {
             Some(m) => {
-                let mut delta = segments.iter().zip(&fates).skip(m.saturating_add(1)).fold(
-                    0i64,
-                    |delta, (segment, fate)| {
-                        let original = segment.end.saturating_sub(segment.start);
-                        let now = match fate {
-                            Fate::Keep => original,
-                            Fate::Replace => new_len,
-                            Fate::Drop => 0,
-                        };
-                        delta
-                            .saturating_add(size(now))
-                            .saturating_sub(size(original))
-                    },
-                );
-                if insert_at.is_some_and(|at| at > m) {
-                    delta = delta.saturating_add(size(new_len));
-                }
-                match segments.get(m).filter(|_| delta != 0) {
-                    Some(s) => patch_mpf(&read_range(input, s.marker_at..s.end)?, delta)
+                let (moved, grown) = (growth(m.saturating_add(1)), growth(0));
+                match segments.get(m).filter(|_| moved != 0 || grown != 0) {
+                    Some(s) => patch_mpf(&read_range(input, s.marker_at..s.end)?, moved, grown)
                         .map(|patched| (m, patched)),
                     None => None,
                 }
@@ -556,12 +616,13 @@ fn exif_segment(tiff: &[u8]) -> Result<Vec<u8>> {
     Ok(segment)
 }
 
-/// Rewrites the MP Entry offsets of an MPF segment after the data behind
-/// it grew by `delta` bytes. MPF offsets are relative to the MPF header,
-/// so they only change when something between the MPF segment and the
-/// secondary images changes size. Returns `None` if the MPF data cannot
-/// be parsed; the segment is then copied unchanged.
-fn patch_mpf(segment: &[u8], delta: i64) -> Option<Vec<u8>> {
+/// Rewrites the MP Entries of an MPF segment after a write: the offsets
+/// of the secondary images move by `moved`, the bytes that changed between
+/// the MPF segment and them (MPF offsets are relative to the MPF header),
+/// and the primary image's size (its entry has offset 0) by `grown`, the
+/// bytes that changed between its SOI and EOI. Returns `None` if the MPF
+/// data cannot be parsed; the segment is then copied unchanged.
+fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
     // FF E2 len(2) "MPF\0" then a TIFF structure.
     let mp_start = 8usize;
     let mp = segment.get(mp_start..)?;
@@ -573,25 +634,34 @@ fn patch_mpf(segment: &[u8], delta: i64) -> Option<Vec<u8>> {
     let at = usize::try_from(entry.data_offset().ok()?).ok()?;
     let len = usize::try_from(entry.byte_len().ok()?).ok()?;
     let mut out = segment.to_vec();
+    // Adds `delta` to the u32 at `field`.
+    let mut shift = |field: usize, delta: i64| -> Option<()> {
+        let bytes = out.get_mut(field..field.checked_add(4)?)?;
+        let value = order.u32(<[u8; 4]>::try_from(&*bytes).ok()?);
+        let value = u32::try_from(i64::from(value).checked_add(delta)?).ok()?;
+        bytes.copy_from_slice(&match order {
+            ByteOrder::LittleEndian => value.to_le_bytes(),
+            ByteOrder::BigEndian => value.to_be_bytes(),
+        });
+        Some(())
+    };
     for index in 0..len / 16 {
         // Each 16-byte MP Entry: attributes, size, offset, two dependents.
-        let field = mp_start
+        let size = mp_start
             .checked_add(at)?
             .checked_add(index.checked_mul(16)?)?
-            .checked_add(8)?;
-        let bytes: [u8; 4] = out.get(field..field.checked_add(4)?)?.try_into().ok()?;
-        let offset = order.u32(bytes);
-        // Offset 0 is the primary image itself.
-        if offset == 0 {
-            continue;
+            .checked_add(4)?;
+        let offset = size.checked_add(4)?;
+        let primary = segment
+            .get(offset..offset.checked_add(4)?)
+            .is_some_and(|bytes| bytes == [0; 4]);
+        if primary {
+            // A size that would go out of range was wrong to begin with:
+            // it stays as it was, and the offsets are still fixed.
+            let _ = shift(size, grown);
+        } else {
+            shift(offset, moved)?;
         }
-        let moved = u32::try_from(i64::from(offset).checked_add(delta)?).ok()?;
-        let encoded = match order {
-            ByteOrder::LittleEndian => moved.to_le_bytes(),
-            ByteOrder::BigEndian => moved.to_be_bytes(),
-        };
-        out.get_mut(field..field.checked_add(4)?)?
-            .copy_from_slice(&encoded);
     }
     Some(out)
 }
