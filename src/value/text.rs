@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::tiff::ByteOrder;
 use crate::value::{Value, ValueError};

@@ -10,7 +10,7 @@ use crate::container::{Input, Slice, read_range};
 use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
 
-/// Most bytes a payload may decode to: [`Limits::max_metadata`]'s default.
+/// Most bytes a payload may decode to: [`Limits::max_metadata`](field@Limits::max_metadata)'s default.
 const LIMIT: usize = Limits::DEFAULT.max_metadata;
 
 /// Where a metadata payload is stored, and how.

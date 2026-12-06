@@ -6,12 +6,12 @@
 //! [`Exif::byte_order`](crate::Exif::byte_order) and
 //! [`Value::ty`](crate::value::Value::ty).
 
-mod ifd;
+mod raw;
 mod view;
 
 use core::fmt;
 
-pub(crate) use self::ifd::{DataError, RawEntry, RawIfd};
+pub(crate) use self::raw::{DataError, RawEntry, RawIfd};
 #[cfg(any(feature = "std", feature = "tiff"))]
 pub(crate) use self::view::Paged;
 pub(crate) use self::view::View;

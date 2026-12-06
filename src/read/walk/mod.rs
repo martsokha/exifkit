@@ -5,9 +5,9 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Entry, Exif, Ifd, SourceLayout, default_parent, rank_of};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
-use crate::ifd::IfdKind;
+use crate::exif::{Exif, SourceLayout};
+use crate::ifd::{Entry, Ifd, IfdKind, default_parent, rank_of};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
@@ -687,3 +687,6 @@ fn next_in_chain(kind: IfdKind) -> Option<IfdKind> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

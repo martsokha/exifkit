@@ -27,11 +27,15 @@ Read, edit and write Exif metadata in pure Rust.
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
   not left behind. Rationals are stored exactly.
+- **Files or bare blocks**: `ExifReader` reads image files and bare Exif
+  blocks alike, and `ExifWriter` writes into files or encodes a bare block.
+  Both are configured once and reused.
 - **Streaming**: `ExifReader::read_from` reads only the metadata from any
-  `Read + Seek`, and `ExifWriter::write_stream` copies image data through without
-  holding it in memory.
-- **XMP and ICC**: the raw XMP packet and ICC profile are readable, and
-  always preserved byte for byte.
+  `Read + Seek`, and `ExifWriter::write_stream` copies image data through
+  without holding it in memory. A TIFF or raw file is walked in place.
+- **Exif, XMP and ICC as stored**: `container::exif`, `xmp` and
+  `icc_profile` return the raw blocks. Writing Exif preserves the others
+  byte for byte.
 - **Metadata stripping**: list every metadata block of a JPEG, PNG or TIFF
   file, and remove all but those the image needs to render.
 - **Small**: no dependencies by default, and `no_std + alloc` compatible.
@@ -73,6 +77,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`ExifReader` and `ExifWriter` are settings, not handles to a file: build one
+once and use it for any number of files, or for bare Exif blocks.
+
+```rust,no_run
+use exifkit::container;
+use exifkit::tiff::ByteOrder;
+use exifkit::{ExifReader, ExifWriter, Limits};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Fail on the first error instead of returning a partial result, and
+    // cap memory use tighter than the default.
+    let limits = Limits::DEFAULT.max_metadata(1 << 20);
+    let reader = ExifReader::new().strict(true).limits(limits);
+    let writer = ExifWriter::new().byte_order(ByteOrder::BigEndian);
+
+    for path in ["a.jpg", "b.png", "c.dng"] {
+        let data = std::fs::read(path)?;
+        let (exif, _) = reader.read(&data)?;
+        // The Exif block on its own: the TIFF structure, as stored in the file.
+        if let Some(block) = container::exif(&data)? {
+            assert_eq!(reader.read(&block)?.0, exif);
+        }
+        // A new block, for a format exifkit does not write itself.
+        let block: Vec<u8> = writer.encode(&exif)?;
+        println!("{path}: {} bytes of Exif", block.len());
+    }
+    Ok(())
+}
+```
+
+To remove metadata, list a file's blocks and keep only those the image
+needs to render: its ICC profile, JFIF and Adobe segments, and the PNG
+color and transparency chunks.
+
+```rust,no_run
+use exifkit::container;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jpg")?;
+    for block in container::blocks(&data)? {
+        println!("{:?} at {:?}", block.kind, block.range);
+    }
+    let (clean, removed) = container::strip(&data, |block| block.kind.is_rendering())?;
+    println!("removed {} blocks", removed.len());
+    std::fs::write("photo.jpg", clean)?;
+    Ok(())
+}
+```
+
 ## Specification
 
 exifkit targets **CIPA DC-008-2026 (Exif 3.1)**, also published as JEITA
@@ -86,7 +139,7 @@ It is copyrighted, so it is not included in this repository.
 |--------------|---------|------------------------------------------------------|
 | `std`        | yes     | `Read + Seek` APIs and `std::error::Error`           |
 | `jpeg`       | yes     | JPEG container                                       |
-| `tiff`       | yes     | Writing TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
+| `tiff`       | yes     | Writing, listing and stripping TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
 | `heif`       | yes     | HEIF/HEIC/AVIF container (detected, not yet read)    |

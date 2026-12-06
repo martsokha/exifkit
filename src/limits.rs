@@ -8,7 +8,15 @@
 /// Resource caps applied while parsing untrusted input: sizes, counts, depth.
 ///
 /// The defaults are generous enough for any real camera file and keep memory
-/// use linear in the input size.
+/// use linear in the input size. Start from [`Limits::DEFAULT`] and change
+/// what you need:
+///
+/// ```
+/// use exifkit::{ExifReader, Limits};
+///
+/// let limits = Limits::DEFAULT.max_metadata(1 << 20).max_alloc(Some(16 << 20));
+/// let reader = ExifReader::new().limits(limits);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -44,8 +52,50 @@ impl Limits {
         max_metadata: 64 * 1024 * 1024,
     };
 
+    /// Sets [`max_depth`](field@Limits::max_depth): how deeply IFD pointers may nest.
+    #[must_use]
+    pub const fn max_depth(mut self, max_depth: u8) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets [`max_ifds`](field@Limits::max_ifds): how many IFDs are visited in total.
+    #[must_use]
+    pub const fn max_ifds(mut self, max_ifds: u16) -> Self {
+        self.max_ifds = max_ifds;
+        self
+    }
+
+    /// Sets [`max_entries`](field@Limits::max_entries): how many entries one IFD may have.
+    #[must_use]
+    pub const fn max_entries(mut self, max_entries: u16) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Sets [`max_sub_ifds`](field@Limits::max_sub_ifds): how many SubIFDs one IFD may reference.
+    #[must_use]
+    pub const fn max_sub_ifds(mut self, max_sub_ifds: u16) -> Self {
+        self.max_sub_ifds = max_sub_ifds;
+        self
+    }
+
+    /// Sets [`max_alloc`](field@Limits::max_alloc): the allocation cap, or `None` to derive it.
+    #[must_use]
+    pub const fn max_alloc(mut self, max_alloc: Option<usize>) -> Self {
+        self.max_alloc = max_alloc;
+        self
+    }
+
+    /// Sets [`max_metadata`](field@Limits::max_metadata): the largest decoded metadata block.
+    #[must_use]
+    pub const fn max_metadata(mut self, max_metadata: usize) -> Self {
+        self.max_metadata = max_metadata;
+        self
+    }
+
     /// The cap for decoding a metadata block of a file of `input_len` bytes:
-    /// the allocation budget, but never more than [`Limits::max_metadata`].
+    /// the allocation budget, but never more than [`Limits::max_metadata`](field@Limits::max_metadata).
     #[must_use]
     pub(crate) const fn metadata_budget(&self, input_len: usize) -> usize {
         let budget = self.alloc_budget(input_len);

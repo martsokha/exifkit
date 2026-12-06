@@ -8,8 +8,8 @@ extern crate alloc;
 extern crate std;
 
 mod error;
+mod exif;
 mod limits;
-mod model;
 mod read;
 mod write;
 
@@ -21,7 +21,7 @@ pub mod tiff;
 pub mod value;
 
 pub use crate::error::{Error, Result};
+pub use crate::exif::Exif;
 pub use crate::limits::Limits;
-pub use crate::model::Exif;
 pub use crate::read::ExifReader;
 pub use crate::write::{ExifWriter, MakerNotePolicy};

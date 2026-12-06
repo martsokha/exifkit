@@ -4,7 +4,7 @@
 //! latitude and longitude signed by hemisphere, and the altitude with the
 //! surface it is measured from.
 
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::value::{Rational, Value, ValueError};
 
@@ -155,7 +155,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::model::tests_support::exif_with;
+    use crate::exif::tests_support::exif_with;
 
     fn r(num: u32, den: u32) -> Rational {
         Rational::new(num, den)

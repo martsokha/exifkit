@@ -6,7 +6,7 @@ use super::ExifWriter;
 use crate::container::dispatch::dispatch;
 use crate::container::{Format, Pieces, Slice};
 use crate::error::Result;
-use crate::model::Exif;
+use crate::exif::Exif;
 
 impl ExifWriter<'_> {
     /// Writes `exif` into `original` and returns the new file.
@@ -22,7 +22,7 @@ impl ExifWriter<'_> {
     ///   broken to rewrite safely (for example a truncated segment).
     /// - If the file's own Exif block cannot serve as the source:
     ///   [`Error::LimitExceeded`](crate::Error::LimitExceeded) when it is
-    ///   over [`Limits::max_metadata`](crate::Limits::max_metadata)
+    ///   over [`Limits::max_metadata`](field@crate::Limits::max_metadata)
     ///   (outside TIFF), or [`Error::Unsupported`](crate::Error::Unsupported)
     ///   when this build cannot decode it. Writing without it would silently
     ///   give a different file.
@@ -51,7 +51,7 @@ impl ExifWriter<'_> {
     /// Memory use is bounded by the metadata, not the image: the file's own
     /// Exif block (the encoder's source) is read only if this build can
     /// decode it, and at most
-    /// [`Limits::max_metadata`](crate::Limits::max_metadata) of it
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) of it
     /// (64 MiB by default; see [`ExifWriter::limits`]); a Brotli-compressed JPEG
     /// XL block is decompressed as it is read, with its output capped the
     /// same way. A TIFF or TIFF-based raw file is its own Exif block: the

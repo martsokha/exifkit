@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::value::{FromValue, Value, ValueError};
 
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn merges_subsec_and_offset() {
-        use crate::model::tests_support::exif_with;
+        use crate::exif::tests_support::exif_with;
         let exif = exif_with(&[
             (Tag::DATE_TIME_ORIGINAL, Value::ascii("2026:01:30 12:34:56")),
             (Tag::SUB_SEC_TIME_ORIGINAL, Value::ascii("12")),

@@ -4,8 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::IfdKind;
-use crate::model::{Entry, Exif};
+use crate::exif::Exif;
+use crate::ifd::{Entry, IfdKind};
 use crate::tag::{StringKind, Tag, TagInfo, Version};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::{

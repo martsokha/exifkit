@@ -49,7 +49,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 /// # Errors
 ///
 /// As [`xmp`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a
-/// packet over [`Limits::max_metadata`](crate::Limits::max_metadata)'s
+/// packet over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
 /// default.
 #[cfg(feature = "std")]
 pub fn xmp_from<R: std::io::Read + std::io::Seek>(
@@ -93,7 +93,7 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 /// # Errors
 ///
 /// As [`icc_profile`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for
-/// a profile over [`Limits::max_metadata`](crate::Limits::max_metadata)'s
+/// a profile over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
 /// default.
 #[cfg(feature = "std")]
 pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(

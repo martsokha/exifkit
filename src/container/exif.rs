@@ -1,16 +1,74 @@
-//! Turning a located Exif payload into a TIFF block: decoding compressed or
-//! hex-encoded payloads, under a fixed cap.
+//! A file's Exif block: reading its located payload and turning it into a
+//! TIFF block, decoding compressed or hex-encoded payloads under a cap.
 
 #[cfg(feature = "jxl-brob")]
 use core::ops::Range;
 
-use super::{Encoding, Input, Located};
+#[cfg(feature = "std")]
+use super::Stream;
+use super::{Encoding, Input, Located, Slice, locate_in};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::Result;
 
+/// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
+/// structure.
+///
+/// These are the bytes [`ExifReader`](crate::ExifReader) decodes: as stored,
+/// without the `Exif\0\0` some formats put before them, or decoded if the
+/// file keeps them compressed (JPEG XL `brob`) or as hex text (legacy PNG
+/// chunks). A TIFF file is its own Exif block, so it is all of the file.
+/// Returns `None` if there is none.
+///
+/// # Errors
+///
+/// As [`xmp`](super::xmp), plus [`Error::Unsupported`](crate::Error::Unsupported) for a block this build cannot
+/// decode, and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one that decodes to more than
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
+pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
+    let mut diagnostics = Diagnostics::default();
+    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
+    let Some(range) = located.exif else {
+        return Ok(None);
+    };
+    let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+    let end = usize::try_from(range.end)
+        .unwrap_or(usize::MAX)
+        .min(data.len());
+    let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
+    let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
+    let (tiff, _) = tiff_payload(payload, located.encoding, limit, &mut diagnostics)?;
+    Ok(Some(tiff))
+}
+
+/// [`exif`], read from a stream: only the walk and the block are read.
+///
+/// # Errors
+///
+/// As [`exif`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a
+/// block stored over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
+/// default, which a TIFF file usually is.
+#[cfg(feature = "std")]
+pub fn exif_from<R: std::io::Read + std::io::Seek>(
+    reader: R,
+) -> Result<Option<alloc::vec::Vec<u8>>> {
+    let mut input = Stream(reader);
+    let mut diagnostics = Diagnostics::default();
+    let located = locate_in(&mut input, &mut diagnostics, true)?;
+    let limits = crate::Limits::DEFAULT;
+    let limit = limits.metadata_budget(usize::MAX);
+    let read = read_tiff(
+        &mut input,
+        &located,
+        limit,
+        limits.max_metadata,
+        &mut diagnostics,
+    )?;
+    Ok(read.map(|(tiff, _)| tiff))
+}
+
 /// Most bytes a decoded metadata block may inflate to where no
 /// [`Limits`](crate::Limits) are passed in (`xmp`, `icc_profile`, sizing a
-/// JPEG XL Exif box): [`Limits::max_metadata`](crate::Limits::max_metadata)'s default.
+/// JPEG XL Exif box): [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 #[cfg(feature = "jxl")]
 pub(crate) const METADATA_LIMIT: usize = crate::Limits::DEFAULT.max_metadata;
 

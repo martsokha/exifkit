@@ -12,7 +12,7 @@ use super::extras::payload::Payload;
 use super::{Block, BlockKind, Format, Input, Located, Pieces, Slice};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::tiff::{Header, Paged, View};
 use crate::{ExifReader, ExifWriter};
@@ -71,8 +71,7 @@ impl Container for Tiff {
         let pieces = (|| {
             let header = Header::parse(&paged.header()?)?;
             let reader = View::paged(&paged, header.byte_order);
-            let (mut exif, diagnostics) =
-                Exif::from_reader(reader, header.ifd0_offset, &ExifReader::new());
+            let (mut exif, diagnostics) = ExifReader::new().walk(reader, header.ifd0_offset);
             reduce(&mut exif, &diagnostics, removed)?;
             exif.tiff_pieces(&ExifWriter::new(), &paged, header.magic)
         })();
@@ -307,3 +306,6 @@ fn tag(input: &mut impl Input, tag: u16) -> Result<Option<Payload>> {
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests;

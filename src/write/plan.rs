@@ -15,8 +15,8 @@ use super::value::{encode, put32};
 use super::{ExifWriter, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
+use crate::exif::Exif;
 use crate::ifd::IfdKind;
-use crate::model::Exif;
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type};
 use crate::value::FromValue;
@@ -222,7 +222,7 @@ fn kept_ranges(free: &[Range<u32>], also_free: Option<&Range<u32>>, len: u32) ->
 
 /// Whether the offset/length pair `tag` belongs to references data outside
 /// `source` (or, for an offset without its length, starts outside it).
-fn dangles(ifd: &crate::model::Ifd, tag: Tag, source_len: u64) -> bool {
+fn dangles(ifd: &crate::ifd::Ifd, tag: Tag, source_len: u64) -> bool {
     let Some((offsets_tag, lengths_tag)) =
         DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
     else {
@@ -846,4 +846,23 @@ const fn layout_error() -> Error {
 enum Item {
     Bytes(Vec<u8>),
     Copy(Range<u64>),
+}
+
+/// Rewriting a TIFF file, whose Exif data is its own structure: the model is
+/// written against the file (or a caller's source), keeping its magic
+/// number, and the image data is copied through by range.
+#[cfg(feature = "tiff")]
+impl Exif {
+    /// Plans a TIFF file rewritten against `source`, keeping `magic` (a raw
+    /// format's own). The pieces copy image data from `source` by range.
+    pub(crate) fn tiff_pieces(
+        &self,
+        options: &super::ExifWriter<'_>,
+        source: &dyn Source,
+        magic: u16,
+    ) -> Result<crate::container::Pieces> {
+        Plan::with_source(self, options, Some(source))?
+            .with_magic(magic)?
+            .pieces()
+    }
 }

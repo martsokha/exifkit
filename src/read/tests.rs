@@ -1,0 +1,256 @@
+#[cfg(any(feature = "jpeg", feature = "jxl"))]
+use alloc::vec::Vec;
+
+use super::*;
+#[cfg(feature = "jpeg")]
+use crate::diagnostic::DiagnosticKind;
+#[cfg(all(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+use crate::tag::Tag;
+
+/// A TIFF block with IFD0 = { Orientation = 6 }.
+#[cfg(any(feature = "jpeg", feature = "tiff"))]
+const TIFF: &[u8] = &[
+    b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[cfg(feature = "jpeg")]
+fn jpeg_with(app1: &[u8]) -> Vec<u8> {
+    let mut out = alloc::vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&u16::try_from(app1.len() + 2).unwrap().to_be_bytes());
+    out.extend_from_slice(app1);
+    out.extend_from_slice(&[0xFF, 0xDA, 0, 2, 0xFF, 0xD9]);
+    out
+}
+
+#[test]
+#[cfg(all(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+fn reads_every_container() {
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(TIFF);
+    let jpeg = jpeg_with(&app1);
+
+    let mut webp = b"RIFF\0\0\0\0WEBPEXIF".to_vec();
+    webp.extend_from_slice(&u32::try_from(TIFF.len()).unwrap().to_le_bytes());
+    webp.extend_from_slice(TIFF);
+    let riff_len = u32::try_from(webp.len() - 8).unwrap();
+    webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+
+    for data in [&jpeg[..], TIFF, &webp] {
+        let (exif, diagnostics) = ExifReader::new().read(data).unwrap();
+        assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        #[cfg(feature = "std")]
+        assert_eq!(
+            ExifReader::new()
+                .read_from(std::io::Cursor::new(data))
+                .unwrap(),
+            (exif, diagnostics)
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn exif_after_the_scan_is_read_and_removed() {
+    // SOI, a scan with entropy data, then the Exif APP1, then EOI.
+    let mut data = alloc::vec![0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0x12, 0xFF, 0x00, 0x34];
+    data.extend_from_slice(&jpeg_with(&[b"Exif\0\0", TIFF].concat())[2..]);
+    let (exif, diagnostics) = ExifReader::new().read(&data).unwrap();
+    assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+    assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
+    let fast = ExifReader::new().scan_image_data(false);
+    assert!(matches!(fast.read(&data), Err(Error::NoExif)));
+    #[cfg(feature = "std")]
+    {
+        let cursor = || std::io::Cursor::new(&data);
+        assert_eq!(
+            ExifReader::new().read_from(cursor()).unwrap(),
+            (exif, diagnostics)
+        );
+        assert!(matches!(fast.read_from(cursor()), Err(Error::NoExif)));
+    }
+    let stripped = crate::container::remove_exif(&data).unwrap();
+    assert!(matches!(
+        ExifReader::new().read(&stripped),
+        Err(Error::NoExif)
+    ));
+}
+
+#[test]
+#[cfg(feature = "tiff")]
+fn reads_a_bare_block_with_or_without_its_jpeg_header() {
+    let prefixed = [b"Exif\0\0", TIFF].concat();
+    let (exif, diagnostics) = ExifReader::new().read(TIFF).unwrap();
+    assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        ExifReader::new().read(&prefixed).unwrap(),
+        (exif.clone(), diagnostics.clone())
+    );
+    #[cfg(feature = "std")]
+    for block in [TIFF, &prefixed[..]] {
+        assert_eq!(
+            ExifReader::new()
+                .read_from(std::io::Cursor::new(block))
+                .unwrap(),
+            (exif.clone(), diagnostics.clone())
+        );
+    }
+    // Offsets are relative to the block, after its header.
+    let mut broken = TIFF.to_vec();
+    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let offset = |data: &[u8]| {
+        let (_, d) = ExifReader::new().read(data).unwrap();
+        d.iter().next().and_then(|d| d.offset)
+    };
+    assert_eq!(offset(&broken), Some(10_000));
+    assert_eq!(offset(&[b"Exif\0\0", &broken[..]].concat()), Some(10_000));
+    assert!(matches!(
+        ExifReader::new().read(b"Exif\0\0junk"),
+        Err(Error::InvalidHeader)
+    ));
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn container_exif_is_the_block_the_reader_decodes() {
+    let mut app1 = EXIF_HEADER.to_vec();
+    app1.extend_from_slice(TIFF);
+    let jpeg = jpeg_with(&app1);
+    let block = container::exif(&jpeg).unwrap().unwrap();
+    assert!(matches!(block, alloc::borrow::Cow::Borrowed(_)));
+    assert_eq!(&*block, TIFF);
+    assert_eq!(
+        ExifReader::new().read(&block).unwrap().0,
+        ExifReader::new().read(&jpeg).unwrap().0
+    );
+    #[cfg(feature = "std")]
+    assert_eq!(
+        container::exif_from(std::io::Cursor::new(&jpeg))
+            .unwrap()
+            .as_deref(),
+        Some(TIFF)
+    );
+    assert_eq!(container::exif(&jpeg_with(b"")).ok().flatten(), None);
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn no_exif_and_unknown_format() {
+    let jfif = [
+        0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xDA, 0, 2, 0xFF, 0xD9,
+    ];
+    assert!(matches!(ExifReader::new().read(&jfif), Err(Error::NoExif)));
+    assert!(matches!(
+        ExifReader::new().read(b"GIF89a\0\0\0\0\0\0"),
+        Err(Error::UnknownFormat)
+    ));
+    assert!(matches!(
+        ExifReader::new().read(b""),
+        Err(Error::UnknownFormat)
+    ));
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn ifd_offsets_are_file_relative() {
+    // Replace Orientation with a Make (ASCII) whose 100 bytes would sit
+    // at TIFF offset 10_000, far out of bounds.
+    let mut tiff = TIFF.to_vec();
+    tiff[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    let jpeg = jpeg_with(&app1);
+    let tiff_start: u64 = 2 + 4 + 6; // SOI, APP1 marker and length, "Exif\0\0"
+    let (_, from_tiff) = ExifReader::new().read(&tiff).unwrap();
+    let (_, from_file) = ExifReader::new().read(&jpeg).unwrap();
+    let first = |d: &Diagnostics| d.iter().next().and_then(|d| d.offset);
+    assert_eq!(first(&from_tiff), Some(10_000));
+    assert_eq!(first(&from_file), Some(10_000 + tiff_start));
+    let strict = ExifReader::new().strict(true).read(&jpeg);
+    assert!(
+        matches!(strict, Err(Error::Malformed { offset, .. }) if offset == 10_000 + tiff_start)
+    );
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn container_diagnostics_reach_strict_mode() {
+    // APP1 declares more bytes than the file has.
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(TIFF);
+    let mut data = jpeg_with(&app1);
+    data.truncate(4 + 2 + app1.len() - 1);
+    let (_, diagnostics) = ExifReader::new().read(&data).unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+    let strict = ExifReader::new().strict(true).read(&data);
+    assert!(matches!(strict, Err(Error::Malformed { .. })));
+}
+
+/// A JPEG XL container whose Exif is a `brob` box: `brotli -q 11` of a
+/// zero offset and an empty little-endian TIFF block.
+#[cfg(all(feature = "jxl", feature = "std"))]
+fn jxl_with_brob() -> Vec<u8> {
+    let mut out = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    let compressed: &[u8] = &[
+        0xa1, 0x88, 0x00, 0xc0, 0x3f, 0x0d, 0x90, 0xa4, 0x82, 0x30, 0x0c, 0x0a, 0x04, 0x80, 0xba,
+        0x01,
+    ];
+    out.extend_from_slice(&u32::try_from(12 + compressed.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(b"brobExif");
+    out.extend_from_slice(compressed);
+    out.extend_from_slice(b"\0\0\0\x0Ajxlc\xFF\x0A");
+    out
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn streamed_brotli_exif_reads_as_in_memory() {
+    let data = jxl_with_brob();
+    let (in_memory, _) = ExifReader::new().read(&data).unwrap();
+    let (streamed, _) = ExifReader::new()
+        .read_from(std::io::Cursor::new(&data))
+        .unwrap();
+    assert_eq!(streamed, in_memory);
+    // `max_metadata` bounds the decompressed block on both paths.
+    let tight = ExifReader::new().limits(crate::Limits {
+        max_metadata: 8,
+        ..crate::Limits::DEFAULT
+    });
+    assert!(matches!(tight.read(&data), Err(Error::LimitExceeded(_))));
+    assert!(matches!(
+        tight.read_from(std::io::Cursor::new(&data)),
+        Err(Error::LimitExceeded(_))
+    ));
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn corrupt_brotli_errors_agree_on_both_paths() {
+    use alloc::string::ToString;
+
+    // Found by fuzzing: both paths must report the same file offset.
+    let mut data = jxl_with_brob();
+    let at = data.windows(8).position(|w| w == b"brobExif").unwrap() + 8;
+    data[at..at + 4].copy_from_slice(b"junk");
+    let in_memory = ExifReader::new().read(&data).unwrap_err().to_string();
+    let streamed = ExifReader::new()
+        .read_from(std::io::Cursor::new(&data))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(in_memory, streamed);
+    assert!(
+        in_memory.contains(&alloc::format!("offset {at}")),
+        "{in_memory}"
+    );
+}
+
+#[test]
+#[cfg(all(feature = "jxl", feature = "std", not(feature = "jxl-brob")))]
+fn undecodable_exif_fails_before_reading_it() {
+    let data = jxl_with_brob();
+    assert!(matches!(
+        ExifReader::new().read_from(std::io::Cursor::new(&data)),
+        Err(Error::Unsupported { .. })
+    ));
+}

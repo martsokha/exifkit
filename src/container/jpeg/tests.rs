@@ -554,3 +554,141 @@ mod splice {
         );
     }
 }
+
+mod blocks {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use crate::container::blocks::tests::*;
+    use crate::container::{Block, BlockKind, blocks, strip};
+
+    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xFF, marker];
+        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    const SCAN: &[u8] = &[0xFF, 0xDA, 0, 3, 1, 0x12, 0xFF, 0x00, 0x34];
+
+    /// Every kind of block, before the scan, between two scans, and
+    /// after EOI.
+    fn sample() -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        for (marker, payload) in [
+            (0xE0, &b"JFIF\0\x01\x02"[..]),
+            (0xE1, b"Exif\0\0II*\0\x08\0\0\0"),
+            (0xE1, b"http://ns.adobe.com/xap/1.0/\0<x/>"),
+            (0xE1, b"http://ns.adobe.com/xmp/extension/\0part"),
+            (0xE2, b"ICC_PROFILE\0\x01\x01icc"),
+            (0xE2, b"MPF\0MM\0*"),
+            (0xEC, b"Ducky\0\0"),
+            (0xED, b"Photoshop 3.0\08BIM"),
+            (0xEE, b"Adobe\0\x64\0\0\0\0\x01"),
+            (0xFE, b"a comment"),
+            (0xDB, &[0; 5]),
+        ] {
+            out.extend(segment(marker, payload));
+        }
+        out.extend_from_slice(SCAN);
+        out.extend(segment(0xE1, b"http://ns.adobe.com/xap/1.0/\0<y/>"));
+        out.extend_from_slice(SCAN);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]); // a secondary image
+        out
+    }
+
+    #[test]
+    fn lists_every_block_in_order() {
+        use BlockKind::*;
+        let data = sample();
+        let found = blocks(&data).unwrap();
+        assert_eq!(
+            kinds(&found),
+            [
+                Jfif,
+                Exif,
+                Xmp,
+                ExtendedXmp,
+                Icc,
+                Mpf,
+                JpegApp(12),
+                Photoshop,
+                Adobe,
+                Comment,
+                Xmp,
+                Trailer
+            ]
+        );
+        assert_eq!(found[0].range.start, 2);
+        assert_eq!(found.last().unwrap().range.end, data.len() as u64);
+    }
+
+    #[test]
+    fn jfif_thumbnails_and_jfxx_go_but_jfif_stays() {
+        use BlockKind::*;
+        // JFIF 1.02, 72×72 dpi, a 2×1 RGB thumbnail; then a JFXX segment.
+        let header = b"JFIF\0\x01\x02\x01\0\x48\0\x48";
+        let mut jfif = header.to_vec();
+        jfif.extend_from_slice(&[2, 1, 10, 20, 30, 40, 50, 60]);
+        let mut data = vec![0xFF, 0xD8];
+        data.extend(segment(0xE0, &jfif));
+        data.extend(segment(0xE0, b"JFXX\0\x13\xFF\xD8\xFF\xD9"));
+        data.extend_from_slice(SCAN);
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        let found = blocks(&data).unwrap();
+        assert_eq!(kinds(&found), [Jfif, JfifThumbnail, Jfxx]);
+        // The thumbnail is its 2×1 pixels, inside the JFIF segment.
+        assert_eq!(found[1].range.end - found[1].range.start, 6);
+        assert!(found[0].range.start < found[1].range.start);
+        assert_eq!(found[0].range.end, found[1].range.end);
+
+        let (out, removed) = strip(&data, rendering).unwrap();
+        assert_eq!(kinds(&removed), [JfifThumbnail, Jfxx]);
+        let mut bare = header.to_vec();
+        bare.extend_from_slice(&[0, 0]);
+        let mut expected = vec![0xFF, 0xD8];
+        expected.extend(segment(0xE0, &bare));
+        expected.extend_from_slice(SCAN);
+        expected.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(out, expected);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Jfif]);
+
+        // Dropping the JFIF segment takes its thumbnail with it, even if
+        // `keep` keeps the thumbnail; the segment is cut once.
+        let mut without = vec![0xFF, 0xD8];
+        without.extend_from_slice(SCAN);
+        without.extend_from_slice(&[0xFF, 0xD9]);
+        for keep_thumbnail in [true, false] {
+            let (out, removed) =
+                strip(&data, |block| block.kind == JfifThumbnail && keep_thumbnail).unwrap();
+            assert_eq!(kinds(&removed), [Jfif, JfifThumbnail, Jfxx]);
+            assert_eq!(out, without);
+        }
+    }
+
+    #[test]
+    fn strips_all_but_rendering_blocks() {
+        let data = sample();
+        for (keep, keeps_exif) in [(rendering as fn(&Block) -> bool, false), (with_exif, true)] {
+            let (out, removed) = strip(&data, keep).unwrap();
+            assert_clean(&out, keep);
+            assert!(removed.iter().all(|block| !keep(block)));
+            let removed_len: u64 = removed.iter().map(|b| b.range.end - b.range.start).sum();
+            assert_eq!(out.len() as u64, data.len() as u64 - removed_len);
+            // The scans and the structure are untouched.
+            assert_eq!(out.windows(SCAN.len()).filter(|w| *w == SCAN).count(), 2);
+            assert!(out.ends_with(&[0xFF, 0xD9]));
+            assert_eq!(
+                blocks(&out)
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.kind == BlockKind::Exif),
+                keeps_exif
+            );
+        }
+        // Nothing left to remove: the file comes back as it was.
+        let (out, _) = strip(&data, rendering).unwrap();
+        assert_eq!(strip(&out, rendering).unwrap(), (out, vec![]));
+    }
+}

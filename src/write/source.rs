@@ -9,7 +9,7 @@ use super::ExifWriter;
 use crate::container::{self, Input, Located};
 use crate::diagnostic::{Diagnostics, Limit};
 use crate::error::{Error, Result};
-use crate::model::Exif;
+use crate::exif::Exif;
 
 /// The new TIFF block for a file whose Exif payload is at `located`, built
 /// against the file's own block (or `options.source`), so that it is a
@@ -32,7 +32,7 @@ pub(crate) fn block_for(
 ///
 /// Memory stays bounded by the metadata: a block this build cannot decode
 /// fails before it is read; a raw block over
-/// [`Limits::max_metadata`](crate::Limits::max_metadata) is refused; a
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) is refused; a
 /// compressed one is decompressed as it is read, output capped the same way.
 ///
 /// # Errors

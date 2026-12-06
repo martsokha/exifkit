@@ -10,8 +10,6 @@ mod plan;
 mod source;
 #[cfg(test)]
 mod tests;
-#[cfg(feature = "tiff")]
-mod tiff;
 mod value;
 
 use alloc::vec::Vec;
@@ -19,7 +17,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "container")]
 pub(crate) use self::source::block_for;
 use crate::error::Result;
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tiff::ByteOrder;
 
 /// What to do with the MakerNote, whose offsets assume it stays in place.
@@ -104,7 +102,7 @@ impl<'a> ExifWriter<'a> {
 
     /// Caps for decoding a file's own Exif block, which
     /// [`ExifWriter::write`] uses as the source:
-    /// [`Limits::max_metadata`](crate::Limits::max_metadata) bounds how
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bounds how
     /// much of it is read and decoded. Default:
     /// [`Limits::DEFAULT`](crate::Limits::DEFAULT).
     #[must_use]

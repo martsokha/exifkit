@@ -319,3 +319,77 @@ mod splice {
         );
     }
 }
+
+mod blocks {
+    use alloc::vec::Vec;
+
+    use crate::container::blocks::tests::*;
+    use crate::container::png::crc32;
+    use crate::container::{BlockKind, blocks, strip};
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+        out
+    }
+
+    fn sample() -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, data) in [
+            (b"IHDR", &[0u8; 13][..]),
+            (b"gAMA", &[0, 0, 0xB1, 0x8F]),
+            (b"eXIf", b"II*\0\x08\0\0\0"),
+            (b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0<x/>"),
+            (b"tEXt", b"Comment\0hello"),
+            (
+                b"tEXt",
+                b"Raw profile type APP1\0\nAPP1\n      4\n3c782f3e\n",
+            ),
+            (b"tIME", &[7, 0xE9, 1, 1, 0, 0, 0]),
+            (b"vpAg", &[0; 9]),
+            (b"IDAT", &[1, 2, 3]),
+            (b"IEND", &[]),
+        ] {
+            out.extend(chunk(kind, data));
+        }
+        out.extend_from_slice(b"trailing");
+        out
+    }
+
+    #[test]
+    fn lists_and_strips_ancillary_chunks() {
+        use BlockKind::*;
+        let data = sample();
+        // `Raw profile type APP1` is XMP once decoded; without
+        // `png-legacy` it cannot be, and is just text.
+        let app1 = if cfg!(feature = "png-legacy") {
+            Xmp
+        } else {
+            Text
+        };
+        assert_eq!(
+            kinds(&blocks(&data).unwrap()),
+            [
+                PngChunk(*b"gAMA"),
+                Exif,
+                Xmp,
+                Text,
+                app1,
+                Time,
+                PngChunk(*b"vpAg"),
+                Trailer
+            ]
+        );
+        let (out, removed) = strip(&data, rendering).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [Exif, Xmp, Text, app1, Time, PngChunk(*b"vpAg"), Trailer]
+        );
+        assert_clean(&out, rendering);
+        assert!(out.ends_with(&chunk(b"IEND", &[])));
+        let (out, _) = strip(&data, with_exif).unwrap();
+        assert_eq!(kinds(&blocks(&out).unwrap()), [PngChunk(*b"gAMA"), Exif]);
+    }
+}

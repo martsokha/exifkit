@@ -14,40 +14,45 @@ mod blocks;
 #[cfg(feature = "jxl")]
 mod bmff;
 pub(crate) mod dispatch;
+mod exif;
 mod extras;
 mod input;
 #[cfg(feature = "jpeg")]
 pub(crate) mod jpeg;
 #[cfg(feature = "jxl")]
 pub(crate) mod jxl;
-mod payload;
 mod pieces;
-mod splice;
+mod remove;
 #[cfg(feature = "tiff")]
 pub(crate) mod tiff;
 
 pub use self::blocks::{Block, BlockKind, blocks, strip};
 #[cfg(feature = "std")]
 pub use self::blocks::{blocks_from, strip_stream};
+#[cfg(feature = "jxl")]
+pub(crate) use self::exif::METADATA_LIMIT;
+#[cfg(feature = "container")]
+pub(crate) use self::exif::decodable;
+#[cfg(feature = "jxl-brob")]
+pub(crate) use self::exif::decode_brob;
+pub use self::exif::exif;
+#[cfg(feature = "std")]
+pub use self::exif::exif_from;
+pub(crate) use self::exif::read_tiff;
+#[cfg(feature = "container")]
+pub(crate) use self::exif::tiff_payload;
 pub use self::extras::{icc_profile, xmp};
 #[cfg(feature = "std")]
 pub use self::extras::{icc_profile_from, xmp_from};
-#[cfg(feature = "jxl")]
-pub(crate) use self::payload::METADATA_LIMIT;
-#[cfg(feature = "container")]
-pub(crate) use self::payload::decodable;
-#[cfg(feature = "jxl-brob")]
-pub(crate) use self::payload::decode_brob;
-pub(crate) use self::payload::{read_tiff, tiff_payload};
 pub(crate) use self::pieces::{Pieces, read_range};
-pub use self::splice::remove_exif;
+pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
-pub use self::splice::remove_exif_stream;
+pub use self::remove::remove_exif_stream;
 #[cfg(all(
     test,
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
-pub(crate) use self::splice::splice;
+pub(crate) use self::remove::splice;
 #[cfg(feature = "png")]
 pub(crate) mod png;
 #[cfg(feature = "webp")]
@@ -182,62 +187,6 @@ pub(crate) struct Located {
     pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
     pub(crate) encoding: Encoding,
-}
-
-/// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
-/// structure.
-///
-/// These are the bytes [`ExifReader`](crate::ExifReader) decodes: as stored,
-/// without the `Exif\0\0` some formats put before them, or decoded if the
-/// file keeps them compressed (JPEG XL `brob`) or as hex text (legacy PNG
-/// chunks). A TIFF file is its own Exif block, so it is all of the file.
-/// Returns `None` if there is none.
-///
-/// # Errors
-///
-/// As [`xmp`], plus [`Error::Unsupported`] for a block this build cannot
-/// decode, and [`Error::LimitExceeded`] for one that decodes to more than
-/// [`Limits::max_metadata`](crate::Limits::max_metadata)'s default.
-pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
-    let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
-    let Some(range) = located.exif else {
-        return Ok(None);
-    };
-    let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-    let end = usize::try_from(range.end)
-        .unwrap_or(usize::MAX)
-        .min(data.len());
-    let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
-    let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
-    let (tiff, _) = tiff_payload(payload, located.encoding, limit, &mut diagnostics)?;
-    Ok(Some(tiff))
-}
-
-/// [`exif`], read from a stream: only the walk and the block are read.
-///
-/// # Errors
-///
-/// As [`exif`], plus [`Error::Io`], and [`Error::LimitExceeded`] for a
-/// block stored over [`Limits::max_metadata`](crate::Limits::max_metadata)'s
-/// default, which a TIFF file usually is.
-#[cfg(feature = "std")]
-pub fn exif_from<R: std::io::Read + std::io::Seek>(
-    reader: R,
-) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = Stream(reader);
-    let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut input, &mut diagnostics, true)?;
-    let limits = crate::Limits::DEFAULT;
-    let limit = limits.metadata_budget(usize::MAX);
-    let read = read_tiff(
-        &mut input,
-        &located,
-        limit,
-        limits.max_metadata,
-        &mut diagnostics,
-    )?;
-    Ok(read.map(|(tiff, _)| tiff))
 }
 
 /// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG

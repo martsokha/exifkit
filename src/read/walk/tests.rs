@@ -2,11 +2,11 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::walk::MAX_BAD_ENTRIES;
-use super::*;
+use super::{MAX_BAD_ENTRIES, *};
 use crate::diagnostic::{Limit, Severity};
+use crate::error::Error;
 use crate::tag::Orientation;
-use crate::tiff::Type;
+use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
 use crate::{ExifReader, ExifWriter, Limits};
 

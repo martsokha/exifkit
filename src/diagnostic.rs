@@ -324,17 +324,17 @@ impl IntoIterator for Diagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Limit {
-    /// [`Limits::max_depth`](crate::Limits::max_depth).
+    /// [`Limits::max_depth`](field@crate::Limits::max_depth).
     Depth,
-    /// [`Limits::max_ifds`](crate::Limits::max_ifds).
+    /// [`Limits::max_ifds`](field@crate::Limits::max_ifds).
     Ifds,
-    /// [`Limits::max_entries`](crate::Limits::max_entries).
+    /// [`Limits::max_entries`](field@crate::Limits::max_entries).
     Entries,
-    /// [`Limits::max_sub_ifds`](crate::Limits::max_sub_ifds).
+    /// [`Limits::max_sub_ifds`](field@crate::Limits::max_sub_ifds).
     SubIfds,
-    /// [`Limits::max_alloc`](crate::Limits::max_alloc).
+    /// [`Limits::max_alloc`](field@crate::Limits::max_alloc).
     Alloc,
-    /// [`Limits::max_metadata`](crate::Limits::max_metadata).
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata).
     Metadata,
 }
 

@@ -6,9 +6,8 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::error::Error;
-use crate::ifd::IfdKind;
-use crate::model::Entry;
-use crate::model::tests_support::exif_with;
+use crate::exif::tests_support::exif_with;
+use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Namespace, Tag};
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};

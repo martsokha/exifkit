@@ -26,7 +26,7 @@ use crate::error::Error;
 #[cfg(feature = "container")]
 use crate::error::Result;
 #[cfg(feature = "container")]
-use crate::model::Exif;
+use crate::exif::Exif;
 
 /// What every container format does. Each reads the input's length itself
 /// ([`Input::known_len`]) where it needs it.
