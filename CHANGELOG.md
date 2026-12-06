@@ -77,6 +77,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- JPEG: an Exif APP1 segment after the scan, or between the scans of a
+  progressive JPEG, is now found and removed. `Exif::read` used to return
+  `Error::NoExif` for such a file, and `remove_exif` left the segment in
+  place, where other readers still found it. Reading reports it as
+  `DiagnosticKind::ExifAfterImageData` and uses it only if there is no Exif
+  before the scan; writing moves it there. This reads the whole file, so the
+  new `ReadOptions::scan_image_data(false)` restores the header-only
+  `read_from`. (#13)
+- JPEG: writing now updates the primary image's size in the MPF index (it
+  counts from SOI to EOI) when the write changes it. Before, any Exif edit
+  that changed the block's size left it stale; only the secondary images'
+  offsets were patched.
 - `Limits::max_sub_ifds` now applies per IFD, across all of its SubIFDs tags.
   Before, an IFD with duplicate SubIFDs tags could exceed the limit, and a
   written file then read back with SubIFDs missing.

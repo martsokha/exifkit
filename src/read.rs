@@ -28,7 +28,8 @@ impl Exif {
     /// [`Severity::Error`](crate::Severity::Error), including container ones.
     pub fn read_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
-        let located = container::locate_in(&mut Slice(data), &mut diagnostics)?;
+        let located =
+            container::locate_in(&mut Slice(data), &mut diagnostics, options.scan_image_data)?;
         let range = located.exif.clone().ok_or(Error::NoExif)?;
         // A compressed JPEG XL block is decoded from the file's range, as
         // `read_from` does, so both report the same (file) offsets.
@@ -65,6 +66,10 @@ impl Exif {
     /// in place: its IFDs, values and thumbnail are read on demand (through
     /// a small page cache), never its image data.
     ///
+    /// A JPEG is read to its end by default, to find an Exif segment placed
+    /// after the image data; [`ReadOptions::scan_image_data`] turns that
+    /// off, so only the marker headers before the scan are read.
+    ///
     /// # Errors
     ///
     /// As [`Exif::read`], plus [`Error::Io`].
@@ -89,7 +94,7 @@ impl Exif {
 
         let mut diagnostics = Diagnostics::default();
         let mut stream = container::Stream(reader);
-        let located = container::locate_in(&mut stream, &mut diagnostics)?;
+        let located = container::locate_in(&mut stream, &mut diagnostics, options.scan_image_data)?;
         let range = located.exif.clone().ok_or(Error::NoExif)?;
         // Budget from the whole file, as `read_with` does, so both paths agree.
         let total = container::Input::len(&mut stream)?.unwrap_or(range.end);
@@ -220,6 +225,30 @@ mod tests {
                 (exif, diagnostics)
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "jpeg")]
+    fn exif_after_the_scan_is_read_and_removed() {
+        // SOI, a scan with entropy data, then the Exif APP1, then EOI.
+        let mut data = alloc::vec![0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0x12, 0xFF, 0x00, 0x34];
+        data.extend_from_slice(&jpeg_with(&[b"Exif\0\0", TIFF].concat())[2..]);
+        let (exif, diagnostics) = Exif::read(&data).unwrap();
+        assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+        assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
+        let fast = ReadOptions::DEFAULT.scan_image_data(false);
+        assert!(matches!(Exif::read_with(&data, &fast), Err(Error::NoExif)));
+        #[cfg(feature = "std")]
+        {
+            let cursor = || std::io::Cursor::new(&data);
+            assert_eq!(Exif::read_from(cursor()).unwrap(), (exif, diagnostics));
+            assert!(matches!(
+                Exif::read_from_with(cursor(), &fast),
+                Err(Error::NoExif)
+            ));
+        }
+        let stripped = crate::remove_exif(&data).unwrap();
+        assert!(matches!(Exif::read(&stripped), Err(Error::NoExif)));
     }
 
     #[test]

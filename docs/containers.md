@@ -43,7 +43,8 @@ What we do differently from this design:
   `remove_exif` refuses TIFF, since its metadata is the file's structure.
 - **JPEG:** an Exif block over 65,527 bytes is `Error::TooLarge`. We never
   shrink it silently. Duplicate Exif APP1 segments are kept on write (only
-  the first is replaced) and removed by `remove_exif`. MPF offsets are
+  the first is replaced) and removed by `remove_exif`, including those
+  after the scan or between the scans of a progressive JPEG (up to EOI). MPF offsets are
   patched only when the Exif segment changes size behind the MPF
   segment.
 - **PNG:** writing keeps a single `eXIf`. Extra `eXIf` chunks and the
@@ -57,9 +58,14 @@ What we do differently from this design:
   through the same `Input` trait the reader uses. `write_into` and
   `remove_exif` run it over a slice, `write_stream` over a `Read + Seek`,
   so both give identical output (checked on the corpus and by the
-  `write_into` fuzz target). Only marker and chunk headers, Exif headers,
-  the MPF segment, text-chunk keywords, the `VP8X` flags and the first
-  bytes of a WebP bitstream are read. The file's own Exif block is read as
+  `write_into` fuzz target). Planning reads only marker and chunk headers,
+  Exif headers, the MPF segment, text-chunk keywords, the `VP8X` flags and
+  the first bytes of a WebP bitstream, except in a JPEG: there it also
+  searches the scan data for the markers after it, up to EOI, reading each
+  byte once (in 64 KiB blocks). So `write_stream` reads a JPEG twice, once
+  to plan and once to copy it, and other formats about once. The plan is
+  made in a single walk, which also finds the writer's source block. The
+  file's own Exif block is read as
   the writer's source only if this build can decode it, at most 64 MiB of
   it (`Limits::max_metadata`), growing as bytes arrive rather than preallocated
   from a length field. A `brob` block is decompressed straight from the
@@ -105,9 +111,19 @@ Exif).
 **Read**
 
 - Walk the markers from SOI. Read each segment's 2-byte length and skip
-  it. **Stop at SOS** (0xFFDA), because metadata never comes after the
-  scan in practice. Skip fill bytes (`FF FF …`). RST0–7, SOI and EOI
-  have no length field.
+  it. Skip fill bytes (`FF FF …`). TEM, RST0–7, SOI and EOI have no
+  length field.
+- **Past SOS, up to EOI.** Metadata usually comes before the scan, but an
+  Exif APP1 may follow it, or sit between the scans of a progressive
+  JPEG, and other readers find it there. So the walk goes on through the
+  entropy-coded data: there `FF 00` is a stuffed data byte and RST0–7
+  belong to the scan, so any other `FF xx` is a real marker. The data is
+  read in 64 KiB blocks. An Exif APP1 found there is reported as
+  `ExifAfterImageData`, and used only if there is none before the scan
+  (otherwise it is a `DuplicateExif`). This reads the whole file, so
+  `ReadOptions::scan_image_data(false)` turns it off: `read_from` then
+  reads only the marker headers before SOS. Data after EOI (secondary
+  MPF images) is not this image's and is not walked.
 - The first APP1 whose payload starts with `Exif\0\0` is the Exif block.
   **quirk:** also accept `Exif\0\xFF` and `Exif` followed directly by the
   TIFF header, and report a diagnostic.
@@ -121,8 +137,9 @@ Exif).
 
 **Write**
 
-- Replace the payload of the existing Exif APP1 in place. If there is
-  none, insert a new APP1 **right after SOI, or right after APP0 JFIF**
+- Replace the payload of the existing Exif APP1 in place. If the only
+  one is after the scan, drop it and write the new one in the usual place
+  instead. If there is none, insert a new APP1 **right after SOI, or right after APP0 JFIF**
   if one is there (JFIF requires APP0 to come first). The Exif spec says
   "immediately after SOI", so for files with JFIF we break that rule and
   keep JFIF's.
@@ -134,14 +151,15 @@ Exif).
   `Error::TooLarge`. We never write a truncated or wrapped length. There
   is no standard way to split Exif across several APP1 segments, and we
   will not invent one.
-- **MPF caution:** MPF (APP2) stores the offsets of the secondary images
-  (for example a depth map or a gain map) relative to its own position
-  in the file. When the Exif APP1 changes size, everything after it
-  moves, but those offsets are relative to the MPF marker, which moves by
-  the same amount, so they stay valid as long as the MPF segment comes
-  after the Exif segment. If an MPF segment comes *before* the Exif APP1
-  (rare), we report a diagnostic and shift its stored offsets by the
-  size change. This needs a minimal MPF index parser, `container/jpeg/mpf.rs`.
+- **MPF:** the MPF segment (APP2) records each image's size and offset.
+  The offsets of the secondary images (a depth map, a gain map) are
+  relative to the MPF header, so they move only by what changes between
+  the MPF segment and them: nothing when the Exif segment comes first, as
+  it usually does. The primary image's entry (offset 0) records its size
+  from SOI to EOI, which changes by every byte the write adds or removes.
+  Both are patched when they change; an MPF segment we cannot parse is
+  copied unchanged, and a primary size that would go out of range stays
+  as it was.
 
 ## TIFF (and TIFF-based raw files)
 

@@ -24,7 +24,7 @@ pub(crate) use self::payload::METADATA_LIMIT;
 pub(crate) use self::payload::decode_brob;
 pub(crate) use self::payload::{decodable, tiff_payload};
 pub(crate) use self::pieces::{Pieces, read_range};
-pub(crate) use self::splice::{plan, splice};
+pub(crate) use self::splice::{Prepared, splice};
 #[cfg(feature = "png")]
 mod png;
 #[cfg(feature = "webp")]
@@ -171,99 +171,117 @@ pub struct Located {
 /// [`Error::Unsupported`] for a recognized format this build cannot read.
 pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics)> {
     let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut Slice(data), &mut diagnostics)?;
+    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
     Ok((located, diagnostics))
 }
 
-/// Finds the Exif data in any [`Input`].
-pub(crate) fn locate_in(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
-    let mut prefix = [0u8; DETECT_LEN];
-    let prefix = match input.read_at(0, &mut prefix)? {
-        true => &prefix[..],
-        false => {
-            // Short file: detect from what there is.
-            let len = input.len()?.map_or(0, |n| usize::try_from(n).unwrap_or(0));
-            let mut short = alloc::vec![0u8; len.min(DETECT_LEN)];
-            if !input.read_at(0, &mut short)? {
-                return Err(Error::UnknownFormat);
-            }
-            return finish_detect(input, diagnostics, detect(&short));
-        }
-    };
-    finish_detect(input, diagnostics, detect(prefix))
-}
-
-fn finish_detect(
+/// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
+/// walk go on past the scan (see [`ReadOptions::scan_image_data`]); other
+/// formats ignore it.
+///
+/// [`ReadOptions::scan_image_data`]: crate::ReadOptions::scan_image_data
+pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
-    format: Option<Format>,
+    scan_image_data: bool,
 ) -> Result<Located> {
-    let format = format.ok_or(Error::UnknownFormat)?;
-    match format {
-        Format::Tiff => {
-            #[cfg(feature = "tiff")]
-            {
-                let len = input.len()?.ok_or(Error::Unsupported {
-                    what: "TIFF stream of unknown length",
-                })?;
-                Ok(raw(format, Some(0..len)))
+    Format::of(input)?.locate(input, diagnostics, scan_image_data)
+}
+
+impl Format {
+    /// Detects the format of any [`Input`] from its first bytes.
+    pub(crate) fn of(input: &mut impl Input) -> Result<Self> {
+        let mut prefix = [0u8; DETECT_LEN];
+        if input.read_at(0, &mut prefix)? {
+            return detect(&prefix).ok_or(Error::UnknownFormat);
+        }
+        // Short file: detect from what there is.
+        let len = input.len()?.map_or(0, |n| usize::try_from(n).unwrap_or(0));
+        let mut short = alloc::vec![0u8; len.min(DETECT_LEN)];
+        if !input.read_at(0, &mut short)? {
+            return Err(Error::UnknownFormat);
+        }
+        detect(&short).ok_or(Error::UnknownFormat)
+    }
+
+    /// Finds the Exif data in an [`Input`] of this format.
+    fn locate(
+        self,
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        scan_image_data: bool,
+    ) -> Result<Located> {
+        #[cfg(not(feature = "jpeg"))]
+        let _ = scan_image_data;
+        match self {
+            Self::Tiff => {
+                #[cfg(feature = "tiff")]
+                {
+                    let len = input.len()?.ok_or(Error::Unsupported {
+                        what: "TIFF stream of unknown length",
+                    })?;
+                    Ok(Located::raw(self, Some(0..len)))
+                }
+                #[cfg(not(feature = "tiff"))]
+                {
+                    let _ = input;
+                    Err(Error::Unsupported {
+                        what: "TIFF (enable the `tiff` feature)",
+                    })
+                }
             }
-            #[cfg(not(feature = "tiff"))]
-            {
-                let _ = input;
+            Self::Jpeg => {
+                #[cfg(feature = "jpeg")]
+                return jpeg::locate(input, diagnostics, scan_image_data)
+                    .map(|exif| Located::raw(self, exif));
+                #[cfg(not(feature = "jpeg"))]
+                return Err(Error::Unsupported {
+                    what: "JPEG (enable the `jpeg` feature)",
+                });
+            }
+            Self::Png => {
+                #[cfg(feature = "png")]
+                return png::locate(input, diagnostics);
+                #[cfg(not(feature = "png"))]
+                return Err(Error::Unsupported {
+                    what: "PNG (enable the `png` feature)",
+                });
+            }
+            Self::WebP => {
+                #[cfg(feature = "webp")]
+                return webp::locate(input, diagnostics).map(|exif| Located::raw(self, exif));
+                #[cfg(not(feature = "webp"))]
+                return Err(Error::Unsupported {
+                    what: "WebP (enable the `webp` feature)",
+                });
+            }
+            Self::Jxl => {
+                #[cfg(feature = "jxl")]
+                return jxl::locate(input, diagnostics);
+                #[cfg(not(feature = "jxl"))]
+                return Err(Error::Unsupported {
+                    what: "JPEG XL (enable the `jxl` feature)",
+                });
+            }
+            Self::Heif => {
+                let _ = diagnostics;
                 Err(Error::Unsupported {
-                    what: "TIFF (enable the `tiff` feature)",
+                    what: "HEIF is not readable yet",
                 })
             }
-        }
-        Format::Jpeg => {
-            #[cfg(feature = "jpeg")]
-            return jpeg::locate(input, diagnostics).map(|exif| raw(format, exif));
-            #[cfg(not(feature = "jpeg"))]
-            return Err(Error::Unsupported {
-                what: "JPEG (enable the `jpeg` feature)",
-            });
-        }
-        Format::Png => {
-            #[cfg(feature = "png")]
-            return png::locate(input, diagnostics);
-            #[cfg(not(feature = "png"))]
-            return Err(Error::Unsupported {
-                what: "PNG (enable the `png` feature)",
-            });
-        }
-        Format::WebP => {
-            #[cfg(feature = "webp")]
-            return webp::locate(input, diagnostics).map(|exif| raw(format, exif));
-            #[cfg(not(feature = "webp"))]
-            return Err(Error::Unsupported {
-                what: "WebP (enable the `webp` feature)",
-            });
-        }
-        Format::Jxl => {
-            #[cfg(feature = "jxl")]
-            return jxl::locate(input, diagnostics);
-            #[cfg(not(feature = "jxl"))]
-            return Err(Error::Unsupported {
-                what: "JPEG XL (enable the `jxl` feature)",
-            });
-        }
-        Format::Heif => {
-            let _ = diagnostics;
-            Err(Error::Unsupported {
-                what: "HEIF is not readable yet",
-            })
         }
     }
 }
 
-/// A payload stored as the TIFF block itself.
-#[cfg(any(feature = "tiff", feature = "jpeg", feature = "webp"))]
-const fn raw(format: Format, exif: Option<Range<u64>>) -> Located {
-    Located {
-        format,
-        exif,
-        encoding: Encoding::Raw,
+impl Located {
+    /// A payload stored as the TIFF block itself.
+    #[cfg(any(feature = "tiff", feature = "jpeg", feature = "webp"))]
+    const fn raw(format: Format, exif: Option<Range<u64>>) -> Self {
+        Self {
+            format,
+            exif,
+            encoding: Encoding::Raw,
+        }
     }
 }
 

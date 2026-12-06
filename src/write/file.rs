@@ -46,19 +46,19 @@ impl Exif {
     /// As [`Exif::write_into`].
     pub fn write_into_with(&self, original: &[u8], options: &WriteOptions<'_>) -> Result<Vec<u8>> {
         let mut input = Slice(original);
-        let located = container::locate_in(&mut input, &mut Diagnostics::default())?;
-        if located.format == Format::Tiff {
+        let prepared = container::Prepared::new(&mut input)?;
+        if prepared.located.format == Format::Tiff {
             // A TIFF file is its own source, unless the caller gives one.
             let source = options.source.unwrap_or(original);
             return self
                 .tiff_pieces(options, &source, magic(&mut input)?)?
                 .to_vec(&mut Slice(source));
         }
-        let own = source_in(&mut input, &located, options)?;
+        let own = source_in(&mut input, &prepared.located, options)?;
         let mut options = *options;
         options.source = options.source.or(own.as_deref());
         let tiff = self.to_tiff_with(&options)?;
-        container::plan(&mut input, located.format, Some(&tiff))?.to_vec(&mut input)
+        prepared.plan(&mut input, Some(&tiff))?.to_vec(&mut input)
     }
 
     /// Writes the metadata into the file read from `src`, writing the new
@@ -107,8 +107,8 @@ impl Exif {
         W: std::io::Write,
     {
         let mut input = container::Stream(src);
-        let located = container::locate_in(&mut input, &mut Diagnostics::default())?;
-        if located.format == Format::Tiff {
+        let prepared = container::Prepared::new(&mut input)?;
+        if prepared.located.format == Format::Tiff {
             let magic = magic(&mut input)?;
             let pieces = match options.source {
                 // As `write_into_with`, against the caller's source.
@@ -135,11 +135,11 @@ impl Exif {
             pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))?;
             return Ok(());
         }
-        let own = source_in(&mut input, &located, options)?;
+        let own = source_in(&mut input, &prepared.located, options)?;
         let mut options = *options;
         options.source = options.source.or(own.as_deref());
         let tiff = self.to_tiff_with(&options)?;
-        let pieces = container::plan(&mut input, located.format, Some(&tiff))?;
+        let pieces = prepared.plan(&mut input, Some(&tiff))?;
         pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))?;
         Ok(())
     }
@@ -233,11 +233,5 @@ fn source_in(
 /// the file's structure) and HEIF, or [`Error::Malformed`] if the
 /// file is too broken to rewrite safely.
 pub fn remove_exif(original: &[u8]) -> Result<Vec<u8>> {
-    let (located, _) = container::locate(original)?;
-    match located.format {
-        Format::Heif => Err(Error::Unsupported {
-            what: "HEIF is not writable yet",
-        }),
-        format => container::splice(original, format, None),
-    }
+    container::splice(original, None)
 }

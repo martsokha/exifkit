@@ -436,13 +436,13 @@ fn an_oversized_source_block_fails_on_both_paths() {
 }
 
 /// A `Read + Seek` that counts the bytes read through it.
-#[cfg(all(feature = "std", feature = "tiff"))]
+#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
 struct Counting<'a> {
     inner: std::io::Cursor<&'a [u8]>,
     read: std::rc::Rc<core::cell::Cell<u64>>,
 }
 
-#[cfg(all(feature = "std", feature = "tiff"))]
+#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
 impl std::io::Read for Counting<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = std::io::Read::read(&mut self.inner, buf)?;
@@ -451,11 +451,56 @@ impl std::io::Read for Counting<'_> {
     }
 }
 
-#[cfg(all(feature = "std", feature = "tiff"))]
+#[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
 impl std::io::Seek for Counting<'_> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(&mut self.inner, pos)
     }
+}
+
+#[test]
+#[cfg(all(feature = "jpeg", feature = "std"))]
+fn jpeg_streams_walk_the_scan_once() {
+    // An Exif APP1, then a 4 MB scan with no `FF` bytes in it.
+    const SCAN: usize = 4 << 20;
+    let tiff = camera().to_tiff().unwrap();
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+    jpeg.extend_from_slice(b"Exif\0\0");
+    jpeg.extend_from_slice(&tiff);
+    jpeg.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
+    jpeg.resize(jpeg.len() + SCAN, 0x5A);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let counter = std::rc::Rc::new(core::cell::Cell::new(0));
+    let stream = || Counting {
+        inner: std::io::Cursor::new(&jpeg),
+        read: counter.clone(),
+    };
+
+    let (mut exif, _) = Exif::read_from(stream()).unwrap();
+    assert!(
+        counter.get() < SCAN as u64 + 64 * 1024,
+        "read_from read {} bytes",
+        counter.get()
+    );
+    counter.set(0);
+    let fast = crate::ReadOptions::DEFAULT.scan_image_data(false);
+    Exif::read_from_with(stream(), &fast).unwrap();
+    assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
+
+    exif.set(Tag::ARTIST, "exifkit").unwrap();
+    counter.set(0);
+    let mut streamed = Vec::new();
+    exif.write_stream(stream(), &mut streamed, &WriteOptions::DEFAULT)
+        .unwrap();
+    // The scan is read twice: once for the walk (source block and plan
+    // together), once to copy it through.
+    assert!(
+        counter.get() < 2 * SCAN as u64 + 128 * 1024,
+        "write_stream read {} bytes",
+        counter.get()
+    );
+    assert_eq!(streamed, exif.write_into(&jpeg).unwrap());
 }
 
 #[test]

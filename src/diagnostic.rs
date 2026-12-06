@@ -77,8 +77,9 @@ pub enum DiagnosticKind {
     /// The Exif block has a non-standard header (for example a PNG `eXIf`
     /// chunk starting with JPEG's `Exif\0\0`). It was read anyway.
     NonStandardExifHeader,
-    /// A PNG `eXIf` chunk comes after the image data. Valid since PNG 3rd
-    /// edition, but some readers ignore it.
+    /// The Exif block comes after the image data: a PNG `eXIf` chunk after
+    /// `IDAT` (valid since PNG 3rd edition), or a JPEG Exif APP1 segment
+    /// after the scan. Some readers ignore it, others find it.
     ExifAfterImageData,
     /// A PNG chunk's CRC does not match its contents.
     CrcMismatch,

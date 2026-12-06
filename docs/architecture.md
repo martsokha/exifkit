@@ -212,8 +212,9 @@ The parser follows these rules, and fuzzing (see
    and the rest of the tree is kept. Only a broken TIFF header, or a
    broken IFD0 in strict mode, is a hard error.
 6. **Container scanners also follow these rules.** Segment and box
-   lengths are checked, a JPEG scan stops at SOS, and ISOBMFF nesting
-   depth and box count are capped.
+   lengths are checked, a JPEG walk stops at EOI (past SOS it only
+   searches the scan data for markers, in fixed-size blocks), and
+   ISOBMFF nesting depth and box count are capped.
 
 ## Crate conventions
 
