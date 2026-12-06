@@ -439,11 +439,8 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.check(kind, tag, &value, raw.count);
         let mut entry = Entry::new(tag, value);
-        entry.source = raw
-            .byte_len()
-            .ok()
-            .filter(|&len| len > 4)
-            .and_then(|_| raw.data_offset().ok());
+        entry.at = raw.data_offset().ok();
+        entry.source = raw.byte_len().ok().filter(|&len| len > 4).and(entry.at);
         ifd.entries.push(entry);
     }
 

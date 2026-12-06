@@ -8,9 +8,11 @@ use crate::error::Result;
 /// Removes the Exif data from a JPEG, PNG, WebP or JPEG XL file.
 ///
 /// What goes: the Exif APP1 segments, the `eXIf` chunk (and legacy
-/// raw-profile text chunks), the `EXIF` chunk (clearing the `VP8X` flag), or
-/// the `Exif` and Exif `brob` boxes. Everything else is copied byte for
-/// byte. A file without Exif is returned unchanged.
+/// raw-profile text chunks), the `EXIF` chunk, or the `Exif` and Exif
+/// `brob` boxes. Everything else is copied byte for byte, but for the
+/// bookkeeping that keeps the file consistent: a JPEG's MPF index gets the
+/// new offsets of the images it indexes, and a WebP file's `VP8X` Exif flag
+/// and RIFF size are updated. A file without Exif is returned unchanged.
 ///
 /// # Errors
 ///
@@ -26,10 +28,13 @@ pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
 
 /// Removes the Exif data from a file read from a stream, as [`remove_exif`].
 ///
-/// The file read from `src` is written to `dst` without it. Only headers
-/// are read to plan the cut (in a JPEG, the scan data too, searched for
-/// markers); the rest is copied through in 64 KiB blocks. `dst` must not be
-/// the file `src` reads from.
+/// The file read from `src` is written to `dst` without it. Only what
+/// planning the cut needs is read: segment, chunk and box headers (in a
+/// JPEG, the scan data too, searched for markers), a JPEG's MPF segment, a
+/// JPEG XL file's JPEG reconstruction box, and with `png-legacy` a PNG
+/// `Raw profile type APP1` chunk, decoded to tell Exif from XMP. The rest is
+/// copied through in 64 KiB blocks. `dst` must not be the file `src` reads
+/// from.
 ///
 /// # Errors
 ///

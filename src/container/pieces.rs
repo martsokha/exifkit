@@ -25,9 +25,26 @@ pub(crate) enum Piece {
 pub(crate) struct Pieces {
     list: Vec<Piece>,
     len: u64,
+    /// Whether the copied ranges are of the writer's source rather than the
+    /// file: a TIFF file rewritten against a caller's source.
+    #[cfg(feature = "tiff")]
+    reads_source: bool,
 }
 
 impl Pieces {
+    /// Marks the copied ranges as ranges of the writer's source.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn reading_source(mut self) -> Self {
+        self.reads_source = true;
+        self
+    }
+
+    /// Whether the copied ranges are of the writer's source.
+    #[cfg(feature = "tiff")]
+    pub(crate) const fn reads_source(&self) -> bool {
+        self.reads_source
+    }
+
     pub(crate) fn bytes(&mut self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         self.len = self

@@ -26,6 +26,15 @@ pub(crate) trait Input {
         })
     }
 
+    /// The bytes in `range`, failing if the input ends first: borrowed from
+    /// a slice, read into memory from a stream.
+    fn bytes(&mut self, range: core::ops::Range<u64>) -> Result<alloc::borrow::Cow<'_, [u8]>>
+    where
+        Self: Sized,
+    {
+        super::read_range(self, range).map(alloc::borrow::Cow::Owned)
+    }
+
     /// Reads `N` bytes at `offset`, or `None` past the end.
     #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
     fn array<const N: usize>(&mut self, offset: u64) -> Result<Option<[u8; N]>>
@@ -53,6 +62,21 @@ impl Input for Slice<'_> {
 
     fn len(&mut self) -> Result<Option<u64>> {
         Ok(u64::try_from(self.0.len()).ok())
+    }
+
+    fn bytes(&mut self, range: core::ops::Range<u64>) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+        let start = usize::try_from(range.start).ok();
+        let end = usize::try_from(range.end).ok();
+        match start
+            .zip(end)
+            .and_then(|(start, end)| self.0.get(start..end))
+        {
+            Some(bytes) => Ok(alloc::borrow::Cow::Borrowed(bytes)),
+            None => Err(crate::error::Error::Malformed {
+                offset: range.start,
+                reason: "truncated chunk",
+            }),
+        }
     }
 }
 

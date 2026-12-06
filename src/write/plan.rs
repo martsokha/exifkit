@@ -30,6 +30,7 @@ enum Data {
     /// Offset of the thumbnail blob, known after layout.
     ThumbnailOffset,
     /// `OffsetSchema` for a moved MakerNote: `base + (new - original)`.
+    /// Resolved into bytes as soon as the layout places the MakerNote.
     Schema { base: i32, original: u32 },
 }
 
@@ -73,7 +74,6 @@ pub(super) struct Plan<'a> {
     thumbnail: Option<(&'a [u8], u64)>,
     /// Source ranges copied to the same offsets in the output.
     copies: Vec<Range<u64>>,
-    maker_note_at: Option<u64>,
     len: u64,
     magic: u16,
 }
@@ -620,6 +620,21 @@ impl<'a> Plan<'a> {
                 .unwrap_or_else(|| allocator.alloc(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
             (jpeg, at)
         });
+        // The moved MakerNote's place is known now: `OffsetSchema` gets its
+        // value here, so a value that does not fit fails `encoded_len` as
+        // it fails `encode`.
+        for entry in nodes.iter_mut().flat_map(|node| &mut node.entries) {
+            if let Data::Schema { base, original } = entry.data {
+                let new = maker_note_at.ok_or(layout_error())?;
+                let mut bytes = Vec::with_capacity(4);
+                put32(
+                    &mut bytes,
+                    order,
+                    schema_value(base, original, new)?.cast_unsigned(),
+                );
+                entry.data = Data::Bytes(bytes);
+            }
+        }
         let len = allocator.end();
         if len > u64::from(u32::MAX) {
             return Err(Error::TooLarge {
@@ -632,7 +647,6 @@ impl<'a> Plan<'a> {
             nodes,
             thumbnail,
             copies,
-            maker_note_at,
             len,
             magic: Header::TIFF,
         })
@@ -820,19 +834,26 @@ impl<'a> Plan<'a> {
                     u32::try_from(at).map_err(|_| layout_error())?,
                 );
             }
-            Data::Schema { base, original } => {
-                let new = self.maker_note_at.ok_or(layout_error())?;
-                let moved = i64::try_from(new).unwrap_or(i64::MAX) - i64::from(*original);
-                let schema = i64::from(*base).saturating_add(moved);
-                let schema = i32::try_from(schema).map_err(|_| Error::TooLarge {
-                    size: usize::try_from(new).unwrap_or(usize::MAX),
-                    max: i32::MAX as usize,
-                })?;
-                put32(&mut bytes, self.order, schema.cast_unsigned());
-            }
+            // Resolved into bytes by the layout.
+            Data::Schema { .. } => return Err(layout_error()),
         }
         Ok(bytes)
     }
+}
+
+/// `OffsetSchema` for a MakerNote moved from `original` to `new`: `base`
+/// plus the distance moved.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`] if the value does not fit an SLONG.
+fn schema_value(base: i32, original: u32, new: u64) -> Result<i32> {
+    let moved = i64::try_from(new).unwrap_or(i64::MAX) - i64::from(original);
+    let value = i64::from(base).saturating_add(moved);
+    i32::try_from(value).map_err(|_| Error::TooLarge {
+        size: usize::try_from(new).unwrap_or(usize::MAX),
+        max: i32::MAX as usize,
+    })
 }
 
 const fn layout_error() -> Error {

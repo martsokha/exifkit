@@ -139,8 +139,10 @@ pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
 
 /// Lists every metadata block of a file read from a stream, as [`blocks`].
 ///
-/// Only the headers of segments and chunks are read, and in a JPEG the scan
-/// data, searched for markers.
+/// Only what telling the blocks apart needs is read: segment and chunk
+/// headers and the first bytes of their payloads (in a JPEG, the scan data
+/// too, searched for markers), a TIFF file's IFDs, and with `png-legacy` a
+/// PNG `Raw profile type APP1` chunk, decoded to tell Exif from XMP.
 ///
 /// # Errors
 ///
@@ -160,8 +162,8 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 
 /// Removes every metadata block that `keep` rejects, and returns the rest.
 ///
-/// `keep` sees each block [`blocks`] lists, and returns `true` for those to
-/// keep. Returns the new file and the blocks removed, with their ranges in
+/// `keep` sees every block [`blocks`] lists, in order, and returns `true`
+/// for those to keep. Returns the new file and the blocks removed, with their ranges in
 /// `data`; a file with nothing to remove comes back unchanged. The image
 /// data and the structure around it always stay.
 ///
@@ -190,14 +192,21 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// [`ExifWriter::write`](crate::ExifWriter::write)). In a TIFF file it is in
 /// IFD0, the file's structure, and always stays.
 ///
-/// JPEG and PNG blocks are cut out byte for byte; nothing else changes,
-/// except that a JFIF segment losing its thumbnail gets a thumbnail size of
-/// 0×0 and a new length. A block inside a removed one (a JFIF thumbnail in
-/// its segment) goes with it, and is reported as removed. In a TIFF file
-/// the XMP, IPTC and Photoshop tags are removed from every IFD and the file
-/// is rewritten as [`ExifWriter::write`](crate::ExifWriter::write) does; its
-/// Exif is its structure, so a TIFF file with an Exif or GPS IFD must keep
-/// Exif.
+/// Some blocks depend on others, and go with them whatever `keep` says;
+/// they are reported as removed:
+///
+/// - A block inside a removed one: a JFIF thumbnail in its segment.
+/// - A JPEG's MPF index, when the trailer holding the images it indexes
+///   goes, so it never points past the end of the file.
+///
+/// JPEG and PNG blocks are cut out byte for byte. Only bookkeeping changes
+/// besides: a JFIF segment losing its thumbnail gets a thumbnail size of
+/// 0×0 and a new length, and a kept MPF index gets the new offsets of the
+/// images it indexes and the primary image's new size. In a TIFF file the
+/// entries behind the removed blocks are removed from their IFDs (another
+/// page's copy of the same tag stays) and the file is rewritten as
+/// [`ExifWriter::write`](crate::ExifWriter::write) does; its Exif is its
+/// structure, so a TIFF file with an Exif or GPS IFD must keep Exif.
 ///
 /// # Errors
 ///
@@ -215,11 +224,12 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 /// The file read from `src` is written to `dst` without those blocks, as
 /// [`strip`] would, and the removed blocks are returned.
 ///
-/// Only headers (and, in a JPEG, the scan data searched for markers) are
-/// read to plan the cut; the rest is copied through in 64 KiB blocks. A
-/// TIFF file is read and rewritten as [`ExifReader::read_from`](crate::ExifReader::read_from)
-/// and [`ExifWriter::write_stream`](crate::ExifWriter::write_stream) do. `dst` must not
-/// be the file `src` reads from.
+/// Only what planning the cut needs is read: what [`blocks_from`] reads,
+/// and a JPEG's MPF segment when it must be patched. The rest is copied
+/// through in 64 KiB blocks. A TIFF file is read and rewritten as
+/// [`ExifReader::read_from`](crate::ExifReader::read_from) and
+/// [`ExifWriter::write_stream`](crate::ExifWriter::write_stream) do. `dst` must not be the
+/// file `src` reads from.
 ///
 /// # Errors
 ///
@@ -242,21 +252,35 @@ where
 }
 
 /// The blocks a strip with `keep` removes, and the pieces of the new file.
-/// A block inside a removed one goes with it, whatever `keep` says. A file
-/// with nothing to remove is copied as it is.
+/// `keep` sees every block, in order. A block inside a removed one goes with
+/// it, whatever `keep` says, and so does a JPEG's MPF index when the trailer
+/// holding its images goes. A file with nothing to remove is copied as it
+/// is.
 fn plan_strip(
     input: &mut impl Input,
     mut keep: impl FnMut(&Block) -> bool,
 ) -> Result<(Vec<Block>, Pieces)> {
-    let mut removed: Vec<Block> = Vec::new();
-    for block in blocks_in(input)? {
-        let inside_removed = removed
-            .last()
-            .is_some_and(|outer| block.range.end <= outer.range.end);
-        if inside_removed || !keep(&block) {
-            removed.push(block);
+    let listed = blocks_in(input)?;
+    let mut gone = Vec::with_capacity(listed.len());
+    let mut outer: Option<&Range<u64>> = None;
+    for block in &listed {
+        let rejected = !keep(block);
+        let inside = outer.is_some_and(|outer| block.range.end <= outer.end);
+        if rejected && !inside {
+            outer = Some(&block.range);
         }
+        gone.push(rejected || inside);
     }
+    let trailer_gone = listed
+        .iter()
+        .zip(&gone)
+        .any(|(block, &gone)| gone && block.kind == BlockKind::Trailer);
+    let removed: Vec<Block> = listed
+        .iter()
+        .zip(gone)
+        .filter(|(block, gone)| *gone || (trailer_gone && block.kind == BlockKind::Mpf))
+        .map(|(block, _)| block.clone())
+        .collect();
     let format = Format::of(input)?;
     let len = input.len()?.unwrap_or(0);
     if removed.is_empty() {
@@ -264,17 +288,28 @@ fn plan_strip(
         pieces.copy(0..len);
         return Ok((removed, pieces));
     }
-    let pieces = dispatch!(format, C => C::strip(input, &removed))?;
+    let pieces = dispatch!(format, C => C::strip(input, &listed, &removed))?;
     Ok((removed, pieces))
 }
 
 /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
 /// blocks. A JFIF segment losing its thumbnail keeps its bare header.
+/// `replace`, a range no removed block overlaps, is written as new bytes:
+/// a JPEG's MPF segment patched for what the cut moves.
 #[cfg(feature = "container")]
-pub(crate) fn cut(removed: &[Block], len: u64) -> Pieces {
+pub(crate) fn cut(removed: &[Block], len: u64, replace: Option<(Range<u64>, Vec<u8>)>) -> Pieces {
     let mut out = Pieces::default();
     let mut copied_to = 0u64;
+    let mut replace = replace;
     for block in removed {
+        if let Some((range, _)) = &replace
+            && range.start < block.range.start
+            && let Some((range, bytes)) = replace.take()
+        {
+            out.copy(copied_to..range.start);
+            out.bytes(bytes);
+            copied_to = range.end;
+        }
         // Already cut, as part of the block it lies in.
         if block.range.end <= copied_to {
             continue;
@@ -297,6 +332,11 @@ pub(crate) fn cut(removed: &[Block], len: u64) -> Pieces {
         }
         out.copy(copied_to..block.range.start);
         copied_to = block.range.end;
+    }
+    if let Some((range, bytes)) = replace {
+        out.copy(copied_to..range.start);
+        out.bytes(bytes);
+        copied_to = range.end;
     }
     out.copy(copied_to..len);
     out

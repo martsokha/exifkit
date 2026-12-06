@@ -38,6 +38,10 @@ impl ExifWriter<'_> {
         let mut input = Slice(original);
         let format = Format::of(&mut input)?;
         let pieces: Pieces = dispatch!(format, C => C::write(exif, &mut input, self))?;
+        #[cfg(feature = "tiff")]
+        if pieces.reads_source() {
+            return pieces.to_vec(&mut Slice(self.source.unwrap_or_default()));
+        }
         pieces.to_vec(&mut input)
     }
 
@@ -49,14 +53,17 @@ impl ExifWriter<'_> {
     /// memory, and the image data is copied through in 64 KiB blocks.
     ///
     /// Memory use is bounded by the metadata, not the image: the file's own
-    /// Exif block (the encoder's source) is read only if this build can
+    /// Exif block (the writer's source) is read only if this build can
     /// decode it, and at most
     /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) of it
     /// (64 MiB by default; see [`ExifWriter::limits`]); a Brotli-compressed JPEG
     /// XL block is decompressed as it is read, with its output capped the
     /// same way. A TIFF or TIFF-based raw file is its own Exif block: the
     /// writer reads its IFDs and values on demand and copies the strips and
-    /// tiles through from `src`, never holding them.
+    /// tiles through from `src`, never holding them. With a caller's
+    /// [`ExifWriter::source`], a TIFF file is rewritten against that source
+    /// instead, image data included: it is copied from the source, already
+    /// in memory, and `src` is read only for its header.
     ///
     /// `dst` must not be the file `src` reads from. Write to a temporary
     /// file and rename it over the original, so a failure leaves the
@@ -99,6 +106,11 @@ impl ExifWriter<'_> {
         let mut input = crate::container::Stream(src);
         let format = Format::of(&mut input)?;
         let pieces: Pieces = dispatch!(format, C => C::write(exif, &mut input, self))?;
-        pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))
+        let mut sink = |bytes: &[u8]| Ok(dst.write_all(bytes)?);
+        #[cfg(feature = "tiff")]
+        if pieces.reads_source() {
+            return pieces.emit(&mut Slice(self.source.unwrap_or_default()), &mut sink);
+        }
+        pieces.emit(&mut input, &mut sink)
     }
 }

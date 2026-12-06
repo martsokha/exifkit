@@ -115,7 +115,9 @@ impl ExifReader {
     ///
     /// [`Error::UnknownFormat`] or [`Error::Unsupported`] for a file this
     /// build cannot read, [`Error::NoExif`] if it has no Exif data,
-    /// [`Error::InvalidHeader`] for a block whose TIFF header is invalid, or
+    /// [`Error::InvalidHeader`] for a block whose TIFF header is invalid,
+    /// [`Error::LimitExceeded`] for an Exif block stored or decoded over
+    /// [`Limits::max_metadata`](field@Limits::max_metadata), or
     /// in strict mode the first diagnostic of
     /// [`Severity::Error`](crate::diagnostic::Severity::Error).
     pub fn read(&self, data: &[u8]) -> Result<(Exif, Diagnostics)> {
@@ -149,12 +151,20 @@ impl ExifReader {
         let mut stream = container::Stream(reader);
         // A bare Exif block, or a TIFF file, which is one: walked in place,
         // reading only the IFDs, values and thumbnail, never the image data.
+        // A stream shorter than the detection window is detected from what
+        // it holds, as `read` detects a short slice.
         let mut head = [0u8; container::DETECT_LEN];
-        let read = container::Input::read_at(&mut stream, 0, &mut head)?;
-        if read && head.starts_with(EXIF_HEADER) {
+        let len = container::Input::len(&mut stream)?.map_or(head.len(), |len| {
+            usize::try_from(len).map_or(head.len(), |len| len.min(head.len()))
+        });
+        let head = head.get_mut(..len).unwrap_or_default();
+        if !container::Input::read_at(&mut stream, 0, head)? {
+            head.fill(0);
+        }
+        if head.starts_with(EXIF_HEADER) {
             return self.read_block(&mut container::Skip::new(stream, 6));
         }
-        if read && container::detect(&head) == Some(container::Format::Tiff) {
+        if container::detect(head) == Some(container::Format::Tiff) {
             return self.read_block(&mut stream);
         }
         self.read_file(&mut stream)
@@ -170,13 +180,21 @@ impl ExifReader {
         let located = container::locate_in(input, &mut diagnostics, self.scan_image_data)?;
         let file_len = input.len()?.and_then(|len| usize::try_from(len).ok());
         let limit = self.limits.metadata_budget(file_len.unwrap_or(usize::MAX));
-        let (tiff, start) =
-            container::read_tiff(input, &located, limit, usize::MAX, &mut diagnostics)?
-                .ok_or(Error::NoExif)?;
-        let (exif, mut more) = self.decode_lenient(&tiff)?;
+        // A payload stored in more bytes than a block of `max_metadata` takes
+        // is refused before it is read, whether the file is in memory or
+        // streamed, so both agree.
+        let block = container::read_tiff(
+            input,
+            &located,
+            limit,
+            self.limits.max_metadata,
+            &mut diagnostics,
+        )?
+        .ok_or(Error::NoExif)?;
+        let (exif, mut more) = self.decode_lenient(&block.bytes)?;
         // IFD offsets are relative to the TIFF block; report them relative to
         // the file, like container offsets (a decoded block has no position).
-        if let Some(start) = start {
+        if let Some(start) = block.start {
             more.rebase(start);
         }
         diagnostics.extend(more);

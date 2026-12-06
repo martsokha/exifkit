@@ -31,16 +31,10 @@ pub use self::blocks::{Block, BlockKind, blocks, strip};
 pub use self::blocks::{blocks_from, strip_stream};
 #[cfg(feature = "jxl")]
 pub(crate) use self::exif::METADATA_LIMIT;
-#[cfg(feature = "container")]
-pub(crate) use self::exif::decodable;
-#[cfg(feature = "jxl-brob")]
-pub(crate) use self::exif::decode_brob;
 pub use self::exif::exif;
 #[cfg(feature = "std")]
 pub use self::exif::exif_from;
 pub(crate) use self::exif::read_tiff;
-#[cfg(feature = "container")]
-pub(crate) use self::exif::tiff_payload;
 pub use self::extras::{icc_profile, xmp};
 #[cfg(feature = "std")]
 pub use self::extras::{icc_profile_from, xmp_from};

@@ -42,16 +42,33 @@ pub(crate) const CRC_TABLE: [u32; 256] = {
     table
 };
 
-/// Computes the CRC-32 of the given byte runs, as one stream.
-pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for part in parts {
-        for &byte in *part {
-            let index = usize::from((c as u8) ^ byte);
-            c = CRC_TABLE.get(index).copied().unwrap_or(0) ^ (c >> 8);
+/// A CRC-32 computed as bytes arrive.
+struct Crc32(u32);
+
+impl Crc32 {
+    const fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let index = usize::from((self.0 as u8) ^ byte);
+            self.0 = CRC_TABLE.get(index).copied().unwrap_or(0) ^ (self.0 >> 8);
         }
     }
-    c ^ 0xFFFF_FFFF
+
+    const fn finish(&self) -> u32 {
+        self.0 ^ 0xFFFF_FFFF
+    }
+}
+
+/// Computes the CRC-32 of the given byte runs, as one stream.
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = Crc32::new();
+    for part in parts {
+        crc.update(part);
+    }
+    crc.finish()
 }
 
 struct Chunk {
@@ -167,13 +184,25 @@ fn check_crc(input: &mut impl Input, chunk: &Chunk, diagnostics: &mut Diagnostic
     let Some(expected) = chunk.crc else {
         return Ok(());
     };
-    // Exif chunks are small; reading one to verify it is cheap.
-    let len = usize::try_from(chunk.data.end.saturating_sub(chunk.data.start)).unwrap_or(0);
-    let mut data = alloc::vec![0u8; len];
-    if !input.read_at(chunk.data.start, &mut data)? {
-        return Ok(());
+    // Read in fixed steps, so a chunk of any size is checked in bounded
+    // memory, before (and whether or not) its payload is read.
+    const STEP: u64 = 64 * 1024;
+    let mut crc = Crc32::new();
+    crc.update(&chunk.kind);
+    let len = chunk.data.end.saturating_sub(chunk.data.start);
+    let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
+    let mut at = chunk.data.start;
+    while at < chunk.data.end {
+        let n = usize::try_from(chunk.data.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+        let step = buf.get_mut(..n).unwrap_or_default();
+        // A chunk cut short is reported by the walk; there is no CRC to check.
+        if !input.read_at(at, step)? {
+            return Ok(());
+        }
+        crc.update(step);
+        at = at.saturating_add(STEP);
     }
-    if crc32(&[&chunk.kind, &data]) != expected {
+    if crc.finish() != expected {
         diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(chunk.data.start));
     }
     Ok(())
@@ -212,15 +241,15 @@ fn raw_profile_with(
         // compression flag, method, then language and translated keyword (NUL-terminated)
         b"iTXt" => {
             let flag = head.get(after).copied().unwrap_or(0) == 1;
-            let mut rest = vec_from(input, chunk, after.saturating_add(2))?;
-            let skip = (0..2).try_fold(0usize, |offset, _| {
-                rest.get(offset..)?
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| offset + p + 1)
-            });
-            rest.clear();
-            skip.map(|s| (flag, after.saturating_add(2).saturating_add(s)))
+            let fields = chunk
+                .data
+                .start
+                .saturating_add(u64::try_from(after).unwrap_or(u64::MAX))
+                .saturating_add(2);
+            text_start(input, fields, chunk.data.end)?.map(|start| {
+                let offset = start.saturating_sub(chunk.data.start);
+                (flag, usize::try_from(offset).unwrap_or(usize::MAX))
+            })
         }
         _ => None,
     }
@@ -230,19 +259,37 @@ fn raw_profile_with(
     }))
 }
 
-fn vec_from(input: &mut impl Input, chunk: &Chunk, from: usize) -> Result<alloc::vec::Vec<u8>> {
-    let start = chunk
-        .data
-        .start
-        .saturating_add(u64::try_from(from).unwrap_or(u64::MAX));
-    let len = usize::try_from(chunk.data.end.saturating_sub(start)).unwrap_or(0);
-    // The iTXt header (language, translated keyword) is short; cap the read.
-    let mut buf = alloc::vec![0u8; len.min(1024)];
-    Ok(if input.read_at(start, &mut buf)? {
-        buf
-    } else {
-        alloc::vec::Vec::new()
-    })
+/// Where an `iTXt` chunk's text starts, given where its language tag does:
+/// past the language tag and the translated keyword, each NUL-terminated
+/// and of any length. `None` if the chunk ends first.
+fn text_start(input: &mut impl Input, fields: u64, end: u64) -> Result<Option<u64>> {
+    let Some(keyword) = past_nul(input, fields, end)? else {
+        return Ok(None);
+    };
+    past_nul(input, keyword, end)
+}
+
+/// Just past the first NUL in `from..end`, read in small steps so a field
+/// of any length is found in bounded memory. `None` if there is none.
+fn past_nul(input: &mut impl Input, from: u64, end: u64) -> Result<Option<u64>> {
+    const STEP: u64 = 256;
+    let mut buf = [0u8; STEP as usize];
+    let mut at = from;
+    while at < end {
+        let n = usize::try_from(end.saturating_sub(at).min(STEP)).unwrap_or(0);
+        let step = buf.get_mut(..n).unwrap_or_default();
+        if !input.read_at(at, step)? {
+            return Ok(None);
+        }
+        if let Some(nul) = step.iter().position(|&b| b == 0) {
+            return Ok(Some(
+                at.saturating_add(u64::try_from(nul).unwrap_or(0))
+                    .saturating_add(1),
+            ));
+        }
+        at = at.saturating_add(STEP);
+    }
+    Ok(None)
 }
 
 /// Decodes an ImageMagick raw profile: optional zlib, then
@@ -308,10 +355,6 @@ pub(super) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Most bytes read to find where an `iTXt` chunk's text starts: past its
-/// keyword, flags, language and translated keyword.
-const ITXT_HEADER_MAX: usize = 64 * 1024;
-
 /// The first bytes of a chunk's data, up to `max`.
 fn head(input: &mut impl Input, span: &Span, max: usize) -> Result<Vec<u8>> {
     let data = span.data();
@@ -333,22 +376,16 @@ pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
     for span in spans.iter().filter(|s| &s.kind == b"iTXt") {
         // Keyword, NUL, compression flag and method, language, NUL,
         // translated keyword, NUL, then the text.
-        let head = head(input, span, ITXT_HEADER_MAX)?;
-        let Some(&[flag, _method, ref rest @ ..]) = head.strip_prefix(KEYWORD) else {
+        let head = head(input, span, KEYWORD.len() + 2)?;
+        let Some(&[flag, _method]) = head.strip_prefix(KEYWORD) else {
             continue;
         };
-        let mut fields = rest.splitn(3, |&b| b == 0);
-        let (Some(language), Some(translated), Some(_)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let data = span.data();
+        let fields = data.start.saturating_add(KEYWORD.len() as u64 + 2);
+        let Some(start) = text_start(input, fields, data.end)? else {
             continue;
         };
-        let header = KEYWORD.len() + 2 + language.len() + 1 + translated.len() + 1;
-        let start = span
-            .data()
-            .start
-            .saturating_add(u64::try_from(header).unwrap_or(u64::MAX));
-        let range = start..span.data().end;
+        let range = start..data.end;
         return Ok(Some(match flag {
             0 => Payload::plain(range),
             _ => Payload::Zlib {
@@ -687,4 +724,4 @@ impl Container for Png {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

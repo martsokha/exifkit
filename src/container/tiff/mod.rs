@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::{Block, BlockKind, Format, Input, Located, Pieces, Slice};
+use super::{Block, BlockKind, Format, Input, Located, Pieces};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
@@ -38,16 +38,14 @@ impl Container for Tiff {
 
     /// The file is rewritten through the model, with itself as the source:
     /// unchanged values keep their offsets and the strips and tiles are
-    /// copied through. A caller's source replaces it, image data included.
+    /// copied through. A caller's source replaces it, image data included:
+    /// the pieces then copy from that source, not from the file.
     fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
         let magic = magic(input)?;
         if let Some(source) = options.source {
-            let bytes = exif
-                .tiff_pieces(options, &source, magic)?
-                .to_vec(&mut Slice(source))?;
-            let mut pieces = Pieces::default();
-            pieces.bytes(bytes);
-            return Ok(pieces);
+            return exif
+                .tiff_pieces(options, &source, magic)
+                .map(Pieces::reading_source);
         }
         let len = input.known_len()?;
         let paged = Paged::new(input, len);
@@ -63,9 +61,10 @@ impl Container for Tiff {
         blocks(input, len)
     }
 
-    /// The XMP, IPTC and Photoshop tags are removed from every IFD of the
-    /// model, and the file is rewritten as [`Tiff::write`] does.
-    fn strip(input: &mut impl Input, removed: &[Block]) -> Result<Pieces> {
+    /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
+    /// removed from the model, and the file is rewritten as [`Tiff::write`]
+    /// does.
+    fn strip(input: &mut impl Input, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = input.known_len()?;
         let paged = Paged::new(input, len);
         let pieces = (|| {
@@ -106,25 +105,29 @@ const PHOTOSHOP: u16 = 0x8649;
 /// Most IFDs [`blocks`] visits: a cap against offset loops.
 pub(crate) const MAX_IFDS: usize = 1024;
 
-/// The offsets an IFD pointer entry holds, decoded by its type: LONG and
-/// IFD, or SHORT, which some writers use and the model accepts.
-fn pointers(entry: &crate::tiff::RawEntry<'_>, order: crate::tiff::ByteOrder) -> Vec<u32> {
+/// The offset at `index` of an IFD pointer entry, decoded by its type:
+/// LONG and IFD, or SHORT, which some writers use and the model accepts.
+/// Read on its own from the view, so a long table is never held. `None` for
+/// another type, or an offset past the end.
+fn pointer(entry: &crate::tiff::RawEntry<'_>, reader: View<'_>, index: u32) -> Option<u32> {
     use crate::tiff::Type;
 
-    let Ok(data) = entry.data() else {
-        return Vec::new();
-    };
-    match entry.ty() {
-        Some(Type::Short) => {
-            let (values, _) = data.as_chunks::<2>();
-            values.iter().map(|&v| u32::from(order.u16(v))).collect()
-        }
-        Some(Type::Long | Type::Ifd) => {
-            let (values, _) = data.as_chunks::<4>();
-            values.iter().map(|&v| order.u32(v)).collect()
-        }
-        _ => Vec::new(),
+    let start = entry.data_offset().ok()?;
+    match entry.ty()? {
+        Type::Short => reader
+            .u16(start.checked_add(index.checked_mul(2)?)?)
+            .map(u32::from),
+        Type::Long | Type::Ifd => reader.u32(start.checked_add(index.checked_mul(4)?)?),
+        _ => None,
     }
+}
+
+/// Whether an entry's value lies inside the `len`-byte file.
+fn in_file(entry: &crate::tiff::RawEntry<'_>, len: u64) -> bool {
+    let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
+        return false;
+    };
+    u64::from(start).saturating_add(u64::from(size)) <= len
 }
 
 /// SubIFDs tag: offsets of further image IFDs (DNG raw data, previews).
@@ -184,39 +187,54 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
                 tag if tag == Tag::EXIF_IFD_POINTER.id()
                     || tag == Tag::GPS_INFO_IFD_POINTER.id() =>
                 {
-                    let Some(&start) = pointers(&entry, header.byte_order).first() else {
+                    let Some(start) = pointer(&entry, reader, 0) else {
                         continue;
                     };
                     // The Exif IFD can hold the tags above; the GPS IFD cannot.
                     if tag == Tag::EXIF_IFD_POINTER.id() {
                         enqueue(start, &mut queue)?;
                     }
-                    // The IFD's entry table: count, entries, next-IFD offset.
+                    // The IFD's entry table: count, entries, next-IFD offset,
+                    // as far as the file goes (the model reads the entries
+                    // that fit).
                     if let Some(count) = reader.u16(start) {
                         let start = u64::from(start);
-                        let len = 2 + 12 * u64::from(count) + 4;
+                        let size = 2 + 12 * u64::from(count) + 4;
                         blocks.push(Block {
                             kind: BlockKind::Exif,
-                            range: start..start.saturating_add(len),
+                            range: start..start.saturating_add(size).min(len),
                         });
                     }
                     continue;
                 }
                 SUB_IFDS => {
-                    for offset in pointers(&entry, header.byte_order) {
-                        enqueue(offset, &mut queue)?;
+                    // Read one offset at a time, so memory stays constant
+                    // however long the table; a table that does not fit in
+                    // the file is dropped by the model too, so it is skipped,
+                    // and the loop is bounded by the file's size.
+                    if !in_file(&entry, len) {
+                        continue;
+                    }
+                    for index in 0..entry.count {
+                        if let Some(offset) = pointer(&entry, reader, index) {
+                            enqueue(offset, &mut queue)?;
+                        }
                     }
                     continue;
                 }
                 _ => continue,
             };
-            let (Ok(start), Ok(len)) = (entry.data_offset(), entry.byte_len()) else {
+            // A value outside the file is not there; the model drops it too.
+            let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
                 continue;
             };
+            if !in_file(&entry, len) {
+                continue;
+            }
             let start = u64::from(start);
             blocks.push(Block {
                 kind,
-                range: start..start.saturating_add(u64::from(len)),
+                range: start..start.saturating_add(u64::from(size)),
             });
         }
     }
@@ -228,20 +246,21 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
     Ok(blocks)
 }
 
-/// Removes the XMP, IPTC and Photoshop tags from every IFD of a TIFF file's
-/// model, refusing to remove its Exif.
+/// Removes from a TIFF file's model the entries behind the `removed`
+/// blocks, and only those: another page's copy of the same tag stays.
+/// Refuses to remove its Exif.
 ///
-/// The model must hold every copy the inventory found: a model read that
-/// stopped at a limit, or holds fewer copies of a tag than were listed,
-/// would leave bytes behind that the strip reports as removed (the writer
-/// keeps data it does not account for), so it is an error instead.
+/// Each block must match an entry the model holds. A model read that
+/// stopped at a limit, or misses an IFD the inventory listed, would leave
+/// bytes behind that the strip reports as removed (the writer keeps data it
+/// does not account for), so it is an error instead.
 fn reduce(
     exif: &mut crate::Exif,
     diagnostics: &crate::diagnostic::Diagnostics,
     removed: &[Block],
 ) -> Result<()> {
     use crate::diagnostic::DiagnosticKind;
-    use crate::tag::{Namespace, Tag};
+    use crate::tag::Namespace;
 
     if removed.iter().any(|block| block.kind == BlockKind::Exif) {
         return Err(Error::Unsupported {
@@ -254,45 +273,56 @@ fn reduce(
     }) {
         return Err(Error::LimitExceeded(limit));
     }
-    for (kind, tag) in [
-        (BlockKind::Xmp, Tag::XML_PACKET),
-        (BlockKind::Iptc, Tag::IPTC_NAA),
-        (BlockKind::Photoshop, Tag::new(Namespace::Main, PHOTOSHOP)),
-    ] {
-        let listed = removed.iter().filter(|block| block.kind == kind).count();
-        if listed == 0 {
-            continue;
-        }
-        let held: usize = exif
-            .ifds()
-            .iter()
-            .map(|ifd| {
-                ifd.entries()
-                    .iter()
-                    .chain(ifd.duplicates())
-                    .filter(|entry| entry.tag() == tag)
-                    .count()
-            })
-            .sum();
-        if held < listed {
+    for block in removed {
+        let tag = match block.kind {
+            BlockKind::Xmp => Tag::XML_PACKET,
+            BlockKind::Iptc => Tag::IPTC_NAA,
+            BlockKind::Photoshop => Tag::new(Namespace::Main, PHOTOSHOP),
+            BlockKind::Icc => Tag::INTER_COLOR_PROFILE,
+            // The inventory lists nothing else in a TIFF file.
+            _ => continue,
+        };
+        if !remove_entry(exif, tag, block.range.start) {
             return Err(Error::Unsupported {
-                what: "stripping a TIFF file whose model does not hold every IFD it lists",
+                what: "stripping a TIFF file whose model does not hold every block it lists",
             });
         }
-        exif.remove(tag);
     }
     Ok(())
 }
 
+/// Removes the entries for `tag` whose value sat at `at` in the file, as
+/// the walker recorded it: every entry pointing there goes, since the block
+/// is their shared bytes. Returns whether any was found.
+fn remove_entry(exif: &mut crate::Exif, tag: Tag, at: u64) -> bool {
+    let at = u32::try_from(at).ok();
+    let mut found = false;
+    for ifd in &mut exif.ifds {
+        for list in [&mut ifd.entries, &mut ifd.duplicates] {
+            list.retain(|e| {
+                let matches = e.tag() == tag && e.at.is_some() && e.at == at;
+                found |= matches;
+                !matches
+            });
+        }
+    }
+    found
+}
+
 /// Where the value of a tag in IFD0 of a TIFF file is. `None` if the file
-/// has no such tag, or its header or IFD0 cannot be read.
+/// has no such tag, or its header or IFD0 is malformed; an I/O error fails.
 fn tag(input: &mut impl Input, tag: u16) -> Result<Option<Payload>> {
     use crate::tiff::{Header, Paged, RawIfd, View};
 
     let len = input.len()?.unwrap_or(0);
     let paged = Paged::new(input, len);
+    let header = match paged.header() {
+        Ok(header) => header,
+        Err(Error::InvalidHeader) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let found = (|| {
-        let header = Header::parse(&paged.header().ok()?).ok()?;
+        let header = Header::parse(&header).ok()?;
         let reader = View::paged(&paged, header.byte_order);
         let entry = RawIfd::parse(reader, header.ifd0_offset)?
             .entries()

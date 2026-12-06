@@ -684,6 +684,56 @@ impl Layout {
     }
 }
 
+/// The MPF segment `mpf` (as listed: a whole segment, fill bytes included)
+/// rewritten for a strip that cuts `removed`: the secondary images' offsets
+/// move by what is cut between it and EOI, and the primary image's size by
+/// what is cut before EOI, as [`Layout::plan`] does for a write. Returns the
+/// range to replace and its new bytes, or `None` if nothing it records
+/// changes or it cannot be parsed (it is then copied unchanged, as a write
+/// does).
+fn mpf_after_cut(
+    input: &mut impl Input,
+    mpf: &Block,
+    removed: &[Block],
+) -> Result<Option<(Range<u64>, Vec<u8>)>> {
+    let (mut grown, mut moved) = (0i64, 0i64);
+    let mut cut_to = 0u64;
+    for block in removed {
+        // Inside a block already counted, or after EOI.
+        if block.range.end <= cut_to || block.kind == BlockKind::Trailer {
+            continue;
+        }
+        let size =
+            i64::try_from(block.range.end.saturating_sub(block.range.start)).unwrap_or(i64::MAX);
+        grown = grown.saturating_sub(size);
+        if block.range.start >= mpf.range.end {
+            moved = moved.saturating_sub(size);
+        }
+        cut_to = block.range.end;
+    }
+    if grown == 0 && moved == 0 {
+        return Ok(None);
+    }
+    // Fill bytes (0xFF) may precede the marker; the segment starts at the
+    // last 0xFF before the marker byte.
+    let bytes = read_range(input, mpf.range.clone())?;
+    let Some(marker) = bytes
+        .iter()
+        .position(|&b| b != 0xFF)
+        .and_then(|k| k.checked_sub(1))
+    else {
+        return Ok(None);
+    };
+    let at = mpf
+        .range
+        .start
+        .saturating_add(u64::try_from(marker).unwrap_or(u64::MAX));
+    Ok(bytes
+        .get(marker..)
+        .and_then(|segment| patch_mpf(segment, moved, grown))
+        .map(|patched| (at..mpf.range.end, patched)))
+}
+
 /// An APP1 segment holding `tiff`.
 fn exif_segment(tiff: &[u8]) -> Result<Vec<u8>> {
     let too_large = Error::TooLarge {
@@ -844,6 +894,22 @@ impl Container for Jpeg {
     fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
         let len = input.known_len()?;
         blocks(input, len)
+    }
+
+    /// The blocks are cut out byte for byte, and a kept MPF index is
+    /// patched for what the cut moves. The MPF segment is found among the
+    /// listed blocks, so only it is read; the file is not walked again.
+    fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        let len = input.known_len()?;
+        let mpf = listed
+            .iter()
+            .find(|block| block.kind == BlockKind::Mpf)
+            .filter(|mpf| !removed.contains(mpf));
+        let patched = match mpf {
+            Some(mpf) => mpf_after_cut(input, mpf, removed)?,
+            None => None,
+        };
+        Ok(super::blocks::cut(removed, len, patched))
     }
 
     fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {

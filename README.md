@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
     exif.set(Tag::ORIENTATION, Orientation::Normal)?;
     exif.remove_ifd(IfdKind::Gps); // strip the location
-    std::fs::write("photo.jpg", ExifWriter::new().write(&exif, &data)?)?;
+    std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
     Ok(())
 }
 ```
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (clean, removed) = container::strip(&data, |block| block.kind.is_rendering())?;
     println!("removed {} blocks", removed.len());
-    std::fs::write("photo.jpg", clean)?;
+    std::fs::write("photo-clean.jpg", clean)?;
     Ok(())
 }
 ```

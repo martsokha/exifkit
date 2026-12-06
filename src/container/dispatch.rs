@@ -67,10 +67,10 @@ pub(crate) trait Container {
         })
     }
 
-    /// Plans the file without the `removed` blocks, which [`Self::blocks`]
-    /// listed. The default cuts them out byte for byte.
-    fn strip(input: &mut impl Input, removed: &[Block]) -> Result<Pieces> {
-        Ok(super::blocks::cut(removed, input.known_len()?))
+    /// Plans the file without the `removed` blocks, out of the `listed` ones
+    /// [`Self::blocks`] gave. The default cuts them out byte for byte.
+    fn strip(input: &mut impl Input, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        Ok(super::blocks::cut(removed, input.known_len()?, None))
     }
 
     /// Where the XMP packet is.

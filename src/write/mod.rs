@@ -46,11 +46,23 @@ pub enum MakerNotePolicy {
 /// Writes Exif data into image files, or encodes it as a bare Exif block.
 ///
 /// It writes into JPEG, TIFF, PNG, WebP and JPEG XL files. Writing into a
-/// file changes only its Exif data: the image data and every
-/// other segment, chunk or box are copied byte for byte. The new block is
-/// a minimal diff of the file's own: unchanged values, the MakerNote and
-/// data the model does not understand keep their offsets. Configure it
-/// once and write any number of files with it.
+/// file changes only its Exif data and the bookkeeping that keeps the file
+/// consistent; the image data and every other segment, chunk or box are
+/// copied byte for byte. The bookkeeping:
+///
+/// - JPEG: the MPF index gets the new offsets of the images it indexes and
+///   the primary image's new size.
+/// - PNG: extra `eXIf` chunks and legacy raw-profile Exif text chunks are
+///   dropped, so the new `eXIf` chunk is the only Exif.
+/// - WebP: the `VP8X` chunk gets its Exif flag (a simple file gains one,
+///   built from its bitstream header), and the RIFF size changes.
+/// - JPEG XL: a bare codestream is wrapped in a container to carry the
+///   `Exif` box, and with JPEG reconstruction data the `Exif` box keeps its
+///   size, so the original JPEG can still be rebuilt.
+///
+/// The new block is a minimal diff of the file's own: unchanged values, the
+/// MakerNote and data the model does not understand keep their offsets.
+/// Configure it once and write any number of files with it.
 ///
 /// ```no_run
 /// # fn main() -> exifkit::Result<()> {
@@ -60,7 +72,9 @@ pub enum MakerNotePolicy {
 /// let data = std::fs::read("photo.jpg")?;
 /// let (mut exif, _) = ExifReader::new().read(&data)?;
 /// exif.set(Tag::ARTIST, "Jane Doe")?;
-/// std::fs::write("photo.jpg", ExifWriter::new().write(&exif, &data)?)?;
+/// // A new file: overwriting the original in place could leave it broken
+/// // if the write fails (see `write_stream` for a safe replace).
+/// std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
 /// # Ok(())
 /// # }
 /// ```

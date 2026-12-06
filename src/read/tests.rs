@@ -254,3 +254,182 @@ fn undecodable_exif_fails_before_reading_it() {
         Err(Error::Unsupported { .. })
     ));
 }
+
+/// A Brotli stream holding `data` uncompressed: a 64 KiB window, one
+/// uncompressed meta-block, then an empty last one (RFC 7932, 9.2).
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn brotli_stored(data: &[u8]) -> Vec<u8> {
+    // WBITS = 16 (one 0 bit), ISLAST = 0, MNIBBLES = 4 (00), MLEN - 1 in 16
+    // bits, ISUNCOMPRESSED = 1: 21 bits, padded with zeros to 3 bytes.
+    let mlen = u32::try_from(data.len() - 1).unwrap();
+    let bits = (mlen << 4) | (1 << 20);
+    let mut out = bits.to_le_bytes()[..3].to_vec();
+    out.extend_from_slice(data);
+    // ISLAST = 1, ISLASTEMPTY = 1.
+    out.push(0b11);
+    out
+}
+
+/// A JPEG XL file whose `brob` Exif box decodes to a zero TIFF-header
+/// offset, `Exif\0\0` and `tiff`; and that decoded payload.
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn jxl_with_prefixed_brob(tiff: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut payload = alloc::vec![0, 0, 0, 0];
+    payload.extend_from_slice(EXIF_HEADER);
+    payload.extend_from_slice(tiff);
+    let compressed = brotli_stored(&payload);
+    let mut data = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    data.extend_from_slice(&u32::try_from(12 + compressed.len()).unwrap().to_be_bytes());
+    data.extend_from_slice(b"brobExif");
+    data.extend_from_slice(&compressed);
+    data.extend_from_slice(b"\0\0\0\x0Ajxlc\xFF\x0A");
+    (data, payload)
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn brotli_exif_with_a_jpeg_header_reads_on_every_path() {
+    let (data, payload) = jxl_with_prefixed_brob(b"II*\0\x08\0\0\0\0\0\0\0\0\0");
+
+    let (exif, diagnostics) = ExifReader::new().read(&data).unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::NonStandardExifHeader));
+    let streamed = ExifReader::new()
+        .read_from(std::io::Cursor::new(&data))
+        .unwrap();
+    assert_eq!(streamed, (exif, diagnostics));
+    let block = container::exif(&data).unwrap().unwrap();
+    assert_eq!(&*block, &payload[10..]);
+    assert_eq!(
+        container::exif_from(std::io::Cursor::new(&data))
+            .unwrap()
+            .as_deref(),
+        Some(&*block)
+    );
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn short_streams_are_detected_from_what_they_hold() {
+    use std::io::Cursor;
+
+    // Shorter than the detection window: a bare block with a broken header,
+    // and an empty TIFF block.
+    let broken: &[u8] = b"Exif\0\0junk";
+    assert!(matches!(
+        ExifReader::new().read_from(Cursor::new(broken)),
+        Err(Error::InvalidHeader)
+    ));
+    assert!(matches!(
+        ExifReader::new().read(broken),
+        Err(Error::InvalidHeader)
+    ));
+    let empty: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+    assert_eq!(
+        ExifReader::new().read_from(Cursor::new(empty)).unwrap(),
+        ExifReader::new().read(empty).unwrap()
+    );
+    assert!(matches!(
+        ExifReader::new().read_from(Cursor::new(b"nope")),
+        Err(Error::UnknownFormat)
+    ));
+}
+
+#[test]
+#[cfg(feature = "jpeg")]
+fn a_stored_block_over_max_metadata_is_refused_on_both_paths() {
+    let mut app1 = EXIF_HEADER.to_vec();
+    app1.extend_from_slice(TIFF);
+    let jpeg = jpeg_with(&app1);
+    let tight = ExifReader::new().limits(Limits::DEFAULT.max_metadata(TIFF.len() - 1));
+    assert!(matches!(tight.read(&jpeg), Err(Error::LimitExceeded(_))));
+    #[cfg(feature = "std")]
+    assert!(matches!(
+        tight.read_from(std::io::Cursor::new(&jpeg)),
+        Err(Error::LimitExceeded(_))
+    ));
+    let fits = ExifReader::new().limits(Limits::DEFAULT.max_metadata(TIFF.len()));
+    assert!(fits.read(&jpeg).is_ok());
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn a_small_file_has_the_same_budget_in_memory_and_streamed() {
+    // `brotli -q 11` of a zero offset, an empty TIFF block and 300,000 zero
+    // bytes: 43 bytes that expand past what a file this small may decode to
+    // (4 × its length + 64 KiB), but not past 64 MiB.
+    let compressed: &[u8] = &[
+        0xf4, 0xff, 0x1f, 0xf0, 0x4f, 0x03, 0x24, 0xa9, 0x20, 0x8c, 0x03, 0x03, 0x01, 0x60, 0xef,
+        0x03, 0xa0, 0x6e, 0xf4, 0xff, 0x1f, 0xf0, 0x4f, 0x00, 0xc4, 0x61, 0x11, 0x80, 0xee, 0x7d,
+        0x40, 0xc4, 0x4f, 0xe2, 0x9f, 0x00, 0x88, 0xc3, 0x02, 0x00, 0xd6, 0x45, 0x00,
+    ];
+    let mut data = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    data.extend_from_slice(&u32::try_from(12 + compressed.len()).unwrap().to_be_bytes());
+    data.extend_from_slice(b"brobExif");
+    data.extend_from_slice(compressed);
+    data.extend_from_slice(b"\0\0\0\x0Ajxlc\xFF\x0A");
+    let over = |result: Result<_>| matches!(result, Err(Error::LimitExceeded(_)));
+    assert!(over(container::exif(&data).map(drop)));
+    assert!(over(
+        container::exif_from(std::io::Cursor::new(&data)).map(drop)
+    ));
+    assert!(over(ExifReader::new().read(&data).map(drop)));
+    assert!(over(
+        ExifReader::new()
+            .read_from(std::io::Cursor::new(&data))
+            .map(drop)
+    ));
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std"))]
+fn brotli_exif_with_a_jpeg_header_is_its_own_source() {
+    // IFD0 { Make = "Canon" }, out of line, then vendor bytes the model does
+    // not account for, which a write with the source keeps in place. Written
+    // against its own block, unchanged, the block comes back as it was.
+    let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    tiff.extend_from_slice(&[0x0F, 0x01, 2, 0, 6, 0, 0, 0, 26, 0, 0, 0]);
+    tiff.extend_from_slice(&[0, 0, 0, 0]);
+    tiff.extend_from_slice(b"Canon\0vendor data");
+    let (data, _) = jxl_with_prefixed_brob(&tiff);
+    let (exif, _) = ExifReader::new().read(&data).unwrap();
+    let out = crate::ExifWriter::new().write(&exif, &data).unwrap();
+    assert_eq!(container::exif(&out).unwrap().as_deref(), Some(&tiff[..]));
+}
+
+#[test]
+#[cfg(feature = "png-legacy")]
+fn a_hex_profile_is_capped_by_the_block_it_holds() {
+    use crate::container::png::tests::locate::chunk;
+
+    // A 14-byte block as hex text: 68 bytes stored with its header, over a
+    // 24-byte cap but under three times it, while the block itself fits.
+    let text = b"Raw profile type exif\0\nexif\n      14\n49492a00080000000000000000\n00\n";
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.extend(chunk(b"IHDR", &[0; 13]));
+    data.extend(chunk(b"tEXt", text));
+    data.extend(chunk(b"IEND", b""));
+    let fits = ExifReader::new().limits(Limits::DEFAULT.max_metadata(24));
+    assert!(fits.read(&data).is_ok());
+    // A cap the block itself is over still refuses it.
+    let tight = ExifReader::new().limits(Limits::DEFAULT.max_metadata(13));
+    assert!(matches!(tight.read(&data), Err(Error::LimitExceeded(_))));
+}
+
+#[test]
+#[cfg(all(feature = "webp", feature = "std"))]
+fn container_exif_caps_a_stored_block_as_exif_from_does() {
+    // A WebP `EXIF` chunk one byte over the default `max_metadata`.
+    let size = Limits::DEFAULT.max_metadata + 1;
+    let mut data = b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0\x2f\0\0\0\0\0EXIF".to_vec();
+    data.extend_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+    data.extend_from_slice(b"II*\0\x08\0\0\0\0\0\0\0\0\0");
+    data.resize(data.len() + size - 14, 0);
+    data.push(0);
+    let riff = u32::try_from(data.len() - 8).unwrap();
+    data[4..8].copy_from_slice(&riff.to_le_bytes());
+    let over = |result: Result<_>| matches!(result, Err(Error::LimitExceeded(_)));
+    assert!(over(container::exif(&data).map(drop)));
+    assert!(over(
+        container::exif_from(std::io::Cursor::new(&data)).map(drop)
+    ));
+}

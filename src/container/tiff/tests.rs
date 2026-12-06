@@ -56,9 +56,9 @@ mod blocks {
     }
 
     /// A TIFF of IFDs given as `(tag, type, value)` lists, chained in
-    /// order. Values of more than 4 bytes follow each IFD; `tag` 0x8769
-    /// with `value` empty points to the next IFD as an Exif IFD instead
-    /// of chaining it.
+    /// order. Values of 4 bytes or less are inline; longer ones follow each
+    /// IFD; `tag` 0x8769 with `value` empty points to the next IFD as an
+    /// Exif IFD instead of chaining it.
     fn chain(ifds: &[&[(u16, u16, &[u8])]]) -> Vec<u8> {
         let mut out = b"II*\0\x08\0\0\0".to_vec();
         for (index, entries) in ifds.iter().enumerate() {
@@ -77,6 +77,13 @@ mod blocks {
                     continue;
                 }
                 out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                if value.len() <= 4 {
+                    // Inline, in the entry's value field.
+                    let mut field = [0u8; 4];
+                    field[..value.len()].copy_from_slice(value);
+                    out.extend_from_slice(&field);
+                    continue;
+                }
                 out.extend_from_slice(&(start + table + values.len() as u32).to_le_bytes());
                 values.extend_from_slice(value);
             }
@@ -139,6 +146,19 @@ mod blocks {
     }
 
     #[test]
+    fn a_pointer_table_past_the_end_is_skipped_unread() {
+        // IFD0 whose SubIFDs claim 2^30 offsets in a 26-byte file: nothing
+        // is read or allocated for them, and nothing is listed.
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
+        data.extend_from_slice(&(1u32 << 30).to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert!(blocks(&data).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_model_missing_ifds_is_not_stripped() {
         // IFD0 with 65 SubIFDs, the last holding XMP: the model reads
         // 64, so it could not remove that XMP.
@@ -193,5 +213,117 @@ mod blocks {
         let next_at = 8 + 2 + 12;
         looped[next_at..next_at + 4].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(kinds(&blocks(&looped).unwrap()), [Xmp]);
+    }
+
+    #[test]
+    fn only_the_rejected_copies_go() {
+        use BlockKind::*;
+        // XMP on both pages, and a 4-byte one inline on page 2; only the
+        // first page's and the inline one are rejected.
+        let data = chain(&[
+            &[(0x02BC, 1, b"<a:a/>")],
+            &[(0x02BC, 1, b"<b:b/>"), (0x83BB, 7, b"ip")],
+        ]);
+        let listed = blocks(&data).unwrap();
+        assert_eq!(kinds(&listed), [Xmp, Iptc, Xmp]);
+        let first = listed[0].range.clone();
+        let inline = listed[1].range.clone();
+        let (out, removed) = strip(&data, |b| b.range != first && b.range != inline).unwrap();
+        assert_eq!(kinds(&removed), [Xmp, Iptc]);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        let held: Vec<_> = exif
+            .ifds()
+            .iter()
+            .flat_map(|ifd| ifd.entries())
+            .filter(|e| matches!(e.tag(), Tag::XML_PACKET | Tag::IPTC_NAA))
+            .map(|e| e.value().clone())
+            .collect();
+        assert_eq!(held, [crate::value::Value::Byte(b"<b:b/>".to_vec())]);
+    }
+
+    #[test]
+    fn a_rejected_icc_profile_goes() {
+        let (out, removed) = strip(&sample(), |b| b.kind != BlockKind::Icc).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Icc]);
+        assert_eq!(super::super::super::icc_profile(&out).unwrap(), None);
+        assert!(super::super::super::xmp(&out).unwrap().is_some());
+    }
+
+    #[test]
+    fn listed_ranges_stay_inside_the_file() {
+        use BlockKind::*;
+        // An Exif pointer to a one-entry IFD at offset 38, cut short by the
+        // end of the 42-byte file, and an XMP value past the end.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 0xFF, 0, 0, 0]);
+        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[1, 0, 0, 0]);
+        let len = data.len() as u64;
+        let found = blocks(&data).unwrap();
+        assert_eq!(kinds(&found), [Exif]);
+        assert_eq!(found[0].range, 38..len);
+        assert!(found.iter().all(|b| b.range.end <= len));
+    }
+
+    #[test]
+    fn every_entry_sharing_a_removed_value_goes() {
+        // Two pages whose XMP entries point at the same bytes: one block,
+        // and removing it removes both entries.
+        let mut data = chain(&[&[(0x02BC, 1, b"<a:a/>")], &[(0x02BC, 1, b"<b:b/>")]]);
+        let listed = blocks(&data).unwrap();
+        let first = listed[0].range.start as u32;
+        // Point page 2's XMP at page 1's value.
+        let second = listed[1].range.start as u32;
+        let field = data
+            .windows(4)
+            .rposition(|w| w == second.to_le_bytes())
+            .unwrap();
+        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert!(blocks(&out).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_inline_copy_is_matched_exactly() {
+        use crate::value::Value;
+
+        // IFD0 holding IPTC twice, each inline: rejecting the second copy
+        // keeps the first.
+        let data = chain(&[&[(0x83BB, 7, b"ab"), (0x83BB, 7, b"cd")]]);
+        let listed = blocks(&data).unwrap();
+        assert_eq!(kinds(&listed), [BlockKind::Iptc, BlockKind::Iptc]);
+        let second = listed[1].range.clone();
+        let (out, removed) = strip(&data, |b| b.range != second).unwrap();
+        assert_eq!(removed.len(), 1);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            exif.entry(Tag::IPTC_NAA).map(|e| e.value()),
+            Some(&Value::Undefined(b"ab".to_vec()))
+        );
+    }
+
+    #[test]
+    fn an_inline_copy_the_model_lacks_is_an_error() {
+        // IFD0 { SubIFDs, IPTC "ab" inline }, and a SubIFD the model drops
+        // (its first entry has an invalid type) holding IPTC "cd" inline.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+        data.extend_from_slice(&[0xBB, 0x83, 7, 0, 2, 0, 0, 0, b'a', b'b', 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[2, 0]);
+        data.extend_from_slice(&[0x00, 0x01, 99, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&[0xBB, 0x83, 7, 0, 2, 0, 0, 0, b'c', b'd', 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        let listed = blocks(&data).unwrap();
+        assert_eq!(kinds(&listed), [BlockKind::Iptc, BlockKind::Iptc]);
+        let in_sub_ifd = listed[1].range.clone();
+        // IFD0's copy is not removed in its place: the strip fails.
+        assert!(matches!(
+            strip(&data, |b| b.range != in_sub_ifd),
+            Err(Error::Unsupported { .. })
+        ));
     }
 }

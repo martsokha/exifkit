@@ -22,7 +22,7 @@ use crate::error::Result;
 /// # Errors
 ///
 /// As [`xmp`](super::xmp), plus [`Error::Unsupported`](crate::Error::Unsupported) for a block this build cannot
-/// decode, and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one that decodes to more than
+/// decode, and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored or decoded over
 /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     let mut diagnostics = Diagnostics::default();
@@ -34,6 +34,12 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     let end = usize::try_from(range.end)
         .unwrap_or(usize::MAX)
         .min(data.len());
+    let max = crate::Limits::DEFAULT.max_metadata;
+    if end.saturating_sub(start) > stored_cap(located.encoding, max) {
+        return Err(crate::error::Error::LimitExceeded(
+            crate::diagnostic::Limit::Metadata,
+        ));
+    }
     let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
     let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
     let (tiff, _) = tiff_payload(payload, located.encoding, limit, &mut diagnostics)?;
@@ -44,9 +50,10 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
 ///
 /// # Errors
 ///
-/// As [`exif`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a
-/// block stored over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
-/// default, which a TIFF file usually is.
+/// As [`exif`], plus [`Error::Io`](crate::Error::Io). A TIFF file is its
+/// own Exif block, so one larger than
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default,
+/// as most are, is [`Error::LimitExceeded`](crate::Error::LimitExceeded).
 #[cfg(feature = "std")]
 pub fn exif_from<R: std::io::Read + std::io::Seek>(
     reader: R,
@@ -55,7 +62,9 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
     let mut diagnostics = Diagnostics::default();
     let located = locate_in(&mut input, &mut diagnostics, true)?;
     let limits = crate::Limits::DEFAULT;
-    let limit = limits.metadata_budget(usize::MAX);
+    // Budget from the file's length, as `exif` does, so both agree.
+    let len = input.len()?.and_then(|len| usize::try_from(len).ok());
+    let limit = limits.metadata_budget(len.unwrap_or(usize::MAX));
     let read = read_tiff(
         &mut input,
         &located,
@@ -63,7 +72,7 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
         limits.max_metadata,
         &mut diagnostics,
     )?;
-    Ok(read.map(|(tiff, _)| tiff))
+    Ok(read.map(|block| block.bytes.into_owned()))
 }
 
 /// Most bytes a decoded metadata block may inflate to where no
@@ -76,7 +85,7 @@ pub(crate) const METADATA_LIMIT: usize = crate::Limits::DEFAULT.max_metadata;
 /// `input`: the compressed data is streamed into the decompressor, never held
 /// whole. Returns the TIFF block.
 #[cfg(feature = "jxl-brob")]
-pub(crate) fn decode_brob(
+fn decode_brob(
     input: &mut impl Input,
     range: Range<u64>,
     limit: usize,
@@ -84,22 +93,29 @@ pub(crate) fn decode_brob(
     super::jxl::decode_brob(input, range, limit)
 }
 
+/// A file's Exif block, read from its payload.
+pub(crate) struct TiffBlock<'a> {
+    /// The TIFF structure: borrowed from a slice, or read or decoded.
+    pub(crate) bytes: alloc::borrow::Cow<'a, [u8]>,
+    /// Where it starts in the file, or `None` if it was decoded and so has
+    /// no position there.
+    pub(crate) start: Option<u64>,
+}
+
 /// Reads the located Exif payload of `input` and turns it into a TIFF block.
-/// Also returns where the block starts in the file, or `None` if it was
-/// decoded and so has no position there. A payload cut short by the end of
-/// the file is read as far as it goes.
+/// A payload cut short by the end of the file is read as far as it goes.
 ///
 /// Memory stays bounded by the metadata: a payload this build cannot decode
 /// fails before it is read, a compressed one is decompressed as it is read,
 /// its output capped by `limit`, and any other is refused if it is stored
-/// over `max_stored` bytes.
-pub(crate) fn read_tiff(
-    input: &mut impl Input,
+/// in more bytes than a block of `max` takes (see [`stored_cap`]).
+pub(crate) fn read_tiff<'a>(
+    input: &'a mut impl Input,
     located: &Located,
     limit: usize,
-    max_stored: usize,
+    max: usize,
     diagnostics: &mut Diagnostics,
-) -> Result<Option<(alloc::vec::Vec<u8>, Option<u64>)>> {
+) -> Result<Option<TiffBlock<'a>>> {
     let Some(range) = located.exif.clone() else {
         return Ok(None);
     };
@@ -112,29 +128,43 @@ pub(crate) fn read_tiff(
             diagnostics,
         )?;
     }
+    // Decompressed as it is read, then treated as a raw payload, which may
+    // still carry the `Exif\0\0` quirk. A decoded block has no position.
     #[cfg(feature = "jxl-brob")]
     if located.encoding == Encoding::Brotli {
-        return Ok(Some((decode_brob(input, range, limit)?, None)));
+        let decoded = alloc::borrow::Cow::Owned(decode_brob(input, range, limit)?);
+        let (bytes, _) = tiff_payload(decoded, Encoding::Raw, limit, diagnostics)?;
+        return Ok(Some(TiffBlock { bytes, start: None }));
     }
     let end = input.len()?.map_or(range.end, |len| range.end.min(len));
-    if usize::try_from(end.saturating_sub(range.start)).map_or(true, |len| len > max_stored) {
+    let cap = stored_cap(located.encoding, max);
+    if usize::try_from(end.saturating_sub(range.start)).map_or(true, |len| len > cap) {
         return Err(crate::error::Error::LimitExceeded(
             crate::diagnostic::Limit::Metadata,
         ));
     }
-    let payload = super::read_range(input, range.start..end)?;
-    let (tiff, start) = tiff_payload(
-        alloc::borrow::Cow::Owned(payload),
-        located.encoding,
-        limit,
-        diagnostics,
-    )?;
+    let payload = input.bytes(range.start..end)?;
+    let (bytes, start) = tiff_payload(payload, located.encoding, limit, diagnostics)?;
     let start = start.map(|start| range.start.saturating_add(start));
-    Ok(Some((tiff.into_owned(), start)))
+    Ok(Some(TiffBlock { bytes, start }))
+}
+
+/// The most bytes a payload stored this way may take for a block of at most
+/// `max` bytes: the block itself when stored as is, and three times that as
+/// hex text (two characters a byte, plus line breaks and its header). A
+/// compressed payload is capped by its decoded output instead.
+const fn stored_cap(encoding: Encoding, max: usize) -> usize {
+    match encoding {
+        Encoding::Raw => max,
+        #[cfg(feature = "png")]
+        Encoding::PngRawProfile { .. } => max.saturating_mul(3),
+        #[cfg(feature = "jxl")]
+        Encoding::Brotli => usize::MAX,
+    }
 }
 
 /// Whether this build can decode a payload stored this way.
-pub(crate) const fn decodable(encoding: Encoding) -> bool {
+const fn decodable(encoding: Encoding) -> bool {
     match encoding {
         Encoding::Raw => true,
         #[cfg(feature = "jxl")]
@@ -155,7 +185,7 @@ pub(crate) const fn decodable(encoding: Encoding) -> bool {
         reason = "only compressed or hex-encoded payloads are decoded under a limit"
     )
 )]
-pub(crate) fn tiff_payload<'a>(
+fn tiff_payload<'a>(
     payload: alloc::borrow::Cow<'a, [u8]>,
     encoding: Encoding,
     limit: usize,

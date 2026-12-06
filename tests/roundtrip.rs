@@ -28,9 +28,55 @@ fn maker_note(exif: &Exif) -> Option<&[u8]> {
     }
 }
 
-/// Where `needle` first occurs in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Where the MakerNote entry of a TIFF block points: the value offset of
+/// tag 0x927C in the Exif IFD, or else in IFD0. `None` if there is none or
+/// it is inline. Read from the block itself, not the model, so a writer
+/// that moved the MakerNote (even next to an identical copy) is caught.
+fn maker_note_at(tiff: &[u8]) -> Option<u32> {
+    let little = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let bytes = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    // (type, count, value-or-offset) of `tag` in the IFD at `ifd`.
+    let entry = |ifd: u32, tag: u16| -> Option<(u16, u32, u32)> {
+        let ifd = usize::try_from(ifd).ok()?;
+        (0..usize::from(u16_at(ifd)?)).find_map(|i| {
+            let at = ifd + 2 + 12 * i;
+            if u16_at(at)? != tag {
+                return None;
+            }
+            Some((u16_at(at + 2)?, u32_at(at + 4)?, u32_at(at + 8)?))
+        })
+    };
+    let ifd0 = u32_at(4)?;
+    let (ty, count, offset) = entry(ifd0, 0x8769)
+        .and_then(|(_, _, exif)| entry(exif, 0x927C))
+        .or_else(|| entry(ifd0, 0x927C))?;
+    let size = match ty {
+        1 | 2 | 6 | 7 | 129 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 => 8,
+        _ => return None,
+    };
+    (count.checked_mul(size)? > 4).then_some(offset)
 }
 
 /// What the writer cannot keep: entries of unknown type and duplicates.
@@ -132,11 +178,15 @@ fn writer_round_trips_the_corpus() {
                             let _ =
                                 writeln!(report, "{name}: preserving round trip changed the model");
                         }
-                        // Anchored: the MakerNote's bytes sit where they were,
+                        // Anchored: the MakerNote entry points where it did,
                         // so offsets inside it still point at the right data.
-                        if let Some(note) = maker_note(&exif) {
+                        if maker_note(&exif).is_some() {
                             anchored += 1;
-                            let (was, now) = (find(source, note), find(&bytes, note));
+                            let (was, now) = (maker_note_at(source), maker_note_at(&bytes));
+                            if was.is_none() {
+                                let _ =
+                                    writeln!(report, "{name}: MakerNote not found in the source");
+                            }
                             if was != now {
                                 let _ = writeln!(
                                     report,

@@ -1,4 +1,4 @@
-mod locate {
+pub(crate) mod locate {
     use alloc::vec::Vec;
 
     use super::super::*;
@@ -61,6 +61,22 @@ mod locate {
     }
 
     #[test]
+    fn a_large_chunk_is_checked_in_steps() {
+        // Over two 64 KiB steps: the CRC covers every step, and a change in
+        // the last one is found.
+        let mut tiff = TIFF.to_vec();
+        tiff.resize(150_000, 0xAB);
+        let good = png(&[chunk(b"eXIf", &tiff)]);
+        let (_, diagnostics) = find(&good);
+        assert!(!diagnostics.contains(DiagnosticKind::CrcMismatch));
+        let mut bad = good.clone();
+        let in_last_step = SIGNATURE.len() + 8 + 140_000;
+        bad[in_last_step] ^= 0xFF;
+        let (_, diagnostics) = find(&bad);
+        assert!(diagnostics.contains(DiagnosticKind::CrcMismatch));
+    }
+
+    #[test]
     fn finds_raw_profiles() {
         let text = chunk(
             b"tEXt",
@@ -81,6 +97,23 @@ mod locate {
             Encoding::PngRawProfile {
                 compressed: true,
                 text_offset: 28
+            }
+        );
+    }
+
+    #[test]
+    fn a_long_itxt_header_is_read_to_its_end() {
+        // A raw profile whose translated keyword is 100,000 bytes long.
+        let mut text = b"Raw profile type exif\0\x01\0en\0".to_vec();
+        text.resize(text.len() + 100_000, b'k');
+        text.extend_from_slice(b"\0compressed...");
+        let offset = text.len() - b"compressed...".len();
+        let (located, _) = find(&png(&[chunk(b"iTXt", &text)]));
+        assert_eq!(
+            located.encoding,
+            Encoding::PngRawProfile {
+                compressed: true,
+                text_offset: u32::try_from(offset).unwrap()
             }
         );
     }
@@ -266,6 +299,18 @@ mod splice {
         assert_eq!(
             crate::container::icc_profile(&png(&[chunk(b"IDAT", b"pixels")])).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn xmp_with_a_long_translated_keyword_is_found() {
+        let mut text = b"XML:com.adobe.xmp\0\0\0en\0".to_vec();
+        text.resize(text.len() + 100_000, b'k');
+        text.extend_from_slice(b"\0<x:xmpmeta/>");
+        let data = png(&[chunk(b"IHDR", &[0; 13]), chunk(b"iTXt", &text)]);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
         );
     }
 

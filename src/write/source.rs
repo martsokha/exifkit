@@ -2,13 +2,12 @@
 //! against the file's own block, decoded as the reader decodes it, so that
 //! it is a minimal diff of the old one.
 
-use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::ExifWriter;
 use crate::container::{self, Input, Located};
-use crate::diagnostic::{Diagnostics, Limit};
-use crate::error::{Error, Result};
+use crate::diagnostic::Diagnostics;
+use crate::error::Result;
 use crate::exif::Exif;
 
 /// The new TIFF block for a file whose Exif payload is at `located`, built
@@ -26,28 +25,33 @@ pub(crate) fn block_for(
     options.encode(exif)
 }
 
-/// The file's own Exif block, decoded as the reader decodes it, to serve as
-/// the writer's source (`None` if the file has none or the caller gave a
-/// source). Both write paths take it from here, so they agree.
+/// The file's own Exif block, read by the reader's own function, to serve
+/// as the writer's source (`None` if the file has none or the caller gave a
+/// source). So the source is exactly the block the model was read from:
+/// decoded the same way, without the same `Exif\0\0` quirk, and cut short
+/// where the file is. Both write paths take it from here, so they agree.
 ///
 /// Memory stays bounded by the metadata: a block this build cannot decode
-/// fails before it is read; a raw block over
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) is refused; a
-/// compressed one is decompressed as it is read, output capped the same way.
+/// fails before it is read; one stored over its share of
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) is refused;
+/// a compressed one is decompressed as it is read, output capped the same
+/// way.
 ///
 /// # Errors
 ///
 /// When the block cannot serve, the write fails rather than silently giving
-/// a different file: [`Error::Unsupported`] if this build cannot decode it,
-/// [`Error::LimitExceeded`] past the cap, or the decoding error.
+/// a different file: [`Error::Unsupported`](crate::Error::Unsupported) if
+/// this build cannot decode it,
+/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past the cap, or
+/// the decoding error.
 fn source_in(
     input: &mut impl Input,
     located: &Located,
     options: &ExifWriter<'_>,
 ) -> Result<Option<Vec<u8>>> {
-    let (Some(range), None) = (&located.exif, options.source) else {
+    if options.source.is_some() {
         return Ok(None);
-    };
+    }
     let limits = &options.limits;
     let file_len = input
         .len()?
@@ -55,24 +59,12 @@ fn source_in(
         .unwrap_or(usize::MAX);
     let budget = limits.metadata_budget(file_len);
     let mut diagnostics = Diagnostics::default();
-    if !container::decodable(located.encoding) {
-        // Fails with the reason (a disabled feature), before reading.
-        container::tiff_payload(Cow::Borrowed(&[]), located.encoding, 0, &mut diagnostics)?;
-    }
-    #[cfg(feature = "jxl-brob")]
-    if located.encoding == container::Encoding::Brotli {
-        return container::decode_brob(input, range.clone(), budget).map(Some);
-    }
-    let max = u64::try_from(limits.max_metadata).unwrap_or(u64::MAX);
-    if range.end.saturating_sub(range.start) > max {
-        return Err(Error::LimitExceeded(Limit::Metadata));
-    }
-    let payload = container::read_range(input, range.clone())?;
-    let (block, _) = container::tiff_payload(
-        Cow::Owned(payload),
-        located.encoding,
+    let block = container::read_tiff(
+        input,
+        located,
         budget,
+        limits.max_metadata,
         &mut diagnostics,
     )?;
-    Ok(Some(block.into_owned()))
+    Ok(block.map(|block| block.bytes.into_owned()))
 }

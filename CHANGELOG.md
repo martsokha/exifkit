@@ -30,8 +30,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   drops the IFD, more than 10 bad entries stop it, and zero padding is
   skipped.
 - `Limits` caps depth, IFDs, entries, SubIFDs, total allocation and the size
-  of any one decoded metadata block (`max_metadata`, 64 MiB by default), so
-  a hostile file cannot make memory use grow with its size.
+  of any one metadata block, stored or decoded (`max_metadata`, 64 MiB by
+  default), so a hostile file cannot make memory use grow with its size.
 - JPEG: an Exif segment after the scan, or between the scans of a
   progressive JPEG, is found and reported as `ExifAfterImageData`;
   `ExifReader::scan_image_data(false)` reads only the headers before the
@@ -84,7 +84,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   and `container::strip` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF
   without its thumbnail, Adobe, and the PNG color, transparency and animation
-  chunks. (#14)
+  chunks. A JPEG's MPF index goes with the images it indexes, or is updated
+  when it stays; in a TIFF file only the rejected copy of a tag goes. (#14)
 - `container::remove_exif` removes only the Exif data.
 - Each has a stream version (`exif_from`, `blocks_from`, `strip_stream`, …)
   that reads only what the slice version would.

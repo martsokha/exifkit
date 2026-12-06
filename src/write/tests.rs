@@ -174,6 +174,25 @@ fn moved_maker_note_records_offset_schema() {
 }
 
 #[test]
+fn an_offset_schema_that_overflows_fails_encoded_len_too() {
+    let (mut exif, _) = with_maker_note();
+    exif.offset_schema = Some(i32::MAX);
+    // New data before the MakerNote moves it forward, past what the schema
+    // can record.
+    exif.insert(Entry::new(
+        Tag::IMAGE_DESCRIPTION,
+        Value::ascii(&"x".repeat(300)),
+    ))
+    .unwrap();
+    let options = ExifWriter::new().maker_note(MakerNotePolicy::Move);
+    assert!(matches!(options.encode(&exif), Err(Error::TooLarge { .. })));
+    assert!(matches!(
+        options.encoded_len(&exif),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[test]
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
     exif.maker_note_offset = Some(4); // inside the header: cannot anchor there
@@ -565,6 +584,18 @@ mod files {
             counter.get()
         );
         assert_eq!(streamed, ExifWriter::new().write(&edited, &tiff).unwrap());
+
+        // With the file as an explicit source, the image data comes from the
+        // source: the same output, and `src` read only for its header.
+        let with_source = ExifWriter::new().source(&tiff);
+        assert_eq!(with_source.write(&edited, &tiff).unwrap(), streamed);
+        counter.set(0);
+        let mut from_source = Vec::new();
+        with_source
+            .write_stream(&edited, stream(), &mut from_source)
+            .unwrap();
+        assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
+        assert_eq!(from_source, streamed);
     }
 
     #[test]

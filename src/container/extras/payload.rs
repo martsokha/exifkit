@@ -70,17 +70,17 @@ impl Payload {
                 }
                 Ok(out)
             }
+            // Without `inflate` it fails before anything is read.
             #[cfg(feature = "png")]
             Self::Zlib { range, what } => {
-                let compressed = read(input, range)?;
                 #[cfg(feature = "inflate")]
                 {
                     let _ = what;
-                    crate::container::png::inflate(&compressed, LIMIT)
+                    crate::container::png::inflate(&read(input, range)?, LIMIT)
                 }
                 #[cfg(not(feature = "inflate"))]
                 {
-                    let _ = compressed;
+                    let _ = range;
                     Err(Error::Unsupported { what })
                 }
             }
@@ -119,11 +119,12 @@ pub(crate) fn from_input(
     payload.map(|payload| payload.decode(input)).transpose()
 }
 
-/// Reads `range`, refusing more than [`LIMIT`] bytes.
-#[cfg(feature = "png")]
-fn read(input: &mut impl Input, range: Range<u64>) -> Result<Vec<u8>> {
+/// The bytes in `range`, borrowed from a slice, refusing more than
+/// [`LIMIT`] bytes.
+#[cfg(any(feature = "inflate", feature = "png-legacy"))]
+fn read(input: &mut impl Input, range: Range<u64>) -> Result<Cow<'_, [u8]>> {
     check(range.end.saturating_sub(range.start))?;
-    read_range(input, range)
+    input.bytes(range)
 }
 
 /// Refuses a payload over [`LIMIT`] bytes.
