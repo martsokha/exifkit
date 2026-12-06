@@ -1,4 +1,4 @@
-//! Writing Exif back into image files. See `docs/containers.md`.
+//! Writing Exif back into image files, in memory or streamed, and removing it.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -30,7 +30,7 @@ impl Exif {
     ///   (for example a truncated segment).
     /// - If the file's own Exif block cannot serve as the source:
     ///   [`Error::LimitExceeded`] when it is over
-    ///   [`Limits::max_metadata`](crate::Limits::max_metadata) (outside
+    ///   [`Limits::max_metadata`](crate::options::Limits::max_metadata) (outside
     ///   TIFF), or [`Error::Unsupported`] when this build cannot decode it.
     ///   Writing without it would silently give a different file.
     /// - Any error of [`Exif::to_tiff_with`].
@@ -69,7 +69,7 @@ impl Exif {
     ///
     /// Memory use is bounded by the metadata, not the image: the file's own
     /// Exif block (the writer's source) is read only if this build can
-    /// decode it, and at most [`Limits::max_metadata`](crate::Limits::max_metadata)
+    /// decode it, and at most [`Limits::max_metadata`](crate::options::Limits::max_metadata)
     /// of it (64 MiB by default, set through [`WriteOptions::limits`]); a
     /// Brotli-compressed JPEG XL block is decompressed as it is read, with
     /// its output capped the same way. A TIFF or TIFF-based raw file is its
@@ -88,7 +88,7 @@ impl Exif {
     /// let (exif, _) = exifkit::Exif::read_from(File::open("photo.jpg")?)?;
     /// let tmp = "photo.jpg.tmp";
     /// let mut dst = BufWriter::new(File::create(tmp)?);
-    /// exif.write_stream(File::open("photo.jpg")?, &mut dst, &exifkit::WriteOptions::DEFAULT)?;
+    /// exif.write_stream(File::open("photo.jpg")?, &mut dst, &exifkit::options::WriteOptions::DEFAULT)?;
     /// dst.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     /// std::fs::rename(tmp, "photo.jpg")?;
     /// # Ok(())
@@ -176,7 +176,7 @@ fn magic(input: &mut impl Input) -> Result<u16> {
 ///
 /// Memory stays bounded by the metadata: a block this build cannot decode
 /// fails before it is read; a raw block over
-/// [`Limits::max_metadata`](crate::Limits::max_metadata) is refused; a
+/// [`Limits::max_metadata`](crate::options::Limits::max_metadata) is refused; a
 /// compressed one is decompressed as it is read, output capped the same way.
 ///
 /// # Errors
@@ -209,7 +209,7 @@ fn source_in(
     }
     let max = u64::try_from(limits.max_metadata).unwrap_or(u64::MAX);
     if range.end.saturating_sub(range.start) > max {
-        return Err(Error::LimitExceeded(crate::limits::Limit::Metadata));
+        return Err(Error::LimitExceeded(crate::options::Limit::Metadata));
     }
     let payload = container::read_range(input, range.clone())?;
     let (block, _) = container::tiff_payload(
@@ -219,19 +219,4 @@ fn source_in(
         &mut diagnostics,
     )?;
     Ok(Some(block.into_owned()))
-}
-
-/// Removes the Exif data from a JPEG, PNG, WebP or JPEG XL file: the Exif
-/// APP1 segments, the `eXIf` chunk (and legacy raw-profile text chunks), the
-/// `EXIF` chunk (clearing the `VP8X` flag), or the `Exif` and Exif `brob`
-/// boxes. Everything else is copied byte
-/// for byte. A file without Exif is returned unchanged.
-///
-/// # Errors
-///
-/// [`Error::UnknownFormat`], [`Error::Unsupported`] for TIFF (its metadata is
-/// the file's structure) and HEIF, or [`Error::Malformed`] if the
-/// file is too broken to rewrite safely.
-pub fn remove_exif(original: &[u8]) -> Result<Vec<u8>> {
-    container::splice(original, None)
 }

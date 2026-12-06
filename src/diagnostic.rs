@@ -1,29 +1,34 @@
-//! Non-fatal problems found while reading. See `docs/api.md#diagnostics`.
+//! Problems found while reading that do not stop it, and how serious each is.
+//!
+//! Reading is lenient: an offset out of bounds, a cycle or a truncated value
+//! is skipped and reported as a [`Diagnostic`], and the rest of the file is
+//! still read. [`ReadOptions::strict`](crate::options::ReadOptions::strict) makes
+//! the first error-level diagnostic fail the read instead.
 
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::ifd::IfdKind;
-use crate::limits::Limit;
+use crate::options::Limit;
 use crate::tag::Tag;
 use crate::tiff::Type;
 
-/// How serious a [`Diagnostic`] is.
+/// How serious a [`Diagnostic`] is: whether data may be wrong or missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
     /// Some data could not be read and is missing from the result.
-    /// With [`ReadOptions::strict`](crate::ReadOptions::strict) this fails the read.
+    /// With [`ReadOptions::strict`](crate::options::ReadOptions::strict) this fails the read.
     Error,
 }
 
-/// What a [`Diagnostic`] is about.
+/// What a [`Diagnostic`] is about: a bad offset, a cycle, a duplicate and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
     /// An entry has a field type this crate does not know. It is kept as
-    /// [`Value::Unknown`](crate::Value::Unknown).
+    /// [`Value::Unknown`](crate::value::Value::Unknown).
     UnknownType(u16),
     /// A known tag has a type the spec does not allow. The value is kept as
     /// stored.
@@ -161,7 +166,7 @@ impl DiagnosticKind {
     }
 }
 
-/// A non-fatal problem found while reading.
+/// A problem found while reading that does not stop it, and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Diagnostic {
@@ -243,7 +248,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-/// The diagnostics collected while reading.
+/// The diagnostics collected while reading, in the order they were found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Diagnostics(Vec<Diagnostic>);
 

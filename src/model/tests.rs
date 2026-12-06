@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::walk::MAX_BAD_ENTRIES;
 use super::*;
 use crate::diagnostic::Severity;
-use crate::limits::Limit;
+use crate::options::Limit;
 use crate::tag::Orientation;
 use crate::tiff::Type;
 use crate::value::Rational;
@@ -576,7 +576,8 @@ fn tracked_maker_note_follows_sub_ifd_renumbering() {
     let list = t.blob(&offsets);
     let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
     let (exif, _) = read(&t.root(ifd0));
-    let options = crate::WriteOptions::DEFAULT.maker_note(crate::MakerNotePolicy::Move);
+    let options =
+        crate::options::WriteOptions::DEFAULT.maker_note(crate::options::MakerNotePolicy::Move);
     let once = exif.to_tiff_with(&options).unwrap();
     let back = read(&once).0;
     assert!(back.offset_schema().is_some(), "the move is recorded");

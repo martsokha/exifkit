@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** every public item now has exactly one path, and the crate
+  root keeps only `Exif`, `Error` and `Result`. The rest sits in seven
+  modules: `container` (now with `remove_exif`; `Format` is no longer at the
+  root), `diagnostic`, `ifd` (`Ifd`, `IfdKind`, `Entry`), `options`
+  (`ReadOptions`, `WriteOptions`, `MakerNotePolicy`, `Limits`, `Limit`),
+  `tag`, `tiff`, and `value` (`Value`, `Rational`, `SRational`, `FromValue`,
+  `IntoValue`, `ValueError`, and the typed `DateTime`, `Offset`, `SubSec`,
+  `Gps`, `Altitude`, `AltitudeDatum`, `EncodedText`, `TextEncoding`,
+  `Copyright`). The hidden `prelude` is gone.
+- Every item's summary fits one line in the rendered docs, and the docs no
+  longer point to the repository's `docs/` folder.
+
 ### Added
+
+- `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file
+  (`Block { kind, range }`), and `container::strip` removes all but those an
+  image needs to render (`BlockKind::is_rendering`: ICC, JFIF without its
+  thumbnail, Adobe, and the PNG color, transparency and animation chunks; JFIF
+  thumbnails and JFXX segments go), keeping Exif with
+  `StripOptions::keep_exif`, and returns the removed blocks. JPEG and PNG
+  blocks are cut out byte for byte, including Exif after the scan and data
+  after EOI or IEND. (#14)
 
 - TIFF and TIFF-based raw files are streamed: `read_from` reads only their
   IFDs, values and thumbnail (through a small page cache), and `write_stream`

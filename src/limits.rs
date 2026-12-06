@@ -1,8 +1,12 @@
-//! Resource caps applied while parsing. See `docs/architecture.md#safety-model`.
+//! Resource caps that bound memory and work on untrusted input.
+//!
+//! [`Limits`] caps sizes, counts and nesting depth while parsing, so a hostile
+//! file cannot make exifkit allocate or loop without bound. Going past one is
+//! an error or a diagnostic that names the [`Limit`].
 
 use core::fmt;
 
-/// Resource caps applied while parsing untrusted input.
+/// Resource caps applied while parsing untrusted input: sizes, counts, depth.
 ///
 /// The defaults are generous enough for any real camera file and keep memory
 /// use linear in the input size.
@@ -69,7 +73,8 @@ impl Default for Limits {
     }
 }
 
-/// Identifies which [`Limits`] field was exceeded.
+/// Which [`Limits`] field a file exceeded, as errors and diagnostics report
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Limit {

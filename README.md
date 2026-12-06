@@ -6,12 +6,9 @@
 
 Read, edit and write Exif metadata in pure Rust.
 
-> **Status:** early development. Reading, editing and writing work for JPEG,
-> TIFF (including DNG, NEF, CR2, ORF, RW2 and other TIFF-based raw files), PNG,
-> WebP and JPEG XL. HEIF/AVIF is next. See
-> [`docs/`](https://github.com/martsokha/exifkit/tree/main/docs) for the
-> design and [`docs/roadmap.md`](https://github.com/martsokha/exifkit/blob/main/docs/roadmap.md)
-> for progress.
+> **Status:** early development, so the API may still change. Reading,
+> editing and writing work for JPEG, TIFF (including DNG, NEF, CR2, ORF, RW2
+> and other TIFF-based raw files), PNG, WebP and JPEG XL. HEIF/AVIF is next.
 
 ## Features
 
@@ -20,8 +17,9 @@ Read, edit and write Exif metadata in pure Rust.
 - **Robust on hostile input**: never panics, terminates on cyclic IFDs and
   caps memory use. Malformed data produces diagnostics and a partial
   result, not a failed parse.
-- **Read and write in every common container**: JPEG, TIFF, PNG, WebP,
-  HEIF/HEIC/AVIF and JPEG XL. Only the metadata segment is rewritten.
+- **Read and write in every common container**: JPEG, TIFF, PNG, WebP and
+  JPEG XL, with HEIF/HEIC/AVIF to come. Only the metadata segment is
+  rewritten.
 - **Typed and checked**: `exif.set(Tag::ORIENTATION, Orientation::Rotate90)`
   picks the field type from the tag table and rejects values the spec does
   not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed.
@@ -33,13 +31,16 @@ Read, edit and write Exif metadata in pure Rust.
   and `write_stream` copies image data through without holding it in memory.
 - **XMP and ICC**: the raw XMP packet and ICC profile are readable, and
   always preserved byte for byte.
+- **Metadata stripping**: list every metadata block of a JPEG, PNG or TIFF
+  file, and remove all but those the image needs to render.
 - **Small**: no dependencies by default, and `no_std + alloc` compatible.
 
 ## Usage
 
 ```rust,no_run
-use exifkit::tag::Orientation;
-use exifkit::{Exif, IfdKind, Tag};
+use exifkit::Exif;
+use exifkit::ifd::IfdKind;
+use exifkit::tag::{Orientation, Tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // JPEG, TIFF, PNG or WebP; the format is detected. `Exif::read_from`
@@ -76,9 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 exifkit targets **CIPA DC-008-2026 (Exif 3.1)**, also published as JEITA
 CP-3451H, and reads every earlier Exif version. The standard is free to
 download from [CIPA's standards page](https://www.cipa.jp/e/std/std-sec.html).
-It is copyrighted, so it is not included in this repository. Design notes
-and a summary of the format live in
-[`docs/`](https://github.com/martsokha/exifkit/tree/main/docs).
+It is copyrighted, so it is not included in this repository.
 
 ## Feature flags
 
@@ -89,14 +88,14 @@ and a summary of the format live in
 | `tiff`       | yes     | TIFF container, and TIFF-based raw files (DNG, ORF, RW2…) |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
-| `heif`       | yes     | HEIF/HEIC/AVIF container                             |
+| `heif`       | yes     | HEIF/HEIC/AVIF container (detected, not yet read)    |
 | `jxl`        | yes     | JPEG XL `Exif` box                                   |
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |
-| `serde`      | no      | `Serialize`/`Deserialize` for the model              |
-| `jiff`       | no      | Conversions to and from `jiff` date-time types       |
-| `chrono`     | no      | Conversions to and from `chrono` date-time types     |
+| `serde`      | no      | Reserved: `Serialize`/`Deserialize` for the model    |
+| `jiff`       | no      | Reserved: conversions to and from `jiff` types       |
+| `chrono`     | no      | Reserved: conversions to and from `chrono` types     |
 
 ## Changelog
 

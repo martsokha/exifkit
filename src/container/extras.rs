@@ -6,8 +6,10 @@ use alloc::borrow::Cow;
 use super::{Format, detect};
 use crate::error::{Error, Result};
 
-/// The XMP packet of a JPEG, TIFF, PNG or WebP file, as stored: the bytes
-/// of the XML, which exifkit does not parse. Returns `None` if there is none.
+/// The XMP packet of a JPEG, TIFF, PNG or WebP file, as stored.
+///
+/// These are the bytes of the XML, which exifkit does not parse. Returns
+/// `None` if there is none.
 ///
 /// Where it is read from: the JPEG APP1 XMP segment (the standard packet;
 /// Extended XMP segments are not merged in), TIFF tag 0x02BC in IFD0, the
@@ -39,6 +41,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 }
 
 /// The ICC color profile of a JPEG, TIFF, PNG or WebP file, as stored.
+///
 /// Returns `None` if there is none.
 ///
 /// Where it is read from: the JPEG APP2 `ICC_PROFILE` segments (joined in

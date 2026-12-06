@@ -5,7 +5,9 @@
 
 use std::fmt::Write;
 
-use exifkit::{Exif, ReadOptions};
+use exifkit::Exif;
+
+use exifkit::options::ReadOptions;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

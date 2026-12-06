@@ -130,7 +130,7 @@ mod locate {
     fn search(data: &[u8], from: usize) -> Option<u64> {
         next_marker(
             &mut Slice(data),
-            &mut Block::default(),
+            &mut ScanBlock::default(),
             from as u64,
             data.len() as u64,
         )
@@ -429,7 +429,7 @@ mod splice {
     /// segment of `data` records.
     fn mpf_fields(data: &[u8]) -> (u32, u32) {
         let mut input = Slice(data);
-        let segments = segments(&mut input, data.len() as u64, true).unwrap();
+        let (segments, _) = segments(&mut input, data.len() as u64, true).unwrap();
         let s = segments
             .iter()
             .find(|s| s.is_mpf(&mut input).unwrap())

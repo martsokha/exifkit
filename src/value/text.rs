@@ -1,5 +1,9 @@
-//! Encoded text tags (`UserComment`, `GPSProcessingMethod`,
-//! `GPSAreaInformation`) and `Copyright`. See `docs/format.md` §3.
+//! Encoded text tags such as `UserComment`, and the `Copyright` tag.
+//!
+//! [`EncodedText`] decodes the 8-byte character code and text of
+//! `UserComment`, `GPSProcessingMethod` and `GPSAreaInformation`.
+//! [`Copyright`] splits the `Copyright` tag into its photographer and editor
+//! parts.
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -9,8 +9,9 @@ change during implementation, but the principles in
 ## Quick tour
 
 ```rust
-use exifkit::{Exif, Tag, Value};
-use exifkit::tag::Orientation;
+use exifkit::Exif;
+use exifkit::tag::{Orientation, Tag};
+use exifkit::value::Value;
 
 // Read from any supported container (format auto-detected).
 let bytes = std::fs::read("photo.jpg")?;
@@ -19,7 +20,7 @@ for d in &diags { eprintln!("warning: {d}"); }
 
 // Typed access
 let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
-let taken = exif.date_time_original()?;            // Option<exifkit::DateTime>
+let taken = exif.date_time_original()?;            // Option<exifkit::value::DateTime>
 let (lat, lon) = exif.gps().coordinates().unwrap_or_default();
 
 // Raw access
@@ -284,6 +285,15 @@ pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics), Error>;
 // Sibling metadata, as stored; never touched by an Exif write
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error>;
 pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error>;
+
+// Every metadata block (JPEG, PNG, TIFF), and stripping all but rendering ones
+pub struct Block { pub kind: BlockKind, pub range: Range<u64> }
+pub enum BlockKind { Exif, Xmp, ExtendedXmp, Icc, Iptc, Photoshop, Mpf, Comment,
+                     Jfif, Adobe, JpegApp(u8), Text, Time, PngChunk([u8; 4]), Trailer }
+impl BlockKind { pub fn is_rendering(&self) -> bool; }   // ICC, JFIF, Adobe, PNG color/transparency/animation
+pub struct StripOptions { pub keep_exif: bool }
+pub fn blocks(data: &[u8]) -> Result<Vec<Block>, Error>;
+pub fn strip(data: &[u8], opts: &StripOptions) -> Result<(Vec<u8>, Vec<Block>), Error>;  // new file, removed blocks
 
 // Writing
 pub struct WriteOptions<'a> { pub byte_order: Option<ByteOrder>, pub maker_note: MakerNotePolicy, pub source: Option<&'a [u8]> }

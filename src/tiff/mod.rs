@@ -1,4 +1,4 @@
-//! The TIFF structure that carries Exif data. See `docs/format.md` §1.
+//! The TIFF structure under Exif: header, byte order, types and raw IFDs.
 //!
 //! This is the zero-copy parse layer: [`Reader`] gives bounds-checked access to
 //! a TIFF block, and [`RawIfd`] / [`RawEntry`] walk one directory without
@@ -15,7 +15,7 @@ pub(crate) use self::reader::Paged;
 pub use self::reader::Reader;
 use crate::error::{Error, Result};
 
-/// Byte order of a TIFF structure.
+/// Byte order of a TIFF structure: little-endian `II` or big-endian `MM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ByteOrder {
     /// `II`: little-endian (Intel).
@@ -53,7 +53,7 @@ impl ByteOrder {
     }
 }
 
-/// The field type of an IFD entry.
+/// The field type of an IFD entry, from BYTE to the Exif 3.0 UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Type {
@@ -164,7 +164,7 @@ impl fmt::Display for Type {
     }
 }
 
-/// The 8-byte header at the start of a TIFF structure.
+/// The 8-byte header of a TIFF structure: byte order, magic and IFD0 offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Header {
     /// Byte order of every multi-byte value in the structure.

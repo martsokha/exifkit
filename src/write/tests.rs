@@ -411,12 +411,15 @@ fn an_oversized_source_block_fails_on_both_paths() {
     png.extend(chunk(b"IDAT", b"x"));
     png.extend(chunk(b"IEND", b""));
     let (exif, _) = Exif::read(&png).unwrap();
-    let tight = WriteOptions::DEFAULT.limits(crate::Limits {
+    let tight = WriteOptions::DEFAULT.limits(crate::options::Limits {
         max_metadata: 1024,
-        ..crate::Limits::DEFAULT
+        ..crate::options::Limits::DEFAULT
     });
     let limit = |r: crate::Result<()>| {
-        matches!(r, Err(crate::Error::LimitExceeded(crate::Limit::Metadata)))
+        matches!(
+            r,
+            Err(crate::Error::LimitExceeded(crate::options::Limit::Metadata))
+        )
     };
     assert!(limit(exif.write_into_with(&png, &tight).map(drop)));
     assert!(limit(exif.write_stream(
@@ -484,7 +487,7 @@ fn jpeg_streams_walk_the_scan_once() {
         counter.get()
     );
     counter.set(0);
-    let fast = crate::ReadOptions::DEFAULT.scan_image_data(false);
+    let fast = crate::options::ReadOptions::DEFAULT.scan_image_data(false);
     Exif::read_from_with(stream(), &fast).unwrap();
     assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
 

@@ -1,4 +1,10 @@
-//! Exif date and time values. See `docs/format.md` §4.
+//! Exif dates and times, with their sub-second and UTC-offset tags merged.
+//!
+//! A [`DateTime`] joins a `DateTime*` tag with its `SubSecTime*` and
+//! `OffsetTime*` companions, as
+//! [`Exif::date_time_original`](crate::Exif::date_time_original) reads them
+//! and [`Exif::set_date_time_original`](crate::Exif::set_date_time_original)
+//! writes all three back.
 
 use core::fmt;
 
@@ -117,8 +123,10 @@ impl fmt::Display for SubSec {
     }
 }
 
-/// A date and time from the Exif `DateTime*` tags, with the matching
-/// sub-second and UTC-offset tags merged in.
+/// A date and time from the `DateTime*` tags, with sub-seconds and offset.
+///
+/// The sub-seconds come from the matching `SubSecTime*` tag and the UTC
+/// offset from the matching `OffsetTime*` tag; either may be missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DateTime {
     /// Year, e.g. 2026.

@@ -5,7 +5,9 @@
 #![no_main]
 
 use exifkit::tag::Role;
-use exifkit::{Exif, MakerNotePolicy, Value, WriteOptions};
+use exifkit::Exif;
+use exifkit::value::Value;
+use exifkit::options::{MakerNotePolicy, WriteOptions};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

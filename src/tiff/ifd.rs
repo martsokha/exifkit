@@ -8,7 +8,7 @@ use super::{Reader, Type};
 /// Size of one IFD entry, in bytes.
 const ENTRY_LEN: u32 = 12;
 
-/// One IFD, parsed lazily from a [`Reader`].
+/// One IFD, parsed lazily from a [`Reader`]: its entries and next offset.
 #[derive(Debug, Clone, Copy)]
 pub struct RawIfd<'a> {
     reader: Reader<'a>,
@@ -109,7 +109,7 @@ impl<'a> RawIfd<'a> {
     }
 }
 
-/// One 12-byte IFD entry.
+/// One 12-byte IFD entry: tag, type, count, and the value or its offset.
 #[derive(Debug, Clone, Copy)]
 pub struct RawEntry<'a> {
     reader: Reader<'a>,
@@ -124,7 +124,7 @@ pub struct RawEntry<'a> {
     pub field: [u8; 4],
 }
 
-/// Why an entry's data could not be read.
+/// Why an entry's value could not be read: unknown type, size or offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataError {

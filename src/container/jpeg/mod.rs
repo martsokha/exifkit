@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::blocks::{Block, BlockKind};
 use super::pieces::{Pieces, read_range};
 use super::{Input, Slice, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -13,6 +14,9 @@ const SOI: [u8; 2] = [0xFF, 0xD8];
 const APP0: u8 = 0xE0;
 const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
+const APP13: u8 = 0xED;
+const APP14: u8 = 0xEE;
+const COM: u8 = 0xFE;
 const SOS: u8 = 0xDA;
 const EOI: u8 = 0xD9;
 /// MP Entry tag of the MP Index IFD.
@@ -107,6 +111,41 @@ impl Segment {
             .unwrap_or_default()
     }
 
+    /// What metadata this segment holds, or `None` for a structural one.
+    /// Reads the first bytes of an application segment's payload, where its
+    /// signature is.
+    fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
+        if self.exif.is_some() {
+            return Ok(Some(BlockKind::Exif));
+        }
+        if self.marker == COM {
+            return Ok(Some(BlockKind::Comment));
+        }
+        let Some(app) = self.marker.checked_sub(APP0).filter(|&n| n < 16) else {
+            return Ok(None);
+        };
+        let mut head = [0u8; XMP_EXTENSION.len()];
+        let available = usize::try_from(self.end.saturating_sub(self.payload())).unwrap_or(0);
+        let head = head
+            .get_mut(..available.min(XMP_EXTENSION.len()))
+            .unwrap_or_default();
+        if !input.read_at(self.payload(), head)? {
+            return Ok(Some(BlockKind::JpegApp(app)));
+        }
+        let head = &*head;
+        Ok(Some(match self.marker {
+            APP0 if head.starts_with(b"JFIF\0") => BlockKind::Jfif,
+            APP0 if head.starts_with(b"JFXX\0") => BlockKind::Jfxx,
+            APP1 if head.starts_with(XMP_SIGNATURE) => BlockKind::Xmp,
+            APP1 if head.starts_with(XMP_EXTENSION) => BlockKind::ExtendedXmp,
+            APP2 if head.starts_with(ICC_SIGNATURE) => BlockKind::Icc,
+            APP2 if head.starts_with(b"MPF\0") => BlockKind::Mpf,
+            APP13 if head.starts_with(b"Photoshop 3.0\0") => BlockKind::Photoshop,
+            APP14 if head.starts_with(b"Adobe") => BlockKind::Adobe,
+            _ => BlockKind::JpegApp(app),
+        }))
+    }
+
     /// Whether this is the MPF APP2 segment.
     fn is_mpf(&self, input: &mut impl Input) -> Result<bool> {
         Ok(self.marker == APP2
@@ -152,13 +191,16 @@ impl ExifHeader {
 /// Why a [`Walk`] stopped.
 #[derive(Clone, Copy)]
 enum End {
-    /// At EOI. What follows (secondary MPF images) is not this image's.
-    Eoi,
+    /// At EOI; `end` is where the image ends, after the marker. What
+    /// follows (secondary MPF images, say) is not this image's.
+    Eoi { end: u64 },
     /// At the first SOS, as asked.
     Scan,
     /// The file ends where a marker could start: a truncated file before
     /// the scan, a scan running to the end of the file after it.
     Eof { at: u64, after_scan: bool },
+    /// Reading the input failed; the error was returned.
+    Failed,
     /// Before the scan, a structure that cannot be walked past;
     /// `truncated` if the file ends inside it.
     Broken {
@@ -187,7 +229,7 @@ struct Walk<'a, I> {
     end: Option<End>,
     /// The input's length, read once at SOI (`Stream::len` seeks).
     len: Option<u64>,
-    block: Block,
+    block: ScanBlock,
 }
 
 impl<'a, I: Input> Walk<'a, I> {
@@ -199,7 +241,7 @@ impl<'a, I: Input> Walk<'a, I> {
             after_scan: false,
             end: None,
             len: None,
-            block: Block {
+            block: ScanBlock {
                 data: Vec::new(),
                 at: 0,
             },
@@ -264,7 +306,11 @@ impl<'a, I: Input> Walk<'a, I> {
                 return Ok(broken(start, "truncated JPEG marker", true));
             };
             match marker {
-                EOI => return Ok(Err(End::Eoi)),
+                EOI => {
+                    return Ok(Err(End::Eoi {
+                        end: marker_at.saturating_add(2),
+                    }));
+                }
                 SOS if !self.scan_image_data => return Ok(Err(End::Scan)),
                 _ => {}
             }
@@ -317,7 +363,7 @@ impl<I: Input> Iterator for Walk<'_, I> {
                 None
             }
             Err(err) => {
-                self.end = Some(End::Eoi);
+                self.end = Some(End::Failed);
                 Some(Err(err))
             }
         }
@@ -334,13 +380,13 @@ const fn is_standalone(marker: u8) -> bool {
 /// it means each byte of the scan is read once, however many segments sit
 /// between the scans.
 #[derive(Default)]
-struct Block {
+struct ScanBlock {
     data: Vec<u8>,
     /// Where `data` starts in the file.
     at: u64,
 }
 
-impl Block {
+impl ScanBlock {
     /// The bytes from `from` on: those already held, or a new block read
     /// there. `None` at the end of the `len`-byte input.
     fn from(&mut self, input: &mut impl Input, from: u64, len: u64) -> Result<Option<&[u8]>> {
@@ -379,7 +425,7 @@ impl Block {
 /// sequentially and only once. A run of `FF` bytes may straddle two blocks.
 fn next_marker(
     input: &mut impl Input,
-    block: &mut Block,
+    block: &mut ScanBlock,
     from: u64,
     len: u64,
 ) -> Result<Option<u64>> {
@@ -420,7 +466,11 @@ fn next_marker(
 /// `scan_image_data`, else up to the first SOS. Unlike reading, a broken
 /// structure before the scan is an error. A segment after the scan that runs
 /// past the end of the file is cut there.
-fn segments(input: &mut impl Input, len: u64, scan_image_data: bool) -> Result<Vec<Segment>> {
+fn segments(
+    input: &mut impl Input,
+    len: u64,
+    scan_image_data: bool,
+) -> Result<(Vec<Segment>, End)> {
     let mut walk = Walk::new(input, scan_image_data);
     let segments = walk
         .by_ref()
@@ -435,10 +485,51 @@ fn segments(input: &mut impl Input, len: u64, scan_image_data: bool) -> Result<V
             Ok(segment)
         })
         .collect::<Result<Vec<_>>>()?;
-    if let Some(End::Broken { at, reason, .. }) = walk.end {
-        return Err(malformed(at, reason));
+    match walk.end {
+        Some(End::Broken { at, reason, .. }) => Err(malformed(at, reason)),
+        Some(end) => Ok((segments, end)),
+        // The walk runs until it ends.
+        None => Ok((segments, End::Failed)),
     }
-    Ok(segments)
+}
+
+/// Length of a JFIF APP0 payload without a thumbnail: `JFIF\0`, version,
+/// units, X and Y density, thumbnail width and height.
+pub(super) const JFIF_HEADER: u64 = 14;
+
+/// The metadata blocks of a JPEG, `len` bytes long: its application and
+/// comment segments up to EOI, then the bytes after EOI. A thumbnail inside
+/// a JFIF segment is a block of its own, within the segment's range.
+pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
+    let (segments, end) = segments(input, len, true)?;
+    let mut blocks = Vec::new();
+    for segment in &segments {
+        let Some(kind) = segment.kind(input)? else {
+            continue;
+        };
+        blocks.push(Block {
+            kind,
+            range: segment.start..segment.end,
+        });
+        // Anything after the JFIF header is the thumbnail: width × height
+        // RGB pixels (and, in a malformed file, whatever follows them).
+        let thumbnail = segment.payload().saturating_add(JFIF_HEADER);
+        if kind == BlockKind::Jfif && thumbnail < segment.end {
+            blocks.push(Block {
+                kind: BlockKind::JfifThumbnail,
+                range: thumbnail..segment.end,
+            });
+        }
+    }
+    if let End::Eoi { end } = end
+        && end < len
+    {
+        blocks.push(Block {
+            kind: BlockKind::Trailer,
+            range: end..len,
+        });
+    }
+    Ok(blocks)
 }
 
 /// A JPEG walked once for rewriting, to EOI: its segments and its MPF
@@ -463,7 +554,7 @@ enum Fate {
 impl Layout {
     /// Walks `input`, `len` bytes long.
     pub(crate) fn new(input: &mut impl Input, len: u64) -> Result<Self> {
-        let segments = segments(input, len, true)?;
+        let (segments, _) = segments(input, len, true)?;
         let mut mpf = None;
         for (index, segment) in segments.iter().enumerate() {
             if !segment.after_scan && segment.is_mpf(input)? {
@@ -667,12 +758,13 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
 }
 
 const XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const XMP_EXTENSION: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const ICC_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
 
 /// The standard XMP packet: the first APP1 segment with the XMP signature.
 /// Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not merged in.
 pub(super) fn xmp(data: &[u8]) -> Result<Option<&[u8]>> {
-    let segments = segments(
+    let (segments, _) = segments(
         &mut Slice(data),
         u64::try_from(data.len()).unwrap_or(u64::MAX),
         false,
@@ -686,7 +778,7 @@ pub(super) fn xmp(data: &[u8]) -> Result<Option<&[u8]>> {
 /// The ICC profile: APP2 `ICC_PROFILE` segments, each with a 1-based
 /// sequence number and the total count, joined in sequence order.
 pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let segments = segments(
+    let (segments, _) = segments(
         &mut Slice(data),
         u64::try_from(data.len()).unwrap_or(u64::MAX),
         false,

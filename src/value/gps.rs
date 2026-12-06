@@ -1,10 +1,14 @@
-//! GPS helpers. See `docs/format.md` §5.
+//! Typed GPS access: coordinates in decimal degrees, altitude with its datum.
+//!
+//! [`Exif::gps`](crate::Exif::gps) gives a [`Gps`] view of the GPS IFD:
+//! latitude and longitude signed by hemisphere, and the altitude with the
+//! surface it is measured from.
 
 use crate::model::Exif;
 use crate::tag::Tag;
 use crate::value::{Rational, Value, ValueError};
 
-/// Which surface an altitude is measured from.
+/// Which surface an altitude is measured from: sea level or the ellipsoid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AltitudeDatum {
@@ -14,7 +18,7 @@ pub enum AltitudeDatum {
     SeaLevel,
 }
 
-/// An altitude with its datum.
+/// An altitude in meters, with the surface it is measured from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Altitude {
     /// Meters above (positive) or below (negative) the datum.

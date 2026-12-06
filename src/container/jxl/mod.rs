@@ -1,7 +1,6 @@
 //! JPEG XL: Exif lives in an `Exif` box of the ISOBMFF-style container, or
 //! Brotli-compressed in a `brob` box whose payload starts with `Exif`. A bare
-//! codestream (`FF 0A`) has no boxes and so no Exif. See
-//! `docs/containers.md#jpeg-xl`.
+//! codestream (`FF 0A`) has no boxes and so no Exif.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -395,7 +394,7 @@ fn decompress(
                 reason: "invalid Brotli data in JPEG XL brob box",
             })?;
         if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
-            return Err(Error::LimitExceeded(crate::limits::Limit::Metadata));
+            return Err(Error::LimitExceeded(crate::options::Limit::Metadata));
         }
         Ok(out)
     }

@@ -85,6 +85,22 @@ fn length(input: &mut impl Input) -> Result<u64> {
     })
 }
 
+/// Removes the Exif data from a JPEG, PNG, WebP or JPEG XL file.
+///
+/// What goes: the Exif APP1 segments, the `eXIf` chunk (and legacy
+/// raw-profile text chunks), the `EXIF` chunk (clearing the `VP8X` flag), or
+/// the `Exif` and Exif `brob` boxes. Everything else is copied byte for
+/// byte. A file without Exif is returned unchanged.
+///
+/// # Errors
+///
+/// [`Error::UnknownFormat`], [`Error::Unsupported`] for TIFF (its metadata is
+/// the file's structure) and HEIF, or [`Error::Malformed`] if the
+/// file is too broken to rewrite safely.
+pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
+    splice(original, None)
+}
+
 /// [`Prepared::plan`] applied to a file held in memory.
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(data);

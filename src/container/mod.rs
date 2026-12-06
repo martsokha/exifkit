@@ -1,10 +1,15 @@
-//! Image containers: finding the Exif data in JPEG, TIFF, PNG and WebP.
-//! See `docs/containers.md`.
+//! Image containers: where the Exif and other metadata sit in each format.
+//!
+//! [`locate`] finds the Exif data of a JPEG, TIFF, PNG, WebP or JPEG XL file.
+//! [`xmp`] and [`icc_profile`] read the other metadata as stored, and
+//! [`blocks`] and [`strip`] list and remove every metadata block.
+//! [`remove_exif`] removes only the Exif data.
 //!
 //! Each format's scanner works over an internal `Input` trait, so the same
 //! code reads a byte slice in place or a `Read + Seek` stream without
 //! loading the file.
 
+mod blocks;
 #[cfg(feature = "jxl")]
 mod bmff;
 mod extras;
@@ -17,6 +22,7 @@ mod payload;
 mod pieces;
 mod splice;
 
+pub use self::blocks::{Block, BlockKind, StripOptions, blocks, strip};
 pub use self::extras::{icc_profile, xmp};
 #[cfg(any(all(feature = "png", feature = "inflate"), feature = "jxl"))]
 pub(crate) use self::payload::METADATA_LIMIT;
@@ -24,7 +30,13 @@ pub(crate) use self::payload::METADATA_LIMIT;
 pub(crate) use self::payload::decode_brob;
 pub(crate) use self::payload::{decodable, tiff_payload};
 pub(crate) use self::pieces::{Pieces, read_range};
-pub(crate) use self::splice::{Prepared, splice};
+pub(crate) use self::splice::Prepared;
+pub use self::splice::remove_exif;
+#[cfg(all(
+    test,
+    any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+))]
+pub(crate) use self::splice::splice;
 #[cfg(feature = "png")]
 mod png;
 #[cfg(feature = "webp")]
@@ -39,7 +51,7 @@ pub(crate) use self::input::{Input, Slice};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 
-/// An image file format.
+/// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
@@ -70,7 +82,7 @@ impl fmt::Display for Format {
     }
 }
 
-/// How many leading bytes [`detect`] looks at.
+/// How many leading bytes [`detect`] looks at to tell the formats apart.
 pub const DETECT_LEN: usize = 16;
 
 /// Detects the format from the first bytes of a file (16 are enough).
@@ -129,7 +141,7 @@ pub fn detect(prefix: &[u8]) -> Option<Format> {
     }
 }
 
-/// How the Exif payload is stored in its container.
+/// How the Exif payload is stored in its container: raw, Brotli or hex text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Encoding {
@@ -148,7 +160,7 @@ pub enum Encoding {
     },
 }
 
-/// Where a file keeps its Exif data.
+/// Where a file keeps its Exif data: its format, byte range and encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Located {
@@ -160,7 +172,8 @@ pub struct Located {
     pub encoding: Encoding,
 }
 
-/// Finds the Exif data in a file held in memory.
+/// Finds where a file held in memory keeps its Exif data, and how it is
+/// stored.
 ///
 /// Non-fatal problems (a second Exif block, a CRC mismatch, …) are returned
 /// as [`Diagnostics`].
@@ -179,7 +192,7 @@ pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics)> {
 /// walk go on past the scan (see [`ReadOptions::scan_image_data`]); other
 /// formats ignore it.
 ///
-/// [`ReadOptions::scan_image_data`]: crate::ReadOptions::scan_image_data
+/// [`ReadOptions::scan_image_data`]: crate::options::ReadOptions::scan_image_data
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
@@ -287,7 +300,7 @@ impl Located {
 
 /// A structural error at `offset`: what the container walkers return when a
 /// file is too broken to rewrite safely.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp"))]
+#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
 pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Error {
     Error::Malformed { offset, reason }
 }

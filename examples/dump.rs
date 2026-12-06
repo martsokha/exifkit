@@ -9,7 +9,8 @@
 
 use std::process::ExitCode;
 
-use exifkit::{Exif, IfdKind};
+use exifkit::Exif;
+use exifkit::ifd::IfdKind;
 
 fn main() -> ExitCode {
     let Some(path) = std::env::args().nth(1) else {

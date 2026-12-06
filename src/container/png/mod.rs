@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::blocks::{Block, BlockKind};
 use super::pieces::Pieces;
 use super::{Encoding, Format, Input, Located, malformed, truncated};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -251,7 +252,7 @@ pub(super) fn decode_raw_profile(
     limit: usize,
 ) -> Result<alloc::vec::Vec<u8>> {
     use crate::error::Error;
-    use crate::limits::Limit;
+    use crate::options::Limit;
 
     let malformed = |reason| Error::Malformed { offset: 0, reason };
     let inflated;
@@ -295,7 +296,7 @@ pub(super) fn decode_raw_profile(
 fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).map_err(|e| {
         if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-            Error::LimitExceeded(crate::limits::Limit::Metadata)
+            Error::LimitExceeded(crate::options::Limit::Metadata)
         } else {
             Error::Malformed {
                 offset: 0,
@@ -467,6 +468,70 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
         }
     }
     Ok((spans, at))
+}
+
+impl Span {
+    /// What metadata this chunk holds, or `None` for a critical chunk (the
+    /// image itself). Reads a text chunk's keyword.
+    fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
+        // Critical chunks have an upper-case first letter.
+        if self.kind.first().is_some_and(u8::is_ascii_uppercase) {
+            return Ok(None);
+        }
+        Ok(Some(match &self.kind {
+            b"eXIf" => BlockKind::Exif,
+            b"iCCP" => BlockKind::Icc,
+            b"tIME" => BlockKind::Time,
+            b"tEXt" | b"zTXt" | b"iTXt" => self.text_kind(input)?,
+            kind => BlockKind::PngChunk(*kind),
+        }))
+    }
+
+    /// What a text chunk holds, by its keyword.
+    fn text_kind(&self, input: &mut impl Input) -> Result<BlockKind> {
+        if is_raw_profile(input, self)? {
+            return Ok(BlockKind::Exif);
+        }
+        // Keywords are 1 to 79 bytes, then NUL.
+        let mut head = [0u8; 80];
+        let available = usize::try_from(self.end.saturating_sub(self.data().start)).unwrap_or(0);
+        let head = head.get_mut(..available.min(80)).unwrap_or_default();
+        if !input.read_at(self.data().start, head)? {
+            return Ok(BlockKind::Text);
+        }
+        let keyword = head.split(|&b| b == 0).next().unwrap_or_default();
+        Ok(match keyword {
+            // An APP1 profile that is not Exif (checked above) holds XMP.
+            b"XML:com.adobe.xmp" | b"Raw profile type xmp" | b"Raw profile type APP1" => {
+                BlockKind::Xmp
+            }
+            b"Raw profile type iptc" => BlockKind::Iptc,
+            b"Raw profile type 8bim" => BlockKind::Photoshop,
+            _ => BlockKind::Text,
+        })
+    }
+}
+
+/// The metadata blocks of a PNG, `len` bytes long: its ancillary chunks
+/// through IEND, then the bytes after IEND.
+pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
+    let (spans, rest) = spans(input, len)?;
+    let mut blocks = Vec::new();
+    for span in &spans {
+        if let Some(kind) = span.kind(input)? {
+            blocks.push(Block {
+                kind,
+                range: span.start..span.end,
+            });
+        }
+    }
+    if rest < len {
+        blocks.push(Block {
+            kind: BlockKind::Trailer,
+            range: rest..len,
+        });
+    }
+    Ok(blocks)
 }
 
 /// Whether a text chunk carries an Exif raw profile. `Raw profile type exif`

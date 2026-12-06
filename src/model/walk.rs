@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::{Entry, Exif, Ifd, ReadOptions, SourceLayout, default_parent, rank_of};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::ifd::IfdKind;
-use crate::limits::Limit;
+use crate::options::Limit;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{DataError, Header, RawEntry, RawIfd, Reader};
 use crate::value::{FromValue, Value};

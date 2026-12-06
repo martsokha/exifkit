@@ -1,4 +1,10 @@
-//! Writing an [`Exif`] back into a TIFF block. See `docs/writing.md`.
+//! Writing Exif back into image files, or removing it, and its options.
+//!
+//! [`Exif::write_into`](crate::Exif::write_into) rewrites a file's Exif data
+//! and copies the rest byte for byte,
+//! [`Exif::write_stream`](crate::Exif::write_stream) does the same between
+//! streams, and [`remove_exif`] deletes it. [`WriteOptions`] controls the
+//! layout.
 
 mod file;
 mod plan;
@@ -8,13 +14,17 @@ mod value;
 
 use alloc::vec::Vec;
 
-pub use self::file::remove_exif;
 use crate::error::Result;
 use crate::model::Exif;
 use crate::tiff::ByteOrder;
 
-/// What to do with the MakerNote, whose internal offsets often assume it
-/// stays where the camera wrote it. See `docs/writing.md#makernote`.
+/// What to do with the MakerNote, whose offsets assume it stays in place.
+///
+/// A MakerNote is a vendor's own block inside the Exif IFD. Most vendors
+/// store offsets in it that count from the start of the TIFF block, so if
+/// the writer moves it, those offsets point at the wrong bytes and vendor
+/// tools can no longer read it. `OffsetSchema` (0xEA1D) records how far it
+/// moved, which some readers apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MakerNotePolicy {
@@ -31,7 +41,7 @@ pub enum MakerNotePolicy {
     Drop,
 }
 
-/// Options for writing.
+/// Options for writing: byte order, MakerNote policy, source and limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WriteOptions<'a> {
@@ -46,9 +56,9 @@ pub struct WriteOptions<'a> {
     pub source: Option<&'a [u8]>,
     /// Caps for decoding the file's own Exif block, which
     /// [`Exif::write_into`] and [`Exif::write_stream`] use as the source:
-    /// [`Limits::max_metadata`](crate::Limits::max_metadata) bounds how much
+    /// [`Limits::max_metadata`](crate::options::Limits::max_metadata) bounds how much
     /// of it is read and decoded.
-    pub limits: crate::limits::Limits,
+    pub limits: crate::options::Limits,
 }
 
 impl<'a> WriteOptions<'a> {
@@ -57,7 +67,7 @@ impl<'a> WriteOptions<'a> {
         byte_order: None,
         maker_note: MakerNotePolicy::Anchor,
         source: None,
-        limits: crate::limits::Limits::DEFAULT,
+        limits: crate::options::Limits::DEFAULT,
     };
 
     /// Sets [`WriteOptions::byte_order`].
@@ -76,7 +86,7 @@ impl<'a> WriteOptions<'a> {
 
     /// Sets [`WriteOptions::limits`].
     #[must_use]
-    pub const fn limits(mut self, limits: crate::limits::Limits) -> Self {
+    pub const fn limits(mut self, limits: crate::options::Limits) -> Self {
         self.limits = limits;
         self
     }

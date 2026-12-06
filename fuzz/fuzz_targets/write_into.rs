@@ -7,7 +7,9 @@
 #![no_main]
 
 use exifkit::tag::Role;
-use exifkit::{Exif, Value, remove_exif};
+use exifkit::Exif;
+use exifkit::value::Value;
+use exifkit::container::remove_exif;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -18,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut streamed = Vec::new();
-    exif.write_stream(std::io::Cursor::new(data), &mut streamed, &exifkit::WriteOptions::DEFAULT)
+    exif.write_stream(std::io::Cursor::new(data), &mut streamed, &exifkit::options::WriteOptions::DEFAULT)
         .expect("write_stream must succeed where write_into does");
     assert!(streamed == out, "write_stream and write_into disagree");
     let (back, _) = Exif::read(&out).expect("a written file must read back");

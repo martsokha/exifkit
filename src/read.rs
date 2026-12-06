@@ -1,4 +1,8 @@
-//! Reading Exif from image files. See `docs/containers.md`.
+//! Reading Exif from image files held in memory or streamed from disk.
+//!
+//! [`Exif::read`](crate::Exif::read) reads a file held in memory, and
+//! [`Exif::read_from`](crate::Exif::read_from) a `Read + Seek` stream, reading
+//! only the metadata. The `_with` variants take [`ReadOptions`].
 
 use alloc::borrow::Cow;
 
@@ -25,7 +29,7 @@ impl Exif {
     /// # Errors
     ///
     /// As [`Exif::read`]; in strict mode also on the first diagnostic of
-    /// [`Severity::Error`](crate::Severity::Error), including container ones.
+    /// [`Severity::Error`](crate::diagnostic::Severity::Error), including container ones.
     pub fn read_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
         let located =
@@ -247,7 +251,7 @@ mod tests {
                 Err(Error::NoExif)
             ));
         }
-        let stripped = crate::remove_exif(&data).unwrap();
+        let stripped = crate::container::remove_exif(&data).unwrap();
         assert!(matches!(Exif::read(&stripped), Err(Error::NoExif)));
     }
 
@@ -325,9 +329,9 @@ mod tests {
         let (streamed, _) = Exif::read_from(std::io::Cursor::new(&data)).unwrap();
         assert_eq!(streamed, in_memory);
         // `max_metadata` bounds the decompressed block on both paths.
-        let tight = ReadOptions::DEFAULT.limits(crate::Limits {
+        let tight = ReadOptions::DEFAULT.limits(crate::options::Limits {
             max_metadata: 8,
-            ..crate::Limits::DEFAULT
+            ..crate::options::Limits::DEFAULT
         });
         assert!(matches!(
             Exif::read_with(&data, &tight),

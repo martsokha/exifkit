@@ -1,6 +1,13 @@
-//! IFD identity. See `docs/format.md` §2.
+//! The IFDs of the Exif model, their entries, and which IFD is which.
+//!
+//! An [`Exif`](crate::Exif) is a tree of [`Ifd`]s: IFD0 and IFD1 for the image
+//! and its thumbnail, the Exif, GPS and Interoperability IFDs, further pages
+//! and SubIFDs. [`IfdKind`] names each, and each holds [`Entry`]s sorted by
+//! tag id.
 
-/// Which IFD in the Exif graph an entry lives in.
+pub use crate::model::{Entry, Ifd};
+
+/// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum IfdKind {

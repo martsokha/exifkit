@@ -16,7 +16,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{fixture, goldens, root};
-use exifkit::{Exif, FromValue, Tag, Value};
+use exifkit::Exif;
+use exifkit::tag::Tag;
+use exifkit::value::{FromValue, Value};
 use serde_json::Value as Json;
 
 mod common;
@@ -168,7 +170,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         let description = "exifkit ".repeat(40);
         let mut edited = exif.clone();
         let _ = edited.remove(Tag::IMAGE_DESCRIPTION);
-        if let Err(err) = edited.insert(exifkit::Entry::new(
+        if let Err(err) = edited.insert(exifkit::ifd::Entry::new(
             Tag::IMAGE_DESCRIPTION,
             Value::ascii(&description),
         )) {

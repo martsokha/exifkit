@@ -1,13 +1,14 @@
-//! Error type. See `docs/api.md#errors`.
+//! The crate's error type, and the `Result` alias that uses it.
 
 use core::fmt;
 
-use crate::limits::Limit;
+use crate::options::Limit;
 
-/// A specialized [`Result`](core::result::Result) type for this crate.
+/// A [`Result`](core::result::Result) whose error defaults to this crate's
+/// [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
-/// Errors returned by this crate.
+/// Every error this crate returns, from an unknown format to a broken file.
 ///
 /// Variants carry no `String` payloads, so the type is cheap, matchable and
 /// usable without `std`.
@@ -32,7 +33,7 @@ pub enum Error {
     /// The input is structurally broken in a way that cannot be recovered.
     Malformed {
         /// Byte offset of the problem, with the same base as
-        /// [`Diagnostic::offset`](crate::Diagnostic::offset).
+        /// [`Diagnostic::offset`](crate::diagnostic::Diagnostic::offset).
         offset: u64,
         /// A short description of what is wrong.
         reason: &'static str,

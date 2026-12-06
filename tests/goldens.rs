@@ -19,8 +19,11 @@
 use std::fmt::Write as _;
 
 use common::{fixture, goldens, root};
+use exifkit::Exif;
+use exifkit::ifd::{Entry, IfdKind};
+use exifkit::tag::{Namespace, Tag};
 use exifkit::tiff::ByteOrder;
-use exifkit::{EncodedText, Entry, Exif, IfdKind, Namespace, Rational, SRational, Tag, Value};
+use exifkit::value::{EncodedText, Rational, SRational, Value};
 use serde_json::Value as Json;
 
 mod common;

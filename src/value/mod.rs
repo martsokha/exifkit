@@ -1,10 +1,29 @@
-//! Tag values. See `docs/api.md#data-model`.
+//! Tag values: exactly as stored, typed, and converted to and from Rust.
+//!
+//! A [`Value`] holds an entry's data with its field type. [`FromValue`] reads
+//! it as a Rust type, and [`IntoValue`] builds one for
+//! [`Exif::set`](crate::Exif::set), which checks it against the tag table.
+//!
+//! Some values span several tags or need decoding, and have a type of their
+//! own: [`DateTime`] joins a date with its sub-seconds and UTC offset,
+//! [`Gps`] reads coordinates and altitude from the GPS IFD, and
+//! [`EncodedText`] decodes `UserComment` and the other character-coded tags.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::tiff::{ByteOrder, Type};
+
+mod datetime;
+mod gps;
+mod set;
+mod text;
+
+pub use self::datetime::{DateTime, Offset, SubSec};
+pub use self::gps::{Altitude, AltitudeDatum, Gps};
+pub use self::set::IntoValue;
+pub use self::text::{Copyright, EncodedText, TextEncoding};
 
 /// An unsigned rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +83,7 @@ impl fmt::Display for SRational {
     }
 }
 
-/// The value of an IFD entry, exactly as stored.
+/// The value of an IFD entry, exactly as stored: one variant per field type.
 ///
 /// Text values (`Ascii`, `Utf8`) hold the stored bytes including any NUL
 /// terminator, so they round-trip byte for byte. Use [`Value::text`] for the
@@ -402,7 +421,7 @@ impl fmt::Display for ValueError {
 
 impl core::error::Error for ValueError {}
 
-/// Lossless conversion from a [`Value`] to a Rust type.
+/// Lossless conversion from a [`Value`] to a Rust type, failing on a mismatch.
 ///
 /// Conversions never lose information: a LONG converts to `u16` only if it
 /// fits, and a RATIONAL never converts to a float implicitly.

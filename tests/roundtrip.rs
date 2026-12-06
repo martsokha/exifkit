@@ -13,15 +13,17 @@
 use std::fmt::Write as _;
 
 use common::{fixture, goldens, root};
-use exifkit::tag::Role;
-use exifkit::{Exif, FromValue, IfdKind, Tag, Value};
+use exifkit::Exif;
+use exifkit::ifd::IfdKind;
+use exifkit::tag::{Role, Tag};
+use exifkit::value::{FromValue, Value};
 
 mod common;
 
 /// What the writer cannot keep: entries of unknown type and duplicates.
 fn writable(exif: &Exif) -> Exif {
     let mut exif = exif.clone();
-    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::Ifd::kind).collect();
+    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::ifd::Ifd::kind).collect();
     for kind in kinds {
         let ifd = exif.ifd_mut(kind);
         ifd.retain(|e| !matches!(e.value(), Value::Unknown { .. }));
@@ -42,7 +44,7 @@ fn writable_with_source(exif: &Exif, source: &[u8]) -> Exif {
         ),
     ];
     let mut exif = writable(exif);
-    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::Ifd::kind).collect();
+    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::ifd::Ifd::kind).collect();
     for kind in kinds {
         for (offsets_tag, lengths_tag) in pairs {
             let ifd = exif.ifd_mut(kind);
@@ -117,7 +119,7 @@ fn writer_round_trips_the_corpus() {
                 data.get(start..end)
             });
         if let Some(source) = source {
-            let options = exifkit::WriteOptions::DEFAULT.source(source);
+            let options = exifkit::options::WriteOptions::DEFAULT.source(source);
             match exif.to_tiff_with(&options) {
                 Ok(bytes) => match Exif::from_tiff(&bytes) {
                     Ok((back, _)) => {
@@ -237,7 +239,7 @@ fn write_into_round_trips_and_keeps_image_data() {
         match exif.write_stream(
             std::io::Cursor::new(&data),
             &mut streamed,
-            &exifkit::WriteOptions::DEFAULT,
+            &exifkit::options::WriteOptions::DEFAULT,
         ) {
             Ok(()) if streamed == out => {}
             Ok(()) => {
@@ -263,7 +265,10 @@ fn write_into_round_trips_and_keeps_image_data() {
         if extras(&data) != extras(&out) {
             let _ = writeln!(report, "{name}: XMP or ICC changed");
         }
-        if let (Ok(before), Ok(after)) = (exifkit::remove_exif(&data), exifkit::remove_exif(&out)) {
+        if let (Ok(before), Ok(after)) = (
+            exifkit::container::remove_exif(&data),
+            exifkit::container::remove_exif(&out),
+        ) {
             untouched += 1;
             if before != after {
                 let _ = writeln!(report, "{name}: bytes outside the Exif data changed");
@@ -274,4 +279,86 @@ fn write_into_round_trips_and_keeps_image_data() {
         "corpus: wrote {written} files back ({untouched} checked byte for byte outside Exif); {refused} unsupported"
     );
     assert!(report.is_empty(), "write_into failures:\n{report}");
+}
+
+/// Stripping every JPEG, PNG and TIFF sample leaves only the blocks it
+/// keeps, removes exactly the bytes of the blocks it reports (JPEG and
+/// PNG), and leaves a file that still reads.
+#[test]
+fn strip_leaves_only_rendering_blocks() {
+    use exifkit::container::{self, BlockKind, Format, StripOptions};
+
+    let root = root();
+    let mut paths = Vec::new();
+    goldens(&root.join("tests/golden"), &mut paths);
+    paths.sort();
+    let external = root.join("tests/fixtures/external");
+    let mut report = String::new();
+    let (mut files, mut removed_blocks) = (0, 0);
+    for path in &paths {
+        let rel = path
+            .strip_prefix(root.join("tests/golden"))
+            .unwrap()
+            .with_extension("");
+        let Some(data) = fixture(&external.join(&rel)) else {
+            continue;
+        };
+        let format = container::detect(&data);
+        if !matches!(format, Some(Format::Jpeg | Format::Png | Format::Tiff)) {
+            continue;
+        }
+        let name = rel.display();
+        // A TIFF file's Exif is its structure: it is always kept.
+        let options = StripOptions::DEFAULT.keep_exif(format == Some(Format::Tiff));
+        let (out, removed) = match container::strip(&data, &options) {
+            Ok(result) => result,
+            // Files too broken to walk are refused, not half-stripped.
+            Err(exifkit::Error::Malformed { .. }) => continue,
+            Err(err) => {
+                let _ = writeln!(report, "{name}: {err}");
+                continue;
+            }
+        };
+        files += 1;
+        removed_blocks += removed.len();
+        let left = container::blocks(&out).unwrap();
+        let unwanted: Vec<_> = left
+            .iter()
+            .filter(|b| !(b.kind.is_rendering() || options.keep_exif && b.kind == BlockKind::Exif))
+            .map(|b| b.kind)
+            .collect();
+        if !unwanted.is_empty() {
+            let _ = writeln!(report, "{name}: left {unwanted:?}");
+        }
+        if format != Some(Format::Tiff) {
+            // The output is the input with the removed ranges cut out.
+            let mut expected = Vec::new();
+            let mut at = 0;
+            for block in &removed {
+                let start = block.range.start as usize;
+                if block.kind == BlockKind::JfifThumbnail {
+                    // The JFIF header stays, with length 16 and a 0×0 thumbnail.
+                    expected.extend_from_slice(&data[at..start - 16]);
+                    expected.extend_from_slice(&[0, 16]);
+                    expected.extend_from_slice(&data[start - 14..start - 2]);
+                    expected.extend_from_slice(&[0, 0]);
+                } else {
+                    expected.extend_from_slice(&data[at..start]);
+                }
+                at = block.range.end as usize;
+            }
+            expected.extend_from_slice(&data[at..]);
+            if out != expected {
+                let _ = writeln!(report, "{name}: output is not the input minus its blocks");
+            }
+        } else if let Err(err) = Exif::read(&out) {
+            let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
+        }
+        // Stripping again finds nothing.
+        if !container::strip(&out, &options).unwrap().1.is_empty() {
+            let _ = writeln!(report, "{name}: a second strip removed more");
+        }
+    }
+    eprintln!("strip: {files} files, {removed_blocks} blocks removed");
+    assert!(report.is_empty(), "strip failures:\n{report}");
 }

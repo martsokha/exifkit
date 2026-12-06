@@ -1,6 +1,4 @@
 //! The owned Exif model, and the reader that builds it from a TIFF block.
-//!
-//! See `docs/api.md#data-model` and `docs/architecture.md#safety-model`.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -8,12 +6,12 @@ use core::fmt;
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::ifd::IfdKind;
-use crate::limits::Limits;
+use crate::options::Limits;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{ByteOrder, Header, Reader};
 use crate::value::{FromValue, Value, ValueError};
 
-/// A tag and its value.
+/// One entry of an IFD: a tag and its value, exactly as stored.
 ///
 /// Equality compares the tag and value, not where the value sat in the
 /// source.
@@ -77,7 +75,7 @@ impl fmt::Display for Entry {
     }
 }
 
-/// One IFD of the model. Entries are sorted by tag id.
+/// One IFD of the model: its entries, sorted by tag id, and its duplicates.
 ///
 /// Pointer tags (`ExifIFDPointer`, `SubIFDs`, …) are not entries: the model
 /// holds the IFDs they point to, and the writer recomputes them.
@@ -281,11 +279,11 @@ pub(crate) const fn namespace_of(kind: IfdKind) -> Namespace {
     }
 }
 
-/// Options for reading.
+/// Options for reading: strictness, limits, thumbnail and JPEG scan search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadOptions {
-    /// Fail on the first diagnostic of [`Severity::Error`](crate::Severity::Error)
+    /// Fail on the first diagnostic of [`Severity::Error`](crate::diagnostic::Severity::Error)
     /// instead of returning a partial result. Default: `false`.
     pub strict: bool,
     /// Resource caps. Default: [`Limits::DEFAULT`].
@@ -433,7 +431,7 @@ impl Exif {
     /// # Errors
     ///
     /// Fails if the TIFF header is invalid, or in strict mode on the first
-    /// diagnostic of [`Severity::Error`](crate::Severity::Error).
+    /// diagnostic of [`Severity::Error`](crate::diagnostic::Severity::Error).
     pub fn from_tiff_with(data: &[u8], options: &ReadOptions) -> Result<(Self, Diagnostics)> {
         let (exif, diagnostics) = Self::from_tiff_lenient(data, options)?;
         check_strict(&diagnostics, options)?;
@@ -637,7 +635,7 @@ pub(crate) mod tests_support {
     pub(crate) fn exif_with(values: &[(Tag, Value)]) -> Exif {
         let mut exif = Exif::new();
         for (tag, value) in values {
-            let kind = tag.info().map_or(crate::IfdKind::Primary, |i| i.ifd);
+            let kind = tag.info().map_or(crate::ifd::IfdKind::Primary, |i| i.ifd);
             let index = match exif.ifds.binary_search_by_key(&kind, Ifd::kind) {
                 Ok(i) => i,
                 Err(i) => {

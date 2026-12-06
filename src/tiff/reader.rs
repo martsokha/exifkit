@@ -16,7 +16,7 @@ use crate::container::Input;
 #[cfg(feature = "std")]
 use crate::error::{Error, Result};
 
-/// Bounds-checked access to a TIFF block.
+/// Bounds-checked access to a TIFF block, in memory or read from a stream.
 ///
 /// Every read takes a TIFF-relative offset and returns `None` instead of
 /// panicking when it would run past the end of the data. Reads from a block
