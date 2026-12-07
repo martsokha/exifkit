@@ -52,6 +52,7 @@ impl Container for Tiff {
                 View::new(source, header.byte_order),
                 header.ifd0_offset,
                 exif,
+                &options.limits,
             )?;
             return exif
                 .tiff_pieces(options, &source, magic)
@@ -63,7 +64,7 @@ impl Container for Tiff {
         let pieces = (|| {
             let header = Header::parse(&paged.header()?)?;
             let view = View::paged(&paged, header.byte_order);
-            check_own_file(view, header.ifd0_offset, exif)?;
+            check_own_file(view, header.ifd0_offset, exif, &options.limits)?;
             exif.tiff_pieces(options, &paged, magic)
         })();
         if let Some(err) = paged.take_error() {
@@ -342,19 +343,26 @@ const fn block_tag(kind: BlockKind) -> Option<Tag> {
 /// IFD at the same offset (a thumbnail the reader extracted is no longer a
 /// reference in the model).
 ///
+/// A reference array is read only within `limits`' metadata budget, as the
+/// reader reads it: a model cannot hold a larger one.
+///
 /// # Errors
 ///
-/// [`Error::Unsupported`] if it was not.
-fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif) -> Result<()> {
+/// [`Error::Unsupported`] if it was not, or
+/// [`Error::LimitExceeded`] for a reference array past the budget.
+fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits) -> Result<()> {
+    use crate::diagnostic::Limit;
     use crate::ifd::{Ifd, IfdKind};
     use crate::tag::Namespace;
     use crate::tiff::RawIfd;
     use crate::value::Value;
 
     // The file's references in the IFD at `offset`, sorted by tag; the first
-    // of a repeated tag, as the reader keeps it.
-    let file_refs = |offset: u32| -> Option<Vec<(u16, Value)>> {
-        let raw = RawIfd::parse(view, offset)?;
+    // of a repeated tag, as the reader keeps it. `None` if there is no IFD.
+    let file_refs = |offset: u32| -> Result<Option<Vec<(u16, Value)>>> {
+        let Some(raw) = RawIfd::parse(view, offset) else {
+            return Ok(None);
+        };
         let mut refs: Vec<(u16, Value)> = Vec::new();
         for entry in raw.entries() {
             if !Tag::new(Namespace::Main, entry.tag).is_data_reference()
@@ -362,12 +370,18 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif) -> Result<()> {
             {
                 continue;
             }
+            if entry
+                .byte_len()
+                .is_ok_and(|len| usize::try_from(len).unwrap_or(usize::MAX) > limits.max_metadata)
+            {
+                return Err(Error::LimitExceeded(Limit::Metadata));
+            }
             if let (Some(ty), Ok(data)) = (entry.ty(), entry.data()) {
                 refs.push((entry.tag, Value::decode(ty, &data, view.byte_order())));
             }
         }
         refs.sort_by_key(|(tag, _)| *tag);
-        Some(refs)
+        Ok(Some(refs))
     };
     let model_refs = |ifd: &Ifd| -> Vec<(u16, Value)> {
         ifd.entries()
@@ -376,18 +390,27 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif) -> Result<()> {
             .map(|e| (e.tag().id(), e.value().clone()))
             .collect()
     };
-    let primary = exif.ifd(IfdKind::Primary).is_some_and(|ifd| {
-        ifd.offset() == Some(ifd0)
-            && file_refs(ifd0).is_some_and(|theirs| theirs == model_refs(ifd))
-    });
-    let others = exif.ifds().iter().all(|ifd| {
+    let primary = match exif.ifd(IfdKind::Primary) {
+        Some(ifd) if ifd.offset() == Some(ifd0) => {
+            file_refs(ifd0)?.is_some_and(|theirs| theirs == model_refs(ifd))
+        }
+        _ => false,
+    };
+    let mut others = true;
+    for ifd in exif.ifds() {
         let mine = model_refs(ifd);
-        mine.is_empty()
-            || ifd
-                .offset()
-                .and_then(file_refs)
-                .is_some_and(|theirs| mine.iter().all(|m| theirs.contains(m)))
-    });
+        if mine.is_empty() {
+            continue;
+        }
+        let theirs = match ifd.offset() {
+            Some(offset) => file_refs(offset)?,
+            None => None,
+        };
+        if !theirs.is_some_and(|theirs| mine.iter().all(|m| theirs.contains(m))) {
+            others = false;
+            break;
+        }
+    }
     if primary && others {
         Ok(())
     } else {

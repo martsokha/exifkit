@@ -74,9 +74,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`. (#14)
 - `Exif::merge` copies another model's metadata in, leaving out what
   belongs to the file holding the pixels (layout tags, IFD1 and later
-  IFDs, the MakerNote, unknown IFD0 tags), and keeping the target's own
-  orientation, color and resolution: read a re-encoded file, merge the
-  original's metadata into it, and write. (#14)
+  IFDs, the MakerNote, unknown IFD0 tags), keeping the target's own
+  orientation, color and resolution, and never lowering its `ExifVersion`
+  (a copied UTF-8 value raises it, as `set` does): read a re-encoded file,
+  merge the original's metadata into it, and write. (#14)
 
 #### Writing
 

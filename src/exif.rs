@@ -277,7 +277,12 @@ impl Exif {
     pub fn merge(&mut self, other: &Self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
         use crate::tag::{Category, Role};
 
+        let version_of = |entry: &Entry| match &entry.value {
+            crate::value::Value::Undefined(bytes) => bytes.clone(),
+            _ => Vec::new(),
+        };
         let mut copied = 0;
+        let mut version_3 = false;
         for ifd in &other.ifds {
             let kind = ifd.kind;
             if !matches!(
@@ -289,12 +294,18 @@ impl Exif {
             for entry in &ifd.entries {
                 let copyable = match entry.tag.info() {
                     Some(info) if info.role() != Role::Value => false,
+                    // The higher version wins; the copied values raise it
+                    // further below, as `set` would.
+                    Some(_) if entry.tag == Tag::EXIF_VERSION => self
+                        .exif_version()
+                        .is_none_or(|own| own < version_of(entry)),
                     Some(info) => match info.category() {
                         Category::Layout => false,
-                        // How to show the image is the target's, if it says.
-                        Category::Image => self
-                            .ifd(kind)
-                            .is_none_or(|own| own.entry(entry.tag).is_none()),
+                        // How to show the image is the target's, if it says,
+                        // in IFD0 or the Exif IFD (IFD1 is another image).
+                        Category::Image => [IfdKind::Primary, IfdKind::Exif]
+                            .iter()
+                            .all(|&k| self.ifd(k).is_none_or(|own| own.entry(entry.tag).is_none())),
                         _ => true,
                     },
                     None => kind != IfdKind::Primary,
@@ -302,10 +313,22 @@ impl Exif {
                 if copyable && keep(kind, entry) && self.ifd_mut(kind).insert(entry.clone()).is_ok()
                 {
                     copied += 1;
+                    version_3 |= crate::value::needs_v3(entry.tag, &entry.value);
                 }
             }
         }
+        if version_3 {
+            self.require_version_3();
+        }
         copied
+    }
+
+    /// The `ExifVersion` bytes, if the Exif IFD has an UNDEFINED one.
+    fn exif_version(&self) -> Option<Vec<u8>> {
+        match self.ifd(IfdKind::Exif)?.entry(Tag::EXIF_VERSION)?.value() {
+            crate::value::Value::Undefined(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
     }
 
     /// Removes the groups of metadata `what` names, and returns how many
@@ -342,9 +365,12 @@ impl Exif {
 
     /// Removes the thumbnail, held or still referenced from IFD1, and
     /// returns whether there was one. A thumbnail the reader did not extract
-    /// is referenced by IFD1's `JPEGInterchangeFormat`; its bytes are freed
-    /// when that is safe. In a TIFF page (IFD1 with strips or tiles of its
-    /// own), `JPEGInterchangeFormat` can be the image itself, and stays.
+    /// is referenced by IFD1's `JPEGInterchangeFormat`; every copy of the
+    /// reference goes, and the bytes of each offset and length paired in
+    /// file order are freed when that is safe. An offset with no length to
+    /// pair has no known extent, so its bytes stay. In a TIFF page (IFD1
+    /// with strips or tiles of its own), `JPEGInterchangeFormat` can be the
+    /// image itself, and stays.
     fn remove_thumbnail(&mut self) -> bool {
         let held = self.thumbnail.take().is_some();
         let Some(ifd1) = self
@@ -357,16 +383,26 @@ impl Exif {
         if ifd1.entry(Tag::STRIP_OFFSETS).is_some() || ifd1.entry(Tag::TILE_OFFSETS).is_some() {
             return held;
         }
-        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT);
-        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
-        let value =
-            |entry: &Option<Entry>| entry.as_ref().and_then(|e| u32::from_value(e.value()).ok());
-        if let (Some(at), Some(len)) = (value(&offset), value(&length))
-            && let Some(end) = at.checked_add(len)
-        {
-            self.free_thumbnail(at..end);
+        // Every copy, the kept one first and its duplicates in file order.
+        let copies = |ifd: &Ifd, tag: Tag| -> Vec<Option<u32>> {
+            ifd.entry(tag)
+                .into_iter()
+                .chain(ifd.duplicates.iter().filter(|e| e.tag == tag))
+                .map(|e| u32::from_value(e.value()).ok())
+                .collect()
+        };
+        let offsets = copies(ifd1, Tag::JPEG_INTERCHANGE_FORMAT);
+        let lengths = copies(ifd1, Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
+        ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT);
+        ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
+        for (at, len) in offsets.iter().zip(&lengths) {
+            if let (Some(at), Some(len)) = (at, len)
+                && let Some(end) = at.checked_add(*len)
+            {
+                self.free_thumbnail(*at..end);
+            }
         }
-        held || offset.is_some() || length.is_some()
+        held || !offsets.is_empty() || !lengths.is_empty()
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if
@@ -544,5 +580,62 @@ mod tests {
             exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
             Some("Canon")
         );
+    }
+
+    #[test]
+    fn merge_keeps_the_targets_image_tag_from_its_exif_ifd() {
+        let mut other = Exif::new();
+        other.set(Tag::ORIENTATION, 6u16).unwrap();
+        let mut exif = Exif::new();
+        // Misplaced, as some writers do, but readable.
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(short(Tag::ORIENTATION, 1))
+            .unwrap();
+        assert_eq!(exif.merge(&other, |_, _| true), 0);
+        assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn merge_never_lowers_exif_version() {
+        let version = |exif: &Exif| exif.exif_version();
+        // The target has UTF-8 text, so it declares 3.0.
+        let mut exif = Exif::new();
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(
+                Tag::EXIF_VERSION,
+                Value::Undefined(b"0230".to_vec()),
+            ))
+            .unwrap();
+        exif.merge(&other, |_, _| true);
+        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+
+        // A copied UTF-8 value raises it, as `set` would.
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Primary)
+            .insert(Entry::new(
+                Tag::ARTIST,
+                Value::Utf8("Zoë".as_bytes().to_vec()),
+            ))
+            .unwrap();
+        let mut exif = Exif::new();
+        exif.merge(&other, |_, _| true);
+        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+
+        // A higher source version is taken.
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(
+                Tag::EXIF_VERSION,
+                Value::Undefined(b"0310".to_vec()),
+            ))
+            .unwrap();
+        exif.merge(&other, |_, _| true);
+        assert_eq!(version(&exif).as_deref(), Some(&b"0310"[..]));
     }
 }

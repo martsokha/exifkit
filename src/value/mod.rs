@@ -23,6 +23,7 @@ mod text;
 pub use self::datetime::{DateTime, Offset, SubSec};
 pub use self::gps::{Altitude, AltitudeDatum, Gps};
 pub use self::set::IntoValue;
+pub(crate) use self::set::needs_v3;
 pub use self::text::{Copyright, EncodedText, TextEncoding};
 
 /// An unsigned rational: numerator over denominator, stored exactly.

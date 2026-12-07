@@ -1101,6 +1101,49 @@ mod own_file {
     }
 
     #[test]
+    fn every_copy_of_an_unextracted_thumbnail_is_freed() {
+        // IFD1 references two thumbnails, by two offset/length pairs.
+        let mut data = tiff(&[7, 8, 9]);
+        let ifd1 = u32::try_from(data.len()).unwrap();
+        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
+        let first = ifd1 + 2 + 4 * 12 + 4;
+        data.extend_from_slice(&4u16.to_le_bytes());
+        for (tag, value) in [
+            (0x0201u16, first),
+            (0x0201, first + 4),
+            (0x0202, 4),
+            (0x0202, 4),
+        ] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9");
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        for payload in [b"\xFF\xD8\x01\xD9", b"\xFF\xD8\x02\xD9"] {
+            assert!(
+                !out.windows(4).any(|w| w == payload),
+                "{payload:?} was left"
+            );
+        }
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn the_check_reads_references_within_the_budget() {
+        // The write's budget is smaller than the file's strip arrays.
+        let target = tiff(&[7, 8, 9]);
+        let exif = read(&target);
+        let limits = crate::Limits::DEFAULT.max_metadata(2);
+        let result = ExifWriter::new().limits(limits).write(&exif, &target);
+        assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
+    }
+
+    #[test]
     fn metadata_from_another_tiff_is_refused() {
         // The model would copy a two-byte strip from the target's offsets.
         let source = tiff(&[1, 2]);

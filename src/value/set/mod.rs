@@ -453,7 +453,7 @@ pub(crate) fn check(tag: Tag, value: &Value) -> Result<(), ValueError> {
 
 /// The `ExifVersion` the model has to declare for a value: 3.0 for UTF-8
 /// text and for tags introduced in 3.0 or later.
-fn needs_v3(tag: Tag, value: &Value) -> bool {
+pub(crate) fn needs_v3(tag: Tag, value: &Value) -> bool {
     matches!(value, Value::Utf8(_))
         || tag
             .info()
@@ -502,7 +502,7 @@ impl Exif {
     }
 
     /// Raises `ExifVersion` to `"0300"` if it is lower or missing.
-    fn require_version_3(&mut self) {
+    pub(crate) fn require_version_3(&mut self) {
         let current = self
             .ifd(IfdKind::Exif)
             .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))

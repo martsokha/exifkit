@@ -42,8 +42,10 @@ Read, edit and write Exif metadata in pure Rust.
   file whole refuses rather than lose data.
 - **Privacy presets**: every tag has a category (location, time, device,
   person and so on), so `exif.strip(Strip::LOCATION | Strip::PERSONAL)`
-  removes a whole group, and `Exif::retain` filters by any rule. What the
-  image needs to be shown is never stripped.
+  removes a whole group, and `Exif::retain` filters by any rule. The presets
+  keep how the pixels are stored and shown (layout, orientation, color) and
+  the structure. A raw file also needs its Make, Model and MakerNote to
+  decode: strip one with `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`.
 - **Small**: no dependencies by default, and `no_std + alloc` compatible.
 
 ## Usage
