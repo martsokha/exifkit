@@ -67,7 +67,7 @@ impl Tag {
     /// Returns the table entry for this tag, or `None` if it is unknown.
     #[must_use]
     pub fn info(self) -> Option<&'static TagInfo> {
-        TAGS.binary_search_by_key(&self, |info| info.tag)
+        TAGS.binary_search_by_key(&self, |info| info.tag())
             .ok()
             .and_then(|i| TAGS.get(i))
     }
@@ -75,7 +75,21 @@ impl Tag {
     /// Returns the spec name, such as `"DateTimeDigitized"`.
     #[must_use]
     pub fn name(self) -> Option<&'static str> {
-        self.info().map(|info| info.name)
+        self.info().map(|info| info.name())
+    }
+
+    /// Returns what the tag is about, or `None` if it is unknown.
+    #[must_use]
+    pub fn category(self) -> Option<Category> {
+        self.info().map(|info| info.category())
+    }
+
+    /// Whether the tag holds the offset or length of image data, which the
+    /// writer keeps consistent with the data it copies.
+    #[must_use]
+    pub(crate) fn is_data_reference(self) -> bool {
+        self.info()
+            .is_some_and(|info| info.role().is_data_reference())
     }
 
     /// Looks a tag up by its spec name or its ExifTool alias.
@@ -86,7 +100,7 @@ impl Tag {
             .ok()
             .and_then(|i| NAMES.get(i))
             .and_then(|&(_, index)| TAGS.get(usize::from(index)))
-            .map(|info| info.tag)
+            .map(|info| info.tag())
     }
 
     /// Returns every known tag, ordered by namespace and id.
@@ -152,6 +166,16 @@ pub enum Role {
     Computed,
 }
 
+impl Role {
+    /// Whether the tag holds the offset or length of image data (strips,
+    /// tiles, the thumbnail), which the writer keeps consistent with the
+    /// data it copies.
+    #[must_use]
+    pub const fn is_data_reference(self) -> bool {
+        matches!(self, Self::DataOffset | Self::DataLength)
+    }
+}
+
 /// Which document defines a tag: TIFF, TIFF/EP, Exif, DNG and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -170,6 +194,52 @@ pub enum Origin {
     Microsoft,
     /// Any other source.
     Other,
+}
+
+/// What a tag is about, as the tag table records it: the groups a caller
+/// keeps or removes together. A redacted field takes its whole group with it,
+/// or the rest of the group could rebuild it.
+///
+/// [`Exif::strip`](crate::Exif::strip) removes categories by name; with
+/// [`Exif::retain`](crate::Exif::retain) any other combination is a filter.
+/// Unknown tags have no category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Category {
+    /// How this file stores the pixels: size, samples, compression, strips
+    /// and tiles, palette, YCbCr layout, the thumbnail's data. Re-encoding
+    /// the image changes them, so they belong to the file, not the photo.
+    Layout,
+    /// How to show the pixels, whatever their encoding: orientation,
+    /// resolution, color space and profile, white point, gamma.
+    Image,
+    /// How the photo was taken: exposure, focus, flash, scene, sensor and
+    /// the conditions at the time (temperature, depth and so on), and the
+    /// image's unique id.
+    Capture,
+    /// What made or edited the image: camera and lens make, model and serial
+    /// numbers, firmware, the software that wrote it and the host computer.
+    Device,
+    /// When: `DateTime`, `DateTimeOriginal`, `DateTimeDigitized` and their
+    /// time zones and fractions of a second. GPS time is
+    /// [`Location`](Self::Location), as part of the GPS fix.
+    Time,
+    /// Where: every GPS tag, the GPS date and time included.
+    Location,
+    /// Who: the artist, author, photographer, editor and camera owner.
+    Person,
+    /// The copyright notice and the opt-out from machine learning.
+    Rights,
+    /// What people wrote about the image: titles, descriptions, comments,
+    /// keywords, ratings, the document name and a related sound file.
+    Description,
+    /// Metadata in another format, carried in a TIFF tag: XMP and IPTC.
+    Embedded,
+    /// The vendor's MakerNote.
+    Vendor,
+    /// What holds the rest together: IFD pointers, version tags, the
+    /// interoperability IFD, padding and `OffsetSchema`.
+    Structure,
 }
 
 /// An Exif version, such as 2.32 or 3.0, as the tag table records it.
@@ -200,35 +270,100 @@ pub enum StringKind {
     Utf8,
 }
 
-/// Static description of a known tag: name, IFD, types, count and role.
+/// Static description of a known tag: name, IFD, types, count, role and
+/// what it is about. [`Tag::info`] looks one up; [`Tag::all`] lists them.
 #[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
 pub struct TagInfo {
-    /// The tag.
-    pub tag: Tag,
-    /// Spec name.
-    pub name: &'static str,
-    /// ExifTool name, when it differs from the spec name.
-    pub alias: Option<&'static str>,
-    /// The IFD the tag belongs in.
-    pub ifd: IfdKind,
-    /// Allowed field types, preferred type first.
-    pub types: &'static [Type],
-    /// Allowed number of values.
-    pub count: Count,
-    /// What the writer does with the tag.
-    pub role: Role,
-    /// Which document defines the tag.
-    pub origin: Origin,
-    /// Exif version that introduced the tag, when known and 2.3 or later.
-    pub since: Option<Version>,
-    /// Whether the tag can identify a person (removed by `Strip::Personal`).
-    pub personal: bool,
-    /// Named values, for tags that hold an enumeration.
-    pub values: &'static [(u16, &'static str)],
+    tag: Tag,
+    name: &'static str,
+    alias: Option<&'static str>,
+    ifd: IfdKind,
+    types: &'static [Type],
+    count: Count,
+    role: Role,
+    origin: Origin,
+    since: Option<Version>,
+    category: Category,
+    personal: bool,
+    values: &'static [(u16, &'static str)],
 }
 
 impl TagInfo {
+    /// Returns the tag.
+    #[must_use]
+    pub const fn tag(&self) -> Tag {
+        self.tag
+    }
+
+    /// Returns the spec name, such as `"DateTimeDigitized"`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Returns the ExifTool name, when it differs from the spec name.
+    #[must_use]
+    pub const fn alias(&self) -> Option<&'static str> {
+        self.alias
+    }
+
+    /// Returns the IFD the tag belongs in.
+    #[must_use]
+    pub const fn ifd(&self) -> IfdKind {
+        self.ifd
+    }
+
+    /// Returns the allowed field types, preferred type first.
+    #[must_use]
+    pub const fn types(&self) -> &'static [Type] {
+        self.types
+    }
+
+    /// Returns the allowed number of values.
+    #[must_use]
+    pub const fn count(&self) -> Count {
+        self.count
+    }
+
+    /// Returns what the writer does with the tag.
+    #[must_use]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Returns the document that defines the tag.
+    #[must_use]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// Returns the Exif version that introduced the tag, when known and 2.3
+    /// or later.
+    #[must_use]
+    pub const fn since(&self) -> Option<Version> {
+        self.since
+    }
+
+    /// Returns what the tag is about.
+    #[must_use]
+    pub const fn category(&self) -> Category {
+        self.category
+    }
+
+    /// Whether the tag can identify a person (removed by
+    /// [`Strip::PERSONAL`](crate::Strip::PERSONAL)), whatever its category:
+    /// serial numbers are [`Category::Device`] and personal, for example.
+    #[must_use]
+    pub const fn is_personal(&self) -> bool {
+        self.personal
+    }
+
+    /// Returns the named values of a tag that holds an enumeration, with
+    /// their descriptions; none for other tags.
+    pub fn values(&self) -> impl ExactSizeIterator<Item = (u16, &'static str)> + use<> {
+        self.values.iter().copied()
+    }
+
     /// Returns the string kind, or `None` if the tag is not a string.
     #[must_use]
     pub fn string_kind(&self) -> Option<StringKind> {
@@ -263,17 +398,90 @@ mod tests {
     }
 
     #[test]
+    fn layout_tags_are_layout() {
+        // What a re-encode changes: the tags elide (#14) keeps for a TIFF.
+        for name in [
+            "NewSubfileType",
+            "SubfileType",
+            "ImageWidth",
+            "ImageLength",
+            "BitsPerSample",
+            "Compression",
+            "PhotometricInterpretation",
+            "FillOrder",
+            "StripOffsets",
+            "SamplesPerPixel",
+            "RowsPerStrip",
+            "StripByteCounts",
+            "PlanarConfiguration",
+            "Predictor",
+            "ColorMap",
+            "TileWidth",
+            "TileLength",
+            "TileOffsets",
+            "TileByteCounts",
+            "ExtraSamples",
+            "SampleFormat",
+            "JPEGTables",
+            "YCbCrCoefficients",
+            "YCbCrSubSampling",
+            "YCbCrPositioning",
+            "ReferenceBlackWhite",
+            "JPEGInterchangeFormat",
+            "JPEGInterchangeFormatLength",
+        ] {
+            let tag = Tag::from_name(name).unwrap_or_else(|| panic!("{name} is not in the table"));
+            assert_eq!(tag.category(), Some(Category::Layout), "{name}");
+        }
+        assert_eq!(Tag::ORIENTATION.category(), Some(Category::Image));
+        assert_eq!(Tag::new(Namespace::Main, 0xC000).category(), None);
+    }
+
+    #[test]
+    fn groups_a_redaction_clears_together() {
+        let all = |category: Category| -> alloc::vec::Vec<&str> {
+            Tag::all()
+                .filter(|info| info.category() == category)
+                .map(|info| info.name())
+                .collect()
+        };
+        let time = all(Category::Time);
+        for name in [
+            "DateTime",
+            "DateTimeOriginal",
+            "OffsetTimeOriginal",
+            "SubSecTimeDigitized",
+        ] {
+            assert!(time.contains(&name), "{name}");
+        }
+        let device = all(Category::Device);
+        for name in [
+            "Make",
+            "Model",
+            "BodySerialNumber",
+            "LensMake",
+            "LensModel",
+            "LensSerialNumber",
+        ] {
+            assert!(device.contains(&name), "{name}");
+        }
+        // GPS time goes with the GPS fix.
+        assert_eq!(Tag::GPS_DATE_STAMP.category(), Some(Category::Location));
+        assert_eq!(Tag::GPS_TIME_STAMP.category(), Some(Category::Location));
+    }
+
+    #[test]
     fn lookup_by_tag_and_name() {
         for info in Tag::all() {
-            assert_eq!(info.tag.info().map(|i| i.name), Some(info.name));
-            assert_eq!(Tag::from_name(info.name), Some(info.tag));
-            if let Some(alias) = info.alias {
-                assert_eq!(Tag::from_name(alias), Some(info.tag));
+            assert_eq!(info.tag().info().map(|i| i.name()), Some(info.name()));
+            assert_eq!(Tag::from_name(info.name()), Some(info.tag()));
+            if let Some(alias) = info.alias() {
+                assert_eq!(Tag::from_name(alias), Some(info.tag()));
             }
         }
         assert_eq!(Tag::from_name("CreateDate"), Some(Tag::DATE_TIME_DIGITIZED));
         assert_eq!(
-            Tag::new(Namespace::Main, 0xFFFF).info().map(|i| i.name),
+            Tag::new(Namespace::Main, 0xFFFF).info().map(|i| i.name()),
             None
         );
     }
@@ -310,7 +518,7 @@ mod tests {
     #[test]
     fn spec_corrections() {
         // Table 18 says RATIONAL; the definition in section 4.6.6.7.41 says SHORT.
-        let gain = Tag::GAIN_CONTROL.info().map(|i| i.types);
+        let gain = Tag::GAIN_CONTROL.info().map(|i| i.types());
         assert_eq!(gain, Some(&[Type::Short][..]));
         // Exif 3.0 redefined GPSAltitudeRef and added the sea-level values.
         assert_eq!(AltitudeRef::from_u16(2), AltitudeRef::AboveSeaLevel);

@@ -395,7 +395,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         let tag = Tag::new(ifd.namespace(), raw.tag);
 
         if let Some(info) = tag.info()
-            && let Role::Pointer(target) = info.role
+            && let Role::Pointer(target) = info.role()
         {
             self.pointer(kind, tag, raw, target, depth);
             return;
@@ -538,19 +538,19 @@ impl<'a, 'o> Walker<'a, 'o> {
             return;
         };
         if let Some(ty) = value.ty()
-            && !info.types.contains(&ty)
+            && !info.types().contains(&ty)
         {
             self.report(diagnostic(DiagnosticKind::TypeMismatch { found: ty }));
         }
-        if !info.count.allows(count) {
+        if !info.count().allows(count) {
             self.report(diagnostic(DiagnosticKind::CountMismatch { found: count }));
         }
         // IFD0, IFD1 and SubIFDs share TIFF tags; only the Exif IFD is distinct.
         if tag.namespace() == Namespace::Main
-            && (info.ifd == IfdKind::Exif) != (kind == IfdKind::Exif)
+            && (info.ifd() == IfdKind::Exif) != (kind == IfdKind::Exif)
         {
             self.report(diagnostic(DiagnosticKind::MisplacedTag {
-                expected: info.ifd,
+                expected: info.ifd(),
             }));
         }
     }

@@ -5,7 +5,7 @@
 
 #![no_main]
 
-use exifkit::tag::{Role, Tag};
+use exifkit::tag::Tag;
 use exifkit::ExifReader;
 use exifkit::Exif;
 use exifkit::value::Value;
@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
                 let data_ref = entry
                     .tag()
                     .info()
-                    .is_some_and(|i| matches!(i.role, Role::DataOffset | Role::DataLength));
+                    .is_some_and(|i| i.role().is_data_reference());
                 if matches!(entry.value(), Value::Unknown { .. }) || (data_ref && with_source) {
                     continue;
                 }

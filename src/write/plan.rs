@@ -172,46 +172,78 @@ impl Exif {
             ),
         }
     }
-}
 
-/// The ranges of `source` the model's offset/length pairs reference.
-fn data_ranges(exif: &Exif, source_len: u64, skip_thumbnail_refs: bool) -> Result<Vec<Range<u64>>> {
-    let mut ranges = Vec::new();
-    for ifd in exif.ifds() {
-        for (offsets_tag, lengths_tag) in DATA_PAIRS {
-            if skip_thumbnail_refs
-                && ifd.kind() == IfdKind::Thumbnail
-                && offsets_tag == Tag::JPEG_INTERCHANGE_FORMAT
-            {
-                continue;
-            }
-            let (Some(offsets), Some(lengths)) = (ifd.entry(offsets_tag), ifd.entry(lengths_tag))
-            else {
-                continue;
-            };
-            let (Ok(offsets), Ok(lengths)) = (
-                Vec::<u32>::from_value(offsets.value()),
-                Vec::<u32>::from_value(lengths.value()),
-            ) else {
-                continue;
-            };
-            for (offset, length) in offsets.into_iter().zip(lengths) {
-                let range = u64::from(offset)..u64::from(offset).saturating_add(u64::from(length));
-                if range.is_empty() || range.end > source_len {
-                    // Dangling in the source too: keep the entry, nothing to copy.
+    /// The ranges of `source` the model's offset/length pairs reference.
+    pub(crate) fn data_ranges(
+        &self,
+        source_len: u64,
+        skip_thumbnail_refs: bool,
+    ) -> Result<Vec<Range<u64>>> {
+        let mut ranges = Vec::new();
+        for ifd in self.ifds() {
+            for (offsets_tag, lengths_tag) in DATA_PAIRS {
+                if skip_thumbnail_refs
+                    && ifd.kind() == IfdKind::Thumbnail
+                    && offsets_tag == Tag::JPEG_INTERCHANGE_FORMAT
+                {
                     continue;
                 }
-                if range.start < Header::LEN as u64 {
-                    return Err(Error::Malformed {
-                        offset: range.start,
-                        reason: "image data overlaps the TIFF header",
-                    });
+                let (Some(offsets), Some(lengths)) =
+                    (ifd.entry(offsets_tag), ifd.entry(lengths_tag))
+                else {
+                    continue;
+                };
+                let (Ok(offsets), Ok(lengths)) = (
+                    Vec::<u32>::from_value(offsets.value()),
+                    Vec::<u32>::from_value(lengths.value()),
+                ) else {
+                    continue;
+                };
+                for (offset, length) in offsets.into_iter().zip(lengths) {
+                    let range =
+                        u64::from(offset)..u64::from(offset).saturating_add(u64::from(length));
+                    if range.is_empty() || range.end > source_len {
+                        // Dangling in the source too: keep the entry, nothing to copy.
+                        continue;
+                    }
+                    if range.start < Header::LEN as u64 {
+                        return Err(Error::Malformed {
+                            offset: range.start,
+                            reason: "image data overlaps the TIFF header",
+                        });
+                    }
+                    ranges.push(range);
                 }
-                ranges.push(range);
             }
         }
+        Ok(ranges)
     }
-    Ok(ranges)
+
+    /// Marks the bytes of a thumbnail no longer referenced as free, so the
+    /// writer zeroes them instead of keeping them in place: only inside the
+    /// source block, and only clear of every other image data reference and
+    /// of the MakerNote, whose bytes must stay.
+    pub(crate) fn free_thumbnail(&mut self, range: Range<u32>) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let wide = u64::from(range.start)..u64::from(range.end);
+        let inside = !range.is_empty() && range.end <= layout.len;
+        let clear_of_data = self
+            .data_ranges(u64::from(layout.len), false)
+            .is_ok_and(|ranges| !ranges.iter().any(|r| overlaps(r, &wide)));
+        let clear_of_maker_note = layout
+            .maker_note
+            .as_ref()
+            .is_none_or(|m| !overlaps(&(u64::from(m.start)..u64::from(m.end)), &wide));
+        if inside
+            && clear_of_data
+            && clear_of_maker_note
+            && let Some(layout) = &mut self.layout
+        {
+            layout.free.push(range);
+        }
+    }
 }
 
 /// The parts of `[Header::LEN, len)` not covered by `free` (sorted, merged)
@@ -329,9 +361,7 @@ impl<'a> Plan<'a> {
         let layout_source = layout.and(source);
         let has_data_refs = exif.ifds().iter().any(|ifd| {
             ifd.entries().iter().any(|e| {
-                e.tag()
-                    .info()
-                    .is_some_and(|i| matches!(i.role, Role::DataOffset | Role::DataLength))
+                e.tag().info().is_some_and(|i| i.role().is_data_reference())
                     && !(thumbnail.is_some() && ifd.kind() == IfdKind::Thumbnail)
             })
         });
@@ -339,7 +369,7 @@ impl<'a> Plan<'a> {
             (Some(_), Some(layout)) => {
                 kept_ranges(&layout.free, layout.maker_note.as_ref(), layout.len)
             }
-            (Some(source), None) => data_ranges(exif, source.len(), thumbnail.is_some())?,
+            (Some(source), None) => exif.data_ranges(source.len(), thumbnail.is_some())?,
             (None, _) if has_data_refs => {
                 return Err(Error::Unsupported {
                     what: "image data referenced by offset (strips, tiles or an unextracted \
@@ -449,7 +479,7 @@ impl<'a> Plan<'a> {
             if let Some(ifd) = exif.ifd(kind) {
                 for entry in ifd.entries() {
                     let tag = entry.tag();
-                    let role = tag.info().map_or(Role::Value, |i| i.role);
+                    let role = tag.info().map_or(Role::Value, |i| i.role());
                     let managed_thumbnail = thumbnail.is_some()
                         && kind == IfdKind::Thumbnail
                         && (tag == Tag::JPEG_INTERCHANGE_FORMAT
@@ -460,7 +490,7 @@ impl<'a> Plan<'a> {
                     // A data reference that already pointed outside the source
                     // would point at unrelated bytes in the output: drop it.
                     if let Some(source) = source
-                        && matches!(role, Role::DataOffset | Role::DataLength)
+                        && role.is_data_reference()
                         && ifd.dangles(tag, source.len())
                     {
                         continue;

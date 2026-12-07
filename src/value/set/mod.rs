@@ -30,7 +30,7 @@ pub trait IntoValue {
 }
 
 fn types(tag: Tag) -> &'static [Type] {
-    tag.info().map_or(&[], |info| info.types)
+    tag.info().map_or(&[], |info| info.types())
 }
 
 /// Unsigned integers: the first allowed integer type they all fit in.
@@ -227,7 +227,7 @@ impl IntoValue for &str {
     fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
         let info = tag.info();
         let kind = info.and_then(TagInfo::string_kind);
-        if kind.is_none() && info.is_some_and(|i| i.types.contains(&Type::Undefined)) {
+        if kind.is_none() && info.is_some_and(|i| i.types().contains(&Type::Undefined)) {
             // These need the 8-byte character-code prefix. ASCII text gets the
             // ASCII one; other text needs a byte order for UTF-16, so it has
             // to come through `EncodedText::new`.
@@ -366,7 +366,7 @@ impl IntoValue for Copyright {
         // `ExifVersion`. A tag that is ASCII-only still refuses it.
         let utf8_allowed = tag
             .info()
-            .is_none_or(|info| info.types.contains(&Type::Utf8));
+            .is_none_or(|info| info.types().contains(&Type::Utf8));
         if !ascii && !utf8_allowed {
             return Err(ValueError::WrongType {
                 found: Some(Type::Utf8),
@@ -424,16 +424,16 @@ pub(crate) fn check(tag: Tag, value: &Value) -> Result<(), ValueError> {
         return Ok(());
     };
     let ty = value.ty();
-    if !ty.is_some_and(|ty| info.types.contains(&ty)) {
+    if !ty.is_some_and(|ty| info.types().contains(&ty)) {
         return Err(ValueError::WrongType { found: ty });
     }
     let count = u32::try_from(value.count()).unwrap_or(u32::MAX);
-    if !info.count.allows(count) {
+    if !info.count().allows(count) {
         return Err(ValueError::CountNotAllowed {
             found: value.count(),
         });
     }
-    if !info.values.is_empty() {
+    if info.values().next().is_some() {
         let raw = match value {
             Value::Short(v) => v.first().copied(),
             Value::Byte(v) | Value::Undefined(v) => v.first().copied().map(u16::from),
@@ -457,7 +457,7 @@ fn needs_v3(tag: Tag, value: &Value) -> bool {
     matches!(value, Value::Utf8(_))
         || tag
             .info()
-            .and_then(|info| info.since)
+            .and_then(|info| info.since())
             .is_some_and(|since| since >= Version::new(3, 0))
 }
 

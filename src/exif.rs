@@ -100,7 +100,7 @@ impl Exif {
     #[must_use]
     pub fn entry(&self, tag: Tag) -> Option<&Entry> {
         if let Some(info) = tag.info()
-            && let Some(entry) = self.ifd(info.ifd).and_then(|ifd| ifd.entry(tag))
+            && let Some(entry) = self.ifd(info.ifd()).and_then(|ifd| ifd.entry(tag))
         {
             return Some(entry);
         }
@@ -180,7 +180,7 @@ impl Exif {
                 Namespace::Interop => IfdKind::Interop,
                 _ => IfdKind::Primary,
             },
-            |info| info.ifd,
+            |info| info.ifd(),
         );
         self.ifd_mut(kind).insert(entry)
     }
@@ -198,6 +198,175 @@ impl Exif {
             removed = removed.or(entry);
         }
         removed
+    }
+
+    /// Keeps only the entries for which `keep` returns `true`, in every IFD,
+    /// and returns how many were removed. `keep` gets the IFD each entry is
+    /// in.
+    ///
+    /// The offsets and lengths of image data (`StripOffsets`,
+    /// `TileByteCounts`, the thumbnail's `JPEGInterchangeFormat` and the
+    /// like) are kept without asking `keep`: without them the image cannot
+    /// be found. Remove one with [`Ifd::remove`], or the thumbnail with
+    /// [`strip`](Self::strip). Emptied IFDs stay.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::tag::{Category, Tag};
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(Tag::MAKE, "Canon")?;
+    /// exif.set(Tag::ARTIST, "Jane Doe")?;
+    /// exif.set(Tag::ORIENTATION, 1u16)?;
+    ///
+    /// // Keep only what the image needs to be shown.
+    /// let removed = exif.retain(|_, entry| {
+    ///     matches!(entry.tag().category(), Some(Category::Layout | Category::Image))
+    /// });
+    /// assert_eq!(removed, 2);
+    /// assert!(exif.entry(Tag::ORIENTATION).is_some());
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    pub fn retain(&mut self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
+        self.ifds
+            .iter_mut()
+            .map(|ifd| {
+                let kind = ifd.kind;
+                ifd.retain(|entry| entry.tag.is_data_reference() || keep(kind, entry))
+            })
+            .sum()
+    }
+
+    /// Copies `other`'s metadata into this model, for which `keep` returns
+    /// `true`, replacing entries with the same tag. Returns how many entries
+    /// were copied.
+    ///
+    /// How to show the image ([`Category::Image`](crate::tag::Category::Image):
+    /// orientation, color profile and space, resolution) only fills gaps: a
+    /// re-encoder that rotated the pixels or converted their colors wrote its
+    /// own values, and they stay.
+    ///
+    /// This carries metadata onto a file whose image data is new, such as a
+    /// re-encoded TIFF: read the new file, merge the old one's metadata into
+    /// it, and write it back. What belongs to the file holding the pixels is
+    /// never copied, whatever `keep` returns, so the new file stays
+    /// readable:
+    ///
+    /// - only IFD0 and the Exif, GPS and Interoperability IFDs are copied
+    ///   (IFD1 and later IFDs are other images);
+    /// - [`Category::Layout`](crate::tag::Category::Layout) tags, and tags
+    ///   the writer computes, belong to the file;
+    /// - the MakerNote, whose internal offsets point into its own file;
+    /// - unknown tags in IFD0, which may describe how the pixels are stored.
+    ///
+    /// The thumbnail is not copied either.
+    ///
+    /// ```no_run
+    /// # fn main() -> exifkit::Result<()> {
+    /// use exifkit::{ExifReader, ExifWriter};
+    ///
+    /// let original = std::fs::read("original.tif")?;
+    /// let reencoded = std::fs::read("reencoded.tif")?;
+    /// let (source, _) = ExifReader::new().read(&original)?;
+    /// let (mut exif, _) = ExifReader::new().read(&reencoded)?;
+    /// exif.merge(&source, |_, _| true);
+    /// let out = ExifWriter::new().write(&exif, &reencoded)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn merge(&mut self, other: &Self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
+        use crate::tag::{Category, Role};
+
+        let mut copied = 0;
+        for ifd in &other.ifds {
+            let kind = ifd.kind;
+            if !matches!(
+                kind,
+                IfdKind::Primary | IfdKind::Exif | IfdKind::Gps | IfdKind::Interop
+            ) {
+                continue;
+            }
+            for entry in &ifd.entries {
+                let copyable = match entry.tag.info() {
+                    Some(info) if info.role() != Role::Value => false,
+                    Some(info) => match info.category() {
+                        Category::Layout => false,
+                        // How to show the image is the target's, if it says.
+                        Category::Image => self
+                            .ifd(kind)
+                            .is_none_or(|own| own.entry(entry.tag).is_none()),
+                        _ => true,
+                    },
+                    None => kind != IfdKind::Primary,
+                };
+                if copyable && keep(kind, entry) && self.ifd_mut(kind).insert(entry.clone()).is_ok()
+                {
+                    copied += 1;
+                }
+            }
+        }
+        copied
+    }
+
+    /// Removes the groups of metadata `what` names, and returns how many
+    /// entries were removed, counting the thumbnail as one.
+    ///
+    /// ```
+    /// use exifkit::{Exif, Strip};
+    /// use exifkit::tag::Tag;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(Tag::MAKE, "Canon")?;
+    /// exif.set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")?;
+    /// exif.set(Tag::ORIENTATION, 1u16)?;
+    ///
+    /// assert_eq!(exif.strip(Strip::DEVICE | Strip::TIME), 2);
+    /// assert!(exif.entry(Tag::ORIENTATION).is_some());
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    pub fn strip(&mut self, what: crate::Strip) -> usize {
+        use crate::Strip;
+
+        let mut removed = 0;
+        if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
+            removed += 1;
+        }
+        // The whole GPS IFD: every tag in it is a location, known or not.
+        if what.contains(Strip::LOCATION)
+            && let Some(gps) = self.remove_ifd(IfdKind::Gps)
+        {
+            removed += gps.entries.len() + gps.duplicates.len();
+        }
+        removed + self.retain(|_, entry| !what.removes(entry.tag))
+    }
+
+    /// Removes the thumbnail, held or still referenced from IFD1, and
+    /// returns whether there was one. A thumbnail the reader did not extract
+    /// is referenced by IFD1's `JPEGInterchangeFormat`; its bytes are freed
+    /// when that is safe. In a TIFF page (IFD1 with strips or tiles of its
+    /// own), `JPEGInterchangeFormat` can be the image itself, and stays.
+    fn remove_thumbnail(&mut self) -> bool {
+        let held = self.thumbnail.take().is_some();
+        let Some(ifd1) = self
+            .ifds
+            .iter_mut()
+            .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+        else {
+            return held;
+        };
+        if ifd1.entry(Tag::STRIP_OFFSETS).is_some() || ifd1.entry(Tag::TILE_OFFSETS).is_some() {
+            return held;
+        }
+        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT);
+        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
+        let value =
+            |entry: &Option<Entry>| entry.as_ref().and_then(|e| u32::from_value(e.value()).ok());
+        if let (Some(at), Some(len)) = (value(&offset), value(&length))
+            && let Some(end) = at.checked_add(len)
+        {
+            self.free_thumbnail(at..end);
+        }
+        held || offset.is_some() || length.is_some()
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if
@@ -223,7 +392,7 @@ pub(crate) mod tests_support {
     pub(crate) fn exif_with(values: &[(Tag, Value)]) -> Exif {
         let mut exif = Exif::new();
         for (tag, value) in values {
-            let kind = tag.info().map_or(crate::ifd::IfdKind::Primary, |i| i.ifd);
+            let kind = tag.info().map_or(crate::ifd::IfdKind::Primary, |i| i.ifd());
             let index = match exif.ifds.binary_search_by_key(&kind, Ifd::kind) {
                 Ok(i) => i,
                 Err(i) => {
@@ -236,5 +405,144 @@ pub(crate) mod tests_support {
             ifd.normalize();
         }
         exif
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::Exif;
+    use crate::ifd::{Entry, IfdKind};
+    use crate::tag::{Namespace, Tag};
+    use crate::value::Value;
+
+    fn short(tag: Tag, v: u16) -> Entry {
+        Entry::new(tag, Value::Short(vec![v]))
+    }
+
+    /// IFD0 with strips, an unknown tag and a duplicate, and IFD1.
+    fn model() -> Exif {
+        let mut exif = Exif::new();
+        let ifd0 = exif.ifd_mut(IfdKind::Primary);
+        ifd0.entries = vec![
+            short(Tag::IMAGE_WIDTH, 2),
+            Entry::new(Tag::MAKE, Value::Ascii(b"Canon".to_vec())),
+            Entry::new(Tag::STRIP_OFFSETS, Value::Long(vec![8])),
+            Entry::new(Tag::STRIP_BYTE_COUNTS, Value::Long(vec![2])),
+            short(Tag::new(Namespace::Main, 0xC000), 1),
+        ];
+        ifd0.duplicates = vec![Entry::new(Tag::MAKE, Value::Ascii(b"Nikon".to_vec()))];
+        exif.ifd_mut(IfdKind::Thumbnail)
+            .insert(short(Tag::COMPRESSION, 6))
+            .unwrap();
+        exif
+    }
+
+    #[test]
+    fn retain_counts_duplicates_and_keeps_image_data_references() {
+        let mut exif = model();
+        let mut asked = Vec::new();
+        let removed = exif.retain(|kind, entry| {
+            asked.push((kind, entry.tag()));
+            false
+        });
+        // Width, Make and its duplicate, the unknown tag, IFD1's Compression.
+        assert_eq!(removed, 5);
+        assert!(!asked.iter().any(|(_, tag)| tag.is_data_reference()));
+        assert!(asked.contains(&(IfdKind::Thumbnail, Tag::COMPRESSION)));
+        let left: Vec<Tag> = exif.entries().map(|(_, e)| e.tag()).collect();
+        assert_eq!(left, [Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS]);
+        assert!(exif.ifd(IfdKind::Primary).unwrap().duplicates().is_empty());
+    }
+
+    #[test]
+    fn merge_copies_what_is_not_the_files() {
+        let mut other = model();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(short(Tag::new(Namespace::Main, 0xC001), 7))
+            .unwrap();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(Tag::MAKER_NOTE, Value::Undefined(b"x".to_vec())))
+            .unwrap();
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(Entry::new(Tag::MAKE, Value::Ascii(b"Sony".to_vec())))
+            .unwrap();
+
+        // Make (replacing Sony), the Exif IFD's unknown tag. Not the width,
+        // strips or unknown IFD0 tag (the file's), the MakerNote, IFD1, or
+        // Make's duplicate.
+        assert_eq!(exif.merge(&other, |_, _| true), 2);
+        let tags: Vec<(IfdKind, Tag)> = exif.entries().map(|(k, e)| (k, e.tag())).collect();
+        assert_eq!(
+            tags,
+            [
+                (IfdKind::Primary, Tag::MAKE),
+                (IfdKind::Exif, Tag::new(Namespace::Main, 0xC001))
+            ]
+        );
+        assert_eq!(
+            exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            Some("Canon")
+        );
+    }
+
+    #[test]
+    fn merge_asks_keep() {
+        let mut exif = Exif::new();
+        assert_eq!(exif.merge(&model(), |_, entry| entry.tag() != Tag::MAKE), 0);
+        assert!(exif.entry(Tag::MAKE).is_none());
+    }
+
+    #[test]
+    fn ifd_retain_offers_every_entry() {
+        let mut exif = model();
+        let ifd0 = exif.ifd_mut(IfdKind::Primary);
+        assert_eq!(ifd0.retain(|e| e.tag() != Tag::STRIP_OFFSETS), 1);
+        assert!(ifd0.entry(Tag::STRIP_OFFSETS).is_none());
+    }
+
+    #[test]
+    fn strip_keeps_a_pages_image_data_in_ifd1() {
+        // An old-style JPEG page: IFD1's JPEGInterchangeFormat is its image.
+        let mut exif = Exif::new();
+        let ifd1 = exif.ifd_mut(IfdKind::Thumbnail);
+        ifd1.entries = vec![
+            Entry::new(Tag::STRIP_OFFSETS, Value::Long(vec![100])),
+            Entry::new(Tag::STRIP_BYTE_COUNTS, Value::Long(vec![10])),
+            Entry::new(Tag::JPEG_INTERCHANGE_FORMAT, Value::Long(vec![100])),
+            Entry::new(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, Value::Long(vec![10])),
+        ];
+        ifd1.normalize();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 0);
+        assert_eq!(exif.ifd(IfdKind::Thumbnail).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn merge_fills_gaps_in_how_to_show_the_image() {
+        let mut other = Exif::new();
+        other.set(Tag::ORIENTATION, 6u16).unwrap();
+        other
+            .set(Tag::X_RESOLUTION, crate::value::Rational::new(300, 1))
+            .unwrap();
+        other.set(Tag::MAKE, "Canon").unwrap();
+        let mut exif = Exif::new();
+        // The re-encoder rotated the pixels and said so.
+        exif.set(Tag::ORIENTATION, 1u16).unwrap();
+        exif.set(Tag::MAKE, "Encoder").unwrap();
+
+        // The resolution and Make; not the orientation.
+        assert_eq!(exif.merge(&other, |_, _| true), 2);
+        assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
+        assert!(exif.entry(Tag::X_RESOLUTION).is_some());
+        assert_eq!(
+            exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            Some("Canon")
+        );
     }
 }

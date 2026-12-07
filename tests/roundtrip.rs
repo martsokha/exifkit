@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use common::{fixture, goldens, root, stored_exif};
 use exifkit::ifd::IfdKind;
-use exifkit::tag::{Role, Tag};
+use exifkit::tag::Tag;
 use exifkit::value::{FromValue, Value};
 use exifkit::{Exif, ExifReader, ExifWriter};
 
@@ -160,11 +160,9 @@ fn writer_round_trips_the_corpus() {
         let name = rel.display();
         // Strips, tiles or a thumbnail by offset: the only reason a compact
         // write (no source) may refuse.
-        let data_refs = exif.entries().any(|(_, e)| {
-            e.tag()
-                .info()
-                .is_some_and(|i| matches!(i.role, Role::DataOffset | Role::DataLength))
-        });
+        let data_refs = exif
+            .entries()
+            .any(|(_, e)| e.tag().info().is_some_and(|i| i.role().is_data_reference()));
 
         // With the source TIFF block (not available for decoded PNG text).
         let source = stored_exif(&data).map(|(_, block)| block);

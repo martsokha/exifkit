@@ -48,7 +48,12 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   SubIFDs are numbered canonically, so the numbers survive a write.
 - `Tag`, `Namespace` and `TagInfo`, generated from `data/tags.toml`: the
   IFD0/IFD1, Exif, GPS and Interoperability tags up to Exif 3.1, checked
-  against CIPA DC-008-2026, with value enums such as `Orientation`.
+  against CIPA DC-008-2026, and the TIFF 6.0 tags that describe how pixels
+  are stored, with value enums such as `Orientation`. Each tag has a
+  `Category` (layout, image, capture, device, time, location, person,
+  rights, description, embedded, vendor, structure), and
+  `TagInfo::is_personal` marks the tags that can identify a person. `TagInfo`
+  is read through methods, so its representation can change. (#14)
 - Typed access: `Exif::get` through `FromValue`, and `Exif::set` through
   `IntoValue`, which picks the field type from the tag table and checks the
   value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`.
@@ -59,6 +64,19 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `set_thumbnail`; `Ifd::insert`, `remove`, `retain` and `clear_duplicates`.
   Tags the writer computes (pointers, data offsets, `OffsetSchema`) are
   refused.
+- `Exif::retain` filters entries across every IFD and returns how many it
+  removed; image data offsets and lengths are always kept. `Exif::strip`
+  removes groups named by `Strip` (`LOCATION`, `TIME`, `DEVICE`, `PERSON`,
+  `RIGHTS`, `DESCRIPTION`, `CAPTURE`, `EMBEDDED`, `MAKER_NOTE`, `PERSONAL`,
+  `THUMBNAIL`, `UNKNOWN`, `ALL`), never how the pixels are stored and
+  shown. A thumbnail that was not extracted goes too, its bytes zeroed. A
+  raw file needs its Make, Model and MakerNote to decode, so strip one with
+  `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`. (#14)
+- `Exif::merge` copies another model's metadata in, leaving out what
+  belongs to the file holding the pixels (layout tags, IFD1 and later
+  IFDs, the MakerNote, unknown IFD0 tags), and keeping the target's own
+  orientation, color and resolution: read a re-encoded file, merge the
+  original's metadata into it, and write. (#14)
 
 #### Writing
 
@@ -71,6 +89,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   edited file exactly like the original apart from the edit.
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
+- A TIFF file is rewritten only from metadata read from it: a model from
+  another file, or without the file's image data references, is refused
+  rather than copying the image from the wrong offsets.
 - JPEG checks the 64 KiB APP1 limit and keeps the MPF index valid. PNG
   recomputes CRCs. WebP converts simple files to VP8X. A raw format keeps its
   magic number. A JPEG XL file with JPEG reconstruction data keeps its Exif

@@ -21,7 +21,10 @@
 #   origin    tiff | tiff-ep | exif | dng | adobe | microsoft | other  [exif]
 #   since     Exif version that introduced the tag, recorded for 2.3 and later.
 #   enum      Name of an [[enum]] the value is drawn from.
-#   personal  Can identify a person; removed by `Strip::Personal`.   [false]
+#   category  What the tag is about (required); see `Category` in src/tag/mod.rs:
+#             layout | image | capture | device | time | location | person
+#             | rights | description | embedded | vendor | structure
+#   personal  Can identify a person; removed by `Strip::PERSONAL`.   [false]
 #   verified  false while a row still has to be checked against the CIPA PDF.  [true]
 #
 # Exif rows are checked against CIPA DC-008-2026 (Exif 3.1): types and counts
@@ -327,6 +330,7 @@ id = 0x00FE
 types = ["long"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "ImageWidth"
@@ -334,6 +338,7 @@ id = 0x0100
 types = ["long", "short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "ImageLength"
@@ -342,6 +347,7 @@ id = 0x0101
 types = ["long", "short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "BitsPerSample"
@@ -349,6 +355,7 @@ id = 0x0102
 types = ["short"]
 count = "any"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "Compression"
@@ -357,6 +364,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "Compression"
+category = "layout"
 
 [[tag]]
 name = "PhotometricInterpretation"
@@ -365,6 +373,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "PhotometricInterpretation"
+category = "layout"
 
 [[tag]]
 name = "DocumentName"
@@ -372,6 +381,7 @@ id = 0x010D
 types = ["ascii"]
 count = "any"
 origin = "tiff"
+category = "description"
 
 [[tag]]
 name = "ImageDescription"
@@ -379,6 +389,7 @@ id = 0x010E
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "description"
 
 [[tag]]
 name = "Make"
@@ -386,6 +397,7 @@ id = 0x010F
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "device"
 
 [[tag]]
 name = "Model"
@@ -393,6 +405,7 @@ id = 0x0110
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "device"
 
 [[tag]]
 name = "StripOffsets"
@@ -401,6 +414,7 @@ types = ["long", "short"]
 count = "any"
 role = "data-offset"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "Orientation"
@@ -409,6 +423,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "Orientation"
+category = "image"
 
 [[tag]]
 name = "SamplesPerPixel"
@@ -416,6 +431,7 @@ id = 0x0115
 types = ["short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "RowsPerStrip"
@@ -423,6 +439,7 @@ id = 0x0116
 types = ["long", "short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "StripByteCounts"
@@ -431,6 +448,7 @@ types = ["long", "short"]
 count = "any"
 role = "data-length"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "XResolution"
@@ -438,6 +456,7 @@ id = 0x011A
 types = ["rational"]
 count = 1
 origin = "tiff"
+category = "image"
 
 [[tag]]
 name = "YResolution"
@@ -445,6 +464,7 @@ id = 0x011B
 types = ["rational"]
 count = 1
 origin = "tiff"
+category = "image"
 
 [[tag]]
 name = "PlanarConfiguration"
@@ -453,6 +473,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "PlanarConfiguration"
+category = "layout"
 
 [[tag]]
 name = "ResolutionUnit"
@@ -461,6 +482,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "ResolutionUnit"
+category = "image"
 
 [[tag]]
 name = "TransferFunction"
@@ -468,6 +490,7 @@ id = 0x012D
 types = ["short"]
 count = 768
 origin = "tiff"
+category = "image"
 
 [[tag]]
 name = "Software"
@@ -475,6 +498,7 @@ id = 0x0131
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "device"
 
 [[tag]]
 name = "DateTime"
@@ -483,6 +507,7 @@ id = 0x0132
 types = ["ascii"]
 count = 20
 origin = "tiff"
+category = "time"
 
 [[tag]]
 name = "Artist"
@@ -490,6 +515,7 @@ id = 0x013B
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "person"
 personal = true
 
 [[tag]]
@@ -498,6 +524,7 @@ id = 0x013C
 types = ["ascii"]
 count = "any"
 origin = "tiff"
+category = "device"
 personal = true
 
 [[tag]]
@@ -506,6 +533,7 @@ id = 0x013E
 types = ["rational"]
 count = 2
 origin = "tiff"
+category = "image"
 
 [[tag]]
 name = "PrimaryChromaticities"
@@ -513,6 +541,7 @@ id = 0x013F
 types = ["rational"]
 count = 6
 origin = "tiff"
+category = "image"
 
 [[tag]]
 name = "ColorMap"
@@ -520,6 +549,7 @@ id = 0x0140
 types = ["short"]
 count = "any"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "TileWidth"
@@ -527,6 +557,7 @@ id = 0x0142
 types = ["long", "short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "TileLength"
@@ -534,6 +565,7 @@ id = 0x0143
 types = ["long", "short"]
 count = 1
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "TileOffsets"
@@ -542,6 +574,7 @@ types = ["long"]
 count = "any"
 role = "data-offset"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "TileByteCounts"
@@ -550,6 +583,194 @@ types = ["long", "short"]
 count = "any"
 role = "data-length"
 origin = "tiff"
+category = "layout"
+
+# TIFF 6.0 tags that only describe how the pixels are stored: known so that
+# a caller can tell them apart (category "layout") and a reader checks them.
+
+[[tag]]
+name = "SubfileType"
+id = 0x00FF
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "Threshholding"
+id = 0x0107
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "CellWidth"
+id = 0x0108
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "CellLength"
+id = 0x0109
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "FillOrder"
+id = 0x010A
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "MinSampleValue"
+id = 0x0118
+types = ["short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "MaxSampleValue"
+id = 0x0119
+types = ["short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "GrayResponseUnit"
+id = 0x0122
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "GrayResponseCurve"
+id = 0x0123
+types = ["short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "T4Options"
+id = 0x0124
+types = ["long"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "T6Options"
+id = 0x0125
+types = ["long"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "Predictor"
+id = 0x013D
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "HalftoneHints"
+id = 0x0141
+types = ["short"]
+count = 2
+origin = "tiff"
+category = "image"
+
+[[tag]]
+name = "InkSet"
+id = 0x014C
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "InkNames"
+id = 0x014D
+types = ["ascii"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "NumberOfInks"
+id = 0x014E
+types = ["short"]
+count = 1
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "DotRange"
+id = 0x0150
+types = ["byte", "short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "ExtraSamples"
+id = 0x0152
+types = ["short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "SampleFormat"
+id = 0x0153
+types = ["short"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "SMinSampleValue"
+id = 0x0154
+types = ["byte", "short", "long", "rational", "sbyte", "sshort", "slong", "srational", "float", "double"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "SMaxSampleValue"
+id = 0x0155
+types = ["byte", "short", "long", "rational", "sbyte", "sshort", "slong", "srational", "float", "double"]
+count = "any"
+origin = "tiff"
+category = "layout"
+
+[[tag]]
+name = "TransferRange"
+id = 0x0156
+types = ["short"]
+count = 6
+origin = "tiff"
+category = "image"
+
+[[tag]]
+name = "JPEGTables"
+id = 0x015B
+types = ["undefined"]
+count = "any"
+origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "SubIFDs"
@@ -560,6 +781,7 @@ count = "any"
 role = "pointer"
 target = "sub-ifd"
 origin = "tiff-ep"
+category = "structure"
 
 [[tag]]
 name = "JPEGInterchangeFormat"
@@ -571,6 +793,7 @@ types = ["long"]
 count = 1
 role = "data-offset"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "JPEGInterchangeFormatLength"
@@ -582,6 +805,7 @@ types = ["long"]
 count = 1
 role = "data-length"
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "YCbCrCoefficients"
@@ -589,6 +813,7 @@ id = 0x0211
 types = ["rational"]
 count = 3
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "YCbCrSubSampling"
@@ -596,6 +821,7 @@ id = 0x0212
 types = ["short"]
 count = 2
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "YCbCrPositioning"
@@ -604,6 +830,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 enum = "YCbCrPositioning"
+category = "layout"
 
 [[tag]]
 name = "ReferenceBlackWhite"
@@ -611,6 +838,7 @@ id = 0x0214
 types = ["rational"]
 count = 6
 origin = "tiff"
+category = "layout"
 
 [[tag]]
 name = "XMLPacket"
@@ -620,6 +848,7 @@ id = 0x02BC
 types = ["byte", "undefined"]
 count = "any"
 origin = "adobe"
+category = "embedded"
 
 [[tag]]
 name = "Rating"
@@ -627,6 +856,7 @@ id = 0x4746
 types = ["short"]
 count = 1
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "RatingPercent"
@@ -634,6 +864,7 @@ id = 0x4749
 types = ["short"]
 count = 1
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "Copyright"
@@ -641,6 +872,7 @@ id = 0x8298
 types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
+category = "rights"
 
 [[tag]]
 name = "IPTCNAA"
@@ -650,6 +882,7 @@ id = 0x83BB
 types = ["undefined", "long", "byte"]
 count = "any"
 origin = "tiff-ep"
+category = "embedded"
 
 [[tag]]
 name = "ExifIFDPointer"
@@ -660,6 +893,7 @@ types = ["long", "ifd"]
 count = 1
 role = "pointer"
 target = "exif"
+category = "structure"
 
 [[tag]]
 name = "InterColorProfile"
@@ -668,6 +902,7 @@ id = 0x8773
 types = ["undefined"]
 count = "any"
 origin = "tiff-ep"
+category = "image"
 
 [[tag]]
 name = "GPSInfoIFDPointer"
@@ -678,6 +913,7 @@ types = ["long", "ifd"]
 count = 1
 role = "pointer"
 target = "gps"
+category = "structure"
 
 [[tag]]
 name = "XPTitle"
@@ -686,6 +922,7 @@ id = 0x9C9B
 types = ["byte"]
 count = "any"
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "XPComment"
@@ -694,6 +931,7 @@ id = 0x9C9C
 types = ["byte"]
 count = "any"
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "XPAuthor"
@@ -702,6 +940,7 @@ id = 0x9C9D
 types = ["byte"]
 count = "any"
 origin = "microsoft"
+category = "person"
 personal = true
 
 [[tag]]
@@ -711,6 +950,7 @@ id = 0x9C9E
 types = ["byte"]
 count = "any"
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "XPSubject"
@@ -719,6 +959,7 @@ id = 0x9C9F
 types = ["byte"]
 count = "any"
 origin = "microsoft"
+category = "description"
 
 [[tag]]
 name = "Padding"
@@ -726,6 +967,7 @@ id = 0xEA1C
 types = ["undefined"]
 count = "any"
 origin = "microsoft"
+category = "structure"
 
 # ---------------------------------------------------------------------------
 # Exif IFD
@@ -737,6 +979,7 @@ id = 0x829A
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "FNumber"
@@ -744,6 +987,7 @@ id = 0x829D
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "ExposureProgram"
@@ -752,6 +996,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "ExposureProgram"
+category = "capture"
 
 [[tag]]
 name = "SpectralSensitivity"
@@ -759,6 +1004,7 @@ id = 0x8824
 ifd = "exif"
 types = ["ascii"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "PhotographicSensitivity"
@@ -767,6 +1013,7 @@ id = 0x8827
 ifd = "exif"
 types = ["short"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "OECF"
@@ -776,6 +1023,7 @@ id = 0x8828
 ifd = "exif"
 types = ["undefined"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "SensitivityType"
@@ -785,6 +1033,7 @@ types = ["short"]
 count = 1
 since = "2.3"
 enum = "SensitivityType"
+category = "capture"
 
 [[tag]]
 name = "StandardOutputSensitivity"
@@ -793,6 +1042,7 @@ ifd = "exif"
 types = ["long"]
 count = 1
 since = "2.3"
+category = "capture"
 
 [[tag]]
 name = "RecommendedExposureIndex"
@@ -801,6 +1051,7 @@ ifd = "exif"
 types = ["long"]
 count = 1
 since = "2.3"
+category = "capture"
 
 [[tag]]
 name = "ISOSpeed"
@@ -810,6 +1061,7 @@ ifd = "exif"
 types = ["long"]
 count = 1
 since = "2.3"
+category = "capture"
 
 [[tag]]
 name = "ISOSpeedLatitudeyyy"
@@ -819,6 +1071,7 @@ ifd = "exif"
 types = ["long"]
 count = 1
 since = "2.3"
+category = "capture"
 
 [[tag]]
 name = "ISOSpeedLatitudezzz"
@@ -828,6 +1081,7 @@ ifd = "exif"
 types = ["long"]
 count = 1
 since = "2.3"
+category = "capture"
 
 [[tag]]
 name = "ExifVersion"
@@ -835,6 +1089,7 @@ id = 0x9000
 ifd = "exif"
 types = ["undefined"]
 count = 4
+category = "structure"
 
 [[tag]]
 name = "DateTimeOriginal"
@@ -842,6 +1097,7 @@ id = 0x9003
 ifd = "exif"
 types = ["ascii"]
 count = 20
+category = "time"
 
 [[tag]]
 name = "DateTimeDigitized"
@@ -850,6 +1106,7 @@ id = 0x9004
 ifd = "exif"
 types = ["ascii"]
 count = 20
+category = "time"
 
 [[tag]]
 name = "OffsetTime"
@@ -858,6 +1115,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 7
 since = "2.31"
+category = "time"
 
 [[tag]]
 name = "OffsetTimeOriginal"
@@ -866,6 +1124,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 7
 since = "2.31"
+category = "time"
 
 [[tag]]
 name = "OffsetTimeDigitized"
@@ -874,6 +1133,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 7
 since = "2.31"
+category = "time"
 
 [[tag]]
 name = "ComponentsConfiguration"
@@ -881,6 +1141,7 @@ id = 0x9101
 ifd = "exif"
 types = ["undefined"]
 count = 4
+category = "layout"
 
 [[tag]]
 name = "CompressedBitsPerPixel"
@@ -888,6 +1149,7 @@ id = 0x9102
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "layout"
 
 [[tag]]
 name = "ShutterSpeedValue"
@@ -895,6 +1157,7 @@ id = 0x9201
 ifd = "exif"
 types = ["srational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "ApertureValue"
@@ -902,6 +1165,7 @@ id = 0x9202
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "BrightnessValue"
@@ -909,6 +1173,7 @@ id = 0x9203
 ifd = "exif"
 types = ["srational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "ExposureBiasValue"
@@ -917,6 +1182,7 @@ id = 0x9204
 ifd = "exif"
 types = ["srational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "MaxApertureValue"
@@ -924,6 +1190,7 @@ id = 0x9205
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "SubjectDistance"
@@ -931,6 +1198,7 @@ id = 0x9206
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "MeteringMode"
@@ -939,6 +1207,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "MeteringMode"
+category = "capture"
 
 [[tag]]
 name = "LightSource"
@@ -947,6 +1216,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "LightSource"
+category = "capture"
 
 [[tag]]
 name = "Flash"
@@ -954,6 +1224,7 @@ id = 0x9209
 ifd = "exif"
 types = ["short"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "FocalLength"
@@ -961,6 +1232,7 @@ id = 0x920A
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "SubjectArea"
@@ -968,6 +1240,7 @@ id = 0x9214
 ifd = "exif"
 types = ["short"]
 count = [2, 3, 4]
+category = "capture"
 
 [[tag]]
 name = "MakerNote"
@@ -976,6 +1249,7 @@ ifd = "exif"
 types = ["undefined"]
 count = "any"
 role = "maker-note"
+category = "vendor"
 
 [[tag]]
 name = "UserComment"
@@ -983,6 +1257,7 @@ id = 0x9286
 ifd = "exif"
 types = ["undefined"]
 count = "any"
+category = "description"
 
 [[tag]]
 name = "LearningOptOutIn"
@@ -991,6 +1266,7 @@ ifd = "exif"
 types = ["undefined"]
 count = "any"
 since = "3.1"
+category = "rights"
 
 [[tag]]
 name = "SubSecTime"
@@ -998,6 +1274,7 @@ id = 0x9290
 ifd = "exif"
 types = ["ascii"]
 count = "any"
+category = "time"
 
 [[tag]]
 name = "SubSecTimeOriginal"
@@ -1005,6 +1282,7 @@ id = 0x9291
 ifd = "exif"
 types = ["ascii"]
 count = "any"
+category = "time"
 
 [[tag]]
 name = "SubSecTimeDigitized"
@@ -1012,6 +1290,7 @@ id = 0x9292
 ifd = "exif"
 types = ["ascii"]
 count = "any"
+category = "time"
 
 [[tag]]
 name = "Temperature"
@@ -1021,6 +1300,7 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "Humidity"
@@ -1029,6 +1309,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "Pressure"
@@ -1037,6 +1318,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "WaterDepth"
@@ -1045,6 +1327,7 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "Acceleration"
@@ -1053,6 +1336,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "CameraElevationAngle"
@@ -1061,6 +1345,7 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 since = "2.31"
+category = "capture"
 
 [[tag]]
 name = "FlashpixVersion"
@@ -1068,6 +1353,7 @@ id = 0xA000
 ifd = "exif"
 types = ["undefined"]
 count = 4
+category = "structure"
 
 [[tag]]
 name = "ColorSpace"
@@ -1076,6 +1362,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "ColorSpace"
+category = "image"
 
 [[tag]]
 name = "PixelXDimension"
@@ -1084,6 +1371,7 @@ id = 0xA002
 ifd = "exif"
 types = ["long", "short"]
 count = 1
+category = "layout"
 
 [[tag]]
 name = "PixelYDimension"
@@ -1092,6 +1380,7 @@ id = 0xA003
 ifd = "exif"
 types = ["long", "short"]
 count = 1
+category = "layout"
 
 [[tag]]
 name = "RelatedSoundFile"
@@ -1099,6 +1388,7 @@ id = 0xA004
 ifd = "exif"
 types = ["ascii"]
 count = 13
+category = "description"
 
 [[tag]]
 name = "InteroperabilityIFDPointer"
@@ -1110,6 +1400,7 @@ types = ["long", "ifd"]
 count = 1
 role = "pointer"
 target = "interop"
+category = "structure"
 
 [[tag]]
 name = "FlashEnergy"
@@ -1117,6 +1408,7 @@ id = 0xA20B
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "SpatialFrequencyResponse"
@@ -1124,6 +1416,7 @@ id = 0xA20C
 ifd = "exif"
 types = ["undefined"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "FocalPlaneXResolution"
@@ -1131,6 +1424,7 @@ id = 0xA20E
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "FocalPlaneYResolution"
@@ -1138,6 +1432,7 @@ id = 0xA20F
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "FocalPlaneResolutionUnit"
@@ -1146,6 +1441,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "ResolutionUnit"
+category = "capture"
 
 [[tag]]
 name = "SubjectLocation"
@@ -1153,6 +1449,7 @@ id = 0xA214
 ifd = "exif"
 types = ["short"]
 count = 2
+category = "capture"
 
 [[tag]]
 name = "ExposureIndex"
@@ -1160,6 +1457,7 @@ id = 0xA215
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "SensingMethod"
@@ -1168,6 +1466,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "SensingMethod"
+category = "capture"
 
 [[tag]]
 name = "FileSource"
@@ -1176,6 +1475,7 @@ ifd = "exif"
 types = ["undefined"]
 count = 1
 enum = "FileSource"
+category = "capture"
 
 [[tag]]
 name = "SceneType"
@@ -1184,6 +1484,7 @@ ifd = "exif"
 types = ["undefined"]
 count = 1
 enum = "SceneType"
+category = "capture"
 
 [[tag]]
 name = "CFAPattern"
@@ -1192,6 +1493,7 @@ id = 0xA302
 ifd = "exif"
 types = ["undefined"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "CustomRendered"
@@ -1200,6 +1502,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "CustomRendered"
+category = "capture"
 
 [[tag]]
 name = "ExposureMode"
@@ -1208,6 +1511,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "ExposureMode"
+category = "capture"
 
 [[tag]]
 name = "WhiteBalance"
@@ -1216,6 +1520,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "WhiteBalance"
+category = "capture"
 
 [[tag]]
 name = "DigitalZoomRatio"
@@ -1223,6 +1528,7 @@ id = 0xA404
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "FocalLengthIn35mmFilm"
@@ -1232,6 +1538,7 @@ id = 0xA405
 ifd = "exif"
 types = ["short"]
 count = 1
+category = "capture"
 
 [[tag]]
 name = "SceneCaptureType"
@@ -1240,6 +1547,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "SceneCaptureType"
+category = "capture"
 
 # Table 18 lists RATIONAL; the definition (section 4.6.6.7.41) says SHORT. SHORT is right.
 [[tag]]
@@ -1249,6 +1557,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "GainControl"
+category = "capture"
 
 [[tag]]
 name = "Contrast"
@@ -1257,6 +1566,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "Contrast"
+category = "capture"
 
 [[tag]]
 name = "Saturation"
@@ -1265,6 +1575,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "Saturation"
+category = "capture"
 
 [[tag]]
 name = "Sharpness"
@@ -1273,6 +1584,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "Sharpness"
+category = "capture"
 
 [[tag]]
 name = "DeviceSettingDescription"
@@ -1280,6 +1592,7 @@ id = 0xA40B
 ifd = "exif"
 types = ["undefined"]
 count = "any"
+category = "capture"
 
 [[tag]]
 name = "SubjectDistanceRange"
@@ -1288,6 +1601,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 enum = "SubjectDistanceRange"
+category = "capture"
 
 [[tag]]
 name = "DevelopmentType"
@@ -1296,6 +1610,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 since = "3.1"
+category = "capture"
 
 [[tag]]
 name = "DevelopmentTypeDescription"
@@ -1304,6 +1619,7 @@ ifd = "exif"
 types = ["utf8"]
 count = "any"
 since = "3.1"
+category = "capture"
 
 [[tag]]
 name = "DistortionCorrection"
@@ -1313,6 +1629,7 @@ types = ["short"]
 count = 1
 since = "3.1"
 enum = "Correction"
+category = "capture"
 
 [[tag]]
 name = "ChromaticAberrationCorrection"
@@ -1322,6 +1639,7 @@ types = ["short"]
 count = 1
 since = "3.1"
 enum = "Correction"
+category = "capture"
 
 [[tag]]
 name = "ShadingCorrection"
@@ -1331,6 +1649,7 @@ types = ["short"]
 count = 1
 since = "3.1"
 enum = "Correction"
+category = "capture"
 
 [[tag]]
 name = "NoiseReduction"
@@ -1340,6 +1659,7 @@ types = ["short"]
 count = 1
 since = "3.1"
 enum = "NoiseReduction"
+category = "capture"
 
 [[tag]]
 name = "ImageUniqueID"
@@ -1348,6 +1668,7 @@ id = 0xA420
 ifd = "exif"
 types = ["ascii"]
 count = 33
+category = "capture"
 
 [[tag]]
 name = "CameraOwnerName"
@@ -1357,6 +1678,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "2.3"
+category = "person"
 personal = true
 
 [[tag]]
@@ -1367,6 +1689,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 since = "2.3"
+category = "device"
 personal = true
 
 [[tag]]
@@ -1377,6 +1700,7 @@ ifd = "exif"
 types = ["rational"]
 count = 4
 since = "2.3"
+category = "device"
 
 [[tag]]
 name = "LensMake"
@@ -1385,6 +1709,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "2.3"
+category = "device"
 
 [[tag]]
 name = "LensModel"
@@ -1393,6 +1718,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "2.3"
+category = "device"
 
 [[tag]]
 name = "LensSerialNumber"
@@ -1401,6 +1727,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 since = "2.3"
+category = "device"
 personal = true
 
 [[tag]]
@@ -1410,6 +1737,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "description"
 
 [[tag]]
 name = "Photographer"
@@ -1418,6 +1746,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "person"
 personal = true
 
 [[tag]]
@@ -1427,6 +1756,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "person"
 personal = true
 
 [[tag]]
@@ -1436,6 +1766,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "device"
 
 [[tag]]
 name = "RAWDevelopingSoftware"
@@ -1445,6 +1776,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "device"
 
 [[tag]]
 name = "ImageEditingSoftware"
@@ -1453,6 +1785,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "device"
 
 [[tag]]
 name = "MetadataEditingSoftware"
@@ -1461,6 +1794,7 @@ ifd = "exif"
 types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
+category = "device"
 
 [[tag]]
 name = "CompositeImage"
@@ -1470,6 +1804,7 @@ types = ["short"]
 count = 1
 since = "2.32"
 enum = "CompositeImage"
+category = "capture"
 
 [[tag]]
 name = "SourceImageNumberOfCompositeImage"
@@ -1479,6 +1814,7 @@ ifd = "exif"
 types = ["short"]
 count = 2
 since = "2.32"
+category = "capture"
 
 [[tag]]
 name = "SourceExposureTimesOfCompositeImage"
@@ -1488,6 +1824,7 @@ ifd = "exif"
 types = ["undefined"]
 count = "any"
 since = "2.32"
+category = "capture"
 
 [[tag]]
 name = "Gamma"
@@ -1495,6 +1832,7 @@ id = 0xA500
 ifd = "exif"
 types = ["rational"]
 count = 1
+category = "image"
 
 [[tag]]
 name = "OffsetSchema"
@@ -1504,6 +1842,7 @@ types = ["slong"]
 count = 1
 role = "computed"
 origin = "microsoft"
+category = "structure"
 
 # ---------------------------------------------------------------------------
 # GPS IFD
@@ -1516,6 +1855,7 @@ ns = "gps"
 id = 0x0000
 types = ["byte"]
 count = 4
+category = "location"
 
 [[tag]]
 name = "GPSLatitudeRef"
@@ -1523,6 +1863,7 @@ ns = "gps"
 id = 0x0001
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSLatitude"
@@ -1530,6 +1871,7 @@ ns = "gps"
 id = 0x0002
 types = ["rational"]
 count = 3
+category = "location"
 
 [[tag]]
 name = "GPSLongitudeRef"
@@ -1537,6 +1879,7 @@ ns = "gps"
 id = 0x0003
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSLongitude"
@@ -1544,6 +1887,7 @@ ns = "gps"
 id = 0x0004
 types = ["rational"]
 count = 3
+category = "location"
 
 [[tag]]
 name = "GPSAltitudeRef"
@@ -1553,6 +1897,7 @@ types = ["byte"]
 count = 1
 # Exif 3.0 redefined 0/1 as ellipsoidal height; before 3.0 they meant sea level.
 enum = "AltitudeRef"
+category = "location"
 
 [[tag]]
 name = "GPSAltitude"
@@ -1560,6 +1905,7 @@ ns = "gps"
 id = 0x0006
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSTimeStamp"
@@ -1567,6 +1913,7 @@ ns = "gps"
 id = 0x0007
 types = ["rational"]
 count = 3
+category = "location"
 
 [[tag]]
 name = "GPSSatellites"
@@ -1574,6 +1921,7 @@ ns = "gps"
 id = 0x0008
 types = ["ascii"]
 count = "any"
+category = "location"
 
 [[tag]]
 name = "GPSStatus"
@@ -1581,6 +1929,7 @@ ns = "gps"
 id = 0x0009
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSMeasureMode"
@@ -1588,6 +1937,7 @@ ns = "gps"
 id = 0x000A
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSDOP"
@@ -1596,6 +1946,7 @@ ns = "gps"
 id = 0x000B
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSSpeedRef"
@@ -1603,6 +1954,7 @@ ns = "gps"
 id = 0x000C
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSSpeed"
@@ -1610,6 +1962,7 @@ ns = "gps"
 id = 0x000D
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSTrackRef"
@@ -1617,6 +1970,7 @@ ns = "gps"
 id = 0x000E
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSTrack"
@@ -1624,6 +1978,7 @@ ns = "gps"
 id = 0x000F
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSImgDirectionRef"
@@ -1631,6 +1986,7 @@ ns = "gps"
 id = 0x0010
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSImgDirection"
@@ -1638,6 +1994,7 @@ ns = "gps"
 id = 0x0011
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSMapDatum"
@@ -1645,6 +2002,7 @@ ns = "gps"
 id = 0x0012
 types = ["ascii"]
 count = "any"
+category = "location"
 
 [[tag]]
 name = "GPSDestLatitudeRef"
@@ -1652,6 +2010,7 @@ ns = "gps"
 id = 0x0013
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSDestLatitude"
@@ -1659,6 +2018,7 @@ ns = "gps"
 id = 0x0014
 types = ["rational"]
 count = 3
+category = "location"
 
 [[tag]]
 name = "GPSDestLongitudeRef"
@@ -1666,6 +2026,7 @@ ns = "gps"
 id = 0x0015
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSDestLongitude"
@@ -1673,6 +2034,7 @@ ns = "gps"
 id = 0x0016
 types = ["rational"]
 count = 3
+category = "location"
 
 [[tag]]
 name = "GPSDestBearingRef"
@@ -1680,6 +2042,7 @@ ns = "gps"
 id = 0x0017
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSDestBearing"
@@ -1687,6 +2050,7 @@ ns = "gps"
 id = 0x0018
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSDestDistanceRef"
@@ -1694,6 +2058,7 @@ ns = "gps"
 id = 0x0019
 types = ["ascii"]
 count = 2
+category = "location"
 
 [[tag]]
 name = "GPSDestDistance"
@@ -1701,6 +2066,7 @@ ns = "gps"
 id = 0x001A
 types = ["rational"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSProcessingMethod"
@@ -1708,6 +2074,7 @@ ns = "gps"
 id = 0x001B
 types = ["undefined"]
 count = "any"
+category = "location"
 
 [[tag]]
 name = "GPSAreaInformation"
@@ -1715,6 +2082,7 @@ ns = "gps"
 id = 0x001C
 types = ["undefined"]
 count = "any"
+category = "location"
 
 [[tag]]
 name = "GPSDateStamp"
@@ -1722,6 +2090,7 @@ ns = "gps"
 id = 0x001D
 types = ["ascii"]
 count = 11
+category = "location"
 
 [[tag]]
 name = "GPSDifferential"
@@ -1729,6 +2098,7 @@ ns = "gps"
 id = 0x001E
 types = ["short"]
 count = 1
+category = "location"
 
 [[tag]]
 name = "GPSHPositioningError"
@@ -1738,6 +2108,7 @@ id = 0x001F
 types = ["rational"]
 count = 1
 since = "2.3"
+category = "location"
 
 # ---------------------------------------------------------------------------
 # Interoperability IFD
@@ -1750,6 +2121,7 @@ ns = "interop"
 id = 0x0001
 types = ["ascii"]
 count = "any"
+category = "structure"
 
 [[tag]]
 name = "InteroperabilityVersion"
@@ -1758,6 +2130,7 @@ ns = "interop"
 id = 0x0002
 types = ["undefined"]
 count = 4
+category = "structure"
 
 [[tag]]
 name = "RelatedImageFileFormat"
@@ -1766,6 +2139,7 @@ id = 0x1000
 types = ["ascii"]
 count = "any"
 origin = "other"
+category = "structure"
 
 [[tag]]
 name = "RelatedImageWidth"
@@ -1774,6 +2148,7 @@ id = 0x1001
 types = ["long", "short"]
 count = 1
 origin = "other"
+category = "structure"
 
 [[tag]]
 name = "RelatedImageLength"
@@ -1783,3 +2158,4 @@ id = 0x1002
 types = ["long", "short"]
 count = 1
 origin = "other"
+category = "structure"

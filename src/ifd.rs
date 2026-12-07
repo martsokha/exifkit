@@ -217,7 +217,7 @@ impl Ifd {
         }
         if tag
             .info()
-            .is_some_and(|info| info.role != Role::Value && info.role != Role::MakerNote)
+            .is_some_and(|info| info.role() != Role::Value && info.role() != Role::MakerNote)
         {
             return Err(Error::InvalidEntry {
                 tag,
@@ -250,10 +250,15 @@ impl Ifd {
         self.duplicates.clear();
     }
 
-    /// Keeps only the entries for which `keep` returns `true`.
-    pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+    /// Keeps only the entries for which `keep` returns `true`, duplicates
+    /// included, and returns how many were removed. Every entry is offered,
+    /// the offsets and lengths of image data included; unlike
+    /// [`Exif::retain`](crate::Exif::retain), which keeps those.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) -> usize {
+        let before = self.entries.len() + self.duplicates.len();
         self.entries.retain(&mut keep);
         self.duplicates.retain(keep);
+        before - self.entries.len() - self.duplicates.len()
     }
 
     /// Sorts entries by tag id and moves repeated tags to `duplicates`,
