@@ -241,6 +241,10 @@ impl Exif {
     /// `true`, replacing entries with the same tag. Returns how many entries
     /// were copied.
     ///
+    /// A tag the target holds in IFD0 or the Exif IFD is replaced where the
+    /// target has it, whichever of the two `other` had it in, so lookups
+    /// return the copied value.
+    ///
     /// How to show the image ([`Category::Image`](crate::tag::Category::Image):
     /// orientation, color profile and space, resolution) only fills gaps: a
     /// re-encoder that rotated the pixels or converted their colors wrote its
@@ -310,8 +314,34 @@ impl Exif {
                     },
                     None => kind != IfdKind::Primary,
                 };
-                if copyable && keep(kind, entry) && self.ifd_mut(kind).insert(entry.clone()).is_ok()
-                {
+                if !(copyable && keep(kind, entry)) {
+                    continue;
+                }
+                // IFD0 and the Exif IFD take the same tags: replace the
+                // target's value where it is, so lookups see the copy.
+                let pair = [IfdKind::Primary, IfdKind::Exif];
+                let to = match entry.tag.info() {
+                    Some(_) if pair.contains(&kind) => pair
+                        .into_iter()
+                        .find(|&k| {
+                            self.ifd(k)
+                                .is_some_and(|own| own.entry(entry.tag).is_some())
+                        })
+                        .unwrap_or(kind),
+                    _ => kind,
+                };
+                // A fresh entry: the donor's offsets mean nothing here.
+                let copy = Entry::new(entry.tag, entry.value.clone());
+                if self.ifd_mut(to).insert(copy).is_ok() {
+                    if pair.contains(&to) {
+                        for own in self
+                            .ifds
+                            .iter_mut()
+                            .filter(|own| own.kind != to && pair.contains(&own.kind))
+                        {
+                            own.remove(entry.tag);
+                        }
+                    }
                     copied += 1;
                     version_3 |= crate::value::needs_v3(entry.tag, &entry.value);
                 }
@@ -593,6 +623,57 @@ mod tests {
             .unwrap();
         assert_eq!(exif.merge(&other, |_, _| true), 0);
         assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn merge_replaces_the_targets_value_where_it_is() {
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(Tag::MAKE, Value::Ascii(b"Canon".to_vec())))
+            .unwrap();
+        let mut exif = Exif::new();
+        exif.set(Tag::MAKE, "Sony").unwrap();
+        assert_eq!(exif.merge(&other, |_, _| true), 1);
+        assert_eq!(
+            exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            Some("Canon")
+        );
+        assert!(
+            exif.ifd(IfdKind::Exif)
+                .is_none_or(|ifd| ifd.entry(Tag::MAKE).is_none())
+        );
+
+        // A target holding it twice keeps one.
+        let mut exif = Exif::new();
+        exif.set(Tag::MAKE, "Sony").unwrap();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(Tag::MAKE, Value::Ascii(b"Nikon".to_vec())))
+            .unwrap();
+        assert_eq!(exif.merge(&other, |_, _| true), 1);
+        let makes: Vec<(IfdKind, Tag)> = exif
+            .entries()
+            .map(|(k, e)| (k, e.tag()))
+            .filter(|&(_, tag)| tag == Tag::MAKE)
+            .collect();
+        assert_eq!(makes, [(IfdKind::Primary, Tag::MAKE)]);
+        assert_eq!(
+            exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            Some("Canon")
+        );
+    }
+
+    #[test]
+    fn merge_drops_the_donors_offsets() {
+        let mut other = Exif::new();
+        let mut entry = Entry::new(Tag::ARTIST, Value::Ascii(b"Alice\0".to_vec()));
+        entry.source = Some(128);
+        entry.at = Some(128..134);
+        other.ifd_mut(IfdKind::Primary).insert(entry).unwrap();
+        let mut exif = Exif::new();
+        assert_eq!(exif.merge(&other, |_, _| true), 1);
+        let copy = exif.entry(Tag::ARTIST).unwrap();
+        assert_eq!((copy.source, copy.at.clone()), (None, None));
     }
 
     #[test]
