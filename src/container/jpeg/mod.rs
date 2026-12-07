@@ -672,9 +672,9 @@ impl Layout {
             match (fate, &new_segment, replacement) {
                 (Fate::Replace, Some(new), _) => out.bytes(new.clone()),
                 (Fate::Replace | Fate::Drop, ..) => {}
-                (Fate::Keep, _, Some((range, bytes))) => {
+                (Fate::Keep, _, Some((range, piece))) => {
                     out.copy(segment.start..range.start);
-                    out.bytes(bytes);
+                    out.extend(piece);
                 }
                 (Fate::Keep, ..) => out.copy(segment.start..segment.end),
             }
@@ -690,25 +690,27 @@ impl Layout {
 }
 
 /// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
-/// file order) patched for a rewrite that changes the file's size by
-/// `delta` at each `(at, delta)` of `resized`, all before EOI. A rewrite
-/// never changes what an MPF segment means: each records its secondary
-/// images' offsets from itself, which move by what changes after it, and
-/// the primary image's size, which changes by everything before EOI. So
-/// every one is patched, a stray copy too; in a valid file there is one.
-/// Returns, in file order, the range of each segment to replace (from its
-/// marker) and its new bytes; one whose fields do not change, or that
-/// cannot be parsed, is left out and so copied unchanged.
+/// file order) planned to be patched for a rewrite that changes the file's
+/// size by `delta` at each `(at, delta)` of `resized`, all before EOI. A
+/// rewrite never changes what an MPF segment means: each records its
+/// secondary images' offsets from itself, which move by what changes after
+/// it, and the primary image's size, which changes by everything before
+/// EOI. So every one is patched, a stray copy too; in a valid file there
+/// is one. Returns, in file order, the range of each segment to replace
+/// (from its marker) and the piece that patches it as it is written. A
+/// segment neither change moves is left out; one that cannot be parsed is
+/// copied as it is when written.
 ///
 /// The changes after each segment come from running totals over the sorted
 /// changes, so many segments and changes cost one sort, not their product.
-/// Only each segment itself is held: the fill bytes before its marker are
-/// stepped over in small reads.
+/// Planning reads only what finds each marker (the fill bytes before it, in
+/// small steps); each segment is read and patched only as it is written,
+/// one at a time.
 fn patch_mpfs(
     input: &mut impl Input,
     mpfs: impl IntoIterator<Item = Range<u64>>,
     resized: &[(u64, i64)],
-) -> Result<Vec<(Range<u64>, Vec<u8>)>> {
+) -> Result<Vec<(Range<u64>, Pieces)>> {
     let mut resized = resized.to_vec();
     resized.sort_unstable_by_key(|&(at, _)| at);
     // `before[i]`: the total change of the first `i` positions.
@@ -729,10 +731,12 @@ fn patch_mpfs(
         let Some(marker) = marker_in(input, &mpf)? else {
             continue;
         };
-        let segment = input.read_range(marker..mpf.end)?;
-        if let Some(segment) = patch_mpf(&segment, moved, grown) {
-            patched.push((marker..mpf.end, segment));
-        }
+        let mut piece = Pieces::default();
+        piece.patched(
+            marker..mpf.end,
+            alloc::boxed::Box::new(move |segment| patch_mpf(segment, moved, grown)),
+        );
+        patched.push((marker..mpf.end, piece));
     }
     Ok(patched)
 }

@@ -63,7 +63,7 @@ impl Payload {
                 let total = ranges.iter().fold(0u64, |sum, r| {
                     sum.saturating_add(r.end.saturating_sub(r.start))
                 });
-                check(total)?;
+                check(total, LIMIT)?;
                 let mut out = Vec::new();
                 for range in ranges {
                     out.extend(input.read_range(range)?);
@@ -76,7 +76,7 @@ impl Payload {
                 #[cfg(feature = "inflate")]
                 {
                     let _ = what;
-                    crate::container::png::inflate(&read(input, range)?, LIMIT)
+                    crate::container::png::inflate(&read(input, range, LIMIT)?, LIMIT)
                 }
                 #[cfg(not(feature = "inflate"))]
                 {
@@ -88,8 +88,10 @@ impl Payload {
             #[cfg(feature = "jxl")]
             Self::Brotli(range) => crate::container::jxl::decompress(input, range, LIMIT),
             #[cfg(feature = "png-legacy")]
+            // The text, hex, takes more than the packet it holds.
             Self::RawProfile { range, compressed } => {
-                let text = read(input, range)?;
+                let cap = crate::container::png::raw_profile_text_cap(LIMIT);
+                let text = read(input, range, cap)?;
                 crate::container::png::decode_raw_profile(&text, compressed, LIMIT)
             }
         }
@@ -119,17 +121,16 @@ pub(crate) fn from_input(
     payload.map(|payload| payload.decode(input)).transpose()
 }
 
-/// The bytes in `range`, borrowed from a slice, refusing more than
-/// [`LIMIT`] bytes.
+/// The bytes in `range`, borrowed from a slice, refusing more than `max`.
 #[cfg(any(feature = "inflate", feature = "png-legacy"))]
-fn read(input: &mut impl Input, range: Range<u64>) -> Result<Cow<'_, [u8]>> {
-    check(range.end.saturating_sub(range.start))?;
+fn read(input: &mut impl Input, range: Range<u64>, max: usize) -> Result<Cow<'_, [u8]>> {
+    check(range.end.saturating_sub(range.start), max)?;
     input.bytes(range)
 }
 
-/// Refuses a payload over [`LIMIT`] bytes.
-fn check(len: u64) -> Result<()> {
-    if usize::try_from(len).map_or(true, |len| len > LIMIT) {
+/// Refuses a payload over `max` bytes.
+fn check(len: u64, max: usize) -> Result<()> {
+    if usize::try_from(len).map_or(true, |len| len > max) {
         return Err(Error::LimitExceeded(Limit::Metadata));
     }
     Ok(())

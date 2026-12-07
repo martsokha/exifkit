@@ -213,10 +213,23 @@ mod tests {
             &data[10..150_000]
         );
         assert_eq!(Slice(&data).read_range(5..5).unwrap(), Vec::<u8>::new());
-        // Claiming far more than the input holds fails without allocating it.
-        assert!(matches!(
-            Slice(&data).read_range(0..u64::MAX),
-            Err(crate::error::Error::Malformed { .. })
-        ));
+        // Claiming far more than the input holds fails without allocating
+        // it: as a length memory cannot address on 32-bit targets, at the
+        // first step past the input's end on 64-bit ones.
+        let expected = |err: &crate::error::Error| {
+            if cfg!(target_pointer_width = "32") {
+                matches!(
+                    err,
+                    crate::error::Error::LimitExceeded(crate::diagnostic::Limit::Alloc)
+                )
+            } else {
+                matches!(err, crate::error::Error::Malformed { .. })
+            }
+        };
+        assert!(
+            Slice(&data)
+                .read_range(0..u64::MAX)
+                .is_err_and(|e| expected(&e))
+        );
     }
 }

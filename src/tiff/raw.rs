@@ -188,6 +188,10 @@ impl<'a> RawEntry<'a> {
     /// type, or an offset past the end.
     #[cfg(feature = "tiff")]
     pub(crate) fn pointer(&self, index: u32) -> Option<u32> {
+        // Only the values the entry declares are its pointers.
+        if index >= self.count {
+            return None;
+        }
         let start = self.data_offset().ok()?;
         match self.ty()? {
             Type::Short => self

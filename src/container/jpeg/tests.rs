@@ -913,4 +913,45 @@ mod blocks {
         assert_eq!(offsets[0], u32::MAX / 2 - COUNT * cut);
         assert_eq!(offsets[COUNT as usize - 1], u32::MAX / 2 - cut);
     }
+
+    #[test]
+    fn a_plan_holds_no_mpf_segment() {
+        use super::splice::mpf;
+        use crate::container::dispatch::Container;
+        use crate::container::{InputExt, Slice};
+        // 64 MPF segments padded near 64 KiB each, and a comment after them:
+        // the strip's plan patches every one, but holds none of their bytes.
+        let big = |n: u32| {
+            let mut segment = mpf(n);
+            let len = u16::from_be_bytes([segment[2], segment[3]]);
+            let pad = 60_000 - usize::from(len);
+            segment.resize(segment.len() + pad, 0);
+            let len = u16::try_from(segment.len() - 2).unwrap().to_be_bytes();
+            segment[2..4].copy_from_slice(&len);
+            segment
+        };
+        let mut segments: Vec<Vec<u8>> = (0..64).map(|_| big(1000)).collect();
+        segments.push(segment(0xFE, b"a comment"));
+        let data = with_secondary(&segments);
+        let listed = blocks(&data).unwrap();
+        let removed: Vec<Block> = listed
+            .iter()
+            .filter(|b| b.kind == BlockKind::Comment)
+            .cloned()
+            .collect();
+        let mut input = Slice(&data);
+        let len = input.known_len().unwrap();
+        let pieces = super::super::Jpeg::strip(&mut input, &listed, &removed).unwrap();
+        assert_eq!(pieces.held(), 0);
+        // Written out, each segment is patched.
+        let out = pieces.to_vec(&mut Slice(&data)).unwrap();
+        assert_eq!(
+            out.len() as u64,
+            len - segment(0xFE, b"a comment").len() as u64
+        );
+        let fields = super::splice::all_mpf_fields(&out);
+        assert_eq!(fields.len(), 64);
+        let cut = segment(0xFE, b"a comment").len() as u32;
+        assert!(fields.iter().all(|&(_, o)| o == 1000 - cut));
+    }
 }

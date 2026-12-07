@@ -161,14 +161,21 @@ impl Chunk {
 
     /// Whether a raw profile's payload is Exif: `Some(true)` or
     /// `Some(false)` once its first bytes are decoded, `None` if they
-    /// cannot be. Only the start of the profile is read and decoded, enough
-    /// for `Exif\0\0` and a TIFF header, so telling a chunk's kind costs
-    /// a bounded amount of work, however large the chunk.
+    /// cannot be (it is malformed). Its text is read only as far as those
+    /// bytes need, so telling a chunk's kind costs little in any usual
+    /// profile however large, and never more than the default
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows its
+    /// text.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitExceeded`] for a profile whose first bytes lie past
+    /// that (whitespace before the hex, say): it is never taken for text,
+    /// or for Exif, unread.
     #[cfg(feature = "png-legacy")]
     fn is_exif_payload(&self, input: &mut impl Input, encoding: Encoding) -> Result<Option<bool>> {
-        // The profile's header lines and its first hex digits fit well
-        // within this, compressed or not.
-        const PREFIX: u64 = 64 * 1024;
+        /// Enough of the payload for `Exif\0\0` and a TIFF header.
+        const HEAD: usize = 10;
         let Encoding::PngRawProfile {
             compressed,
             text_offset,
@@ -177,17 +184,29 @@ impl Chunk {
             return Ok(None);
         };
         let start = self.data.start.saturating_add(u64::from(text_offset));
-        if start >= self.data.end {
-            return Ok(None);
+        let cap = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
+        // A malformed profile is just text; a limit or I/O error stands.
+        let malformed = |err: Error| match err {
+            Error::Malformed { .. } => Ok(None),
+            err => Err(err),
+        };
+        let mut profile = match profile::Profile::open(input, start..self.data.end, compressed, cap)
+        {
+            Ok(profile) => profile,
+            Err(err) => return malformed(err),
+        };
+        let mut head = Vec::with_capacity(HEAD);
+        while head.len() < HEAD {
+            match profile.next() {
+                Ok(Some(byte)) => head.push(byte),
+                Ok(None) => break,
+                Err(err) => return malformed(err),
+            }
         }
-        let end = self.data.end.min(start.saturating_add(PREFIX));
-        let text = input.read_range(start..end)?;
-        Ok(peek_raw_profile(&text, compressed, 10)
-            .filter(|head| head.len() >= 4)
-            .map(|head| {
-                let tiff = head.strip_prefix(b"Exif\0\0").unwrap_or(&head);
-                tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")
-            }))
+        let tiff = head.strip_prefix(b"Exif\0\0").unwrap_or(&head);
+        Ok(Some(
+            tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*"),
+        ))
     }
 
     #[cfg(not(feature = "png-legacy"))]
@@ -339,86 +358,19 @@ pub(super) fn decode_raw_profile(
     compressed: bool,
     limit: usize,
 ) -> Result<alloc::vec::Vec<u8>> {
-    use crate::diagnostic::Limit;
-    use crate::error::Error;
-
-    let malformed = |reason| Error::Malformed { offset: 0, reason };
-    let inflated;
-    let text = if compressed {
-        inflated = inflate(text, limit)?;
-        &inflated[..]
-    } else {
-        text
-    };
-    // Skip "\n<name>\n", then read the decimal length.
-    let mut lines = text.splitn(4, |&b| b == b'\n');
-    let (Some(_), Some(_), Some(len_line), Some(hex)) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
-    else {
-        return Err(malformed("malformed PNG raw profile"));
-    };
-    let len: usize = core::str::from_utf8(len_line)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| malformed("malformed PNG raw profile length"))?;
-    if len > limit {
-        return Err(Error::LimitExceeded(Limit::Metadata));
-    }
-    let mut out = alloc::vec::Vec::with_capacity(len);
-    let mut digits = hex.iter().filter(|b| !b.is_ascii_whitespace());
-    while out.len() < len {
-        let (Some(hi), Some(lo)) = (digits.next(), digits.next()) else {
-            return Err(malformed("PNG raw profile shorter than its length"));
-        };
-        let nibble = |b: u8| char::from(b).to_digit(16);
-        let (Some(hi), Some(lo)) = (nibble(*hi), nibble(*lo)) else {
-            return Err(malformed("invalid hex in PNG raw profile"));
-        };
-        out.push(u8::try_from(hi * 16 + lo).unwrap_or(0));
-    }
-    Ok(out)
+    profile::decode(text, compressed, limit)
 }
 
-/// The first `n` bytes of an ImageMagick raw profile, decoded from the
-/// start of its text (`text` need not be all of it): for a compressed
-/// profile, what inflating that start gives. `None` if the start is not a
-/// raw profile; fewer than `n` bytes if it ends sooner.
-#[cfg(feature = "png-legacy")]
-fn peek_raw_profile(text: &[u8], compressed: bool, n: usize) -> Option<Vec<u8>> {
-    // Enough inflated text for the header lines and `n` bytes as hex.
-    const INFLATED: usize = 4096;
-    let inflated;
-    let text = if compressed {
-        inflated = match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(text, INFLATED) {
-            Ok(all) => all,
-            // A prefix of the stream, or more than the limit: what came out.
-            Err(partial) => partial.output,
-        };
-        &inflated[..]
-    } else {
-        text
-    };
-    // Skip "\n<name>\n" and the length line, then decode hex digits.
-    let mut lines = text.splitn(4, |&b| b == b'\n');
-    let (Some(_), Some(_), Some(_), Some(hex)) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
-    else {
-        return None;
-    };
-    let nibble = |b: &u8| char::from(*b).to_digit(16);
-    let digits: Vec<u32> = hex
-        .iter()
-        .filter(|b| !b.is_ascii_whitespace())
-        .take(n.saturating_mul(2))
-        .map(nibble)
-        .collect::<Option<_>>()?;
-    let (pairs, _) = digits.as_chunks::<2>();
-    Some(
-        pairs
-            .iter()
-            .filter_map(|&[hi, lo]| u8::try_from(hi * 16 + lo).ok())
-            .collect(),
-    )
+/// The most bytes a raw profile's text may take for a block of at most
+/// `max` bytes: its hex, two characters a byte, three with the line breaks
+/// writers add, and the name-and-length header before it. Shared by every
+/// check of a raw profile's text, stored or inflated, so a block within
+/// `max` is never refused for its encoding.
+pub(crate) const fn raw_profile_text_cap(max: usize) -> usize {
+    /// The most bytes the header may take: its name and its length, on
+    /// lines of their own.
+    const HEADER: usize = 128;
+    max.saturating_mul(3).saturating_add(HEADER)
 }
 
 /// Inflates zlib data, failing past `limit` output bytes.
@@ -770,3 +722,6 @@ impl Container for Png {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(feature = "png-legacy")]
+mod profile;

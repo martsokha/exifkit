@@ -18,7 +18,9 @@ use crate::error::Result;
 ///
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for TIFF (its metadata is
 /// the file's structure) and HEIF, or [`Error::Malformed`](crate::Error::Malformed) if the
-/// file is too broken to rewrite safely.
+/// file is too broken to rewrite safely. With `png-legacy`, as
+/// [`blocks`](super::blocks()) for a PNG raw profile that cannot be told
+/// Exif or not: removing Exif never leaves it behind silently.
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(original);
     let format = Format::of(&mut input)?;

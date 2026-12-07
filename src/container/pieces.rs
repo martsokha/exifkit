@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::Input;
+#[cfg(feature = "jpeg")]
+use super::InputExt;
 use crate::error::{Error, Result};
 
 /// One piece of the output.
@@ -18,7 +20,20 @@ pub(crate) enum Piece {
     Zeros(u64),
     /// New bytes.
     Bytes(Vec<u8>),
+    /// Bytes copied from the original with `patch` applied as they are
+    /// written: a plan then holds the patch, never the patched bytes, so
+    /// many patched ranges cost no memory until each is written, one at a
+    /// time. The range keeps its length; a patch that gives `None` (bytes
+    /// it cannot parse) leaves them as they are. Only JPEG patches pieces
+    /// today, its MPF segments.
+    #[cfg(feature = "jpeg")]
+    Patched { range: Range<u64>, patch: Patch },
 }
+
+/// A patch to bytes copied from the original: the patched bytes, of the
+/// same length, or `None` to keep them.
+#[cfg(feature = "jpeg")]
+pub(crate) type Patch = alloc::boxed::Box<dyn Fn(&[u8]) -> Option<Vec<u8>>>;
 
 /// Pieces and their total length.
 #[derive(Default)]
@@ -78,14 +93,26 @@ impl Pieces {
         }
     }
 
+    /// Bytes at `range` of the original, copied with `patch` applied as
+    /// they are written. Their length does not change.
+    #[cfg(feature = "jpeg")]
+    pub(crate) fn patched(&mut self, range: Range<u64>, patch: Patch) {
+        self.len = self
+            .len
+            .saturating_add(range.end.saturating_sub(range.start));
+        self.list.push(Piece::Patched { range, patch });
+    }
+
     /// Appends another list.
-    #[cfg(feature = "webp")]
+    #[cfg(feature = "container")]
     pub(crate) fn extend(&mut self, other: Self) {
         for piece in other.list {
             match piece {
                 Piece::Copy(range) => self.copy(range),
                 Piece::Bytes(bytes) => self.bytes(bytes),
                 Piece::Zeros(len) => self.zeros(len),
+                #[cfg(feature = "jpeg")]
+                Piece::Patched { range, patch } => self.patched(range, patch),
             }
         }
     }
@@ -94,6 +121,18 @@ impl Pieces {
     #[cfg(feature = "webp")]
     pub(crate) const fn len(&self) -> u64 {
         self.len
+    }
+
+    /// How many new bytes the plan holds, beyond what it copies.
+    #[cfg(all(test, feature = "jpeg"))]
+    pub(crate) fn held(&self) -> usize {
+        self.list
+            .iter()
+            .map(|piece| match piece {
+                Piece::Bytes(bytes) => bytes.len(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// Writes the pieces to `sink`, reading copied ranges from `input` in
@@ -131,6 +170,15 @@ impl Pieces {
                         }
                         sink(chunk)?;
                         at = at.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    }
+                }
+                #[cfg(feature = "jpeg")]
+                Piece::Patched { range, patch } => {
+                    // One patched range held at a time.
+                    let bytes = input.read_range(range.clone())?;
+                    match patch(&bytes) {
+                        Some(patched) => sink(&patched)?,
+                        None => sink(&bytes)?,
                     }
                 }
             }

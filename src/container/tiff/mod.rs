@@ -72,10 +72,21 @@ impl Container for Tiff {
             let header = Header::parse(&paged.header()?)?;
             let reader = View::paged(&paged, header.byte_order);
             let (exif, diagnostics) = ExifReader::new().walk(reader, header.ifd0_offset);
+            // Where IFD0 itself points for Exif and GPS: the only Exif and
+            // GPS IFDs the rewrite keeps where they were.
+            let ifd0_pointers = crate::tiff::RawIfd::parse(reader, header.ifd0_offset)
+                .into_iter()
+                .flat_map(|ifd| ifd.entries())
+                .filter(|e| {
+                    e.tag == Tag::EXIF_IFD_POINTER.id() || e.tag == Tag::GPS_INFO_IFD_POINTER.id()
+                })
+                .filter_map(|e| e.pointer(0).map(u64::from))
+                .collect();
             let strip = Strip {
                 exif,
                 listed,
                 removed,
+                ifd0_pointers,
             };
             strip
                 .apply(&diagnostics)?
@@ -247,7 +258,10 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
     if let Some(err) = paged.take_error() {
         return Err(err);
     }
-    blocks.sort_by_key(|block| (block.range.start, block.range.end));
+    // In file order, each block once: the same block may be listed from
+    // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
+    // so blocks are sorted by kind too, which makes repeats adjacent.
+    blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
     blocks.dedup();
     Ok(blocks)
 }
@@ -271,6 +285,28 @@ const fn block_tag(kind: BlockKind) -> Option<Tag> {
     }
 }
 
+/// Makes sure the model read every IFD of the file, so a rewrite from it
+/// loses none, whatever blocks it holds. A read that stopped at a limit
+/// missed the IFDs past it ([`Error::LimitExceeded`]); one that dropped an
+/// IFD (too corrupt to read, or a second Exif or GPS IFD) lost it
+/// ([`Error::Unsupported`]).
+fn holds_the_whole_file(diagnostics: &crate::diagnostic::Diagnostics) -> Result<()> {
+    use crate::diagnostic::DiagnosticKind;
+
+    for diagnostic in diagnostics {
+        match diagnostic.kind {
+            DiagnosticKind::LimitExceeded(limit) => return Err(Error::LimitExceeded(limit)),
+            DiagnosticKind::CorruptIfd | DiagnosticKind::DuplicateIfd => {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file with an IFD the rewrite would drop",
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A strip of a TIFF file: the model it is rewritten from, the blocks the
 /// inventory listed, and those the strip removes (a subsequence of them, in
 /// file order). The file is rewritten from the model, so the strip holds
@@ -280,6 +316,8 @@ struct Strip<'a> {
     exif: crate::Exif,
     listed: &'a [Block],
     removed: &'a [Block],
+    /// Where IFD0 points for its Exif and GPS IFDs, read from the file.
+    ifd0_pointers: alloc::collections::BTreeSet<u64>,
 }
 
 impl Strip<'_> {
@@ -292,8 +330,6 @@ impl Strip<'_> {
     /// two different kept copies of a tag in one IFD;
     /// [`Error::LimitExceeded`] if the model's read stopped at a limit.
     fn apply(mut self, diagnostics: &crate::diagnostic::Diagnostics) -> Result<crate::Exif> {
-        use crate::diagnostic::DiagnosticKind;
-
         if self
             .removed
             .iter()
@@ -303,14 +339,7 @@ impl Strip<'_> {
                 what: "removing Exif from a TIFF file (its metadata is the file's structure)",
             });
         }
-        // A model read that stopped at a limit misses IFDs the inventory
-        // listed: it could not remove or keep their blocks.
-        if let Some(limit) = diagnostics.iter().find_map(|d| match d.kind {
-            DiagnosticKind::LimitExceeded(limit) => Some(limit),
-            _ => None,
-        }) {
-            return Err(Error::LimitExceeded(limit));
-        }
+        holds_the_whole_file(diagnostics)?;
         self.remove_blocks()?;
         self.keep_one_copy()?;
         self.check_kept()?;
@@ -420,8 +449,9 @@ impl Strip<'_> {
     /// kept block the model does not hold (in an IFD it dropped, or of a
     /// type the writer cannot write) would vanish while being reported as
     /// kept: that is an error. A kept Exif block is an Exif or GPS IFD the
-    /// model holds at that offset; any other is an entry with exactly that
-    /// range.
+    /// model holds at that offset, which IFD0 points to (the model gives an
+    /// Exif IFD found elsewhere IFD0 as parent, so the rewrite would move
+    /// it); any other is an entry with exactly that range.
     fn check_kept(&self) -> Result<()> {
         use alloc::collections::BTreeSet;
 
@@ -450,7 +480,9 @@ impl Strip<'_> {
             }
             let (start, end) = (block.range.start, block.range.end);
             let kept = match (block.kind, block_tag(block.kind)) {
-                (BlockKind::Exif, _) => ifds.contains(&start),
+                (BlockKind::Exif, _) => {
+                    ifds.contains(&start) && self.ifd0_pointers.contains(&start)
+                }
                 (_, Some(tag)) => held.contains(&(tag.id(), start, end)),
                 _ => true,
             };

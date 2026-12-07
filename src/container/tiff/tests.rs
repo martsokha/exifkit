@@ -550,6 +550,94 @@ mod blocks {
             Some("one")
         );
     }
+
+    #[test]
+    fn a_pointer_with_no_values_points_nowhere() {
+        // An Exif pointer declaring 0 values, its field naming offset 26,
+        // where an empty IFD sits: it is not a pointer, so nothing is
+        // listed.
+        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        data.extend_from_slice(&[0x69, 0x87, 4, 0, 0, 0, 0, 0, 26, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[0; 6]);
+        assert!(blocks(&data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_blocks_are_listed_once_whatever_lies_between() {
+        // XMP on pages 1 and 3 and ICC on page 2, all three at page 1's
+        // value: XMP, ICC, XMP at one range. Listed once each, and
+        // removing the XMP keeps the ICC.
+        let mut data = chain(&[
+            &[(0x02BC, 1, b"<x:x/>")],
+            &[(0x8773, 7, b"icc!!!")],
+            &[(0x02BC, 1, b"<y:y/>")],
+        ]);
+        let listed = blocks(&data).unwrap();
+        let at = listed[0].range.start as u32;
+        for other in [listed[1].range.start as u32, listed[2].range.start as u32] {
+            let field = data
+                .windows(4)
+                .rposition(|w| w == other.to_le_bytes())
+                .unwrap();
+            data[field..field + 4].copy_from_slice(&at.to_le_bytes());
+        }
+        let listed = blocks(&data).unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Icc]);
+    }
+
+    #[test]
+    fn exif_on_a_later_page_refuses_the_strip() {
+        // Page 1 with XMP, page 2 pointing at an Exif IFD: the rewrite would
+        // move that Exif under page 1, so stripping the XMP is refused.
+        let data = chain(&[
+            &[(0x02BC, 1, b"<x:x/>")],
+            &[(0x8769, 4, b"")],
+            &[(0x9000, 7, b"0232")],
+        ]);
+        assert_eq!(
+            kinds(&blocks(&data).unwrap()),
+            [BlockKind::Xmp, BlockKind::Exif]
+        );
+        assert!(matches!(
+            strip(&data, with_exif_but_not_xmp),
+            Err(Error::Unsupported { .. })
+        ));
+        // On page 1, it is kept where it is.
+        let data = chain(&[
+            &[(0x02BC, 1, b"<x:x/>"), (0x8769, 4, b"")],
+            &[(0x9000, 7, b"0232")],
+        ]);
+        let (out, removed) = strip(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
+    }
+
+    fn with_exif_but_not_xmp(block: &crate::container::Block) -> bool {
+        block.kind != BlockKind::Xmp
+    }
+
+    #[test]
+    fn an_ifd_the_model_drops_refuses_the_strip() {
+        // IFD0 { SubIFDs, XMP } and a SubIFD with no blocks whose first
+        // entry has an invalid type: the model drops it, so would the
+        // rewrite.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[1, 0]);
+        data.extend_from_slice(&[0x00, 0x01, 99, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+    }
 }
 
 mod extras {

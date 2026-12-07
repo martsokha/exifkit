@@ -75,6 +75,33 @@ pub enum BlockKind {
     Trailer,
 }
 
+impl BlockKind {
+    /// A total order on kinds, for sorting blocks; not part of the API, so
+    /// a new kind only needs a place here.
+    #[cfg(feature = "tiff")]
+    pub(crate) const fn sort_key(self) -> (u8, u32) {
+        match self {
+            Self::Exif => (0, 0),
+            Self::Xmp => (1, 0),
+            Self::ExtendedXmp => (2, 0),
+            Self::Icc => (3, 0),
+            Self::Iptc => (4, 0),
+            Self::Photoshop => (5, 0),
+            Self::Mpf => (6, 0),
+            Self::Comment => (7, 0),
+            Self::Jfif => (8, 0),
+            Self::JfifThumbnail => (9, 0),
+            Self::Jfxx => (10, 0),
+            Self::Adobe => (11, 0),
+            Self::JpegApp(n) => (12, n as u32),
+            Self::Text => (13, 0),
+            Self::Time => (14, 0),
+            Self::PngChunk(fourcc) => (15, u32::from_be_bytes(fourcc)),
+            Self::Trailer => (16, 0),
+        }
+    }
+}
+
 /// PNG ancillary chunks a decoder uses to render the image: transparency,
 /// color, pixel size and animation.
 const PNG_RENDERING: &[&[u8; 4]] = &[
@@ -133,7 +160,10 @@ impl BlockKind {
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, JPEG XL,
 /// HEIF and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
 /// the container cannot be walked (a TIFF file whose SubIFD tables overlap
-/// included).
+/// included). With `png-legacy`, [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a PNG
+/// `Raw profile type APP1` chunk whose payload cannot be told Exif or not
+/// within the default [`Limits::max_metadata`](field@crate::Limits::max_metadata) (whitespace
+/// before its hex, say): it is never taken for text, or for Exif, unread.
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
     blocks_in(&mut Slice(data))
 }
@@ -211,9 +241,10 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 ///
 /// A TIFF strip never loses more than the blocks it reports. A file the
 /// rewrite cannot keep whole is refused instead: one with an Exif or GPS IFD
-/// on a later page or in a SubIFD (the model holds one of each), an entry of
-/// an unknown type (whose size is unknown), or a tag repeated in one IFD
-/// with different values (an IFD holds each tag once). A data reference
+/// on a later page or in a SubIFD (the model holds one of each, under
+/// IFD0), an IFD too corrupt to read, an entry of an unknown type (whose
+/// size is unknown), or a tag repeated in one IFD with different values (an
+/// IFD holds each tag once). A data reference
 /// pointing outside the file is dropped, as its data was never there.
 ///
 /// # Errors
@@ -233,8 +264,8 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 /// [`strip`] would, and the removed blocks are returned.
 ///
 /// Only what planning the cut needs is read: what [`blocks_from`] reads,
-/// and a JPEG's MPF segments when they must be patched. The rest is copied
-/// through in 64 KiB blocks. A TIFF file is read and rewritten as
+/// and the fill bytes before a JPEG's MPF markers. The rest is copied
+/// through in 64 KiB blocks, an MPF segment patched as it is copied. A TIFF file is read and rewritten as
 /// [`ExifReader::read_from`](crate::ExifReader::read_from) and
 /// [`ExifWriter::write_stream`](crate::ExifWriter::write_stream) do. `dst` must not be the
 /// file `src` reads from.
@@ -307,17 +338,17 @@ fn plan_strip(
 /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
 /// blocks. A JFIF segment losing its thumbnail keeps its bare header.
 /// `replace` lists ranges, in file order and overlapping no removed block,
-/// written as new bytes instead: a JPEG's MPF segments patched for what the
+/// written by the pieces given instead: a JPEG's MPF segments patched for what the
 /// cut moves.
 #[cfg(feature = "container")]
-pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Vec<u8>)>) -> Pieces {
+pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
     let mut out = Pieces::default();
     let mut copied_to = 0u64;
     let mut replace = replace.into_iter().peekable();
     let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
-        while let Some((range, bytes)) = replace.next_if(|(range, _)| range.start < before) {
+        while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
             out.copy(*copied_to..range.start);
-            out.bytes(bytes);
+            out.extend(piece);
             *copied_to = range.end;
         }
     };

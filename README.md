@@ -92,16 +92,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = ExifReader::new().strict(true).limits(limits);
     let writer = ExifWriter::new().byte_order(ByteOrder::BigEndian);
 
-    for path in ["a.jpg", "b.png", "c.dng"] {
+    for path in ["a.jpg", "b.png", "c.webp"] {
         let data = std::fs::read(path)?;
         let (exif, _) = reader.read(&data)?;
-        // The Exif block on its own: the TIFF structure, as stored in the file.
-        if let Some(block) = container::exif(&data)? {
-            assert_eq!(reader.read(&block)?.0, exif);
-        }
-        // A new block, for a format exifkit does not write itself.
-        let block: Vec<u8> = writer.encode(&exif)?;
-        println!("{path}: {} bytes of Exif", block.len());
+        // The Exif block on its own: the TIFF structure, as stored in the
+        // file. (A TIFF file is its own block, image data included.)
+        let Some(block) = container::exif(&data)? else {
+            continue;
+        };
+        assert_eq!(reader.read(&block)?.0, exif);
+        // A new block, for a format exifkit does not write itself: encoded
+        // against the old one, it is a minimal diff of it.
+        let new: Vec<u8> = writer.source(&block).encode(&exif)?;
+        println!("{path}: {} bytes of Exif", new.len());
     }
     Ok(())
 }

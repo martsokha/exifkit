@@ -28,6 +28,9 @@ impl ExifWriter<'_> {
     ///   [`Error::Unsupported`](crate::Error::Unsupported) when this build
     ///   cannot decode it. Writing without it would silently give a
     ///   different file.
+    /// - With `png-legacy`, as
+    ///   [`container::blocks`](crate::container::blocks()) for a PNG raw
+    ///   profile that cannot be told Exif or not.
     /// - Any error of [`ExifWriter::encode`].
     #[cfg_attr(
         not(feature = "container"),

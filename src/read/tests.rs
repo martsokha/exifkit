@@ -481,3 +481,20 @@ fn a_raw_profile_is_read_from_its_text_on() {
     // the profile does not read it again.
     assert!(read.get() < KEYWORD * 5 / 2, "read {} bytes", read.get());
 }
+
+#[test]
+#[cfg(any(feature = "jpeg", feature = "tiff"))]
+fn a_prefixed_bare_block_is_capped_by_max_metadata() {
+    let block = [EXIF_HEADER, TIFF].concat();
+    let tight = ExifReader::new().limits(Limits::DEFAULT.max_metadata(TIFF.len() - 1));
+    assert!(matches!(tight.read(&block), Err(Error::LimitExceeded(_))));
+    #[cfg(feature = "std")]
+    assert!(matches!(
+        tight.read_from(std::io::Cursor::new(&block)),
+        Err(Error::LimitExceeded(_))
+    ));
+    let fits = ExifReader::new().limits(Limits::DEFAULT.max_metadata(TIFF.len()));
+    assert!(fits.read(&block).is_ok());
+    #[cfg(feature = "std")]
+    assert!(fits.read_from(std::io::Cursor::new(&block)).is_ok());
+}

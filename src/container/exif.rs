@@ -162,11 +162,6 @@ impl Located {
     }
 }
 
-/// The most bytes a raw profile's header may take: its name and its
-/// length, on lines of their own, before the hex text.
-#[cfg(feature = "png")]
-const RAW_PROFILE_HEADER: u64 = 128;
-
 impl Encoding {
     /// Whether a payload stored this way in `stored` bytes is no more than a
     /// block of at most `max` bytes takes: the block itself when stored as is;
@@ -180,7 +175,7 @@ impl Encoding {
             #[cfg(feature = "png")]
             Encoding::PngRawProfile { text_offset, .. } => {
                 let text = stored.saturating_sub(text_offset as u64);
-                text <= max.saturating_mul(3).saturating_add(RAW_PROFILE_HEADER)
+                text <= super::png::raw_profile_text_cap(max as usize) as u64
             }
             #[cfg(feature = "jxl")]
             Encoding::Brotli => true,

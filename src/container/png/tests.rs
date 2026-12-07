@@ -517,7 +517,30 @@ mod peek {
             .iter()
             .map(|b| b.kind)
             .collect();
-        assert_ne!(kinds, [BlockKind::Exif]);
+        assert_eq!(kinds, [BlockKind::Xmp]);
+    }
+
+    #[test]
+    fn a_malformed_profile_is_text_without_reading_it_all() {
+        // An APP1 profile whose hex goes bad at once, then 1 MB more: it is
+        // text, known from its start.
+        let mut text = b"Raw profile type APP1\0\nAPP1\n      14\nzz".to_vec();
+        text.resize(text.len() + (1 << 20), b'0');
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(chunk(b"IHDR", &[0; 13]));
+        data.extend(chunk(b"tEXt", &text));
+        data.extend(chunk(b"IEND", b""));
+        let mut stream = Counted {
+            inner: std::io::Cursor::new(&data),
+            read: 0,
+        };
+        let kinds: Vec<_> = blocks_from(&mut stream)
+            .unwrap()
+            .iter()
+            .map(|b| b.kind)
+            .collect();
+        assert_eq!(kinds, [BlockKind::Text]);
+        assert!(stream.read < 64 * 1024, "read {} bytes", stream.read);
     }
 
     #[test]
@@ -536,9 +559,120 @@ mod peek {
         }
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
         assert!(compressed.len() > 8192);
-        let head = super::super::peek_raw_profile(&compressed[..4096], true, 10);
-        assert_eq!(head.as_deref(), Some(&b"Exif\0\0II*\0"[..]));
-        let head = super::super::peek_raw_profile(&text[..64], false, 10);
-        assert_eq!(head.as_deref(), Some(&b"Exif\0\0II*\0"[..]));
+        let first = |stored: &[u8], compressed: bool| {
+            let mut input = crate::container::Slice(stored);
+            let len = stored.len() as u64;
+            let mut profile =
+                super::super::profile::Profile::open(&mut input, 0..len, compressed, 1 << 20)
+                    .unwrap();
+            (0..10)
+                .map(|_| profile.next().unwrap().unwrap())
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(first(&compressed[..4096], true), b"Exif\0\0II*\0");
+        assert_eq!(first(&text[..64], false), b"Exif\0\0II*\0");
+    }
+}
+
+#[cfg(feature = "png-legacy")]
+mod raw_text {
+    use alloc::vec::Vec;
+
+    use super::locate::chunk;
+    use crate::container::{BlockKind, blocks};
+    use crate::{ExifReader, Limits};
+
+    /// A PNG with one text chunk `kind` holding `keyword` and `text`.
+    fn png(kind: &[u8; 4], keyword: &[u8], text: &[u8]) -> Vec<u8> {
+        let mut data = keyword.to_vec();
+        data.push(0);
+        if kind == b"zTXt" {
+            data.push(0);
+            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(text, 6));
+        } else {
+            data.extend_from_slice(text);
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(chunk(b"IHDR", &[0; 13]));
+        out.extend(chunk(kind, &data));
+        out.extend(chunk(b"IEND", b""));
+        out
+    }
+
+    #[test]
+    fn a_compressed_profile_inflates_past_its_block_size() {
+        // A 14-byte block whose hex text is over twice that: with a cap of
+        // exactly the block, it still reads.
+        let text = b"\nexif\n      14\n49492a00080000000000000000\n0000\n";
+        let data = png(b"zTXt", b"Raw profile type exif", text);
+        let exact = ExifReader::new().limits(Limits::DEFAULT.max_metadata(14));
+        assert!(exact.read(&data).is_ok());
+    }
+
+    #[test]
+    fn a_profile_is_probed_only_up_to_its_declared_length() {
+        // An APP1 profile declaring 4 bytes, with an Exif signature in the
+        // hex past them: it is not Exif.
+        let text = b"\nAPP1\n4\n45786966000049492a00\n";
+        let data = png(b"tEXt", b"Raw profile type APP1", text);
+        let kinds: Vec<_> = blocks(&data).unwrap().iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [BlockKind::Xmp]);
+    }
+
+    #[test]
+    fn a_large_xmp_profile_is_allowed_its_hex() {
+        // A packet of half the default cap and one byte: its hex is over
+        // the cap, which it may be.
+        let packet = Limits::DEFAULT.max_metadata / 2 + 1;
+        let mut text: Vec<u8> = alloc::format!("\nxmp\n{packet}\n").into_bytes();
+        text.reserve(packet * 2);
+        for _ in 0..packet {
+            text.extend_from_slice(b"20");
+        }
+        let data = png(b"tEXt", b"Raw profile type xmp", &text);
+        let xmp = crate::container::xmp(&data).unwrap().unwrap();
+        assert_eq!(xmp.len(), packet);
+    }
+}
+
+#[cfg(feature = "png-legacy")]
+mod inconclusive {
+    use alloc::vec::Vec;
+
+    use super::locate::chunk;
+    use crate::container::{BlockKind, blocks, remove_exif};
+
+    /// A PNG with one `Raw profile type APP1` chunk whose hex follows
+    /// `space` whitespace bytes.
+    fn png(space: usize, compressed: bool) -> Vec<u8> {
+        let mut text = b"\nAPP1\n      14\n".to_vec();
+        text.resize(text.len() + space, b' ');
+        text.extend_from_slice(b"45786966000049492a0008000000\n");
+        let mut data = b"Raw profile type APP1\0".to_vec();
+        if compressed {
+            data.push(0);
+            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
+        } else {
+            data.extend(text);
+        }
+        let kind = if compressed { b"zTXt" } else { b"tEXt" };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(chunk(b"IHDR", &[0; 13]));
+        out.extend(chunk(kind, &data));
+        out.extend(chunk(b"IEND", b""));
+        out
+    }
+
+    #[test]
+    fn whitespace_before_the_hex_does_not_hide_exif() {
+        // Past what the start covers (64 KiB stored, 4 KiB inflated): the
+        // whole profile is decoded, it is Exif, and removing Exif removes it.
+        for (space, compressed) in [(70 * 1024, false), (8192, true)] {
+            let data = png(space, compressed);
+            let kinds: Vec<_> = blocks(&data).unwrap().iter().map(|b| b.kind).collect();
+            assert_eq!(kinds, [BlockKind::Exif], "{space} {compressed}");
+            let removed = remove_exif(&data).unwrap();
+            assert!(blocks(&removed).unwrap().is_empty());
+        }
     }
 }

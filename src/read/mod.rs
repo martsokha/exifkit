@@ -123,6 +123,7 @@ impl ExifReader {
     pub fn read(&self, data: &[u8]) -> Result<(Exif, Diagnostics)> {
         // A bare Exif block, or a TIFF file, which is one: decoded as it is.
         if let Some(block) = data.strip_prefix(EXIF_HEADER) {
+            self.check_block_len(u64::try_from(block.len()).unwrap_or(u64::MAX))?;
             return self.decode(block);
         }
         if container::detect(data) == Some(container::Format::Tiff) {
@@ -162,7 +163,9 @@ impl ExifReader {
             head.fill(0);
         }
         if head.starts_with(EXIF_HEADER) {
-            return self.read_block(&mut container::Skip::new(stream, 6));
+            let mut block = container::Skip::new(stream, 6);
+            self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
+            return self.read_block(&mut block);
         }
         if container::detect(head) == Some(container::Format::Tiff) {
             return self.read_block(&mut stream);
@@ -195,6 +198,18 @@ impl ExifReader {
         diagnostics.extend(more);
         self.check_strict(&diagnostics)?;
         Ok((exif, diagnostics))
+    }
+
+    /// Refuses a bare Exif block longer than
+    /// [`Limits::max_metadata`](field@Limits::max_metadata), as a block in a
+    /// container is. Only a block with the `Exif\0\0` prefix is known to be
+    /// one: without it, it cannot be told from a TIFF file, which is walked
+    /// in place and exempt.
+    fn check_block_len(&self, len: u64) -> Result<()> {
+        if usize::try_from(len).map_or(true, |len| len > self.limits.max_metadata) {
+            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata));
+        }
+        Ok(())
     }
 
     /// Decodes a TIFF structure held in memory.
