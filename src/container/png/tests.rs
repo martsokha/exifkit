@@ -676,3 +676,45 @@ mod inconclusive {
         }
     }
 }
+
+#[cfg(feature = "png-legacy")]
+mod profile_text {
+    use alloc::vec::Vec;
+
+    use super::super::decode_raw_profile;
+
+    #[test]
+    fn the_length_line_takes_any_whitespace_and_nothing_else() {
+        let mut text = b"\nexif\n".to_vec();
+        text.resize(text.len() + 100_000, b' ');
+        text.extend_from_slice(b"4 \n49492a00\n");
+        assert_eq!(decode_raw_profile(&text, false, 1 << 20).unwrap(), b"II*\0");
+        for bad in [
+            &b"\nexif\n1 4\n49492a00\n"[..],
+            b"\nexif\n\n",
+            b"\nexif\n4x\n",
+        ] {
+            assert!(decode_raw_profile(bad, false, 1 << 20).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_compressed_profile_must_end_its_stream() {
+        // Over 4 KiB of text, so the declared bytes come before the end.
+        let mut text = b"\nexif\n4\n49492a00\n".to_vec();
+        text.resize(text.len() + 8192, b' ');
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
+        assert_eq!(
+            decode_raw_profile(&compressed, true, 1 << 20).unwrap(),
+            b"II*\0"
+        );
+        // Its checksum damaged, or cut before it: refused.
+        let mut damaged = compressed.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xFF;
+        let cut: Vec<u8> = compressed[..compressed.len() - 4].to_vec();
+        for bad in [damaged, cut] {
+            assert!(decode_raw_profile(&bad, true, 1 << 20).is_err());
+        }
+    }
+}

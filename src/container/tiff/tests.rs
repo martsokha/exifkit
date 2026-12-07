@@ -76,7 +76,14 @@ mod blocks {
                     out.extend_from_slice(&[0; 4]);
                     continue;
                 }
-                out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                // The count is in values of the type, not bytes.
+                let size = match ty {
+                    3 | 8 => 2,
+                    4 | 9 | 11 | 13 => 4,
+                    5 | 10 | 12 => 8,
+                    _ => 1,
+                };
+                out.extend_from_slice(&((value.len() / size) as u32).to_le_bytes());
                 if value.len() <= 4 {
                     // Inline, in the entry's value field.
                     let mut field = [0u8; 4];
@@ -638,6 +645,83 @@ mod blocks {
             Err(Error::Unsupported { .. })
         ));
     }
+
+    #[test]
+    fn an_exif_pointer_stored_as_bytes_is_listed() {
+        // IFD0's Exif pointer as one BYTE (offset 26), as some writers store
+        // it and the model reads it: its Exif IFD is listed, so a strip that
+        // rejects Exif is refused.
+        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        data.extend_from_slice(&[0x69, 0x87, 1, 0, 1, 0, 0, 0, 26, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[0; 6]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Exif]);
+        assert!(matches!(
+            strip(&data, rendering),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn a_subifd_two_ifds_share_refuses_the_strip() {
+        // IFD0 { SubIFDs → 56, XMP } chained to IFD1 { SubIFDs → 56 }, and an
+        // empty IFD at 56: the model keeps one link to it, so the rewrite
+        // would drop the other.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
+        data.extend_from_slice(&[38, 0, 0, 0]);
+        data.extend_from_slice(&[1, 0]);
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[0; 6]);
+        assert_eq!(data.len(), 62);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    /// IFD0 with XMP, chained to IFD1 with JPEGInterchangeFormat at each of
+    /// `offsets` and a length of 4, and a 4-byte thumbnail at 74 (IFD1's
+    /// entries are three, so the thumbnail follows IFD1 at 74 either way).
+    fn with_thumbnail_offsets(offsets: [u32; 2]) -> Vec<u8> {
+        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 26, 0, 0, 0]);
+        data.extend_from_slice(&32u32.to_le_bytes());
+        data.extend_from_slice(b"<x:x/>");
+        data.extend_from_slice(&3u16.to_le_bytes());
+        for offset in offsets {
+            data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0]);
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(data.len(), 74);
+        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
+        data
+    }
+
+    #[test]
+    fn two_different_thumbnail_offsets_refuse_the_strip() {
+        // The second offset points elsewhere: the rewrite would lose it.
+        let data = with_thumbnail_offsets([74, 70]);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn two_equal_thumbnail_offsets_strip() {
+        // The same offset twice: nothing is lost, so stripping the XMP works
+        // and keeps the thumbnail.
+        let data = with_thumbnail_offsets([74, 74]);
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        assert_eq!(exif.thumbnail(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
+    }
 }
 
 mod extras {
@@ -664,5 +748,148 @@ mod extras {
         let mut input = Unmeasured(Slice(tiff));
         assert!(super::super::Tiff::xmp(&mut input).is_err());
         assert!(super::super::Tiff::icc(&mut input).is_err());
+    }
+}
+
+#[cfg(feature = "std")]
+mod large {
+    use alloc::vec::Vec;
+
+    use crate::container::blocks_from;
+    use crate::error::Error;
+
+    /// A stream of `len` bytes, zeros but for `head` at the start and
+    /// `tail` at the end.
+    struct Sparse {
+        head: Vec<u8>,
+        tail: Vec<u8>,
+        len: u64,
+        at: u64,
+    }
+
+    impl std::io::Read for Sparse {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf
+                .len()
+                .min(usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX));
+            let tail_at = self.len - self.tail.len() as u64;
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                let at = self.at + i as u64;
+                *byte = if at < self.head.len() as u64 {
+                    self.head[at as usize]
+                } else if at >= tail_at {
+                    self.tail[(at - tail_at) as usize]
+                } else {
+                    0
+                };
+            }
+            self.at += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Sparse {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.at = match to {
+                std::io::SeekFrom::Start(at) => at,
+                std::io::SeekFrom::End(back) => self.len.saturating_add_signed(back),
+                std::io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+            };
+            Ok(self.at)
+        }
+    }
+
+    #[test]
+    fn a_subifd_table_crossing_4_gib_is_an_error() {
+        // IFD0's SubIFDs: 4 LONGs at 2^32 - 8, in a file 8 bytes past
+        // 4 GiB. The last two cannot be read with a TIFF offset.
+        let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        head.extend_from_slice(&[0x4A, 0x01, 4, 0, 4, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
+        head.extend_from_slice(&[0, 0, 0, 0]);
+        let stream = Sparse {
+            head,
+            tail: Vec::new(),
+            len: (1 << 32) + 8,
+            at: 0,
+        };
+        assert!(matches!(blocks_from(stream), Err(Error::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_tiff_of_4_gib_is_not_rewritten() {
+        // IFD0 with XMP, in a file 4 GiB long: listing works, but neither a
+        // strip nor a write rewrites it.
+        let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        head.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
+        head.extend_from_slice(&[0, 0, 0, 0]);
+        let stream = || Sparse {
+            head: head.clone(),
+            tail: Vec::new(),
+            len: 1 << 32,
+            at: 0,
+        };
+        assert_eq!(blocks_from(stream()).unwrap().len(), 1);
+        let unsupported =
+            |result: crate::error::Result<()>| matches!(result, Err(Error::Unsupported { .. }));
+        let strip = crate::container::strip_stream(stream(), std::io::sink(), |_| false).map(drop);
+        assert!(unsupported(strip));
+        let write =
+            crate::ExifWriter::new().write_stream(&crate::Exif::new(), stream(), std::io::sink());
+        assert!(unsupported(write));
+    }
+
+    /// A stream whose reads past `fail_from` fail.
+    struct Failing<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        fail_from: u64,
+    }
+
+    impl std::io::Read for Failing<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() >= self.fail_from {
+                return Err(std::io::Error::other("disk gone"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::Seek for Failing<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_in_a_subifd_table_is_an_io_error() {
+        // IFD0's SubIFDs: 2 LONGs at 8192, a page the stream cannot read.
+        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 2, 0, 0, 0, 0, 0x20, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.resize(8192 + 8, 0);
+        let stream = Failing {
+            inner: std::io::Cursor::new(&data),
+            fail_from: 4096,
+        };
+        let result = blocks_from(stream);
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_large_file_written_from_a_small_source_is_not_refused() {
+        // The file is 4 GiB, but the caller's source is what the write
+        // copies from, and it is small.
+        let source: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        let stream = Sparse {
+            head: source.to_vec(),
+            tail: Vec::new(),
+            len: 1 << 32,
+            at: 0,
+        };
+        let mut out = Vec::new();
+        crate::ExifWriter::new()
+            .source(source)
+            .write_stream(&crate::Exif::new(), stream, &mut out)
+            .unwrap();
+        assert!(out.starts_with(b"II*\0"));
     }
 }

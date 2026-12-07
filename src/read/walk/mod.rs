@@ -406,12 +406,24 @@ impl<'a, 'o> Walker<'a, 'o> {
         };
 
         if kind == IfdKind::Thumbnail && self.options.load_thumbnail {
-            if tag == Tag::JPEG_INTERCHANGE_FORMAT {
-                thumbnail.offset = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
-                return;
-            }
-            if tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH {
-                thumbnail.length = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
+            let slot = match tag {
+                Tag::JPEG_INTERCHANGE_FORMAT => Some(&mut thumbnail.offset),
+                Tag::JPEG_INTERCHANGE_FORMAT_LENGTH => Some(&mut thumbnail.length),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                // As for any repeated tag, the first is used and the others
+                // are kept as duplicates.
+                if slot.is_some() {
+                    self.report(
+                        Diagnostic::new(DiagnosticKind::DuplicateTag)
+                            .in_ifd(kind)
+                            .for_tag(tag),
+                    );
+                    ifd.duplicates.push(Entry::new(tag, value));
+                } else {
+                    *slot = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
+                }
                 return;
             }
         }

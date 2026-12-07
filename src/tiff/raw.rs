@@ -183,7 +183,8 @@ impl<'a> RawEntry<'a> {
     }
 
     /// The offset at `index` of an IFD pointer entry, decoded by its type:
-    /// LONG and IFD, or SHORT, which some writers use and the model accepts.
+    /// LONG and IFD, or SHORT, BYTE or UNDEFINED, which some writers use and
+    /// the model accepts alike.
     /// Read on its own, so a long table is never held. `None` for another
     /// type, or an offset past the end.
     #[cfg(feature = "tiff")]
@@ -194,6 +195,13 @@ impl<'a> RawEntry<'a> {
         }
         let start = self.data_offset().ok()?;
         match self.ty()? {
+            // As the walker reads them: a value a byte, for writers that
+            // store pointers as bytes.
+            Type::Byte | Type::Undefined => self
+                .reader
+                .bytes(start.checked_add(index)?, 1)
+                .and_then(|byte| byte.first().copied())
+                .map(u32::from),
             Type::Short => self
                 .reader
                 .u16(start.checked_add(index.checked_mul(2)?)?)

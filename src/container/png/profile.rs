@@ -37,6 +37,9 @@ struct Text<'a, I> {
     total: usize,
     cap: usize,
     ended: bool,
+    /// Whether a compressed text reached its stream's end, where zlib
+    /// checks its checksum.
+    complete: bool,
 }
 
 impl<'a, I: Input> Text<'a, I> {
@@ -51,6 +54,7 @@ impl<'a, I: Input> Text<'a, I> {
             total: 0,
             cap,
             ended: false,
+            complete: false,
         }
     }
 
@@ -99,9 +103,13 @@ impl<'a, I: Input> Text<'a, I> {
         out.truncate(result.bytes_written);
         self.ready = out;
         match result.status {
-            Ok(MZStatus::StreamEnd) => self.ended = true,
-            // No progress and nothing left to read: the stream ends here,
-            // cut short. Its text is what came out.
+            Ok(MZStatus::StreamEnd) => {
+                self.ended = true;
+                self.complete = true;
+            }
+            // No progress and nothing left to read: the stream is cut
+            // short. Its text ends with what came out, which is enough to
+            // tell a profile's kind; `Profile::finish` refuses it.
             Ok(_) if result.bytes_written == 0 && self.stored.is_empty() => {
                 self.ended = true;
             }
@@ -168,15 +176,29 @@ impl<'a, I: Input> Profile<'a, I> {
                 return Err(malformed("malformed PNG raw profile"));
             }
         }
-        let mut digits = Vec::new();
-        let declared = line(&mut text, |b| digits.push(b))?
-            .and_then(|()| core::str::from_utf8(&digits).ok()?.trim().parse().ok())
-            .ok_or_else(|| malformed("malformed PNG raw profile length"))?;
+        let declared = length(&mut text)?;
         Ok(Self {
             text,
             declared,
             decoded: 0,
         })
+    }
+
+    /// Reads the rest of the text, past the declared bytes, and makes sure
+    /// it is whole: a compressed one must reach its stream's end, so a
+    /// damaged or cut stream (its checksum is at the end) is not taken for
+    /// a profile.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] for a compressed stream that does not end, and
+    /// the errors of reading the text, its cap included.
+    pub(super) fn finish(mut self) -> Result<()> {
+        while self.text.next()?.is_some() {}
+        if self.text.inflater.is_some() && !self.text.complete {
+            return Err(malformed("truncated or damaged zlib data in PNG chunk"));
+        }
+        Ok(())
     }
 
     /// The length the profile declares.
@@ -225,6 +247,31 @@ fn line<I: Input>(text: &mut Text<'_, I>, mut each: impl FnMut(u8)) -> Result<Op
     }
 }
 
+/// Reads the length line of `text`: a decimal number, with whitespace
+/// around it, parsed as it is read, so no amount of whitespace is held.
+fn length<I: Input>(text: &mut Text<'_, I>) -> Result<usize> {
+    let bad = || malformed("malformed PNG raw profile length");
+    let mut value: Option<usize> = None;
+    let mut after_digits = false;
+    loop {
+        match text.next()?.ok_or_else(bad)? {
+            b'\n' => return value.ok_or_else(bad),
+            byte if byte.is_ascii_whitespace() => after_digits = value.is_some(),
+            byte @ b'0'..=b'9' if !after_digits => {
+                let digit = usize::from(byte - b'0');
+                value = Some(
+                    value
+                        .unwrap_or(0)
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(digit))
+                        .ok_or_else(bad)?,
+                );
+            }
+            _ => return Err(bad()),
+        }
+    }
+}
+
 const fn malformed(reason: &'static str) -> Error {
     Error::Malformed { offset: 0, reason }
 }
@@ -247,5 +294,6 @@ pub(super) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<
     while let Some(byte) = profile.next()? {
         out.push(byte);
     }
+    profile.finish()?;
     Ok(out)
 }

@@ -731,3 +731,21 @@ fn a_value_ending_past_4_gib_records_its_range() {
     assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
     assert_eq!(entry.at, Some(0xFFFF_FFF8..1 << 32));
 }
+
+#[test]
+fn a_repeated_thumbnail_offset_keeps_the_first() {
+    // IFD0 (empty) chained to IFD1 with JPEGInterchangeFormat twice (at 8,
+    // then at 0) and JPEGInterchangeFormatLength 4: the first is used, the
+    // second kept as a duplicate.
+    let mut data = b"II*\0\x08\0\0\0\0\0\x0E\0\0\0".to_vec();
+    data.extend_from_slice(&3u16.to_le_bytes());
+    data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+    data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
+    data.extend_from_slice(&[0, 0, 0, 0]);
+    let (exif, diagnostics) = read(&data);
+    assert_eq!(exif.thumbnail(), Some(&data[8..12]));
+    assert!(diagnostics.contains(DiagnosticKind::DuplicateTag));
+    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+    assert_eq!(ifd1.duplicates().len(), 1);
+}

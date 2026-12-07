@@ -43,12 +43,16 @@ impl Container for Tiff {
     /// the pieces then copy from that source, not from the file.
     fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
         let magic = magic(input)?;
+        // Checked on what the rewrite copies from: the caller's source, or
+        // the file itself.
         if let Some(source) = options.source {
+            addressable(u64::try_from(source.len()).unwrap_or(u64::MAX))?;
             return exif
                 .tiff_pieces(options, &source, magic)
                 .map(Pieces::reading_source);
         }
         let len = input.known_len()?;
+        addressable(len)?;
         let paged = Paged::new(input, len);
         let pieces = exif.tiff_pieces(options, &paged, magic);
         if let Some(err) = paged.take_error() {
@@ -67,6 +71,7 @@ impl Container for Tiff {
     /// does.
     fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = input.known_len()?;
+        addressable(len)?;
         let paged = Paged::new(input, len);
         let pieces = (|| {
             let header = Header::parse(&paged.header()?)?;
@@ -105,6 +110,23 @@ impl Container for Tiff {
     fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
         tag(input, Tag::INTER_COLOR_PROFILE.id())
     }
+}
+
+/// Refuses to rewrite a TIFF file of 4 GiB or more. A TIFF offset cannot
+/// reach past 4 GiB, and the rewrite keeps the bytes it does not account
+/// for (vendor data a private tag points at) only within that reach, so
+/// such a file would lose them.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for a file of `len` bytes over that.
+fn addressable(len: u64) -> Result<()> {
+    if len > u64::from(u32::MAX) {
+        return Err(Error::Unsupported {
+            what: "rewriting a TIFF file of 4 GiB or more",
+        });
+    }
+    Ok(())
 }
 
 /// The magic number of the TIFF file behind `input`: 42, or a raw format's.
@@ -221,7 +243,8 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
                     // The same bytes read as SHORT and as LONG offsets are
                     // two tables; LONG and IFD read alike.
                     let width = match entry.ty() {
-                        Some(crate::tiff::Type::Short) => 2u8,
+                        Some(crate::tiff::Type::Byte | crate::tiff::Type::Undefined) => 1u8,
+                        Some(crate::tiff::Type::Short) => 2,
                         Some(crate::tiff::Type::Long | crate::tiff::Type::Ifd) => 4,
                         _ => continue,
                     };
@@ -232,10 +255,20 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
                     if table_bytes > len {
                         return Err(Error::malformed(u64::from(start), "SubIFD tables overlap"));
                     }
+                    // The table is in the file, so every offset in it is
+                    // read; one that cannot be (past 4 GiB, where a TIFF
+                    // offset cannot reach) is an error, never a shorter list.
                     for index in 0..entry.count {
-                        if let Some(offset) = entry.pointer(index) {
-                            enqueue(offset, &mut queue)?;
-                        }
+                        let Some(offset) = entry.pointer(index) else {
+                            if let Some(err) = paged.take_error() {
+                                return Err(err);
+                            }
+                            return Err(Error::malformed(
+                                u64::from(start),
+                                "SubIFD table cannot be read whole",
+                            ));
+                        };
+                        enqueue(offset, &mut queue)?;
                     }
                     continue;
                 }
@@ -288,15 +321,16 @@ const fn block_tag(kind: BlockKind) -> Option<Tag> {
 /// Makes sure the model read every IFD of the file, so a rewrite from it
 /// loses none, whatever blocks it holds. A read that stopped at a limit
 /// missed the IFDs past it ([`Error::LimitExceeded`]); one that dropped an
-/// IFD (too corrupt to read, or a second Exif or GPS IFD) lost it
-/// ([`Error::Unsupported`]).
+/// IFD (too corrupt to read, or a second Exif or GPS IFD) lost it, and one
+/// that reached an IFD twice (a SubIFD two IFDs share, or a loop) keeps
+/// only one way to it ([`Error::Unsupported`]).
 fn holds_the_whole_file(diagnostics: &crate::diagnostic::Diagnostics) -> Result<()> {
     use crate::diagnostic::DiagnosticKind;
 
     for diagnostic in diagnostics {
         match diagnostic.kind {
             DiagnosticKind::LimitExceeded(limit) => return Err(Error::LimitExceeded(limit)),
-            DiagnosticKind::CorruptIfd | DiagnosticKind::DuplicateIfd => {
+            DiagnosticKind::CorruptIfd | DiagnosticKind::DuplicateIfd | DiagnosticKind::Cycle => {
                 return Err(Error::Unsupported {
                     what: "stripping a TIFF file with an IFD the rewrite would drop",
                 });
@@ -355,8 +389,15 @@ impl Strip<'_> {
     /// A data reference pointing outside the file is dropped too, but its
     /// data was never there.
     fn check_writable(&self) -> Result<()> {
-        use crate::value::Value;
+        use crate::value::{FromValue, Value};
 
+        // An extracted thumbnail's references are no entries: the model
+        // keeps the thumbnail, and the offset it was read from.
+        let extracted = |tag: Tag| match tag {
+            Tag::JPEG_INTERCHANGE_FORMAT => self.exif.layout.as_ref()?.thumbnail,
+            Tag::JPEG_INTERCHANGE_FORMAT_LENGTH => u32::try_from(self.exif.thumbnail()?.len()).ok(),
+            _ => None,
+        };
         for ifd in self.exif.ifds() {
             let unknown = ifd
                 .entries()
@@ -365,7 +406,11 @@ impl Strip<'_> {
             let lost_copy = ifd
                 .duplicates()
                 .iter()
-                .any(|copy| ifd.entry(copy.tag()).map(|kept| kept.value()) != Some(copy.value()));
+                .any(|copy| match ifd.entry(copy.tag()) {
+                    Some(kept) => kept.value() != copy.value(),
+                    None => extracted(copy.tag())
+                        .is_none_or(|kept| u32::from_value(copy.value()).ok() != Some(kept)),
+                });
             if unknown || lost_copy {
                 return Err(Error::Unsupported {
                     what: "stripping a TIFF file with an entry the rewrite cannot keep (of an unknown type, or a repeated tag)",
