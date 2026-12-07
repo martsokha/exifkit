@@ -77,6 +77,7 @@ impl Container for Tiff {
             let header = Header::parse(&paged.header()?)?;
             let reader = View::paged(&paged, header.byte_order);
             let (exif, diagnostics) = ExifReader::new().walk(reader, header.ifd0_offset);
+            check_links(reader, &exif)?;
             // Where IFD0 itself points for Exif and GPS: the only Exif and
             // GPS IFDs the rewrite keeps where they were.
             let ifd0_pointers = crate::tiff::RawIfd::parse(reader, header.ifd0_offset)
@@ -316,6 +317,50 @@ const fn block_tag(kind: BlockKind) -> Option<Tag> {
         BlockKind::Icc => Some(BLOCK_TAGS[3]),
         _ => None,
     }
+}
+
+/// Makes sure the file has no link the model drops, which the rewrite would
+/// lose without a block to report: the rewrite puts the Exif and GPS
+/// pointers in IFD0 only, and gives an IFD outside the IFD0 chain no next
+/// IFD. Read from the file, IFD by IFD, since the model keeps neither.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for an Exif or GPS pointer outside IFD0 (shared
+/// with IFD0's or not), or an IFD that a SubIFD, Exif, GPS or Interop IFD
+/// chains to.
+fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
+    use crate::ifd::IfdKind;
+    use crate::tiff::RawIfd;
+
+    for ifd in exif.ifds() {
+        let Some(raw) = ifd.offset().and_then(|offset| RawIfd::parse(view, offset)) else {
+            continue;
+        };
+        if ifd.kind() != IfdKind::Primary
+            && raw.entries().any(|e| {
+                e.tag == Tag::EXIF_IFD_POINTER.id() || e.tag == Tag::GPS_INFO_IFD_POINTER.id()
+            })
+        {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file with an Exif or GPS pointer outside IFD0",
+            });
+        }
+        let in_chain = matches!(
+            ifd.kind(),
+            IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_)
+        );
+        if !in_chain
+            && raw
+                .next()
+                .is_some_and(|next| RawIfd::parse(view, next).is_some())
+        {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file with an IFD chained after a SubIFD, Exif, GPS or Interop IFD",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Makes sure the model read every IFD of the file, so a rewrite from it

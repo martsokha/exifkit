@@ -722,6 +722,43 @@ mod blocks {
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(exif.thumbnail(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
     }
+
+    #[test]
+    fn an_ifd_chained_after_a_subifd_refuses_the_strip() {
+        // IFD0 { SubIFDs → 38, XMP }; the SubIFD at 38 chains to an empty
+        // IFD at 44, which the model does not follow: the rewrite would make
+        // it unreachable.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 44, 0, 0, 0]);
+        data.extend_from_slice(&[0; 6]);
+        assert_eq!(data.len(), 50);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn an_exif_ifd_two_pages_share_refuses_the_strip() {
+        // IFD0 { Exif → 56, XMP } chained to IFD1 { Exif → 56 }: the rewrite
+        // keeps only IFD0's pointer, so page 2 would lose its Exif.
+        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
+        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
+        data.extend_from_slice(&[38, 0, 0, 0]);
+        data.extend_from_slice(&[1, 0]);
+        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&[0; 6]);
+        assert_eq!(data.len(), 62);
+        assert!(matches!(
+            strip(&data, with_exif_but_not_xmp),
+            Err(Error::Unsupported { .. })
+        ));
+    }
 }
 
 mod extras {
