@@ -52,13 +52,14 @@ jxl-brob = ["jxl", "std", "dep:brotli-decompressor"]
 # Integrations.
 serde = []
 jiff = []
-chrono = []
+chrono = ["dep:chrono"]
 
 [dependencies]
 # Optional dependencies, each behind the feature that needs it. The default
 # build stays dependency-free.
 miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 brotli-decompressor = { version = "6", optional = true }
+chrono = { version = "0.4", optional = true, default-features = false, features = ["alloc"] }
 
 # The corpus tests read every container, and stream through `Reader::read_from`.
 [[test]]

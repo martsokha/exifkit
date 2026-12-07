@@ -154,7 +154,7 @@ It is copyrighted, so it is not included in this repository.
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |
 | `serde`      | no      | Reserved: `Serialize`/`Deserialize` for the model    |
 | `jiff`       | no      | Reserved: conversions to and from `jiff` types       |
-| `chrono`     | no      | Reserved: conversions to and from `chrono` types     |
+| `chrono`     | no      | Conversions to and from `chrono` types (`no_std + alloc`) |
 
 ## Changelog
 

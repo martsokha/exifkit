@@ -110,6 +110,20 @@ impl SubSec {
         let scale = 10u32.pow(9u32.saturating_sub(u32::from(self.digits)));
         self.value.saturating_mul(scale)
     }
+
+    #[cfg(feature = "chrono")]
+    fn from_nanos(nanos: u32) -> Option<Self> {
+        if nanos == 0 || nanos >= 1_000_000_000 {
+            return None;
+        }
+        let mut value = nanos;
+        let mut digits = 9u8;
+        while digits > 1 && value.is_multiple_of(10) {
+            value /= 10;
+            digits -= 1;
+        }
+        Some(Self { value, digits })
+    }
 }
 
 impl fmt::Display for SubSec {
@@ -230,6 +244,127 @@ impl FromValue for DateTime {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         let text = value.text().ok_or(ValueError::InvalidText)?;
         Self::parse(text)?.ok_or(ValueError::Invalid)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<Offset> for chrono::FixedOffset {
+    type Error = ValueError;
+
+    fn try_from(offset: Offset) -> Result<Self, Self::Error> {
+        Self::east_opt(i32::from(offset.minutes()) * 60).ok_or(ValueError::OutOfRange)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<chrono::FixedOffset> for Offset {
+    type Error = ValueError;
+
+    fn try_from(offset: chrono::FixedOffset) -> Result<Self, Self::Error> {
+        let secs = offset.local_minus_utc();
+        if secs % 60 != 0 {
+            return Err(ValueError::OutOfRange);
+        }
+        i16::try_from(secs / 60)
+            .ok()
+            .and_then(Self::from_minutes)
+            .ok_or(ValueError::OutOfRange)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<DateTime> for chrono::NaiveDateTime {
+    type Error = ValueError;
+
+    fn try_from(dt: DateTime) -> Result<Self, Self::Error> {
+        let date = chrono::NaiveDate::from_ymd_opt(
+            i32::from(dt.year),
+            u32::from(dt.month),
+            u32::from(dt.day),
+        )
+        .ok_or(ValueError::Invalid)?;
+        let subsec_nanos = dt.subsec.map_or(0, SubSec::nanos);
+        let (second, nano) = match dt.second {
+            0..=59 => (u32::from(dt.second), subsec_nanos),
+            60 => (59, 1_000_000_000 + subsec_nanos),
+            _ => return Err(ValueError::Invalid),
+        };
+        let time = chrono::NaiveTime::from_hms_nano_opt(
+            u32::from(dt.hour),
+            u32::from(dt.minute),
+            second,
+            nano,
+        )
+        .ok_or(ValueError::Invalid)?;
+        Ok(Self::new(date, time))
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<chrono::NaiveDateTime> for DateTime {
+    type Error = ValueError;
+
+    fn try_from(dt: chrono::NaiveDateTime) -> Result<Self, Self::Error> {
+        use chrono::{Datelike as _, Timelike as _};
+
+        let year = u16::try_from(dt.year())
+            .ok()
+            .filter(|&y| y <= 9999)
+            .ok_or(ValueError::OutOfRange)?;
+        let month = u8::try_from(dt.month()).map_err(|_| ValueError::OutOfRange)?;
+        let day = u8::try_from(dt.day()).map_err(|_| ValueError::OutOfRange)?;
+        let hour = u8::try_from(dt.hour()).map_err(|_| ValueError::OutOfRange)?;
+        let minute = u8::try_from(dt.minute()).map_err(|_| ValueError::OutOfRange)?;
+        let raw_nanos = dt.nanosecond();
+        let (second, frac_nanos) = if raw_nanos >= 1_000_000_000 {
+            let frac = raw_nanos - 1_000_000_000;
+            if frac >= 1_000_000_000 || dt.second() != 59 {
+                return Err(ValueError::OutOfRange);
+            }
+            (60, frac)
+        } else {
+            let sec = u8::try_from(dt.second()).map_err(|_| ValueError::OutOfRange)?;
+            (sec, raw_nanos)
+        };
+        Ok(Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            subsec: SubSec::from_nanos(frac_nanos),
+            offset: None,
+        })
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<DateTime> for chrono::DateTime<chrono::FixedOffset> {
+    type Error = ValueError;
+
+    fn try_from(dt: DateTime) -> Result<Self, Self::Error> {
+        use chrono::TimeZone as _;
+
+        let offset = dt.offset.ok_or(ValueError::Invalid)?;
+        let fixed = chrono::FixedOffset::try_from(offset)?;
+        let naive = chrono::NaiveDateTime::try_from(dt)?;
+        fixed
+            .from_local_datetime(&naive)
+            .single()
+            .ok_or(ValueError::Invalid)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl TryFrom<chrono::DateTime<chrono::FixedOffset>> for DateTime {
+    type Error = ValueError;
+
+    fn try_from(dt: chrono::DateTime<chrono::FixedOffset>) -> Result<Self, Self::Error> {
+        let offset = Offset::try_from(*dt.offset())?;
+        let mut out = Self::try_from(dt.naive_local())?;
+        out.offset = Some(offset);
+        Ok(out)
     }
 }
 
@@ -393,5 +528,121 @@ mod tests {
         assert_eq!(short.nanos(), 500_000_000);
         assert_eq!(padded.nanos(), 50_000_000);
         assert_eq!(padded.to_string(), "05");
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn chrono_offset_roundtrip_and_errors() {
+        for minutes in [0, 540, -210, 23 * 60 + 59, -(23 * 60 + 59)] {
+            let offset = Offset::from_minutes(minutes).unwrap();
+            let fixed = chrono::FixedOffset::try_from(offset).unwrap();
+            assert_eq!(fixed.local_minus_utc(), i32::from(minutes) * 60);
+            assert_eq!(Offset::try_from(fixed), Ok(offset));
+        }
+        let non_minute = chrono::FixedOffset::east_opt(90).unwrap();
+        assert_eq!(Offset::try_from(non_minute), Err(ValueError::OutOfRange));
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn chrono_naive_datetime_conversions() {
+        use chrono::{Datelike as _, Timelike as _};
+
+        let mut dt = DateTime::parse("2026:01:30 12:34:56").unwrap().unwrap();
+        dt.subsec = SubSec::parse("05").unwrap();
+        let naive = chrono::NaiveDateTime::try_from(dt).unwrap();
+        assert_eq!((naive.year(), naive.month(), naive.day()), (2026, 1, 30));
+        assert_eq!((naive.hour(), naive.minute(), naive.second()), (12, 34, 56));
+        assert_eq!(naive.nanosecond(), 50_000_000);
+
+        let back = DateTime::try_from(naive).unwrap();
+        assert_eq!(back, dt);
+        assert_eq!(back.subsec.unwrap().to_string(), "05");
+
+        // SubSec exact digits without trailing zeros.
+        for (text, nanos) in [
+            ("5", 500_000_000),
+            ("05", 50_000_000),
+            ("12", 120_000_000),
+            ("000000001", 1),
+        ] {
+            let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).unwrap();
+            let t = chrono::NaiveTime::from_hms_nano_opt(12, 0, 0, nanos).unwrap();
+            let parsed = DateTime::try_from(chrono::NaiveDateTime::new(d, t)).unwrap();
+            assert_eq!(parsed.subsec.unwrap().to_string(), text);
+        }
+
+        // Leap second (second == 60) with fractional seconds.
+        let mut leap = DateTime::parse("2016:12:31 23:59:60").unwrap().unwrap();
+        leap.subsec = SubSec::parse("25").unwrap();
+        let chrono_leap = chrono::NaiveDateTime::try_from(leap).unwrap();
+        assert_eq!(chrono_leap.second(), 59);
+        assert_eq!(chrono_leap.nanosecond(), 1_250_000_000);
+        assert_eq!(DateTime::try_from(chrono_leap), Ok(leap));
+
+        // Invalid Exif DateTime -> ValueError::Invalid.
+        let bad_month = DateTime { month: 13, ..dt };
+        let bad_day = DateTime {
+            month: 2,
+            day: 30,
+            ..dt
+        };
+        let bad_sec = DateTime { second: 61, ..dt };
+        for bad in [bad_month, bad_day, bad_sec] {
+            assert_eq!(
+                chrono::NaiveDateTime::try_from(bad),
+                Err(ValueError::Invalid)
+            );
+        }
+
+        // Out-of-range chrono year -> ValueError::OutOfRange.
+        for y in [-1, 10_000] {
+            let d = chrono::NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
+            let t = chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap();
+            assert_eq!(
+                DateTime::try_from(chrono::NaiveDateTime::new(d, t)),
+                Err(ValueError::OutOfRange)
+            );
+        }
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn chrono_fixed_offset_datetime_conversions() {
+        use chrono::TimeZone as _;
+
+        let mut dt = DateTime::parse("2026:01:30 12:34:56").unwrap().unwrap();
+        dt.subsec = SubSec::parse("12").unwrap();
+        dt.offset = Offset::from_minutes(9 * 60);
+
+        let fixed_dt = chrono::DateTime::<chrono::FixedOffset>::try_from(dt).unwrap();
+        assert_eq!(fixed_dt.offset().local_minus_utc(), 9 * 3600);
+        assert_eq!(DateTime::try_from(fixed_dt), Ok(dt));
+
+        // Missing offset fails.
+        let no_offset = DateTime { offset: None, ..dt };
+        assert_eq!(
+            chrono::DateTime::<chrono::FixedOffset>::try_from(no_offset),
+            Err(ValueError::Invalid)
+        );
+
+        // Leap second with offset roundtrips.
+        let mut leap = DateTime::parse("2016:12:31 23:59:60").unwrap().unwrap();
+        leap.offset = Some(Offset::UTC);
+        let chrono_leap = chrono::DateTime::<chrono::FixedOffset>::try_from(leap).unwrap();
+        assert_eq!(DateTime::try_from(chrono_leap), Ok(leap));
+
+        // Non-whole-minute FixedOffset fails.
+        let non_minute = chrono::FixedOffset::east_opt(30).unwrap();
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).unwrap();
+        let t = chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+        let bad_offset_dt = non_minute
+            .from_local_datetime(&chrono::NaiveDateTime::new(d, t))
+            .single()
+            .unwrap();
+        assert_eq!(
+            DateTime::try_from(bad_offset_dt),
+            Err(ValueError::OutOfRange)
+        );
     }
 }
