@@ -29,7 +29,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std", "jpeg", "tiff", "png", "webp", "heif", "jxl"]
 
 # `Read + Seek` APIs and `std::error::Error`. Without it the crate is `no_std + alloc`.
-std = []
+std = ["serde?/std", "jiff?/std"]
 
 # Containers.
 jpeg = ["container"]
@@ -50,15 +50,18 @@ png-legacy = ["png", "inflate"]
 jxl-brob = ["jxl", "std", "dep:brotli-decompressor"]
 
 # Integrations.
-serde = []
-jiff = []
-chrono = []
+# `Serialize`/`Deserialize` for the model, values, tags, diagnostics and blocks.
+serde = ["dep:serde"]
+# Conversions between `value::DateTime`/`Offset` and `jiff`'s types.
+jiff = ["dep:jiff"]
 
 [dependencies]
 # Optional dependencies, each behind the feature that needs it. The default
 # build stays dependency-free.
 miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 brotli-decompressor = { version = "6", optional = true }
+serde = { version = "1.0", optional = true, default-features = false, features = ["alloc", "derive"] }
+jiff = { version = "1.1", optional = true, default-features = false, features = ["alloc"] }
 
 # The corpus tests read every container, and stream through `Reader::read_from`.
 [[test]]
@@ -75,6 +78,8 @@ required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
 
 [dev-dependencies]
 serde_json = { version = "1.0" }
+# A binary serde format that cannot describe itself, for the `serde` tests.
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 [lints.rust]
 unsafe_code = "forbid"

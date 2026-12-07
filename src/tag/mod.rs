@@ -24,6 +24,7 @@ use crate::tiff::Type;
 ///
 /// [`Main`]: Namespace::Main
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Namespace {
     /// Tags of IFD0, IFD1, the Exif IFD and SubIFDs.
@@ -40,6 +41,7 @@ pub enum Namespace {
 /// [`Tag::ORIENTATION`]. Unknown tags are just as valid: build them with
 /// [`Tag::new`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tag {
     ns: Namespace,
     id: u16,
@@ -204,6 +206,7 @@ pub enum Origin {
 /// [`Exif::retain`](crate::Exif::retain) any other combination is a filter.
 /// Unknown tags have no category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Category {
     /// How this file stores the pixels: size, samples, compression, strips

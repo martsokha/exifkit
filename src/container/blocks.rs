@@ -11,6 +11,7 @@ use crate::error::Result;
 
 /// One metadata block in a file: what it holds, and the bytes it occupies.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Block {
     /// What the block holds.
@@ -24,6 +25,7 @@ pub struct Block {
 
 /// What a metadata [`Block`] holds: Exif, XMP, ICC, a comment and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum BlockKind {
     /// Exif: a JPEG APP1 Exif segment, a PNG `eXIf` chunk or legacy

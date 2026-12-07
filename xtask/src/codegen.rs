@@ -268,7 +268,28 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
             let _ = writeln!(w, "/// Used by {}.", links.join(", "));
         }
     }
+    line(w, "///");
+    line(
+        w,
+        "/// With `serde`, a value is the number the tag holds, so a renamed variant \
+         keeps its",
+    );
+    line(
+        w,
+        "/// stored form. `Other(n)` for a number with a variant of its own reads back \
+         as that",
+    );
+    line(w, "/// variant.");
     line(w, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]");
+    line(
+        w,
+        "#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]",
+    );
+    // As the number the tag holds: stable when a variant is renamed.
+    line(
+        w,
+        "#[cfg_attr(feature = \"serde\", serde(from = \"u16\", into = \"u16\"))]",
+    );
     line(w, "#[non_exhaustive]");
     let _ = writeln!(w, "pub enum {name} {{");
     for v in &e.values {

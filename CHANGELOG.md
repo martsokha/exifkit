@@ -112,6 +112,30 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - Each has a stream version (`exif_from`, `blocks_from`, `strip_stream`, …)
   that reads only what the slice version would.
 
+#### Integrations
+
+- `serde`: `Serialize` and `Deserialize` for the model (`Exif`, `Ifd`,
+  `Entry`, `IfdKind`), values (`Value`, rationals, `DateTime`, `Altitude`,
+  `EncodedText`, `Copyright` and the value enums such as `Orientation`, as
+  the numbers the tags hold),
+  tags (`Tag`, `Namespace`, `Category`), diagnostics and container blocks.
+  A model serializes its content, not where things sat in the source. One
+  deserialized is refused if a read could not give it and the writer could
+  not place it (two IFDs of a kind, a tag in another IFD's namespace, an IFD
+  with a parent it cannot have, a SubIFD whose parents loop), and is sorted
+  as a read leaves it. `Offset` and `SubSec` are the text the tags hold
+  (`"+09:00"`, `"05"`), and only that exact text is read back. In a text
+  format a NaN or infinite float is its bit pattern in hex, so it survives
+  with its payload; a binary format carries the float itself. `EncodedText`
+  must match its encoding.
+- `jiff`: conversions between `DateTime` and `jiff`'s `civil::DateTime`,
+  `Timestamp` and `ZonedDateTime` (the last two need the offset, else
+  `ValueError::NoOffset`), and between `Offset` and `tz::Offset`. A
+  conversion that would lose something fails (a year past 9999 with
+  `ValueError::OutOfRange`); a leap second becomes 59, as in `jiff`.
+  `SubSec::from_nanos` gives the fewest digits.
+- Both build without `std`.
+
 #### Tooling
 
 - Fuzz targets (`read_any`, `tiff_parse`, `roundtrip`, `write`,

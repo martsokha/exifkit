@@ -14,14 +14,80 @@ use crate::value::{FromValue, ValueError};
 /// Equality compares content: byte order, IFDs and thumbnail. Where things
 /// sat in the source (IFD offsets, the MakerNote offset, `OffsetSchema`) is
 /// layout, not content, and is ignored.
+///
+/// With `serde`, the content is serialized: byte order, IFDs and thumbnail.
+/// Where things sat in the source is not, so a model read back writes like
+/// a model built in code: a MakerNote that moved is not tracked, and a TIFF
+/// file takes it only through [`merge`](Self::merge).
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "ExifRepr"))]
 pub struct Exif {
     pub(crate) byte_order: ByteOrder,
     pub(crate) ifds: Vec<Ifd>,
     pub(crate) thumbnail: Option<Vec<u8>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) maker_note_offset: Option<u32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) offset_schema: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) layout: Option<SourceLayout>,
+}
+
+/// An [`Exif`] as serialized, checked before it becomes one.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct ExifRepr {
+    byte_order: ByteOrder,
+    ifds: Vec<Ifd>,
+    thumbnail: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<ExifRepr> for Exif {
+    type Error = &'static str;
+
+    /// Refuses two IFDs of the same kind, and a SubIFD whose parent is not
+    /// in the model (IFD0 always is: the writer writes it) or that leads
+    /// back to itself. Sorts the IFDs as a read does, and gives a
+    /// thumbnail its IFD1, as [`Exif::set_thumbnail`] does.
+    fn try_from(mut repr: ExifRepr) -> core::result::Result<Self, Self::Error> {
+        repr.ifds.sort_by_key(Ifd::kind);
+        if repr
+            .ifds
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if a.kind == b.kind))
+        {
+            return Err("two IFDs of the same kind");
+        }
+        let find = |kind: IfdKind| repr.ifds.iter().find(|ifd| ifd.kind == kind);
+        for ifd in &repr.ifds {
+            // Up the SubIFD parents: each must exist, and there are at most
+            // as many steps as IFDs unless they loop.
+            let mut kind = ifd.kind;
+            let mut steps = 0;
+            while let IfdKind::SubIfd(_) = kind {
+                let Some(parent) = find(kind)
+                    .and_then(|ifd| ifd.parent)
+                    .filter(|&p| p == IfdKind::Primary || find(p).is_some())
+                else {
+                    return Err("a SubIFD's parent is not in the model");
+                };
+                steps += 1;
+                if steps > repr.ifds.len() {
+                    return Err("SubIFD parents loop");
+                }
+                kind = parent;
+            }
+        }
+        let mut exif = Self {
+            byte_order: repr.byte_order,
+            ifds: repr.ifds,
+            ..Self::new()
+        };
+        exif.set_thumbnail(repr.thumbnail);
+        Ok(exif)
+    }
 }
 
 /// What the reader learned about where things sat in the source block.
@@ -809,5 +875,302 @@ mod tests {
             .unwrap();
         exif.merge(&other, |_, _| true);
         assert_eq!(version(&exif).as_deref(), Some(&b"0310"[..]));
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "serde")]
+mod serde_tests {
+    use alloc::string::ToString;
+
+    use super::Exif;
+    use crate::ifd::IfdKind;
+    use crate::tag::Tag;
+    use crate::value::{DateTime, Offset, Rational, SubSec};
+
+    fn photo() -> Exif {
+        let mut exif = Exif::new();
+        exif.set(Tag::MAKE, "Canon").unwrap();
+        exif.set(Tag::X_RESOLUTION, Rational::new(300, 1)).unwrap();
+        exif.set(Tag::GPS_LATITUDE_REF, "N").unwrap();
+        exif.set_date_time_original(DateTime {
+            year: 2024,
+            month: 5,
+            day: 1,
+            hour: 12,
+            minute: 30,
+            second: 15,
+            subsec: SubSec::parse("05").unwrap(),
+            offset: Offset::parse("+09:00").unwrap(),
+        })
+        .unwrap();
+        exif.set_thumbnail(Some(alloc::vec![0xFF, 0xD8, 0xFF, 0xD9]));
+        exif
+    }
+
+    #[test]
+    fn a_model_round_trips() {
+        let exif = photo();
+        let json = serde_json::to_string(&exif).unwrap();
+        let back: Exif = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, exif);
+    }
+
+    #[test]
+    fn layout_is_not_serialized() {
+        let json = serde_json::to_value(photo()).unwrap();
+        let keys: alloc::vec::Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(keys, ["byte_order", "ifds", "thumbnail"]);
+        let entry = &json["ifds"][0]["entries"][0];
+        assert_eq!(entry.as_object().unwrap().len(), 2, "{entry}");
+    }
+
+    #[test]
+    fn ifds_and_entries_come_back_sorted() {
+        let mut json = serde_json::to_value(photo()).unwrap();
+        json["ifds"].as_array_mut().unwrap().reverse();
+        let entries = json["ifds"][2]["entries"].as_array_mut().unwrap();
+        entries.reverse();
+        let back: Exif = serde_json::from_value(json).unwrap();
+        assert_eq!(back, photo());
+    }
+
+    #[test]
+    fn invalid_models_are_refused() {
+        let json = serde_json::to_value(photo()).unwrap();
+
+        let mut twice = json.clone();
+        let first = twice["ifds"][0].clone();
+        twice["ifds"].as_array_mut().unwrap().push(first);
+        let err = serde_json::from_value::<Exif>(twice).unwrap_err();
+        assert!(err.to_string().contains("same kind"), "{err}");
+
+        // A GPS tag in IFD0.
+        let mut misplaced = json;
+        let gps = misplaced["ifds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|ifd| ifd["kind"] == "Gps")
+            .unwrap();
+        let entry = misplaced["ifds"][gps]["entries"][0].clone();
+        misplaced["ifds"][0]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+        let err = serde_json::from_value::<Exif>(misplaced).unwrap_err();
+        assert!(err.to_string().contains("namespace"), "{err}");
+    }
+
+    #[test]
+    fn offsets_and_subsec_are_text() {
+        let dt = photo().date_time_original().unwrap().unwrap();
+        let json = serde_json::to_value(dt).unwrap();
+        assert_eq!(json["offset"], "+09:00");
+        assert_eq!(json["subsec"], "05");
+        assert!(serde_json::from_str::<Offset>("\"9:00\"").is_err());
+        assert!(serde_json::from_str::<SubSec>("\"5x\"").is_err());
+        assert_eq!(
+            IfdKind::Primary,
+            serde_json::from_str("\"Primary\"").unwrap()
+        );
+    }
+
+    #[test]
+    fn non_finite_floats_keep_their_bits() {
+        use crate::ifd::Entry;
+        use crate::tag::Namespace;
+        use crate::value::Value;
+
+        let payload = f64::from_bits(0x7ff8_0000_0000_0001);
+        let mut exif = Exif::new();
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Main, 0xC000),
+            Value::Double(alloc::vec![1.5, payload, f64::NEG_INFINITY]),
+        ))
+        .unwrap();
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Main, 0xC001),
+            Value::Float(alloc::vec![f32::INFINITY, -0.0]),
+        ))
+        .unwrap();
+        let json = serde_json::to_value(&exif).unwrap();
+        let doubles = &json["ifds"][0]["entries"][0]["value"]["Double"];
+        assert_eq!(doubles[0], 1.5);
+        assert_eq!(doubles[1], "0x7ff8000000000001");
+        assert_eq!(doubles[2], "0xfff0000000000000");
+        let back: Exif = serde_json::from_value(json).unwrap();
+        assert_eq!(back, exif);
+        assert!(serde_json::from_str::<Exif>(
+            r#"{"byte_order":"LittleEndian","ifds":[{"kind":"Primary","parent":null,"entries":[{"tag":{"ns":"Main","id":49152},"value":{"Double":["0x12"]}}],"duplicates":[]}],"thumbnail":null}"#
+        )
+        .is_err());
+    }
+
+    /// The model as JSON, with one IFD replaced by `ifd`.
+    fn with_ifd(ifd: serde_json::Value) -> Result<Exif, serde_json::Error> {
+        let mut json = serde_json::to_value(photo()).unwrap();
+        json["ifds"].as_array_mut().unwrap().push(ifd);
+        serde_json::from_value(json)
+    }
+
+    fn ifd(kind: serde_json::Value, parent: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "kind": kind, "parent": parent, "entries": [], "duplicates": [] })
+    }
+
+    #[test]
+    fn ifds_the_writer_cannot_place_are_refused() {
+        use serde_json::json;
+
+        let refused = |ifd, why: &str| {
+            let err = with_ifd(ifd).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        };
+        refused(ifd(json!({ "Chain": 0 }), json!(null)), "numbered from 2");
+        refused(ifd(json!({ "Chain": 1 }), json!(null)), "numbered from 2");
+        refused(ifd(json!("Interop"), json!("Primary")), "parent");
+        refused(ifd(json!({ "SubIfd": 0 }), json!("Gps")), "parent");
+        refused(
+            ifd(json!({ "SubIfd": 0 }), json!({ "SubIfd": 0 })),
+            "parent",
+        );
+        refused(
+            ifd(json!({ "SubIfd": 0 }), json!({ "Chain": 3 })),
+            "not in the model",
+        );
+
+        // Two SubIFDs that hang off each other.
+        let mut json = serde_json::to_value(photo()).unwrap();
+        let ifds = json["ifds"].as_array_mut().unwrap();
+        ifds.push(ifd(json!({ "SubIfd": 0 }), json!({ "SubIfd": 1 })));
+        ifds.push(ifd(json!({ "SubIfd": 1 }), json!({ "SubIfd": 0 })));
+        let err = serde_json::from_value::<Exif>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loop"), "{err}");
+
+        // What a read gives is accepted: nested SubIFDs, and a later page.
+        let mut json = serde_json::to_value(photo()).unwrap();
+        let ifds = json["ifds"].as_array_mut().unwrap();
+        ifds.push(ifd(json!({ "SubIfd": 0 }), json!("Primary")));
+        ifds.push(ifd(json!({ "SubIfd": 1 }), json!({ "SubIfd": 0 })));
+        ifds.push(ifd(json!({ "Chain": 2 }), json!(null)));
+        serde_json::from_value::<Exif>(json).unwrap();
+    }
+
+    #[test]
+    fn a_thumbnail_gets_its_ifd1() {
+        let json = serde_json::json!({
+            "byte_order": "LittleEndian",
+            "ifds": [],
+            "thumbnail": [255, 216, 255, 217],
+        });
+        let exif: Exif = serde_json::from_value(json).unwrap();
+        assert!(exif.ifd(IfdKind::Thumbnail).is_some());
+        let mut built = Exif::new();
+        built.set_thumbnail(Some(alloc::vec![255, 216, 255, 217]));
+        assert_eq!(exif, built);
+    }
+
+    #[test]
+    fn only_the_text_a_value_writes_is_read() {
+        for text in ["\"5 \"", "\"5\\u0000\"", "\"\""] {
+            assert!(serde_json::from_str::<SubSec>(text).is_err(), "{text}");
+        }
+        for text in ["\"+09:00 \"", "\"+09:00\\u0000\"", "\"\""] {
+            assert!(serde_json::from_str::<Offset>(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            serde_json::from_str::<Offset>("\"-03:30\"").unwrap(),
+            Offset::from_minutes(-210).unwrap()
+        );
+    }
+
+    #[test]
+    fn value_enums_are_the_numbers_tags_hold() {
+        use crate::tag::Orientation;
+
+        assert_eq!(serde_json::to_string(&Orientation::Rotate90).unwrap(), "6");
+        assert_eq!(
+            serde_json::from_str::<Orientation>("6").unwrap(),
+            Orientation::Rotate90
+        );
+        assert_eq!(serde_json::to_string(&Orientation::Other(9)).unwrap(), "9");
+        assert_eq!(
+            serde_json::from_str::<Orientation>("9").unwrap(),
+            Orientation::Other(9)
+        );
+    }
+
+    #[test]
+    fn a_binary_format_keeps_every_float() {
+        use crate::ifd::Entry;
+        use crate::tag::Namespace;
+        use crate::value::Value;
+
+        let mut exif = photo();
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Main, 0xC000),
+            Value::Double(alloc::vec![1.5, f64::from_bits(0x7ff8_0000_0000_0001)]),
+        ))
+        .unwrap();
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Main, 0xC001),
+            Value::Float(alloc::vec![f32::NAN, 0.1]),
+        ))
+        .unwrap();
+        let bytes = postcard::to_allocvec(&exif).unwrap();
+        let back: Exif = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, exif);
+        // The dates and offsets, as text, read back too.
+        assert_eq!(back.date_time_original(), photo().date_time_original());
+    }
+
+    #[test]
+    fn floats_read_back_only_as_written() {
+        let value = |json: &str| serde_json::from_str::<crate::value::Value>(json);
+        // Too large for a FLOAT, but fine for a DOUBLE.
+        assert!(value(r#"{"Float":[1e300]}"#).is_err());
+        assert!(value(r#"{"Double":[1e300]}"#).is_ok());
+        // Hex only for NaN and infinity, and only in lowercase.
+        assert!(value(r#"{"Double":["0x3ff0000000000000"]}"#).is_err());
+        assert!(value(r#"{"Float":["0x7FC00000"]}"#).is_err());
+        assert!(value(r#"{"Float":["0x7fc00000"]}"#).is_ok());
+    }
+
+    #[test]
+    fn encoded_text_must_match_its_encoding() {
+        use crate::value::EncodedText;
+
+        let text = |json: &str| serde_json::from_str::<EncodedText>(json);
+        let good =
+            EncodedText::parse(b"ASCII\0\0\0hello", crate::tiff::ByteOrder::LittleEndian).unwrap();
+        let json = serde_json::to_string(&good).unwrap();
+        assert_eq!(text(&json).unwrap(), good);
+        // Shorter than a prefix.
+        assert!(text(r#"{"encoding":"Invalid","data":[104,105],"order":"LittleEndian"}"#).is_err());
+        // Bytes that start with a valid prefix are not `Invalid`.
+        assert!(
+            text(
+                r#"{"encoding":"Invalid","data":[65,83,67,73,73,0,0,0,104],"order":"LittleEndian"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn other_with_a_named_number_reads_back_named() {
+        use crate::tag::Orientation;
+
+        let json = serde_json::to_string(&Orientation::Other(6)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Orientation>(&json).unwrap(),
+            Orientation::Rotate90
+        );
     }
 }

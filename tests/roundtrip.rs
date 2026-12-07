@@ -401,6 +401,59 @@ fn strip_leaves_only_rendering_blocks() {
     assert!(report.is_empty(), "strip failures:\n{report}");
 }
 
+/// Every model and its diagnostics serialize to JSON, and every model to
+/// postcard, and come back equal.
+#[cfg(feature = "serde")]
+#[test]
+fn models_round_trip_through_serde() {
+    let root = root();
+    let mut paths = Vec::new();
+    goldens(&root.join("tests/golden"), &mut paths);
+    paths.sort();
+    let external = root.join("tests/fixtures/external");
+    let mut report = String::new();
+    let mut files = 0;
+    for path in &paths {
+        let rel = path
+            .strip_prefix(root.join("tests/golden"))
+            .unwrap()
+            .with_extension("");
+        let Some(data) = fixture(&external.join(&rel)) else {
+            continue;
+        };
+        let Ok((exif, diagnostics)) = ExifReader::new().read(&data) else {
+            continue;
+        };
+        let name = rel.display();
+        let json = serde_json::to_string(&exif).unwrap();
+        match serde_json::from_str::<Exif>(&json) {
+            Ok(back) if back == exif => {}
+            Ok(_) => {
+                let _ = writeln!(report, "{name}: the model came back different");
+            }
+            Err(err) => {
+                let _ = writeln!(report, "{name}: {err}");
+            }
+        }
+        // A binary format, which cannot describe itself.
+        let bytes = postcard::to_allocvec(&exif).unwrap();
+        if postcard::from_bytes::<Exif>(&bytes).ok().as_ref() != Some(&exif) {
+            let _ = writeln!(
+                report,
+                "{name}: the model came back different from postcard"
+            );
+        }
+        let json = serde_json::to_string(&diagnostics).unwrap();
+        if serde_json::from_str::<exifkit::diagnostic::Diagnostics>(&json).ok() != Some(diagnostics)
+        {
+            let _ = writeln!(report, "{name}: the diagnostics came back different");
+        }
+        files += 1;
+    }
+    eprintln!("serde: {files} models");
+    assert!(report.is_empty(), "serde failures:\n{report}");
+}
+
 /// Every container function reads a stream exactly as it reads the same
 /// file in memory: the same blocks, the same stripped file, the same XMP
 /// and ICC profile, and the same errors.

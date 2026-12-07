@@ -14,6 +14,7 @@ use crate::tiff::Type;
 
 /// How serious a [`Diagnostic`] is: whether data may be wrong or missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
@@ -24,6 +25,7 @@ pub enum Severity {
 
 /// What a [`Diagnostic`] is about: a bad offset, a cycle, a duplicate and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DiagnosticKind {
     /// An entry has a field type this crate does not know. It is kept as
@@ -167,6 +169,7 @@ impl DiagnosticKind {
 
 /// A problem found while reading that does not stop it, and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Diagnostic {
     /// What went wrong.
@@ -247,6 +250,8 @@ impl fmt::Display for Diagnostic {
 
 /// The diagnostics collected while reading, in the order they were found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Diagnostics(Vec<Diagnostic>);
 
 impl Diagnostics {
@@ -322,6 +327,7 @@ impl IntoIterator for Diagnostics {
 /// Which [`Limits`](crate::Limits) field a file exceeded, as errors and diagnostics report
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Limit {
     /// [`Limits::max_depth`](field@crate::Limits::max_depth).

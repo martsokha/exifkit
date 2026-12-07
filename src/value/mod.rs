@@ -16,7 +16,11 @@ use core::fmt;
 use crate::tiff::{ByteOrder, Type};
 
 mod datetime;
+#[cfg(feature = "serde")]
+mod floats;
 mod gps;
+#[cfg(feature = "jiff")]
+mod jiff;
 mod set;
 mod text;
 
@@ -28,6 +32,7 @@ pub use self::text::{Copyright, EncodedText, TextEncoding};
 
 /// An unsigned rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rational {
     /// Numerator.
     pub num: u32,
@@ -57,6 +62,7 @@ impl fmt::Display for Rational {
 
 /// A signed rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SRational {
     /// Numerator.
     pub num: i32,
@@ -94,6 +100,7 @@ impl fmt::Display for SRational {
 /// NaN equals itself and `0.0` differs from `-0.0`. That keeps `==` an
 /// equivalence ([`Eq`]), which round-trip checks rely on.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Value {
     /// BYTE values.
@@ -117,9 +124,9 @@ pub enum Value {
     /// SRATIONAL values.
     SRational(Vec<SRational>),
     /// FLOAT values.
-    Float(Vec<f32>),
+    Float(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f32>),
     /// DOUBLE values.
-    Double(Vec<f64>),
+    Double(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f64>),
     /// IFD offsets (type 13) on a tag that is not a known pointer.
     Ifd(Vec<u32>),
     /// UTF-8 text (Exif 3.0), as stored.
@@ -401,6 +408,8 @@ pub enum ValueError {
     },
     /// The text is not valid UTF-8.
     InvalidText,
+    /// The date and time has no UTC offset, so it names no instant.
+    NoOffset,
     /// The value does not follow the format the tag defines (for example a
     /// malformed date, or a rational with a zero denominator).
     Invalid,
@@ -415,6 +424,7 @@ impl fmt::Display for ValueError {
             Self::CountNotAllowed { found } => write!(f, "the tag does not allow {found} values"),
             Self::OutOfRange => f.write_str("value out of range"),
             Self::InvalidText => f.write_str("text is not valid UTF-8"),
+            Self::NoOffset => f.write_str("the date and time has no UTC offset"),
             Self::Invalid => f.write_str("value does not follow the tag's format"),
         }
     }
