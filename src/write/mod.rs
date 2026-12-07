@@ -50,8 +50,8 @@ pub enum MakerNotePolicy {
 /// consistent; the image data and every other segment, chunk or box are
 /// copied byte for byte. The bookkeeping:
 ///
-/// - JPEG: the MPF index gets the new offsets of the images it indexes and
-///   the primary image's new size.
+/// - JPEG: every MPF segment gets the new offsets of the images it indexes
+///   and the primary image's new size.
 /// - PNG: extra `eXIf` chunks and legacy raw-profile Exif text chunks are
 ///   dropped, so the new `eXIf` chunk is the only Exif.
 /// - WebP: the `VP8X` chunk gets its Exif flag (a simple file gains one,
@@ -114,10 +114,10 @@ impl<'a> ExifWriter<'a> {
         self
     }
 
-    /// Caps for decoding a file's own Exif block, which
+    /// Caps for reading a file's own Exif block, which
     /// [`ExifWriter::write`] uses as the source:
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bounds how
-    /// much of it is read and decoded. Default:
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bounds it,
+    /// stored and decoded, as for [`ExifReader`](crate::ExifReader). Default:
     /// [`Limits::DEFAULT`](crate::Limits::DEFAULT).
     #[must_use]
     pub const fn limits(mut self, limits: crate::Limits) -> Self {

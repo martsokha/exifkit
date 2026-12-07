@@ -42,10 +42,10 @@ pub struct Entry {
     pub(crate) value: Value,
     /// Offset of the value's data in the source block, if it was out of line.
     pub(crate) source: Option<u32>,
-    /// Where the value sat in the source block: its data's offset, inside
+    /// Where the value sat in the source block: its data's range, inside
     /// the entry itself for an inline value. What identifies the entry to a
     /// strip, which removes it by the block it listed.
-    pub(crate) at: Option<u32>,
+    pub(crate) at: Option<core::ops::Range<u32>>,
 }
 
 impl PartialEq for Entry {

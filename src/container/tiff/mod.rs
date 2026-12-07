@@ -159,6 +159,9 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
     // often it is pointed to. Past MAX_IFDS the inventory would be
     // incomplete, which is an error, not a shorter list.
     let mut queue = alloc::vec![header.ifd0_offset];
+    // The SubIFDs tables read, and their total size.
+    let mut tables = BTreeSet::new();
+    let mut table_bytes = 0u64;
     let mut seen = BTreeSet::from([header.ifd0_offset]);
     let mut enqueue = |offset: u32, queue: &mut Vec<u32>| -> Result<()> {
         if seen.contains(&offset) {
@@ -210,10 +213,24 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
                 SUB_IFDS => {
                     // Read one offset at a time, so memory stays constant
                     // however long the table; a table that does not fit in
-                    // the file is dropped by the model too, so it is skipped,
-                    // and the loop is bounded by the file's size.
+                    // the file is dropped by the model too, so it is skipped.
                     if !in_file(&entry, len) {
                         continue;
+                    }
+                    // Each table is read once, however many IFDs share it,
+                    // and the tables read add up to at most the file: in a
+                    // well-formed file they do not overlap. Tables that
+                    // overlap past that make the file malformed, so the
+                    // work stays bounded by the file's size.
+                    let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
+                        continue;
+                    };
+                    if !tables.insert((start, size)) {
+                        continue;
+                    }
+                    table_bytes = table_bytes.saturating_add(u64::from(size));
+                    if table_bytes > len {
+                        return Err(super::malformed(u64::from(start), "SubIFD tables overlap"));
                     }
                     for index in 0..entry.count {
                         if let Some(offset) = pointer(&entry, reader, index) {
@@ -260,7 +277,6 @@ fn reduce(
     removed: &[Block],
 ) -> Result<()> {
     use crate::diagnostic::DiagnosticKind;
-    use crate::tag::Namespace;
 
     if removed.iter().any(|block| block.kind == BlockKind::Exif) {
         return Err(Error::Unsupported {
@@ -275,32 +291,77 @@ fn reduce(
     }
     for block in removed {
         let tag = match block.kind {
-            BlockKind::Xmp => Tag::XML_PACKET,
-            BlockKind::Iptc => Tag::IPTC_NAA,
-            BlockKind::Photoshop => Tag::new(Namespace::Main, PHOTOSHOP),
-            BlockKind::Icc => Tag::INTER_COLOR_PROFILE,
+            BlockKind::Xmp => BLOCK_TAGS[0],
+            BlockKind::Iptc => BLOCK_TAGS[1],
+            BlockKind::Photoshop => BLOCK_TAGS[2],
+            BlockKind::Icc => BLOCK_TAGS[3],
             // The inventory lists nothing else in a TIFF file.
             _ => continue,
         };
-        if !remove_entry(exif, tag, block.range.start) {
+        if !remove_entry(exif, tag, &block.range) {
             return Err(Error::Unsupported {
                 what: "stripping a TIFF file whose model does not hold every block it lists",
             });
         }
     }
+    keep_one_copy(exif)
+}
+
+/// The tags a TIFF file's blocks are, other than its Exif.
+const BLOCK_TAGS: [Tag; 4] = [
+    Tag::XML_PACKET,
+    Tag::IPTC_NAA,
+    Tag::new(crate::tag::Namespace::Main, PHOTOSHOP),
+    Tag::INTER_COLOR_PROFILE,
+];
+
+/// Makes sure every block a strip keeps survives the rewrite. A TIFF IFD
+/// holds each tag once, and the writer drops the copies after the first:
+/// where the first copy was removed, the next one takes its place. A copy
+/// left over with the same bytes as the one kept loses nothing; one with
+/// other bytes (a malformed file) would vanish while being reported as
+/// kept, so it is an error.
+fn keep_one_copy(exif: &mut crate::Exif) -> Result<()> {
+    for ifd in &mut exif.ifds {
+        for tag in BLOCK_TAGS {
+            if ifd.entry(tag).is_none()
+                && let Some(index) = ifd.duplicates.iter().position(|e| e.tag() == tag)
+            {
+                let entry = ifd.duplicates.remove(index);
+                let at = ifd
+                    .entries
+                    .binary_search_by_key(&tag, |e| e.tag())
+                    .unwrap_or_else(|at| at);
+                ifd.entries.insert(at, entry);
+            }
+            let kept = ifd.entry(tag).and_then(|e| e.at.clone());
+            if ifd
+                .duplicates
+                .iter()
+                .any(|e| e.tag() == tag && e.at != kept)
+            {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF IFD that keeps two different copies of a tag",
+                });
+            }
+        }
+    }
     Ok(())
 }
 
-/// Removes the entries for `tag` whose value sat at `at` in the file, as
-/// the walker recorded it: every entry pointing there goes, since the block
-/// is their shared bytes. Returns whether any was found.
-fn remove_entry(exif: &mut crate::Exif, tag: Tag, at: u64) -> bool {
-    let at = u32::try_from(at).ok();
+/// Removes the entries for `tag` whose value sat exactly in `range` of the
+/// file, as the walker recorded it: every entry with that range goes, since
+/// the block is their shared bytes; one that only starts there stays.
+/// Returns whether any was found.
+fn remove_entry(exif: &mut crate::Exif, tag: Tag, range: &core::ops::Range<u64>) -> bool {
+    let same = |at: &core::ops::Range<u32>| {
+        u64::from(at.start) == range.start && u64::from(at.end) == range.end
+    };
     let mut found = false;
     for ifd in &mut exif.ifds {
         for list in [&mut ifd.entries, &mut ifd.duplicates] {
             list.retain(|e| {
-                let matches = e.tag() == tag && e.at.is_some() && e.at == at;
+                let matches = e.tag() == tag && e.at.as_ref().is_some_and(same);
                 found |= matches;
                 !matches
             });

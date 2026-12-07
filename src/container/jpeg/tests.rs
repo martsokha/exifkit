@@ -432,15 +432,22 @@ mod splice {
     /// The primary image size and the secondary image offset the MPF
     /// segment of `data` records.
     pub(super) fn mpf_fields(data: &[u8]) -> (u32, u32) {
+        all_mpf_fields(data)[0]
+    }
+
+    /// [`mpf_fields`] of every MPF segment of `data`, in file order.
+    pub(super) fn all_mpf_fields(data: &[u8]) -> Vec<(u32, u32)> {
         let mut input = Slice(data);
         let (segments, _) = segments(&mut input, data.len() as u64, true).unwrap();
-        let s = segments
+        segments
             .iter()
-            .find(|s| s.is_mpf(&mut input).unwrap())
-            .unwrap();
-        let mp = &data[s.marker_at as usize + 8..s.end as usize];
-        let u32_at = |at: usize| u32::from_be_bytes(mp[at..at + 4].try_into().unwrap());
-        (u32_at(26 + 4), u32_at(26 + 16 + 8))
+            .filter(|s| s.is_mpf(&mut input).unwrap())
+            .map(|s| {
+                let mp = &data[s.marker_at as usize + 8..s.end as usize];
+                let u32_at = |at: usize| u32::from_be_bytes(mp[at..at + 4].try_into().unwrap());
+                (u32_at(26 + 4), u32_at(26 + 16 + 8))
+            })
+            .collect()
     }
 
     #[test]
@@ -808,5 +815,48 @@ mod blocks {
             .unwrap();
         assert_eq!(out.len(), data.len() - segment(0xFE, b"a comment").len());
         assert!(src.read < data.len() * 5 / 2, "read {} bytes", src.read);
+    }
+
+    #[test]
+    fn the_first_kept_mpf_index_is_patched() {
+        use BlockKind::*;
+
+        use super::splice::{PRIMARY, mpf, mpf_fields};
+        // Two MPF segments; the first is removed, so the second is the one
+        // readers use and is patched, for a comment after it cut too.
+        let comment = segment(0xFE, b"a comment");
+        let data = with_secondary(&[mpf(1000), mpf(1000), comment.clone()]);
+        let listed = blocks(&data).unwrap();
+        let first = listed[0].range.clone();
+        let (out, removed) = strip(&data, |b| b.range != first && b.kind != Comment).unwrap();
+        assert_eq!(kinds(&removed), [Mpf, Comment]);
+        let (first, cut) = ((first.end - first.start) as u32, comment.len() as u32);
+        assert_eq!(mpf_fields(&out), (PRIMARY - first - cut, 1000 - cut));
+    }
+
+    #[test]
+    fn every_mpf_segment_is_patched_by_strip_and_write() {
+        use super::splice::{PRIMARY, all_mpf_fields, mpf};
+        let comment = segment(0xFE, b"a comment");
+        let cut = comment.len() as u32;
+        // A comment between two MPF segments: the first's secondary image
+        // moves closer, the second's does not; both see the primary shrink.
+        let data = with_secondary(&[mpf(1000), comment.clone(), mpf(1000)]);
+        let (out, _) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        assert_eq!(
+            all_mpf_fields(&out),
+            [(PRIMARY - cut, 1000 - cut), (PRIMARY - cut, 1000)]
+        );
+        // A write growing the Exif segment between them patches both the
+        // same way.
+        let small: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        let exif = segment(0xE1, &[&b"Exif\0\0"[..], small].concat());
+        let data = with_secondary(&[mpf(1000), exif, mpf(1000)]);
+        let bigger = [small, &[0u8; 10]].concat();
+        let out = crate::container::splice(&data, Some(&bigger)).unwrap();
+        assert_eq!(
+            all_mpf_fields(&out),
+            [(PRIMARY + 10, 1000 + 10), (PRIMARY + 10, 1000)]
+        );
     }
 }

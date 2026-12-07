@@ -22,10 +22,12 @@ impl ExifWriter<'_> {
     ///   broken to rewrite safely (for example a truncated segment).
     /// - If the file's own Exif block cannot serve as the source:
     ///   [`Error::LimitExceeded`](crate::Error::LimitExceeded) when it is
-    ///   over [`Limits::max_metadata`](field@crate::Limits::max_metadata)
-    ///   (outside TIFF), or [`Error::Unsupported`](crate::Error::Unsupported)
-    ///   when this build cannot decode it. Writing without it would silently
-    ///   give a different file.
+    ///   over [`Limits::max_metadata`](field@crate::Limits::max_metadata),
+    ///   stored or decoded (outside TIFF), as for
+    ///   [`ExifReader::read`](crate::ExifReader::read), or
+    ///   [`Error::Unsupported`](crate::Error::Unsupported) when this build
+    ///   cannot decode it. Writing without it would silently give a
+    ///   different file.
     /// - Any error of [`ExifWriter::encode`].
     #[cfg_attr(
         not(feature = "container"),
@@ -54,11 +56,11 @@ impl ExifWriter<'_> {
     ///
     /// Memory use is bounded by the metadata, not the image: the file's own
     /// Exif block (the writer's source) is read only if this build can
-    /// decode it, and at most
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) of it
-    /// (64 MiB by default; see [`ExifWriter::limits`]); a Brotli-compressed JPEG
-    /// XL block is decompressed as it is read, with its output capped the
-    /// same way. A TIFF or TIFF-based raw file is its own Exif block: the
+    /// decode it, and only if it is within
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) (64 MiB
+    /// by default; see [`ExifWriter::limits`]), as the reader requires; a
+    /// Brotli-compressed JPEG XL block is decompressed as it is read, with
+    /// its output capped the same way. A TIFF or TIFF-based raw file is its own Exif block: the
     /// writer reads its IFDs and values on demand and copies the strips and
     /// tiles through from `src`, never holding them. With a caller's
     /// [`ExifWriter::source`], a TIFF file is rewritten against that source

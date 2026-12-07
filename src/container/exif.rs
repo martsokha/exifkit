@@ -35,7 +35,11 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
         .unwrap_or(usize::MAX)
         .min(data.len());
     let max = crate::Limits::DEFAULT.max_metadata;
-    if end.saturating_sub(start) > stored_cap(located.encoding, max) {
+    if !fits_stored(
+        located.encoding,
+        u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX),
+        max,
+    ) {
         return Err(crate::error::Error::LimitExceeded(
             crate::diagnostic::Limit::Metadata,
         ));
@@ -108,7 +112,7 @@ pub(crate) struct TiffBlock<'a> {
 /// Memory stays bounded by the metadata: a payload this build cannot decode
 /// fails before it is read, a compressed one is decompressed as it is read,
 /// its output capped by `limit`, and any other is refused if it is stored
-/// in more bytes than a block of `max` takes (see [`stored_cap`]).
+/// in more bytes than a block of `max` takes (see [`fits_stored`]).
 pub(crate) fn read_tiff<'a>(
     input: &'a mut impl Input,
     located: &Located,
@@ -137,8 +141,7 @@ pub(crate) fn read_tiff<'a>(
         return Ok(Some(TiffBlock { bytes, start: None }));
     }
     let end = input.len()?.map_or(range.end, |len| range.end.min(len));
-    let cap = stored_cap(located.encoding, max);
-    if usize::try_from(end.saturating_sub(range.start)).map_or(true, |len| len > cap) {
+    if !fits_stored(located.encoding, end.saturating_sub(range.start), max) {
         return Err(crate::error::Error::LimitExceeded(
             crate::diagnostic::Limit::Metadata,
         ));
@@ -149,17 +152,27 @@ pub(crate) fn read_tiff<'a>(
     Ok(Some(TiffBlock { bytes, start }))
 }
 
-/// The most bytes a payload stored this way may take for a block of at most
-/// `max` bytes: the block itself when stored as is, and three times that as
-/// hex text (two characters a byte, plus line breaks and its header). A
-/// compressed payload is capped by its decoded output instead.
-const fn stored_cap(encoding: Encoding, max: usize) -> usize {
+/// The most bytes a raw profile's header may take: its name and its
+/// length, on lines of their own, before the hex text.
+#[cfg(feature = "png")]
+const RAW_PROFILE_HEADER: u64 = 128;
+
+/// Whether a payload stored this way in `stored` bytes is no more than a
+/// block of at most `max` bytes takes: the block itself when stored as is;
+/// as a raw profile, its text (past the chunk's keyword) at two characters
+/// a byte, plus line breaks and the profile's header. A compressed payload
+/// is capped by its decoded output instead.
+const fn fits_stored(encoding: Encoding, stored: u64, max: usize) -> bool {
+    let max = max as u64;
     match encoding {
-        Encoding::Raw => max,
+        Encoding::Raw => stored <= max,
         #[cfg(feature = "png")]
-        Encoding::PngRawProfile { .. } => max.saturating_mul(3),
+        Encoding::PngRawProfile { text_offset, .. } => {
+            let text = stored.saturating_sub(text_offset as u64);
+            text <= max.saturating_mul(3).saturating_add(RAW_PROFILE_HEADER)
+        }
         #[cfg(feature = "jxl")]
-        Encoding::Brotli => usize::MAX,
+        Encoding::Brotli => true,
     }
 }
 

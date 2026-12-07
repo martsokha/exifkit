@@ -410,6 +410,10 @@ fn a_hex_profile_is_capped_by_the_block_it_holds() {
     data.extend(chunk(b"IEND", b""));
     let fits = ExifReader::new().limits(Limits::DEFAULT.max_metadata(24));
     assert!(fits.read(&data).is_ok());
+    // A cap of exactly the block: the profile's header and line breaks are
+    // allowed for on top of its hex.
+    let exact = ExifReader::new().limits(Limits::DEFAULT.max_metadata(14));
+    assert!(exact.read(&data).is_ok());
     // A cap the block itself is over still refuses it.
     let tight = ExifReader::new().limits(Limits::DEFAULT.max_metadata(13));
     assert!(matches!(tight.read(&data), Err(Error::LimitExceeded(_))));

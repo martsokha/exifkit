@@ -32,13 +32,15 @@ pub struct Limits {
     /// Maximum number of bytes allocated while building the model, or `None`
     /// to derive it from the input (4 × input length + 64 KiB).
     pub max_alloc: Option<usize>,
-    /// Maximum size of a metadata block: an Exif block as stored in its
-    /// container (a TIFF file, walked in place, excepted), decompressed Exif
-    /// or XMP (JPEG XL `brob`, legacy PNG text) and inflated PNG chunks, the
-    /// file's own Exif block read as the writer's source, and any single
-    /// value or thumbnail in the TIFF structure. Fixed rather than scaled with the
-    /// file, so neither a small compressed box nor one bogus entry in a
-    /// large image can make memory use grow with the image. Default 64 MiB.
+    /// Maximum size of a metadata block: an Exif block (a TIFF file, walked
+    /// in place, excepted) read or used as the writer's source, decompressed
+    /// Exif or XMP (JPEG XL `brob`, legacy PNG text), inflated PNG chunks,
+    /// and any single value or thumbnail in the TIFF structure. A block
+    /// stored in a longer form is allowed what that form takes for a block
+    /// this size: a legacy PNG raw profile, as hex text, about three times
+    /// it. Fixed rather than scaled with the file, so neither a small
+    /// compressed box nor one bogus entry in a large image can make memory
+    /// use grow with the image. Default 64 MiB.
     pub max_metadata: usize,
 }
 

@@ -326,4 +326,130 @@ mod blocks {
             Err(Error::Unsupported { .. })
         ));
     }
+
+    #[test]
+    fn values_starting_together_are_told_apart_by_length() {
+        use crate::value::Value;
+
+        // Two pages' XMP entries start at the same offset, 6 and 8 bytes
+        // long: two blocks, and rejecting one keeps the other.
+        let mut data = chain(&[&[(0x02BC, 1, b"<a:a/>")], &[(0x02BC, 1, b"<bb:bb/>")]]);
+        let listed = blocks(&data).unwrap();
+        let (first, second) = (listed[0].range.start as u32, listed[1].range.start as u32);
+        let field = data
+            .windows(4)
+            .rposition(|w| w == second.to_le_bytes())
+            .unwrap();
+        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        let listed = blocks(&data).unwrap();
+        assert_eq!(kinds(&listed), [BlockKind::Xmp, BlockKind::Xmp]);
+        let short = listed
+            .iter()
+            .find(|b| b.range.end - b.range.start == 6)
+            .unwrap()
+            .range
+            .clone();
+        let (out, removed) = strip(&data, |b| b.range != short).unwrap();
+        assert_eq!(removed.len(), 1);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        let xmp: Vec<_> = exif
+            .ifds()
+            .iter()
+            .flat_map(|ifd| ifd.entries())
+            .filter(|e| e.tag() == Tag::XML_PACKET)
+            .map(|e| e.value().clone())
+            .collect();
+        assert_eq!(xmp.len(), 1);
+        assert!(matches!(&xmp[0], Value::Byte(bytes) if bytes.len() == 8));
+    }
+
+    #[test]
+    fn a_kept_second_copy_takes_the_first_ones_place() {
+        use crate::value::Value;
+
+        // One IFD holding XMP twice: rejecting the first keeps the second.
+        let data = chain(&[&[(0x02BC, 1, b"<a:a/>"), (0x02BC, 1, b"<b:b/>")]]);
+        let listed = blocks(&data).unwrap();
+        assert_eq!(kinds(&listed), [BlockKind::Xmp, BlockKind::Xmp]);
+        let first = listed[0].range.clone();
+        let (out, _) = strip(&data, |b| b.range != first).unwrap();
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            exif.entry(Tag::XML_PACKET).map(|e| e.value()),
+            Some(&Value::Byte(b"<b:b/>".to_vec()))
+        );
+        // Keeping both copies while rewriting the file cannot be done.
+        let data = chain(&[&[
+            (0x02BC, 1, b"<a:a/>"),
+            (0x02BC, 1, b"<b:b/>"),
+            (0x83BB, 7, b"iptc!!"),
+        ]]);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Iptc),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    /// `count` chained IFDs, each with a SubIFDs table of `n` offsets, all
+    /// to one empty IFD: at the same place, or each 4 bytes after the last.
+    fn shared_tables(count: u32, n: u32, overlapping: bool) -> Vec<u8> {
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        let table = 8 + 18 * count;
+        let entries = n + if overlapping { count } else { 0 };
+        let empty = table + 4 * entries;
+        for i in 0..count {
+            let start = table + if overlapping { 4 * i } else { 0 };
+            let next = if i + 1 < count { 8 + 18 * (i + 1) } else { 0 };
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
+            data.extend_from_slice(&n.to_le_bytes());
+            data.extend_from_slice(&start.to_le_bytes());
+            data.extend_from_slice(&next.to_le_bytes());
+        }
+        for _ in 0..entries {
+            data.extend_from_slice(&empty.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 6]);
+        data
+    }
+
+    #[test]
+    fn pointer_tables_are_read_once_within_the_file() {
+        // Eight IFDs sharing one table: read once, and fine.
+        assert!(blocks(&shared_tables(8, 100, false)).unwrap().is_empty());
+        // Eight overlapping tables, each nearly the whole file: malformed.
+        assert!(matches!(
+            blocks(&shared_tables(8, 100, true)),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn copies_with_the_same_bytes_strip_as_one() {
+        // IFD0 holding ICC twice, both pointing at the same bytes (listed
+        // once), and XMP: removing the XMP keeps the ICC profile.
+        let mut data = chain(&[&[
+            (0x02BC, 1, b"<x:x/>"),
+            (0x8773, 7, b"icc!!!"),
+            (0x8773, 7, b"other!"),
+        ]]);
+        let listed = blocks(&data).unwrap();
+        let icc: Vec<_> = listed.iter().filter(|b| b.kind == BlockKind::Icc).collect();
+        let (first, second) = (icc[0].range.start as u32, icc[1].range.start as u32);
+        let field = data
+            .windows(4)
+            .rposition(|w| w == second.to_le_bytes())
+            .unwrap();
+        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(
+            kinds(&blocks(&data).unwrap()),
+            [BlockKind::Xmp, BlockKind::Icc]
+        );
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert_eq!(
+            super::super::super::icc_profile(&out).unwrap().as_deref(),
+            Some(&b"icc!!!"[..])
+        );
+    }
 }

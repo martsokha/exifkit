@@ -132,7 +132,8 @@ impl BlockKind {
 ///
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, JPEG XL,
 /// HEIF and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
-/// the container cannot be walked.
+/// the container cannot be walked (a TIFF file whose SubIFD tables overlap
+/// included).
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
     blocks_in(&mut Slice(data))
 }
@@ -196,13 +197,13 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// they are reported as removed:
 ///
 /// - A block inside a removed one: a JFIF thumbnail in its segment.
-/// - A JPEG's MPF index, when the trailer holding the images it indexes
-///   goes, so it never points past the end of the file.
+/// - A JPEG's MPF segments, when the trailer holding the images they
+///   index goes, so none points past the end of the file.
 ///
 /// JPEG and PNG blocks are cut out byte for byte. Only bookkeeping changes
 /// besides: a JFIF segment losing its thumbnail gets a thumbnail size of
-/// 0×0 and a new length, and a kept MPF index gets the new offsets of the
-/// images it indexes and the primary image's new size. In a TIFF file the
+/// 0×0 and a new length, and every kept MPF segment gets the new offsets of
+/// the images it indexes and the primary image's new size. In a TIFF file the
 /// entries behind the removed blocks are removed from their IFDs (another
 /// page's copy of the same tag stays) and the file is rewritten as
 /// [`ExifWriter::write`](crate::ExifWriter::write) does; its Exif is its
@@ -225,7 +226,7 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 /// [`strip`] would, and the removed blocks are returned.
 ///
 /// Only what planning the cut needs is read: what [`blocks_from`] reads,
-/// and a JPEG's MPF segment when it must be patched. The rest is copied
+/// and a JPEG's MPF segments when they must be patched. The rest is copied
 /// through in 64 KiB blocks. A TIFF file is read and rewritten as
 /// [`ExifReader::read_from`](crate::ExifReader::read_from) and
 /// [`ExifWriter::write_stream`](crate::ExifWriter::write_stream) do. `dst` must not be the
@@ -253,8 +254,8 @@ where
 
 /// The blocks a strip with `keep` removes, and the pieces of the new file.
 /// `keep` sees every block, in order. A block inside a removed one goes with
-/// it, whatever `keep` says, and so does a JPEG's MPF index when the trailer
-/// holding its images goes. A file with nothing to remove is copied as it
+/// it, whatever `keep` says, and so do a JPEG's MPF segments when the
+/// trailer holding their images goes. A file with nothing to remove is copied as it
 /// is.
 fn plan_strip(
     input: &mut impl Input,
@@ -294,22 +295,23 @@ fn plan_strip(
 
 /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
 /// blocks. A JFIF segment losing its thumbnail keeps its bare header.
-/// `replace`, a range no removed block overlaps, is written as new bytes:
-/// a JPEG's MPF segment patched for what the cut moves.
+/// `replace` lists ranges, in file order and overlapping no removed block,
+/// written as new bytes instead: a JPEG's MPF segments patched for what the
+/// cut moves.
 #[cfg(feature = "container")]
-pub(crate) fn cut(removed: &[Block], len: u64, replace: Option<(Range<u64>, Vec<u8>)>) -> Pieces {
+pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Vec<u8>)>) -> Pieces {
     let mut out = Pieces::default();
     let mut copied_to = 0u64;
-    let mut replace = replace;
-    for block in removed {
-        if let Some((range, _)) = &replace
-            && range.start < block.range.start
-            && let Some((range, bytes)) = replace.take()
-        {
-            out.copy(copied_to..range.start);
+    let mut replace = replace.into_iter().peekable();
+    let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
+        while let Some((range, bytes)) = replace.next_if(|(range, _)| range.start < before) {
+            out.copy(*copied_to..range.start);
             out.bytes(bytes);
-            copied_to = range.end;
+            *copied_to = range.end;
         }
+    };
+    for block in removed {
+        put(&mut out, &mut copied_to, block.range.start);
         // Already cut, as part of the block it lies in.
         if block.range.end <= copied_to {
             continue;
@@ -333,11 +335,7 @@ pub(crate) fn cut(removed: &[Block], len: u64, replace: Option<(Range<u64>, Vec<
         out.copy(copied_to..block.range.start);
         copied_to = block.range.end;
     }
-    if let Some((range, bytes)) = replace {
-        out.copy(copied_to..range.start);
-        out.bytes(bytes);
-        copied_to = range.end;
-    }
+    put(&mut out, &mut copied_to, u64::MAX);
     out.copy(copied_to..len);
     out
 }

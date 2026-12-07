@@ -84,8 +84,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   and `container::strip` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF
   without its thumbnail, Adobe, and the PNG color, transparency and animation
-  chunks. A JPEG's MPF index goes with the images it indexes, or is updated
-  when it stays; in a TIFF file only the rejected copy of a tag goes. (#14)
+  chunks. A JPEG's MPF segments go with the images they index, or are
+  updated when they stay; in a TIFF file only the rejected copy of a tag goes. (#14)
 - `container::remove_exif` removes only the Exif data.
 - Each has a stream version (`exif_from`, `blocks_from`, `strip_stream`, …)
   that reads only what the slice version would.

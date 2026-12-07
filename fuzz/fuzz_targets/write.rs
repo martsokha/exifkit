@@ -44,31 +44,69 @@ fuzz_target!(|data: &[u8]| {
         // out: an existing `VP8X` chunk and every other chunk must match.
         match (webp_chunks(&before), webp_chunks(&after)) {
             (Some(before), Some(mut after)) => {
-                let had_vp8x = before.iter().any(|(fourcc, _)| *fourcc == b"VP8X");
+                let had_vp8x = before.iter().any(|chunk| chunk.fourcc == b"VP8X");
                 if !had_vp8x {
-                    after.retain(|(fourcc, _)| *fourcc != b"VP8X");
+                    after.retain(|chunk| chunk.fourcc != b"VP8X");
                 }
-                assert!(before == after, "chunks outside the Exif data changed");
+                assert!(
+                    before.len() == after.len()
+                        && before.iter().zip(&after).all(|(b, a)| a.keeps(b)),
+                    "chunks outside the Exif data changed"
+                );
             }
             _ => assert!(before == after, "bytes outside the Exif data changed"),
         }
     }
 });
 
-/// A WebP file's chunks, as fourcc and body. `None` if `data` is not a
-/// well-formed WebP file.
-fn webp_chunks(data: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+/// A WebP chunk: its fourcc, its body, and the padding byte an odd-sized
+/// body is followed by, or `None` if the file ends without it.
+struct Chunk<'a> {
+    fourcc: &'a [u8],
+    body: &'a [u8],
+    padding: Option<u8>,
+}
+
+impl Chunk<'_> {
+    /// Whether this chunk, after a write, keeps `before`: the same fourcc
+    /// and body, and the same padding byte. The writer may add a padding
+    /// byte the original lacked (a repair), but never drop or change one.
+    fn keeps(&self, before: &Chunk<'_>) -> bool {
+        self.fourcc == before.fourcc
+            && self.body == before.body
+            && match (before.padding, self.padding) {
+                (Some(was), Some(now)) => was == now,
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+    }
+}
+
+/// A WebP file's chunks. `None` if `data` is not a well-formed WebP file;
+/// only the last chunk may lack its padding byte, where the file ends.
+fn webp_chunks(data: &[u8]) -> Option<Vec<Chunk<'_>>> {
     if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WEBP" {
         return None;
     }
     let mut chunks = Vec::new();
     let mut at = 12usize;
     while at < data.len() {
-        let fourcc = data.get(at..at + 4)?;
-        let size = u32::from_le_bytes(data.get(at + 4..at + 8)?.try_into().ok()?) as usize;
-        let body = data.get(at + 8..(at + 8).checked_add(size)?)?;
-        chunks.push((fourcc, body));
-        at = at + 8 + size + (size & 1);
+        let fourcc = data.get(at..at.checked_add(4)?)?;
+        let size = u32::from_le_bytes(data.get(at + 4..at.checked_add(8)?)?.try_into().ok()?);
+        let size = usize::try_from(size).ok()?;
+        let end = at.checked_add(8)?.checked_add(size)?;
+        let body = data.get(at + 8..end)?;
+        let padding = if size & 1 == 1 {
+            match data.get(end) {
+                Some(&byte) => Some(byte),
+                None if end == data.len() => None,
+                None => return None,
+            }
+        } else {
+            None
+        };
+        chunks.push(Chunk { fourcc, body, padding });
+        at = end + usize::from(padding.is_some());
     }
     Some(chunks)
 }
