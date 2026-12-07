@@ -35,8 +35,7 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
         .unwrap_or(usize::MAX)
         .min(data.len());
     let max = crate::Limits::DEFAULT.max_metadata;
-    if !fits_stored(
-        located.encoding,
+    if !located.encoding.fits(
         u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX),
         max,
     ) {
@@ -46,7 +45,7 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     }
     let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
     let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
-    let (tiff, _) = tiff_payload(payload, located.encoding, limit, &mut diagnostics)?;
+    let (tiff, _) = located.encoding.decode(payload, limit, &mut diagnostics)?;
     Ok(Some(tiff))
 }
 
@@ -69,13 +68,7 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
     // Budget from the file's length, as `exif` does, so both agree.
     let len = input.len()?.and_then(|len| usize::try_from(len).ok());
     let limit = limits.metadata_budget(len.unwrap_or(usize::MAX));
-    let read = read_tiff(
-        &mut input,
-        &located,
-        limit,
-        limits.max_metadata,
-        &mut diagnostics,
-    )?;
+    let read = located.read_tiff(&mut input, limit, limits.max_metadata, &mut diagnostics)?;
     Ok(read.map(|block| block.bytes.into_owned()))
 }
 
@@ -106,67 +99,67 @@ pub(crate) struct TiffBlock<'a> {
     pub(crate) start: Option<u64>,
 }
 
-/// Reads the located Exif payload of `input` and turns it into a TIFF block.
-/// A payload cut short by the end of the file is read as far as it goes.
-///
-/// Memory stays bounded by the metadata: a payload this build cannot decode
-/// fails before it is read, a compressed one is decompressed as it is read,
-/// its output capped by `limit`, and any other is refused if it is stored
-/// in more bytes than a block of `max` takes (see [`fits_stored`]).
-pub(crate) fn read_tiff<'a>(
-    input: &'a mut impl Input,
-    located: &Located,
-    limit: usize,
-    max: usize,
-    diagnostics: &mut Diagnostics,
-) -> Result<Option<TiffBlock<'a>>> {
-    let Some(range) = located.exif.clone() else {
-        return Ok(None);
-    };
-    if !decodable(located.encoding) {
-        // Fails with the reason (a disabled feature), before reading.
-        tiff_payload(
-            alloc::borrow::Cow::Borrowed(&[]),
-            located.encoding,
-            0,
-            diagnostics,
-        )?;
-    }
-    // Decompressed as it is read, then treated as a raw payload, which may
-    // still carry the `Exif\0\0` quirk. A decoded block has no position.
-    #[cfg(feature = "jxl-brob")]
-    if located.encoding == Encoding::Brotli {
-        let decoded = alloc::borrow::Cow::Owned(decode_brob(input, range, limit)?);
-        let (bytes, _) = tiff_payload(decoded, Encoding::Raw, limit, diagnostics)?;
-        return Ok(Some(TiffBlock { bytes, start: None }));
-    }
-    let end = input.len()?.map_or(range.end, |len| range.end.min(len));
-    // A raw profile is read from its text on, past the chunk's keyword and
-    // an `iTXt` chunk's language and translated keyword, of any length.
-    let (skip, encoding) = match located.encoding {
-        #[cfg(feature = "png")]
-        Encoding::PngRawProfile {
-            compressed,
-            text_offset,
-        } => (
-            u64::from(text_offset),
+impl Located {
+    /// Reads this Exif payload of `input` and turns it into a TIFF block. A
+    /// payload cut short by the end of the file is read as far as it goes.
+    ///
+    /// Memory stays bounded by the metadata: a payload this build cannot decode
+    /// fails before it is read, a compressed one is decompressed as it is read,
+    /// its output capped by `limit`, and any other is refused if it is stored
+    /// in more bytes than a block of `max` takes (see [`Encoding::fits`]).
+    pub(crate) fn read_tiff<'a>(
+        &self,
+        input: &'a mut impl Input,
+        limit: usize,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<TiffBlock<'a>>> {
+        let located = self;
+        let Some(range) = located.exif.clone() else {
+            return Ok(None);
+        };
+        if !located.encoding.decodable() {
+            // Fails with the reason (a disabled feature), before reading.
+            located
+                .encoding
+                .decode(alloc::borrow::Cow::Borrowed(&[]), 0, diagnostics)?;
+        }
+        // Decompressed as it is read, then treated as a raw payload, which may
+        // still carry the `Exif\0\0` quirk. A decoded block has no position.
+        #[cfg(feature = "jxl-brob")]
+        if located.encoding == Encoding::Brotli {
+            let decoded = alloc::borrow::Cow::Owned(decode_brob(input, range, limit)?);
+            let (bytes, _) = Encoding::Raw.decode(decoded, limit, diagnostics)?;
+            return Ok(Some(TiffBlock { bytes, start: None }));
+        }
+        let end = input.len()?.map_or(range.end, |len| range.end.min(len));
+        // A raw profile is read from its text on, past the chunk's keyword and
+        // an `iTXt` chunk's language and translated keyword, of any length.
+        let (skip, encoding) = match located.encoding {
+            #[cfg(feature = "png")]
             Encoding::PngRawProfile {
                 compressed,
-                text_offset: 0,
-            },
-        ),
-        encoding => (0, encoding),
-    };
-    let from = range.start.saturating_add(skip).min(end);
-    if !fits_stored(encoding, end.saturating_sub(from), max) {
-        return Err(crate::error::Error::LimitExceeded(
-            crate::diagnostic::Limit::Metadata,
-        ));
+                text_offset,
+            } => (
+                u64::from(text_offset),
+                Encoding::PngRawProfile {
+                    compressed,
+                    text_offset: 0,
+                },
+            ),
+            encoding => (0, encoding),
+        };
+        let from = range.start.saturating_add(skip).min(end);
+        if !encoding.fits(end.saturating_sub(from), max) {
+            return Err(crate::error::Error::LimitExceeded(
+                crate::diagnostic::Limit::Metadata,
+            ));
+        }
+        let payload = input.bytes(from..end)?;
+        let (bytes, start) = encoding.decode(payload, limit, diagnostics)?;
+        let start = start.map(|start| from.saturating_add(start));
+        Ok(Some(TiffBlock { bytes, start }))
     }
-    let payload = input.bytes(from..end)?;
-    let (bytes, start) = tiff_payload(payload, encoding, limit, diagnostics)?;
-    let start = start.map(|start| from.saturating_add(start));
-    Ok(Some(TiffBlock { bytes, start }))
 }
 
 /// The most bytes a raw profile's header may take: its name and its
@@ -174,97 +167,100 @@ pub(crate) fn read_tiff<'a>(
 #[cfg(feature = "png")]
 const RAW_PROFILE_HEADER: u64 = 128;
 
-/// Whether a payload stored this way in `stored` bytes is no more than a
-/// block of at most `max` bytes takes: the block itself when stored as is;
-/// as a raw profile, its text (past the chunk's keyword) at two characters
-/// a byte, plus line breaks and the profile's header. A compressed payload
-/// is capped by its decoded output instead.
-const fn fits_stored(encoding: Encoding, stored: u64, max: usize) -> bool {
-    let max = max as u64;
-    match encoding {
-        Encoding::Raw => stored <= max,
-        #[cfg(feature = "png")]
-        Encoding::PngRawProfile { text_offset, .. } => {
-            let text = stored.saturating_sub(text_offset as u64);
-            text <= max.saturating_mul(3).saturating_add(RAW_PROFILE_HEADER)
-        }
-        #[cfg(feature = "jxl")]
-        Encoding::Brotli => true,
-    }
-}
-
-/// Whether this build can decode a payload stored this way.
-const fn decodable(encoding: Encoding) -> bool {
-    match encoding {
-        Encoding::Raw => true,
-        #[cfg(feature = "jxl")]
-        Encoding::Brotli => cfg!(feature = "jxl-brob"),
-        #[cfg(feature = "png")]
-        Encoding::PngRawProfile { .. } => cfg!(feature = "png-legacy"),
-    }
-}
-
-/// Turns a located payload into a TIFF block: decodes PNG raw profiles and
-/// strips an `Exif\0\0` header that some writers add. Also returns where
-/// the TIFF block starts within the payload, or `None` if the block was
-/// decoded and so has no position in the file.
-#[cfg_attr(
-    not(any(feature = "jxl", feature = "png-legacy")),
-    allow(
-        unused_variables,
-        reason = "only compressed or hex-encoded payloads are decoded under a limit"
-    )
-)]
-fn tiff_payload<'a>(
-    payload: alloc::borrow::Cow<'a, [u8]>,
-    encoding: Encoding,
-    limit: usize,
-    diagnostics: &mut Diagnostics,
-) -> Result<(alloc::borrow::Cow<'a, [u8]>, Option<u64>)> {
-    use alloc::borrow::Cow;
-
-    let decoded = encoding != Encoding::Raw;
-    let payload = match encoding {
-        Encoding::Raw => payload,
-        #[cfg(feature = "jxl")]
-        Encoding::Brotli => {
-            let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-            Cow::Owned(super::jxl::decode_brob(
-                &mut super::Slice(&payload),
-                0..len,
-                limit,
-            )?)
-        }
-        #[cfg(feature = "png")]
-        Encoding::PngRawProfile {
-            compressed,
-            text_offset,
-        } => {
-            #[cfg(feature = "png-legacy")]
-            {
-                let text = payload
-                    .get(usize::try_from(text_offset).unwrap_or(usize::MAX)..)
-                    .unwrap_or_default();
-                Cow::Owned(super::png::decode_raw_profile(text, compressed, limit)?)
+impl Encoding {
+    /// Whether a payload stored this way in `stored` bytes is no more than a
+    /// block of at most `max` bytes takes: the block itself when stored as is;
+    /// as a raw profile, its text (past the chunk's keyword) at two characters
+    /// a byte, plus line breaks and the profile's header. A compressed payload
+    /// is capped by its decoded output instead.
+    const fn fits(self, stored: u64, max: usize) -> bool {
+        let max = max as u64;
+        match self {
+            Encoding::Raw => stored <= max,
+            #[cfg(feature = "png")]
+            Encoding::PngRawProfile { text_offset, .. } => {
+                let text = stored.saturating_sub(text_offset as u64);
+                text <= max.saturating_mul(3).saturating_add(RAW_PROFILE_HEADER)
             }
-            #[cfg(not(feature = "png-legacy"))]
-            {
-                let _ = (compressed, text_offset);
-                return Err(crate::error::Error::Unsupported {
-                    what: "legacy PNG Exif text chunk (enable the `png-legacy` feature)",
-                });
-            }
+            #[cfg(feature = "jxl")]
+            Encoding::Brotli => true,
         }
-    };
-    // **quirk:** some PNG and WebP writers keep JPEG's `Exif\0\0` header.
-    let position = |skipped: u64| (!decoded).then_some(skipped);
-    if let Some(rest) = payload.strip_prefix(b"Exif\0\0") {
-        diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
-        let stripped = match payload {
-            Cow::Borrowed(all) => Cow::Borrowed(all.get(6..).unwrap_or_default()),
-            Cow::Owned(_) => Cow::Owned(rest.to_vec()),
+    }
+
+    /// Whether this build can decode a payload stored this way.
+    const fn decodable(self) -> bool {
+        match self {
+            Encoding::Raw => true,
+            #[cfg(feature = "jxl")]
+            Encoding::Brotli => cfg!(feature = "jxl-brob"),
+            #[cfg(feature = "png")]
+            Encoding::PngRawProfile { .. } => cfg!(feature = "png-legacy"),
+        }
+    }
+
+    /// Turns a payload stored this way into a TIFF block: decodes PNG raw profiles and
+    /// strips an `Exif\0\0` header that some writers add. Also returns where
+    /// the TIFF block starts within the payload, or `None` if the block was
+    /// decoded and so has no position in the file.
+    #[cfg_attr(
+        not(any(feature = "jxl", feature = "png-legacy")),
+        allow(
+            unused_variables,
+            reason = "only compressed or hex-encoded payloads are decoded under a limit"
+        )
+    )]
+    fn decode<'a>(
+        self,
+        payload: alloc::borrow::Cow<'a, [u8]>,
+        limit: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<(alloc::borrow::Cow<'a, [u8]>, Option<u64>)> {
+        use alloc::borrow::Cow;
+
+        let encoding = self;
+        let decoded = encoding != Encoding::Raw;
+        let payload = match encoding {
+            Encoding::Raw => payload,
+            #[cfg(feature = "jxl")]
+            Encoding::Brotli => {
+                let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                Cow::Owned(super::jxl::decode_brob(
+                    &mut super::Slice(&payload),
+                    0..len,
+                    limit,
+                )?)
+            }
+            #[cfg(feature = "png")]
+            Encoding::PngRawProfile {
+                compressed,
+                text_offset,
+            } => {
+                #[cfg(feature = "png-legacy")]
+                {
+                    let text = payload
+                        .get(usize::try_from(text_offset).unwrap_or(usize::MAX)..)
+                        .unwrap_or_default();
+                    Cow::Owned(super::png::decode_raw_profile(text, compressed, limit)?)
+                }
+                #[cfg(not(feature = "png-legacy"))]
+                {
+                    let _ = (compressed, text_offset);
+                    return Err(crate::error::Error::Unsupported {
+                        what: "legacy PNG Exif text chunk (enable the `png-legacy` feature)",
+                    });
+                }
+            }
         };
-        return Ok((stripped, position(6)));
+        // **quirk:** some PNG and WebP writers keep JPEG's `Exif\0\0` header.
+        let position = |skipped: u64| (!decoded).then_some(skipped);
+        if let Some(rest) = payload.strip_prefix(b"Exif\0\0") {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
+            let stripped = match payload {
+                Cow::Borrowed(all) => Cow::Borrowed(all.get(6..).unwrap_or_default()),
+                Cow::Owned(_) => Cow::Owned(rest.to_vec()),
+            };
+            return Ok((stripped, position(6)));
+        }
+        Ok((payload, position(0)))
     }
-    Ok((payload, position(0)))
 }

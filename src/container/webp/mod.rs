@@ -6,7 +6,8 @@ use core::ops::Range;
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::Pieces;
-use super::{Format, Input, Located, malformed, truncated};
+use super::{Format, Input, Located};
+use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 
@@ -39,14 +40,14 @@ pub(super) fn locate(
     if let Some(len) = input.len()?
         && len < end
     {
-        truncated(diagnostics, len);
+        diagnostics.truncated(len);
         end = len;
     }
     let mut at: u64 = 12;
     let mut found: Option<Range<u64>> = None;
     while at < end {
         let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
-            truncated(diagnostics, at);
+            diagnostics.truncated(at);
             break;
         };
         let len = u64::from(u32::from_le_bytes([l0, l1, l2, l3]));
@@ -55,7 +56,7 @@ pub(super) fn locate(
         if &[f0, f1, f2, f3] == b"EXIF" {
             let range = data..data_end.min(end);
             if data_end > end {
-                truncated(diagnostics, at);
+                diagnostics.truncated(at);
             }
             if found.is_none() {
                 found = Some(range);
@@ -82,6 +83,41 @@ struct Span {
     end: u64,
 }
 
+impl Span {
+    /// Canvas size and alpha of a simple-format image, from the first bytes of
+    /// its bitstream.
+    fn canvas(&self, input: &mut impl Input) -> Result<Option<(u32, u32, bool)>> {
+        Ok(match &self.fourcc {
+            // Lossy: 3-byte frame tag (bit 0 clear on a key frame), start code
+            // 9D 01 2A, then 14-bit width and height.
+            b"VP8 " => match input.array::<10>(self.data.start)? {
+                Some([tag, _, _, 0x9D, 0x01, 0x2A, w0, w1, h0, h1])
+                    if tag & 1 == 0 && self.data.end.saturating_sub(self.data.start) >= 10 =>
+                {
+                    let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3FFF);
+                    let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3FFF);
+                    Some((width, height, false))
+                }
+                _ => None,
+            },
+            // Lossless: signature 0x2F, then width-1 and height-1 (14 bits each)
+            // and the alpha hint.
+            b"VP8L" => match input.array::<5>(self.data.start)? {
+                Some([0x2F, b0, b1, b2, b3])
+                    if self.data.end.saturating_sub(self.data.start) >= 5 =>
+                {
+                    let packed = u32::from_le_bytes([b0, b1, b2, b3]);
+                    let width = (packed & 0x3FFF).saturating_add(1);
+                    let height = ((packed >> 14) & 0x3FFF).saturating_add(1);
+                    Some((width, height, packed >> 28 & 1 == 1))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+}
+
 /// Splits a WebP into its chunks, reading only chunk headers. Returns them
 /// and where the bytes after the RIFF payload (copied verbatim) start.
 fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
@@ -102,24 +138,24 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
         ],
     ) = input.array::<12>(0)?
     else {
-        return Err(malformed(0, "not a WebP"));
+        return Err(Error::malformed(0, "not a WebP"));
     };
     let riff_end = u64::from(u32::from_le_bytes([s0, s1, s2, s3])).saturating_add(8);
     if riff_end > len {
-        return Err(malformed(4, "truncated WebP"));
+        return Err(Error::malformed(4, "truncated WebP"));
     }
     let mut spans = Vec::new();
     let mut at = 12u64;
     while at < riff_end {
         let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
-            return Err(malformed(at, "truncated WebP chunk"));
+            return Err(Error::malformed(at, "truncated WebP chunk"));
         };
         let length = u64::from(u32::from_le_bytes([l0, l1, l2, l3]));
         let data_start = at.saturating_add(8);
         let data_end = data_start.saturating_add(length);
         let end = data_end.saturating_add(length & 1).min(riff_end);
         if data_end > riff_end {
-            return Err(malformed(at, "truncated WebP chunk"));
+            return Err(Error::malformed(at, "truncated WebP chunk"));
         }
         spans.push(Span {
             fourcc: [f0, f1, f2, f3],
@@ -130,37 +166,6 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
         at = end.max(data_end);
     }
     Ok((spans, riff_end))
-}
-
-/// Canvas size and alpha of a simple-format image, from the first bytes of
-/// its bitstream.
-fn canvas(input: &mut impl Input, span: &Span) -> Result<Option<(u32, u32, bool)>> {
-    Ok(match &span.fourcc {
-        // Lossy: 3-byte frame tag (bit 0 clear on a key frame), start code
-        // 9D 01 2A, then 14-bit width and height.
-        b"VP8 " => match input.array::<10>(span.data.start)? {
-            Some([tag, _, _, 0x9D, 0x01, 0x2A, w0, w1, h0, h1])
-                if tag & 1 == 0 && span.data.end.saturating_sub(span.data.start) >= 10 =>
-            {
-                let width = u32::from(u16::from_le_bytes([w0, w1]) & 0x3FFF);
-                let height = u32::from(u16::from_le_bytes([h0, h1]) & 0x3FFF);
-                Some((width, height, false))
-            }
-            _ => None,
-        },
-        // Lossless: signature 0x2F, then width-1 and height-1 (14 bits each)
-        // and the alpha hint.
-        b"VP8L" => match input.array::<5>(span.data.start)? {
-            Some([0x2F, b0, b1, b2, b3]) if span.data.end.saturating_sub(span.data.start) >= 5 => {
-                let packed = u32::from_le_bytes([b0, b1, b2, b3]);
-                let width = (packed & 0x3FFF).saturating_add(1);
-                let height = ((packed >> 14) & 0x3FFF).saturating_add(1);
-                Some((width, height, packed >> 28 & 1 == 1))
-            }
-            _ => None,
-        },
-        _ => None,
-    })
 }
 
 fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
@@ -219,7 +224,7 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
             // A simple file starts with its bitstream chunk. Anything else
             // without VP8X is not a layout we can extend safely.
             let first = match spans.first() {
-                Some(span) => canvas(input, span)?,
+                Some(span) => span.canvas(input)?,
                 None => None,
             };
             let (width, height, alpha) = first.ok_or(Error::Unsupported {

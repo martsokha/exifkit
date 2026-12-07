@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::Input;
+use crate::container::InputExt;
 use crate::error::{Error, Result};
 
 /// Most boxes walked in one container level. Each box is at least 8 bytes,

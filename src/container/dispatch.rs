@@ -21,6 +21,8 @@ use super::{Block, Input, Located, Pieces};
 #[cfg(feature = "container")]
 use crate::ExifWriter;
 #[cfg(feature = "container")]
+use crate::container::InputExt;
+#[cfg(feature = "container")]
 use crate::diagnostic::Diagnostics;
 use crate::error::Error;
 #[cfg(feature = "container")]
@@ -29,7 +31,7 @@ use crate::error::Result;
 use crate::exif::Exif;
 
 /// What every container format does. Each reads the input's length itself
-/// ([`Input::known_len`]) where it needs it.
+/// ([`InputExt::known_len`]) where it needs it.
 #[cfg(feature = "container")]
 pub(crate) trait Container {
     /// Where the Exif payload is, and how it is stored. Non-fatal problems
@@ -50,7 +52,7 @@ pub(crate) trait Container {
     /// diff), and plans the splice.
     fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
         let located = Self::locate(input, &mut Diagnostics::default(), true)?;
-        let tiff = crate::write::block_for(exif, input, &located, options)?;
+        let tiff = options.block_for(exif, input, &located)?;
         Self::plan(input, Some(&tiff))
     }
 
@@ -116,22 +118,24 @@ macro_rules! dispatch {
                 $body
             }
             #[allow(unreachable_patterns, reason = "every format may be enabled")]
-            format => Err($crate::container::dispatch::unsupported(format)),
+            format => Err(format.unsupported()),
         }
     };
 }
 pub(crate) use dispatch;
 
-/// The error for a format this build cannot handle.
-pub(crate) const fn unsupported(format: Format) -> Error {
-    Error::Unsupported {
-        what: match format {
-            Format::Jpeg => "JPEG (enable the `jpeg` feature)",
-            Format::Tiff => "TIFF (enable the `tiff` feature)",
-            Format::Png => "PNG (enable the `png` feature)",
-            Format::WebP => "WebP (enable the `webp` feature)",
-            Format::Jxl => "JPEG XL (enable the `jxl` feature)",
-            Format::Heif => "HEIF is not supported yet",
-        },
+impl Format {
+    /// The error for a format this build cannot handle.
+    pub(crate) const fn unsupported(self) -> Error {
+        Error::Unsupported {
+            what: match self {
+                Format::Jpeg => "JPEG (enable the `jpeg` feature)",
+                Format::Tiff => "TIFF (enable the `tiff` feature)",
+                Format::Png => "PNG (enable the `png` feature)",
+                Format::WebP => "WebP (enable the `webp` feature)",
+                Format::Jxl => "JPEG XL (enable the `jxl` feature)",
+                Format::Heif => "HEIF is not supported yet",
+            },
+        }
     }
 }

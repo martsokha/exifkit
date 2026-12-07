@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::Limits;
-use crate::container::{Input, Slice, read_range};
+use crate::container::{Input, InputExt, Slice};
 use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
 
@@ -66,7 +66,7 @@ impl Payload {
                 check(total)?;
                 let mut out = Vec::new();
                 for range in ranges {
-                    out.extend(read_range(input, range)?);
+                    out.extend(input.read_range(range)?);
                 }
                 Ok(out)
             }

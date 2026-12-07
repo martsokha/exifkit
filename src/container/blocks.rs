@@ -209,11 +209,18 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// [`ExifWriter::write`](crate::ExifWriter::write) does; its Exif is its
 /// structure, so a TIFF file with an Exif or GPS IFD must keep Exif.
 ///
+/// A TIFF strip never loses more than the blocks it reports. A file the
+/// rewrite cannot keep whole is refused instead: one with an Exif or GPS IFD
+/// on a later page or in a SubIFD (the model holds one of each), an entry of
+/// an unknown type (whose size is unknown), or a tag repeated in one IFD
+/// with different values (an IFD holds each tag once). A data reference
+/// pointing outside the file is dropped, as its data was never there.
+///
 /// # Errors
 ///
 /// As [`blocks`], plus [`Error::Unsupported`](crate::Error::Unsupported) for a TIFF file whose Exif
-/// or GPS IFD `keep` would remove, and the errors of reading and writing a
-/// TIFF file's metadata.
+/// or GPS IFD `keep` would remove, or that the rewrite cannot keep whole,
+/// and the errors of reading and writing a TIFF file's metadata.
 pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, Vec<Block>)> {
     let mut input = Slice(data);
     let (removed, pieces) = plan_strip(&mut input, keep)?;

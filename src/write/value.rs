@@ -5,59 +5,40 @@ use alloc::vec::Vec;
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Value;
 
-fn put16(out: &mut Vec<u8>, order: ByteOrder, v: u16) {
-    out.extend_from_slice(&match order {
-        ByteOrder::LittleEndian => v.to_le_bytes(),
-        ByteOrder::BigEndian => v.to_be_bytes(),
-    });
-}
-
-pub(super) fn put32(out: &mut Vec<u8>, order: ByteOrder, v: u32) {
-    out.extend_from_slice(&match order {
-        ByteOrder::LittleEndian => v.to_le_bytes(),
-        ByteOrder::BigEndian => v.to_be_bytes(),
-    });
-}
-
-fn put64(out: &mut Vec<u8>, order: ByteOrder, v: u64) {
-    out.extend_from_slice(&match order {
-        ByteOrder::LittleEndian => v.to_le_bytes(),
-        ByteOrder::BigEndian => v.to_be_bytes(),
-    });
-}
-
-/// The field type, count and encoded bytes of a value, or `None` for
-/// [`Value::Unknown`], which cannot be written.
-pub(super) fn encode(value: &Value, order: ByteOrder) -> Option<(Type, u32, Vec<u8>)> {
-    let ty = value.ty()?;
-    let count = u32::try_from(value.count()).ok()?;
-    let mut out = Vec::new();
-    match value {
-        Value::Byte(v) | Value::Ascii(v) | Value::Undefined(v) | Value::Utf8(v) => {
-            out.extend_from_slice(v);
+impl Value {
+    /// The field type, count and encoded bytes of the value, or `None` for
+    /// [`Value::Unknown`], which cannot be written.
+    pub(crate) fn encode(&self, order: ByteOrder) -> Option<(Type, u32, Vec<u8>)> {
+        let ty = self.ty()?;
+        let count = u32::try_from(self.count()).ok()?;
+        let mut out = Vec::new();
+        match self {
+            Value::Byte(v) | Value::Ascii(v) | Value::Undefined(v) | Value::Utf8(v) => {
+                out.extend_from_slice(v);
+            }
+            Value::SByte(v) => out.extend(v.iter().map(|b| b.cast_unsigned())),
+            Value::Short(v) => v.iter().for_each(|&x| order.put_u16(&mut out, x)),
+            Value::SShort(v) => v
+                .iter()
+                .for_each(|&x| order.put_u16(&mut out, x.cast_unsigned())),
+            Value::Long(v) | Value::Ifd(v) => v.iter().for_each(|&x| order.put_u32(&mut out, x)),
+            Value::SLong(v) => v
+                .iter()
+                .for_each(|&x| order.put_u32(&mut out, x.cast_unsigned())),
+            Value::Rational(v) => v.iter().for_each(|r| {
+                order.put_u32(&mut out, r.num);
+                order.put_u32(&mut out, r.den);
+            }),
+            Value::SRational(v) => v.iter().for_each(|r| {
+                order.put_u32(&mut out, r.num.cast_unsigned());
+                order.put_u32(&mut out, r.den.cast_unsigned());
+            }),
+            Value::Float(v) => v.iter().for_each(|&x| order.put_u32(&mut out, x.to_bits())),
+            Value::Double(v) => v.iter().for_each(|&x| order.put_u64(&mut out, x.to_bits())),
+            Value::Unknown { .. } => return None,
         }
-        Value::SByte(v) => out.extend(v.iter().map(|b| b.cast_unsigned())),
-        Value::Short(v) => v.iter().for_each(|&x| put16(&mut out, order, x)),
-        Value::SShort(v) => v
-            .iter()
-            .for_each(|&x| put16(&mut out, order, x.cast_unsigned())),
-        Value::Long(v) | Value::Ifd(v) => v.iter().for_each(|&x| put32(&mut out, order, x)),
-        Value::SLong(v) => v
-            .iter()
-            .for_each(|&x| put32(&mut out, order, x.cast_unsigned())),
-        Value::Rational(v) => v.iter().for_each(|r| {
-            put32(&mut out, order, r.num);
-            put32(&mut out, order, r.den);
-        }),
-        Value::SRational(v) => v.iter().for_each(|r| {
-            put32(&mut out, order, r.num.cast_unsigned());
-            put32(&mut out, order, r.den.cast_unsigned());
-        }),
-        Value::Float(v) => v.iter().for_each(|&x| put32(&mut out, order, x.to_bits())),
-        Value::Double(v) => v.iter().for_each(|&x| put64(&mut out, order, x.to_bits())),
-        Value::Unknown { .. } => return None,
+        Some((ty, count, out))
     }
-    Some((ty, count, out))
 }
 
 #[cfg(test)]
@@ -87,7 +68,7 @@ mod tests {
         ];
         for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
             for value in &values {
-                let (ty, count, bytes) = encode(value, order).unwrap();
+                let (ty, count, bytes) = value.encode(order).unwrap();
                 assert_eq!(usize::try_from(count).unwrap(), value.count());
                 assert_eq!(bytes.len(), value.count() * usize::from(ty.size()));
                 assert_eq!(&Value::decode(ty, &bytes, order), value);
@@ -98,6 +79,6 @@ mod tests {
             count: 1,
             field: [0; 4],
         };
-        assert!(encode(&unknown, ByteOrder::LittleEndian).is_none());
+        assert!(unknown.encode(ByteOrder::LittleEndian).is_none());
     }
 }

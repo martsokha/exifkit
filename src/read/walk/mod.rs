@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, SourceLayout};
-use crate::ifd::{Entry, Ifd, IfdKind, default_parent, rank_of};
+use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
@@ -129,7 +129,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             for _ in 0..=u16::MAX {
                 let IfdKind::SubIfd(n) = kind else {
                     let chain = if let IfdKind::Chain(n) = kind { n } else { 0 };
-                    path.push((rank_of(kind), chain));
+                    path.push((kind.rank(), chain));
                     break;
                 };
                 let Some(&(parent, index)) = self.sub_ifd_slots.get(&n) else {
@@ -180,7 +180,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 IfdKind::Chain(n) | IfdKind::SubIfd(n) => n,
                 _ => 0,
             };
-            (u8::from(*kind != IfdKind::Exif), rank_of(*kind), inner)
+            (u8::from(*kind != IfdKind::Exif), kind.rank(), inner)
         };
         let chosen = self
             .maker_note_candidates
@@ -361,7 +361,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             );
         }
         if let Some(next) = raw.next()
-            && let Some(next_kind) = next_in_chain(kind)
+            && let Some(next_kind) = kind.next_in_chain()
         {
             self.stack.push(Task {
                 kind: next_kind,
@@ -614,7 +614,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 // not change that. Only SubIFDs hang off different IFDs.
                 self.stack.push(Task {
                     kind: target,
-                    parent: default_parent(target),
+                    parent: target.default_parent(),
                     offset,
                     depth,
                 });
@@ -678,16 +678,6 @@ fn merge(mut ranges: Vec<core::ops::Range<u32>>) -> Vec<core::ops::Range<u32>> {
         }
     }
     merged
-}
-
-/// The kind of the IFD that follows `kind` in the IFD0 chain.
-fn next_in_chain(kind: IfdKind) -> Option<IfdKind> {
-    match kind {
-        IfdKind::Primary => Some(IfdKind::Thumbnail),
-        IfdKind::Thumbnail => Some(IfdKind::Chain(2)),
-        IfdKind::Chain(n) => n.checked_add(1).map(IfdKind::Chain),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

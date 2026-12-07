@@ -8,7 +8,8 @@ use super::bmff::{self, BmffBox};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::Pieces;
-use super::{Encoding, Format, Input, Located, truncated};
+use super::{Encoding, Format, Input, Located};
+use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 
@@ -25,18 +26,38 @@ enum Exif {
     Brotli,
 }
 
-fn exif_kind(input: &mut impl Input, b: &BmffBox) -> Result<Option<Exif>> {
-    Ok(match &b.kind {
-        b"Exif" => Some(Exif::Plain),
-        b"brob" if b.len() >= 4 && input.array::<4>(b.data.start)? == Some(*b"Exif") => {
-            Some(Exif::Brotli)
-        }
-        _ => None,
-    })
-}
+impl BmffBox {
+    /// How this box holds Exif, if it does: a plain `Exif` box, or a `brob`
+    /// box wrapping one.
+    fn exif_kind(&self, input: &mut impl Input) -> Result<Option<Exif>> {
+        Ok(match &self.kind {
+            b"Exif" => Some(Exif::Plain),
+            b"brob" if self.len() >= 4 && input.array::<4>(self.data.start)? == Some(*b"Exif") => {
+                Some(Exif::Brotli)
+            }
+            _ => None,
+        })
+    }
 
-fn is_codestream(b: &BmffBox) -> bool {
-    &b.kind == b"jxlc" || &b.kind == b"jxlp"
+    /// Whether this box holds the codestream.
+    fn is_codestream(&self) -> bool {
+        &self.kind == b"jxlc" || &self.kind == b"jxlp"
+    }
+
+    /// The size of this Exif box's payload (the u32 offset and the TIFF
+    /// block), decompressed for a `brob` box.
+    fn payload_size(&self, input: &mut impl Input, kind: &Exif) -> Result<u64> {
+        match kind {
+            Exif::Plain => Ok(self.len()),
+            // Decompressed straight from the box, so only the capped output
+            // is ever held.
+            Exif::Brotli => {
+                let range = self.data.start.saturating_add(4)..self.data.end;
+                let payload = decompress(input, range, super::METADATA_LIMIT)?;
+                Ok(u64::try_from(payload.len()).unwrap_or(u64::MAX))
+            }
+        }
+    }
 }
 
 /// Finds the Exif box. A bare codestream has none. A second Exif box is
@@ -53,11 +74,11 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
     let len = input.len()?.unwrap_or(u64::MAX);
     let (boxes, broken) = bmff::boxes(input, 0..len)?;
     if let Some(at) = broken {
-        truncated(diagnostics, at);
+        diagnostics.truncated(at);
     }
     let mut found = None;
     for b in &boxes {
-        let Some(kind) = exif_kind(input, b)? else {
+        let Some(kind) = b.exif_kind(input)? else {
             continue;
         };
         if found.is_some() {
@@ -157,7 +178,7 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
     }
     let mut exif = Vec::with_capacity(boxes.len());
     for b in &boxes {
-        exif.push(exif_kind(input, b)?);
+        exif.push(b.exif_kind(input)?);
     }
     let target = exif.iter().position(Option::is_some);
     // With JPEG reconstruction data that records an Exif segment, the Exif
@@ -169,7 +190,7 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
                 .data
                 .end
                 .min(jbrd.data.start.saturating_add(JBRD_HEADER_MAX));
-            recorded(&super::pieces::read_range(input, jbrd.data.start..end)?)
+            Recorded::parse(&input.read_range(jbrd.data.start..end)?)
         }
         None => Recorded::Nothing,
     };
@@ -178,7 +199,7 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
         (Recorded::Exif(size), _) => Some(size),
         // Unreadable: keep the box's current size, the safe choice. Only
         // here does a `brob` box need decompressing.
-        (Recorded::Unreadable, Some((b, kind))) => Some(payload_size(input, b, kind)?),
+        (Recorded::Unreadable, Some((b, kind))) => Some(b.payload_size(input, kind)?),
         _ => None,
     };
     let new_box = match size {
@@ -190,7 +211,12 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
         _ => tiff.map(exif_box),
     };
     let insert_at = match (target, &new_box) {
-        (None, Some(_)) => Some(boxes.iter().position(is_codestream).unwrap_or(boxes.len())),
+        (None, Some(_)) => Some(
+            boxes
+                .iter()
+                .position(BmffBox::is_codestream)
+                .unwrap_or(boxes.len()),
+        ),
         _ => None,
     };
     for (index, b) in boxes.iter().enumerate() {
@@ -235,49 +261,51 @@ enum Recorded {
     Unreadable,
 }
 
-/// Reads what JPEG reconstruction data records about Exif.
-///
-/// Reads the start of libjxl's `JPEGData` fields (`lib/jxl/jpeg/jpeg_data.cc`,
-/// bits read LSB first): the gray flag, the marker list as 6-bit
-/// `marker - 0xC0` values up to EOI, then each APP segment's type (a U32
-/// with selectors 0, 1, 2 + 1 bit, 4 + 2 bits; Exif is 2) and 16-bit
-/// `size - 1`. The segment size counts the marker byte, the two length
-/// bytes and `Exif\0\0`; the box payload drops those 9 bytes and adds the
-/// 4-byte offset, so it is the stored value minus 4 (libjxl's
-/// `ExifBoxContentSize`).
-fn recorded(jbrd: &[u8]) -> Recorded {
-    let mut bits = Bits { data: jbrd, at: 0 };
-    let parsed = (|| {
-        bits.read(1)?; // is_gray
-        let mut apps = 0usize;
-        for _ in 0..16384 {
-            let marker = bits.read(6)?.saturating_add(0xC0);
-            if marker & 0xF0 == 0xE0 {
-                apps = apps.saturating_add(1);
-            }
-            if marker == 0xD9 {
-                for _ in 0..apps {
-                    let kind = match bits.read(2)? {
-                        0 => 0,
-                        1 => 1,
-                        2 => bits.read(1)?.saturating_add(2),
-                        _ => bits.read(2)?.saturating_add(4),
-                    };
-                    let stored = bits.read(16)?;
-                    if kind == 2 {
-                        // Shorter than its own header: libjxl rejects it too.
-                        return Some(match stored.checked_sub(4) {
-                            Some(size) if stored >= 9 => Recorded::Exif(u64::from(size)),
-                            _ => Recorded::Unreadable,
-                        });
-                    }
+impl Recorded {
+    /// Reads what JPEG reconstruction data records about Exif.
+    ///
+    /// Reads the start of libjxl's `JPEGData` fields (`lib/jxl/jpeg/jpeg_data.cc`,
+    /// bits read LSB first): the gray flag, the marker list as 6-bit
+    /// `marker - 0xC0` values up to EOI, then each APP segment's type (a U32
+    /// with selectors 0, 1, 2 + 1 bit, 4 + 2 bits; Exif is 2) and 16-bit
+    /// `size - 1`. The segment size counts the marker byte, the two length
+    /// bytes and `Exif\0\0`; the box payload drops those 9 bytes and adds the
+    /// 4-byte offset, so it is the stored value minus 4 (libjxl's
+    /// `ExifBoxContentSize`).
+    fn parse(jbrd: &[u8]) -> Self {
+        let mut bits = Bits { data: jbrd, at: 0 };
+        let parsed = (|| {
+            bits.read(1)?; // is_gray
+            let mut apps = 0usize;
+            for _ in 0..16384 {
+                let marker = bits.read(6)?.saturating_add(0xC0);
+                if marker & 0xF0 == 0xE0 {
+                    apps = apps.saturating_add(1);
                 }
-                return Some(Recorded::Nothing);
+                if marker == 0xD9 {
+                    for _ in 0..apps {
+                        let kind = match bits.read(2)? {
+                            0 => 0,
+                            1 => 1,
+                            2 => bits.read(1)?.saturating_add(2),
+                            _ => bits.read(2)?.saturating_add(4),
+                        };
+                        let stored = bits.read(16)?;
+                        if kind == 2 {
+                            // Shorter than its own header: libjxl rejects it too.
+                            return Some(match stored.checked_sub(4) {
+                                Some(size) if stored >= 9 => Self::Exif(u64::from(size)),
+                                _ => Self::Unreadable,
+                            });
+                        }
+                    }
+                    return Some(Self::Nothing);
+                }
             }
-        }
-        None
-    })();
-    parsed.unwrap_or(Recorded::Unreadable)
+            None
+        })();
+        parsed.unwrap_or(Self::Unreadable)
+    }
 }
 
 /// An LSB-first bit reader, as JPEG XL headers use.
@@ -296,21 +324,6 @@ impl Bits<'_> {
             self.at = self.at.checked_add(1)?;
         }
         Some(value)
-    }
-}
-
-/// The size of an Exif box's payload (the u32 offset and the TIFF block),
-/// decompressed for a `brob` box.
-fn payload_size(input: &mut impl Input, b: &BmffBox, kind: &Exif) -> Result<u64> {
-    match kind {
-        Exif::Plain => Ok(b.len()),
-        // Decompressed straight from the box, so only the capped output is
-        // ever held.
-        Exif::Brotli => {
-            let range = b.data.start.saturating_add(4)..b.data.end;
-            let payload = decompress(input, range, super::METADATA_LIMIT)?;
-            Ok(u64::try_from(payload.len()).unwrap_or(u64::MAX))
-        }
     }
 }
 

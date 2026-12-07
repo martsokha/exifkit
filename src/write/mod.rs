@@ -14,8 +14,6 @@ mod value;
 
 use alloc::vec::Vec;
 
-#[cfg(feature = "container")]
-pub(crate) use self::source::block_for;
 use crate::error::Result;
 use crate::exif::Exif;
 use crate::tiff::ByteOrder;

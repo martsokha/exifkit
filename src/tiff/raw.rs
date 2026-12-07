@@ -182,6 +182,32 @@ impl<'a> RawEntry<'a> {
         }
     }
 
+    /// The offset at `index` of an IFD pointer entry, decoded by its type:
+    /// LONG and IFD, or SHORT, which some writers use and the model accepts.
+    /// Read on its own, so a long table is never held. `None` for another
+    /// type, or an offset past the end.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn pointer(&self, index: u32) -> Option<u32> {
+        let start = self.data_offset().ok()?;
+        match self.ty()? {
+            Type::Short => self
+                .reader
+                .u16(start.checked_add(index.checked_mul(2)?)?)
+                .map(u32::from),
+            Type::Long | Type::Ifd => self.reader.u32(start.checked_add(index.checked_mul(4)?)?),
+            _ => None,
+        }
+    }
+
+    /// Whether the value lies inside the first `len` bytes of the block.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn in_file(&self, len: u64) -> bool {
+        let (Ok(start), Ok(size)) = (self.data_offset(), self.byte_len()) else {
+            return false;
+        };
+        u64::from(start).saturating_add(u64::from(size)) <= len
+    }
+
     /// Returns the value data: borrowed from a TIFF block in memory, or read
     /// from a stream.
     ///

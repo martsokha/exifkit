@@ -6,8 +6,9 @@ use core::ops::Range;
 use super::blocks::{Block, BlockKind};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::pieces::{Pieces, read_range};
-use super::{Format, Input, Located, malformed, truncated};
+use super::pieces::Pieces;
+use super::{Format, Input, Located};
+use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
@@ -59,7 +60,7 @@ pub(super) fn locate(
         if let Some(file_len) = file_len
             && segment.end > file_len
         {
-            truncated(diagnostics, segment.start);
+            diagnostics.truncated(segment.start);
             range.end = file_len.max(range.start);
         }
         if found.is_none() {
@@ -80,7 +81,7 @@ pub(super) fn locate(
         },
     ) = walk.end
     {
-        truncated(diagnostics, at);
+        diagnostics.truncated(at);
     }
     Ok(found)
 }
@@ -473,7 +474,7 @@ fn segments(
             let mut segment = segment?;
             if segment.end > len {
                 if !segment.after_scan {
-                    return Err(malformed(segment.start, "truncated JPEG segment"));
+                    return Err(Error::malformed(segment.start, "truncated JPEG segment"));
                 }
                 segment.end = len;
             }
@@ -481,7 +482,7 @@ fn segments(
         })
         .collect::<Result<Vec<_>>>()?;
     match walk.end {
-        Some(End::Broken { at, reason, .. }) => Err(malformed(at, reason)),
+        Some(End::Broken { at, reason, .. }) => Err(Error::malformed(at, reason)),
         Some(end) => Ok((segments, end)),
         // The walk runs until it ends.
         None => Ok((segments, End::Failed)),
@@ -728,7 +729,7 @@ fn patch_mpfs(
         let Some(marker) = marker_in(input, &mpf)? else {
             continue;
         };
-        let segment = read_range(input, marker..mpf.end)?;
+        let segment = input.read_range(marker..mpf.end)?;
         if let Some(segment) = patch_mpf(&segment, moved, grown) {
             patched.push((marker..mpf.end, segment));
         }
@@ -860,7 +861,10 @@ pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
             false => None,
         };
         let Some([seq, count]) = header else {
-            return Err(malformed(segment.start, "truncated ICC_PROFILE segment"));
+            return Err(Error::malformed(
+                segment.start,
+                "truncated ICC_PROFILE segment",
+            ));
         };
         chunks.push((seq, count, at.saturating_add(2)..segment.end, segment.start));
     }
@@ -875,7 +879,7 @@ pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
             .enumerate()
             .all(|(i, &(seq, c, ..))| usize::from(seq) == i.saturating_add(1) && c == count);
     if !complete {
-        return Err(malformed(
+        return Err(Error::malformed(
             first,
             "ICC_PROFILE segments are missing or inconsistent",
         ));
@@ -912,7 +916,7 @@ impl Container for Jpeg {
         let len = input.known_len()?;
         let layout = Layout::new(input, len)?;
         let located = Located::raw(Format::Jpeg, layout.exif());
-        let tiff = crate::write::block_for(exif, input, &located, options)?;
+        let tiff = options.block_for(exif, input, &located)?;
         layout.plan(input, Some(&tiff))
     }
 

@@ -134,7 +134,7 @@ impl Ifd {
     pub const fn new(kind: IfdKind) -> Self {
         Self {
             kind,
-            parent: default_parent(kind),
+            parent: kind.default_parent(),
             offset: None,
             entries: Vec::new(),
             duplicates: Vec::new(),
@@ -150,7 +150,7 @@ impl Ifd {
     /// Returns the tag namespace of this IFD.
     #[must_use]
     pub const fn namespace(&self) -> Namespace {
-        namespace_of(self.kind)
+        self.kind.namespace()
     }
 
     /// Returns the IFD whose pointer tag leads here (`ExifIFDPointer`,
@@ -275,32 +275,60 @@ impl Ifd {
     }
 }
 
-/// A stable order for IFD kinds that are not SubIFDs.
-pub(crate) const fn rank_of(kind: IfdKind) -> u8 {
-    match kind {
-        IfdKind::Primary => 0,
-        IfdKind::Exif => 1,
-        IfdKind::Interop => 2,
-        IfdKind::Gps => 3,
-        IfdKind::Thumbnail => 4,
-        IfdKind::Chain(_) => 5,
-        IfdKind::SubIfd(_) => 6,
+impl IfdKind {
+    /// A stable order for IFD kinds that are not SubIFDs.
+    pub(crate) const fn rank(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::Exif => 1,
+            Self::Interop => 2,
+            Self::Gps => 3,
+            Self::Thumbnail => 4,
+            Self::Chain(_) => 5,
+            Self::SubIfd(_) => 6,
+        }
     }
-}
 
-/// The parent an IFD of this kind normally has.
-pub(crate) const fn default_parent(kind: IfdKind) -> Option<IfdKind> {
-    match kind {
-        IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_) => None,
-        IfdKind::Exif | IfdKind::Gps | IfdKind::SubIfd(_) => Some(IfdKind::Primary),
-        IfdKind::Interop => Some(IfdKind::Exif),
+    /// Where the writer puts this IFD: IFD0's subtree first, the thumbnail
+    /// and chain last, so the thumbnail blob (written after all tables)
+    /// sits at the end.
+    pub(crate) const fn write_rank(self) -> (u8, u16) {
+        match self {
+            Self::Primary => (0, 0),
+            Self::Exif => (1, 0),
+            Self::Interop => (2, 0),
+            Self::Gps => (3, 0),
+            Self::SubIfd(n) => (4, n),
+            Self::Thumbnail => (5, 0),
+            Self::Chain(n) => (6, n),
+        }
     }
-}
 
-pub(crate) const fn namespace_of(kind: IfdKind) -> Namespace {
-    match kind {
-        IfdKind::Gps => Namespace::Gps,
-        IfdKind::Interop => Namespace::Interop,
-        _ => Namespace::Main,
+    /// The parent an IFD of this kind normally has.
+    pub(crate) const fn default_parent(self) -> Option<Self> {
+        match self {
+            Self::Primary | Self::Thumbnail | Self::Chain(_) => None,
+            Self::Exif | Self::Gps | Self::SubIfd(_) => Some(Self::Primary),
+            Self::Interop => Some(Self::Exif),
+        }
+    }
+
+    /// The tag namespace of an IFD of this kind.
+    pub(crate) const fn namespace(self) -> Namespace {
+        match self {
+            Self::Gps => Namespace::Gps,
+            Self::Interop => Namespace::Interop,
+            _ => Namespace::Main,
+        }
+    }
+
+    /// The kind of the IFD that follows this one in the IFD0 chain.
+    pub(crate) fn next_in_chain(self) -> Option<Self> {
+        match self {
+            Self::Primary => Some(Self::Thumbnail),
+            Self::Thumbnail => Some(Self::Chain(2)),
+            Self::Chain(n) => n.checked_add(1).map(Self::Chain),
+            _ => None,
+        }
     }
 }

@@ -514,4 +514,67 @@ mod blocks {
         data.extend_from_slice(&[0; 6]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
+
+    #[test]
+    fn entries_the_rewrite_would_lose_refuse_the_strip() {
+        // IFD0 with XMP and a private tag of unknown type 99: the rewrite
+        // cannot write the latter, so stripping the XMP is refused.
+        let data = chain(&[&[(0x02BC, 1, b"<x:x/>"), (0xC000, 99, b"ab")]]);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+        // Make twice with different values: the second would be lost.
+        let data = chain(&[&[
+            (0x010F, 2, b"one\0"),
+            (0x010F, 2, b"two\0"),
+            (0x02BC, 1, b"<x:x/>"),
+        ]]);
+        assert!(matches!(
+            strip(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { .. })
+        ));
+        // Twice with the same value: nothing is lost.
+        let data = chain(&[&[
+            (0x010F, 2, b"one\0"),
+            (0x010F, 2, b"one\0"),
+            (0x02BC, 1, b"<x:x/>"),
+        ]]);
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            exif.get::<alloc::string::String>(Tag::MAKE)
+                .unwrap()
+                .as_deref(),
+            Some("one")
+        );
+    }
+}
+
+mod extras {
+    use crate::container::dispatch::Container;
+    use crate::container::{Input, Slice};
+    use crate::error::Result;
+
+    /// An input whose length is not known.
+    struct Unmeasured<'a>(Slice<'a>);
+
+    impl Input for Unmeasured<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<bool> {
+            self.0.read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn an_input_of_unknown_length_is_an_error() {
+        let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        let mut input = Unmeasured(Slice(tiff));
+        assert!(super::super::Tiff::xmp(&mut input).is_err());
+        assert!(super::super::Tiff::icc(&mut input).is_err());
+    }
 }

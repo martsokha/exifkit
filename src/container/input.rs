@@ -5,7 +5,8 @@ use crate::error::Error;
 use crate::error::Result;
 
 /// Random-access reads, implemented for byte slices and (with `std`) for
-/// `Read + Seek` streams.
+/// `Read + Seek` streams. Implementers provide the reads; the helpers built
+/// on them are [`InputExt`]'s, for every input alike.
 pub(crate) trait Input {
     /// Fills `buf` with the bytes at `offset`. Returns `Ok(false)` if the
     /// input ends first.
@@ -14,6 +15,16 @@ pub(crate) trait Input {
     /// The total length, if known.
     fn len(&mut self) -> Result<Option<u64>>;
 
+    /// The bytes in `range`, failing if the input ends first: read into
+    /// memory by default, borrowed where the input is a slice.
+    fn bytes(&mut self, range: core::ops::Range<u64>) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+        self.read_range(range).map(alloc::borrow::Cow::Owned)
+    }
+}
+
+/// Helpers built on [`Input`]'s reads, for every input: not meant to be
+/// overridden, and usable on `dyn Input` too.
+pub(crate) trait InputExt: Input {
     /// The total length, which every container walk needs up front.
     ///
     /// # Errors
@@ -26,25 +37,44 @@ pub(crate) trait Input {
         })
     }
 
-    /// The bytes in `range`, failing if the input ends first: borrowed from
-    /// a slice, read into memory from a stream.
-    fn bytes(&mut self, range: core::ops::Range<u64>) -> Result<alloc::borrow::Cow<'_, [u8]>>
-    where
-        Self: Sized,
-    {
-        super::read_range(self, range).map(alloc::borrow::Cow::Owned)
+    /// Reads `range` into memory, failing if the input ends first. The
+    /// buffer grows in 64 KiB steps as bytes arrive, so a range claiming
+    /// more than the input holds fails before allocating it.
+    fn read_range(&mut self, range: core::ops::Range<u64>) -> Result<alloc::vec::Vec<u8>> {
+        const STEP: u64 = 64 * 1024;
+        let len = range.end.saturating_sub(range.start);
+        // A range longer than memory can address (on 32-bit targets).
+        if usize::try_from(len).is_err() {
+            return Err(crate::error::Error::LimitExceeded(
+                crate::diagnostic::Limit::Alloc,
+            ));
+        }
+        let mut out = alloc::vec::Vec::new();
+        let mut at = range.start;
+        while at < range.end {
+            let n = range.end.saturating_sub(at).min(STEP);
+            let start = out.len();
+            out.resize(start.saturating_add(usize::try_from(n).unwrap_or(0)), 0);
+            if !self.read_at(at, out.get_mut(start..).unwrap_or_default())? {
+                return Err(crate::error::Error::Malformed {
+                    offset: at,
+                    reason: "truncated chunk",
+                });
+            }
+            at = at.saturating_add(n);
+        }
+        Ok(out)
     }
 
     /// Reads `N` bytes at `offset`, or `None` past the end.
     #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
-    fn array<const N: usize>(&mut self, offset: u64) -> Result<Option<[u8; N]>>
-    where
-        Self: Sized,
-    {
+    fn array<const N: usize>(&mut self, offset: u64) -> Result<Option<[u8; N]>> {
         let mut buf = [0u8; N];
         Ok(self.read_at(offset, &mut buf)?.then_some(buf))
     }
 }
+
+impl<I: Input + ?Sized> InputExt for I {}
 
 /// A byte slice as [`Input`].
 pub(crate) struct Slice<'a>(pub(crate) &'a [u8]);
@@ -65,6 +95,10 @@ impl Input for Slice<'_> {
     }
 
     fn bytes(&mut self, range: core::ops::Range<u64>) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+        // An empty range is empty wherever it starts, as `read_range` has it.
+        if range.start >= range.end {
+            return Ok(alloc::borrow::Cow::Borrowed(&[]));
+        }
         let start = usize::try_from(range.start).ok();
         let end = usize::try_from(range.end).ok();
         match start
@@ -132,6 +166,8 @@ impl<I: Input> Input for Skip<I> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     #[test]
@@ -143,5 +179,44 @@ mod tests {
         assert!(!input.read_at(2, &mut two).unwrap());
         assert!(!input.read_at(u64::MAX, &mut [0u8; 1]).unwrap());
         assert_eq!(input.len().unwrap(), Some(3));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn bytes_agree_on_slices_and_streams() {
+        let data = [1u8, 2, 3];
+        let mut stream = Stream(std::io::Cursor::new(&data[..]));
+        let inverted = core::ops::Range { start: 3, end: 1 };
+        for range in [1..3, 2..2, 9..9, inverted] {
+            let from_slice = Slice(&data).bytes(range.clone()).unwrap().into_owned();
+            let from_stream = stream.bytes(range).unwrap().into_owned();
+            assert_eq!(from_slice, from_stream);
+        }
+        // Past the end, both fail.
+        assert!(Slice(&data).bytes(2..5).is_err());
+        assert!(stream.bytes(2..5).is_err());
+    }
+
+    #[test]
+    fn read_range_reads_in_steps_and_refuses_past_the_end() {
+        // A length that cannot fit in memory is refused before any read.
+        #[cfg(target_pointer_width = "32")]
+        assert!(matches!(
+            Slice(&[]).read_range(0..u64::MAX),
+            Err(crate::error::Error::LimitExceeded(
+                crate::diagnostic::Limit::Alloc
+            ))
+        ));
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        assert_eq!(
+            Slice(&data).read_range(10..150_000).unwrap(),
+            &data[10..150_000]
+        );
+        assert_eq!(Slice(&data).read_range(5..5).unwrap(), Vec::<u8>::new());
+        // Claiming far more than the input holds fails without allocating it.
+        assert!(matches!(
+            Slice(&data).read_range(0..u64::MAX),
+            Err(crate::error::Error::Malformed { .. })
+        ));
     }
 }

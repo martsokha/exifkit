@@ -438,3 +438,107 @@ mod blocks {
         assert_eq!(kinds(&blocks(&out).unwrap()), [PngChunk(*b"gAMA"), Exif]);
     }
 }
+
+#[cfg(all(feature = "png-legacy", feature = "std"))]
+mod peek {
+    use alloc::vec::Vec;
+
+    use super::locate::chunk;
+    use crate::container::{BlockKind, blocks_from};
+
+    /// A stream that counts the bytes read from it.
+    struct Counted<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        read: usize,
+    }
+
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// A PNG with one `Raw profile type APP1` chunk holding `payload`.
+    fn png(payload: &[u8], compressed: bool) -> Vec<u8> {
+        let mut text: Vec<u8> = alloc::format!("\nAPP1\n{}\n", payload.len()).into_bytes();
+        for line in payload.chunks(36) {
+            for b in line {
+                text.extend_from_slice(alloc::format!("{b:02x}").as_bytes());
+            }
+            text.push(b'\n');
+        }
+        let mut data = b"Raw profile type APP1\0".to_vec();
+        if compressed {
+            data.push(0);
+            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
+        } else {
+            data.extend(text);
+        }
+        let kind = if compressed { b"zTXt" } else { b"tEXt" };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(chunk(b"IHDR", &[0; 13]));
+        out.extend(chunk(kind, &data));
+        out.extend(chunk(b"IEND", b""));
+        out
+    }
+
+    #[test]
+    fn a_large_profile_is_classified_from_its_start() {
+        // A 1 MB Exif block as hex (over 2 MB of text): telling the chunk
+        // is Exif reads only its start.
+        let mut payload = b"Exif\0\0II*\0\x08\0\0\0".to_vec();
+        payload.resize(1 << 20, 0);
+        for compressed in [false, true] {
+            let data = png(&payload, compressed);
+            let mut stream = Counted {
+                inner: std::io::Cursor::new(&data),
+                read: 0,
+            };
+            let kinds: Vec<_> = blocks_from(&mut stream)
+                .unwrap()
+                .iter()
+                .map(|b| b.kind)
+                .collect();
+            assert_eq!(kinds, [BlockKind::Exif], "compressed: {compressed}");
+            assert!(stream.read < 256 * 1024, "read {} bytes", stream.read);
+        }
+        // XMP in the same chunk is told apart the same way.
+        let data = png(b"http://ns.adobe.com/xap/1.0/\0<x/>", true);
+        let kinds: Vec<_> = blocks_from(std::io::Cursor::new(&data))
+            .unwrap()
+            .iter()
+            .map(|b| b.kind)
+            .collect();
+        assert_ne!(kinds, [BlockKind::Exif]);
+    }
+
+    #[test]
+    fn a_cut_short_stream_gives_its_first_bytes() {
+        // A profile of 64 KiB of varied bytes, compressed, cut to its first
+        // 4 KiB: the start inflates to the profile's first bytes.
+        let mut payload = b"Exif\0\0II*\0\x08\0\0\0".to_vec();
+        let mut x = 1u32;
+        payload.extend((0..65_536).map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as u8
+        }));
+        let mut text: Vec<u8> = alloc::format!("\nAPP1\n{}\n", payload.len()).into_bytes();
+        for b in &payload {
+            text.extend_from_slice(alloc::format!("{b:02x}").as_bytes());
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
+        assert!(compressed.len() > 8192);
+        let head = super::super::peek_raw_profile(&compressed[..4096], true, 10);
+        assert_eq!(head.as_deref(), Some(&b"Exif\0\0II*\0"[..]));
+        let head = super::super::peek_raw_profile(&text[..64], false, 10);
+        assert_eq!(head.as_deref(), Some(&b"Exif\0\0II*\0"[..]));
+    }
+}

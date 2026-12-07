@@ -91,7 +91,7 @@ impl ExifReader {
     /// Metadata usually comes before the scan, but an Exif APP1 segment may
     /// also follow it (or sit between the scans of a progressive JPEG), and
     /// other readers find it there. Such a segment is reported as
-    /// [`DiagnosticKind::ExifAfterImageData`](crate::diagnostic::DiagnosticKind::ExifAfterImageData),
+    /// [`DiagnosticKind::ExifAfterImageData`],
     /// and read if the file has no Exif before the scan.
     ///
     /// Finding it means reading the whole file. Set this to `false` to read
@@ -183,14 +183,9 @@ impl ExifReader {
         // A payload stored in more bytes than a block of `max_metadata` takes
         // is refused before it is read, whether the file is in memory or
         // streamed, so both agree.
-        let block = container::read_tiff(
-            input,
-            &located,
-            limit,
-            self.limits.max_metadata,
-            &mut diagnostics,
-        )?
-        .ok_or(Error::NoExif)?;
+        let block = located
+            .read_tiff(input, limit, self.limits.max_metadata, &mut diagnostics)?
+            .ok_or(Error::NoExif)?;
         let (exif, mut more) = self.decode_lenient(&block.bytes)?;
         // IFD offsets are relative to the TIFF block; report them relative to
         // the file, like container offsets (a decoded block has no position).

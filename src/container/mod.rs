@@ -1,8 +1,8 @@
 //! Image containers: where the Exif and other metadata sit in each format.
 //!
-//! [`exif`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
+//! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
 //! [`xmp`] and [`icc_profile`] the other metadata as stored, and
-//! [`blocks`] and [`strip`] list and remove every metadata block.
+//! [`blocks()`] and [`strip`] list and remove every metadata block.
 //! [`remove_exif`] removes only the Exif data.
 //!
 //! Each format implements one internal trait, so every function treats every
@@ -34,11 +34,10 @@ pub(crate) use self::exif::METADATA_LIMIT;
 pub use self::exif::exif;
 #[cfg(feature = "std")]
 pub use self::exif::exif_from;
-pub(crate) use self::exif::read_tiff;
 pub use self::extras::{icc_profile, xmp};
 #[cfg(feature = "std")]
 pub use self::extras::{icc_profile_from, xmp_from};
-pub(crate) use self::pieces::{Pieces, read_range};
+pub(crate) use self::pieces::Pieces;
 pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
 pub use self::remove::remove_exif_stream;
@@ -56,6 +55,8 @@ use core::fmt;
 use core::ops::Range;
 
 use self::dispatch::dispatch;
+#[cfg(feature = "container")]
+pub(crate) use self::input::InputExt;
 pub(crate) use self::input::{Input, Slice};
 #[cfg(feature = "std")]
 pub(crate) use self::input::{Skip, Stream};
@@ -237,18 +238,23 @@ impl Located {
     }
 }
 
-/// A structural error at `offset`: what the container walkers return when a
-/// file is too broken to rewrite safely.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
-pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Error {
-    Error::Malformed { offset, reason }
+impl Error {
+    /// A structural error at `offset`: what the container walkers return
+    /// when a file is too broken to rewrite safely.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+    pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Self {
+        Self::Malformed { offset, reason }
+    }
 }
 
-/// Reports that the container ends before a structure it declares.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
-pub(crate) fn truncated(diagnostics: &mut Diagnostics, offset: u64) {
-    use crate::diagnostic::{Diagnostic, DiagnosticKind};
-    diagnostics.push(Diagnostic::new(DiagnosticKind::TruncatedContainer).at(offset));
+impl Diagnostics {
+    /// Reports that the container ends at `offset`, before a structure it
+    /// declares.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+    pub(crate) fn truncated(&mut self, offset: u64) {
+        use crate::diagnostic::{Diagnostic, DiagnosticKind};
+        self.push(Diagnostic::new(DiagnosticKind::TruncatedContainer).at(offset));
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,30 @@ impl ByteOrder {
         }
     }
 
+    /// Appends `v` in this byte order.
+    pub(crate) fn put_u16(self, out: &mut alloc::vec::Vec<u8>, v: u16) {
+        out.extend_from_slice(&match self {
+            Self::LittleEndian => v.to_le_bytes(),
+            Self::BigEndian => v.to_be_bytes(),
+        });
+    }
+
+    /// Appends `v` in this byte order.
+    pub(crate) fn put_u32(self, out: &mut alloc::vec::Vec<u8>, v: u32) {
+        out.extend_from_slice(&match self {
+            Self::LittleEndian => v.to_le_bytes(),
+            Self::BigEndian => v.to_be_bytes(),
+        });
+    }
+
+    /// Appends `v` in this byte order.
+    pub(crate) fn put_u64(self, out: &mut alloc::vec::Vec<u8>, v: u64) {
+        out.extend_from_slice(&match self {
+            Self::LittleEndian => v.to_le_bytes(),
+            Self::BigEndian => v.to_be_bytes(),
+        });
+    }
+
     /// Decodes a `u64` stored in this byte order.
     #[must_use]
     pub const fn u64(self, bytes: [u8; 8]) -> u64 {
