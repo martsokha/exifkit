@@ -441,9 +441,10 @@ impl<'a, 'o> Walker<'a, 'o> {
         let mut entry = Entry::new(tag, value);
         let len = raw.byte_len().ok();
         let start = raw.data_offset().ok();
+        // In 64 bits: a value may end past 4 GiB in a large TIFF file.
         entry.at = start
             .zip(len)
-            .and_then(|(start, len)| Some(start..start.checked_add(len)?));
+            .map(|(start, len)| u64::from(start)..u64::from(start) + u64::from(len));
         entry.source = len.filter(|&len| len > 4).and(start);
         ifd.entries.push(entry);
     }

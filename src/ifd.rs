@@ -45,7 +45,7 @@ pub struct Entry {
     /// Where the value sat in the source block: its data's range, inside
     /// the entry itself for an inline value. What identifies the entry to a
     /// strip, which removes it by the block it listed.
-    pub(crate) at: Option<core::ops::Range<u32>>,
+    pub(crate) at: Option<core::ops::Range<u64>>,
 }
 
 impl PartialEq for Entry {

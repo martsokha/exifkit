@@ -64,7 +64,7 @@ impl Container for Tiff {
     /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
     /// removed from the model, and the file is rewritten as [`Tiff::write`]
     /// does.
-    fn strip(input: &mut impl Input, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+    fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = input.known_len()?;
         let paged = Paged::new(input, len);
         let pieces = (|| {
@@ -72,6 +72,7 @@ impl Container for Tiff {
             let reader = View::paged(&paged, header.byte_order);
             let (mut exif, diagnostics) = ExifReader::new().walk(reader, header.ifd0_offset);
             reduce(&mut exif, &diagnostics, removed)?;
+            keeps_every_block(&exif, listed, removed)?;
             exif.tiff_pieces(&ExifWriter::new(), &paged, header.magic)
         })();
         if let Some(err) = paged.take_error() {
@@ -159,7 +160,7 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
     // often it is pointed to. Past MAX_IFDS the inventory would be
     // incomplete, which is an error, not a shorter list.
     let mut queue = alloc::vec![header.ifd0_offset];
-    // The SubIFDs tables read, and their total size.
+    // The SubIFDs tables read (range and value width), and their total size.
     let mut tables = BTreeSet::new();
     let mut table_bytes = 0u64;
     let mut seen = BTreeSet::from([header.ifd0_offset]);
@@ -225,7 +226,14 @@ fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
                     let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
                         continue;
                     };
-                    if !tables.insert((start, size)) {
+                    // The same bytes read as SHORT and as LONG offsets are
+                    // two tables; LONG and IFD read alike.
+                    let width = match entry.ty() {
+                        Some(crate::tiff::Type::Short) => 2u8,
+                        Some(crate::tiff::Type::Long | crate::tiff::Type::Ifd) => 4,
+                        _ => continue,
+                    };
+                    if !tables.insert((start, size, width)) {
                         continue;
                     }
                     table_bytes = table_bytes.saturating_add(u64::from(size));
@@ -307,6 +315,55 @@ fn reduce(
     keep_one_copy(exif)
 }
 
+/// Makes sure the rewrite keeps every listed block the strip keeps. The
+/// file is rewritten from the model, so a kept block the model does not
+/// hold (in an IFD it dropped, or of a type the writer cannot write) would
+/// vanish while being reported as kept: that is an error. A kept Exif
+/// block is an Exif or GPS IFD the model holds at that offset; any other
+/// is an entry with exactly that range.
+fn keeps_every_block(exif: &crate::Exif, listed: &[Block], removed: &[Block]) -> Result<()> {
+    use alloc::collections::BTreeSet;
+
+    use crate::ifd::IfdKind;
+    use crate::value::Value;
+
+    let held: BTreeSet<(u16, u64, u64)> = exif
+        .ifds()
+        .iter()
+        .flat_map(|ifd| ifd.entries())
+        .filter(|e| !matches!(e.value(), Value::Unknown { .. }))
+        .filter_map(|e| Some((e.tag().id(), e.at.as_ref()?.start, e.at.as_ref()?.end)))
+        .collect();
+    let ifds: BTreeSet<u64> = exif
+        .ifds()
+        .iter()
+        .filter(|ifd| matches!(ifd.kind(), IfdKind::Exif | IfdKind::Gps))
+        .filter_map(|ifd| ifd.offset().map(u64::from))
+        .collect();
+    // `removed` is a subsequence of `listed`, both in file order.
+    let mut removed = removed.iter().peekable();
+    for block in listed {
+        if removed.next_if(|r| *r == block).is_some() {
+            continue;
+        }
+        let (start, end) = (block.range.start, block.range.end);
+        let kept = match block.kind {
+            BlockKind::Exif => ifds.contains(&start),
+            BlockKind::Xmp => held.contains(&(BLOCK_TAGS[0].id(), start, end)),
+            BlockKind::Iptc => held.contains(&(BLOCK_TAGS[1].id(), start, end)),
+            BlockKind::Photoshop => held.contains(&(BLOCK_TAGS[2].id(), start, end)),
+            BlockKind::Icc => held.contains(&(BLOCK_TAGS[3].id(), start, end)),
+            _ => true,
+        };
+        if !kept {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file whose model does not hold every block it keeps",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The tags a TIFF file's blocks are, other than its Exif.
 const BLOCK_TAGS: [Tag; 4] = [
     Tag::XML_PACKET,
@@ -354,14 +411,11 @@ fn keep_one_copy(exif: &mut crate::Exif) -> Result<()> {
 /// the block is their shared bytes; one that only starts there stays.
 /// Returns whether any was found.
 fn remove_entry(exif: &mut crate::Exif, tag: Tag, range: &core::ops::Range<u64>) -> bool {
-    let same = |at: &core::ops::Range<u32>| {
-        u64::from(at.start) == range.start && u64::from(at.end) == range.end
-    };
     let mut found = false;
     for ifd in &mut exif.ifds {
         for list in [&mut ifd.entries, &mut ifd.duplicates] {
             list.retain(|e| {
-                let matches = e.tag() == tag && e.at.as_ref().is_some_and(same);
+                let matches = e.tag() == tag && e.at.as_ref() == Some(range);
                 found |= matches;
                 !matches
             });

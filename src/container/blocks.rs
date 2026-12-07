@@ -196,7 +196,7 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// Some blocks depend on others, and go with them whatever `keep` says;
 /// they are reported as removed:
 ///
-/// - A block inside a removed one: a JFIF thumbnail in its segment.
+/// - A JFIF thumbnail, when its JFIF segment goes.
 /// - A JPEG's MPF segments, when the trailer holding the images they
 ///   index goes, so none points past the end of the file.
 ///
@@ -253,8 +253,8 @@ where
 }
 
 /// The blocks a strip with `keep` removes, and the pieces of the new file.
-/// `keep` sees every block, in order. A block inside a removed one goes with
-/// it, whatever `keep` says, and so do a JPEG's MPF segments when the
+/// `keep` sees every block, in order. A JFIF thumbnail goes with its JFIF
+/// segment, whatever `keep` says, and so do a JPEG's MPF segments when the
 /// trailer holding their images goes. A file with nothing to remove is copied as it
 /// is.
 fn plan_strip(
@@ -263,14 +263,18 @@ fn plan_strip(
 ) -> Result<(Vec<Block>, Pieces)> {
     let listed = blocks_in(input)?;
     let mut gone = Vec::with_capacity(listed.len());
-    let mut outer: Option<&Range<u64>> = None;
+    // A JFIF thumbnail lies inside its JFIF segment and goes with it. That
+    // is the only block that is part of another: two TIFF values that
+    // overlap are separate entries, each decided on its own.
+    let mut jfif_gone: Option<&Range<u64>> = None;
     for block in &listed {
         let rejected = !keep(block);
-        let inside = outer.is_some_and(|outer| block.range.end <= outer.end);
-        if rejected && !inside {
-            outer = Some(&block.range);
+        let with_parent = block.kind == BlockKind::JfifThumbnail
+            && jfif_gone.is_some_and(|jfif| block.range.end <= jfif.end);
+        if block.kind == BlockKind::Jfif {
+            jfif_gone = rejected.then_some(&block.range);
         }
-        gone.push(rejected || inside);
+        gone.push(rejected || with_parent);
     }
     let trailer_gone = listed
         .iter()

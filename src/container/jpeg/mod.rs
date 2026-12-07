@@ -657,6 +657,8 @@ impl Layout {
         // Where the last segment ended: the bytes up to the next one are
         // scan data, copied as they are.
         let mut copied_to = 2u64;
+        // In file order, as the segments are: each is taken by its own.
+        let mut patched = patched.into_iter().peekable();
         for (index, (segment, fate)) in segments.iter().zip(&fates).enumerate() {
             out.copy(copied_to..segment.start);
             copied_to = segment.end;
@@ -665,13 +667,13 @@ impl Layout {
             {
                 out.bytes(new.clone());
             }
-            let replacement = patched.iter().find(|(range, _)| range.end == segment.end);
+            let replacement = patched.next_if(|(range, _)| range.end == segment.end);
             match (fate, &new_segment, replacement) {
                 (Fate::Replace, Some(new), _) => out.bytes(new.clone()),
                 (Fate::Replace | Fate::Drop, ..) => {}
                 (Fate::Keep, _, Some((range, bytes))) => {
                     out.copy(segment.start..range.start);
-                    out.bytes(bytes.clone());
+                    out.bytes(bytes);
                 }
                 (Fate::Keep, ..) => out.copy(segment.start..segment.end),
             }
@@ -686,51 +688,75 @@ impl Layout {
     }
 }
 
-/// Every MPF segment in `mpfs` (whole segments, fill bytes included)
-/// patched for a rewrite that changes the file's size by `delta` at each
-/// `(at, delta)` of `resized`, all before EOI. A rewrite never changes what
-/// an MPF segment means: each records its secondary images' offsets from
-/// itself, which move by what changes after it, and the primary image's
-/// size, which changes by everything before EOI. So every one is patched,
-/// a stray copy too; in a valid file there is one. Returns the range of
-/// each segment to replace (from its marker) and its new bytes; one whose
-/// fields do not change, or that cannot be parsed, is left out and so
-/// copied unchanged.
+/// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
+/// file order) patched for a rewrite that changes the file's size by
+/// `delta` at each `(at, delta)` of `resized`, all before EOI. A rewrite
+/// never changes what an MPF segment means: each records its secondary
+/// images' offsets from itself, which move by what changes after it, and
+/// the primary image's size, which changes by everything before EOI. So
+/// every one is patched, a stray copy too; in a valid file there is one.
+/// Returns, in file order, the range of each segment to replace (from its
+/// marker) and its new bytes; one whose fields do not change, or that
+/// cannot be parsed, is left out and so copied unchanged.
+///
+/// The changes after each segment come from running totals over the sorted
+/// changes, so many segments and changes cost one sort, not their product.
+/// Only each segment itself is held: the fill bytes before its marker are
+/// stepped over in small reads.
 fn patch_mpfs(
     input: &mut impl Input,
     mpfs: impl IntoIterator<Item = Range<u64>>,
     resized: &[(u64, i64)],
 ) -> Result<Vec<(Range<u64>, Vec<u8>)>> {
-    let grown = resized
-        .iter()
-        .fold(0i64, |sum, &(_, delta)| sum.saturating_add(delta));
+    let mut resized = resized.to_vec();
+    resized.sort_unstable_by_key(|&(at, _)| at);
+    // `before[i]`: the total change of the first `i` positions.
+    let mut before = Vec::with_capacity(resized.len().saturating_add(1));
+    before.push(0i64);
+    for &(_, delta) in &resized {
+        let sum = before.last().copied().unwrap_or(0).saturating_add(delta);
+        before.push(sum);
+    }
+    let grown = before.last().copied().unwrap_or(0);
     let mut patched = Vec::new();
     for mpf in mpfs {
-        let moved = resized
-            .iter()
-            .filter(|&&(at, _)| at >= mpf.end)
-            .fold(0i64, |sum, &(_, delta)| sum.saturating_add(delta));
+        let first_after = resized.partition_point(|&(at, _)| at < mpf.end);
+        let moved = grown.saturating_sub(before.get(first_after).copied().unwrap_or(0));
         if grown == 0 && moved == 0 {
             continue;
         }
-        // Fill bytes (0xFF) may precede the marker; the segment starts at
-        // the last 0xFF before the marker byte.
-        let bytes = read_range(input, mpf.clone())?;
-        let Some(marker) = bytes
-            .iter()
-            .position(|&b| b != 0xFF)
-            .and_then(|k| k.checked_sub(1))
-        else {
+        let Some(marker) = marker_in(input, &mpf)? else {
             continue;
         };
-        let at = mpf
-            .start
-            .saturating_add(u64::try_from(marker).unwrap_or(u64::MAX));
-        if let Some(segment) = bytes.get(marker..).and_then(|s| patch_mpf(s, moved, grown)) {
-            patched.push((at..mpf.end, segment));
+        let segment = read_range(input, marker..mpf.end)?;
+        if let Some(segment) = patch_mpf(&segment, moved, grown) {
+            patched.push((marker..mpf.end, segment));
         }
     }
     Ok(patched)
+}
+
+/// Where the marker of the segment listed as `range` is: past the fill
+/// bytes (0xFF) that may precede it, read in small steps so a long run of
+/// them is never held. `None` if the range is all fill.
+fn marker_in(input: &mut impl Input, range: &Range<u64>) -> Result<Option<u64>> {
+    const STEP: u64 = 256;
+    let mut buf = [0u8; STEP as usize];
+    let mut at = range.start;
+    while at < range.end {
+        let n = usize::try_from(range.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+        let step = buf.get_mut(..n).unwrap_or_default();
+        if !input.read_at(at, step)? {
+            return Ok(None);
+        }
+        // The marker is the last 0xFF before the first other byte.
+        if let Some(code) = step.iter().position(|&b| b != 0xFF) {
+            let code = at.saturating_add(u64::try_from(code).unwrap_or(0));
+            return Ok(code.checked_sub(1).filter(|&m| m >= range.start));
+        }
+        at = at.saturating_add(STEP);
+    }
+    Ok(None)
 }
 
 /// An APP1 segment holding `tiff`.
@@ -914,10 +940,15 @@ impl Container for Jpeg {
             resized.push((block.range.start, size.saturating_neg()));
             cut_to = block.range.end;
         }
-        let mpfs = listed
+        // The kept MPF segments: `removed` is a subsequence of `listed`, both
+        // in file order, so one pass finds them.
+        let mut gone = removed.iter().peekable();
+        let mpfs: Vec<Range<u64>> = listed
             .iter()
-            .filter(|block| block.kind == BlockKind::Mpf && !removed.contains(block))
-            .map(|block| block.range.clone());
+            .filter(|block| gone.next_if(|r| r == block).is_none())
+            .filter(|block| block.kind == BlockKind::Mpf)
+            .map(|block| block.range.clone())
+            .collect();
         let patched = patch_mpfs(input, mpfs, &resized)?;
         Ok(super::blocks::cut(removed, len, patched))
     }

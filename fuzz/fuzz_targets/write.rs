@@ -43,7 +43,9 @@ fuzz_target!(|data: &[u8]| {
         // (the RIFF size grows with it). Only that generated chunk is left
         // out: an existing `VP8X` chunk and every other chunk must match.
         match (webp_chunks(&before), webp_chunks(&after)) {
-            (Some(before), Some(mut after)) => {
+            (Some((before, trailer)), Some((mut after, kept))) => {
+                // Bytes after the RIFF payload are kept as they are.
+                assert!(trailer == kept, "bytes after the RIFF payload changed");
                 let had_vp8x = before.iter().any(|chunk| chunk.fourcc == b"VP8X");
                 if !had_vp8x {
                     after.retain(|chunk| chunk.fourcc != b"VP8X");
@@ -82,24 +84,28 @@ impl Chunk<'_> {
     }
 }
 
-/// A WebP file's chunks. `None` if `data` is not a well-formed WebP file;
-/// only the last chunk may lack its padding byte, where the file ends.
-fn webp_chunks(data: &[u8]) -> Option<Vec<Chunk<'_>>> {
+/// A WebP file's chunks, up to the end the RIFF header declares, and the
+/// bytes after it. `None` if `data` is not a well-formed WebP file; only
+/// the last chunk may lack its padding byte, where the payload ends.
+fn webp_chunks(data: &[u8]) -> Option<(Vec<Chunk<'_>>, &[u8])> {
     if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WEBP" {
         return None;
     }
+    let riff = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+    let riff_end = usize::try_from(riff).ok()?.checked_add(8)?.min(data.len());
+    let payload = data.get(..riff_end)?;
     let mut chunks = Vec::new();
     let mut at = 12usize;
-    while at < data.len() {
-        let fourcc = data.get(at..at.checked_add(4)?)?;
-        let size = u32::from_le_bytes(data.get(at + 4..at.checked_add(8)?)?.try_into().ok()?);
+    while at < payload.len() {
+        let fourcc = payload.get(at..at.checked_add(4)?)?;
+        let size = u32::from_le_bytes(payload.get(at + 4..at.checked_add(8)?)?.try_into().ok()?);
         let size = usize::try_from(size).ok()?;
         let end = at.checked_add(8)?.checked_add(size)?;
-        let body = data.get(at + 8..end)?;
+        let body = payload.get(at + 8..end)?;
         let padding = if size & 1 == 1 {
-            match data.get(end) {
+            match payload.get(end) {
                 Some(&byte) => Some(byte),
-                None if end == data.len() => None,
+                None if end == payload.len() => None,
                 None => return None,
             }
         } else {
@@ -108,5 +114,5 @@ fn webp_chunks(data: &[u8]) -> Option<Vec<Chunk<'_>>> {
         chunks.push(Chunk { fourcc, body, padding });
         at = end + usize::from(padding.is_some());
     }
-    Some(chunks)
+    Some((chunks, data.get(riff_end..)?))
 }

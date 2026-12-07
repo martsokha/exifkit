@@ -437,3 +437,47 @@ fn container_exif_caps_a_stored_block_as_exif_from_does() {
         container::exif_from(std::io::Cursor::new(&data)).map(drop)
     ));
 }
+
+#[test]
+#[cfg(all(feature = "png-legacy", feature = "std"))]
+fn a_raw_profile_is_read_from_its_text_on() {
+    use crate::container::png::tests::locate::chunk;
+
+    /// A stream that counts the bytes read from it.
+    struct Counted<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        read: std::rc::Rc<core::cell::Cell<usize>>,
+    }
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.set(self.read.get() + n);
+            Ok(n)
+        }
+    }
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    // An iTXt raw profile whose translated keyword is 1 MiB long.
+    const KEYWORD: usize = 1 << 20;
+    let mut text = b"Raw profile type exif\0\0\0en\0".to_vec();
+    text.resize(text.len() + KEYWORD, b'k');
+    text.extend_from_slice(b"\0\nexif\n      14\n49492a0008000000000000000000\n");
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.extend(chunk(b"IHDR", &[0; 13]));
+    data.extend(chunk(b"iTXt", &text));
+    data.extend(chunk(b"IEND", b""));
+    let read = std::rc::Rc::new(core::cell::Cell::new(0));
+    let stream = Counted {
+        inner: std::io::Cursor::new(&data),
+        read: read.clone(),
+    };
+    let (exif, _) = ExifReader::new().read_from(stream).unwrap();
+    assert_eq!(exif, ExifReader::new().read(&data).unwrap().0);
+    // The CRC check and the search for the text read the keyword; reading
+    // the profile does not read it again.
+    assert!(read.get() < KEYWORD * 5 / 2, "read {} bytes", read.get());
+}

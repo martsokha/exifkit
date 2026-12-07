@@ -141,14 +141,31 @@ pub(crate) fn read_tiff<'a>(
         return Ok(Some(TiffBlock { bytes, start: None }));
     }
     let end = input.len()?.map_or(range.end, |len| range.end.min(len));
-    if !fits_stored(located.encoding, end.saturating_sub(range.start), max) {
+    // A raw profile is read from its text on, past the chunk's keyword and
+    // an `iTXt` chunk's language and translated keyword, of any length.
+    let (skip, encoding) = match located.encoding {
+        #[cfg(feature = "png")]
+        Encoding::PngRawProfile {
+            compressed,
+            text_offset,
+        } => (
+            u64::from(text_offset),
+            Encoding::PngRawProfile {
+                compressed,
+                text_offset: 0,
+            },
+        ),
+        encoding => (0, encoding),
+    };
+    let from = range.start.saturating_add(skip).min(end);
+    if !fits_stored(encoding, end.saturating_sub(from), max) {
         return Err(crate::error::Error::LimitExceeded(
             crate::diagnostic::Limit::Metadata,
         ));
     }
-    let payload = input.bytes(range.start..end)?;
-    let (bytes, start) = tiff_payload(payload, located.encoding, limit, diagnostics)?;
-    let start = start.map(|start| range.start.saturating_add(start));
+    let payload = input.bytes(from..end)?;
+    let (bytes, start) = tiff_payload(payload, encoding, limit, diagnostics)?;
+    let start = start.map(|start| from.saturating_add(start));
     Ok(Some(TiffBlock { bytes, start }))
 }
 

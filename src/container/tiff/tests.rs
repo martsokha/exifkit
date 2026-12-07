@@ -319,10 +319,17 @@ mod blocks {
         data.extend_from_slice(&[0, 0, 0, 0]);
         let listed = blocks(&data).unwrap();
         assert_eq!(kinds(&listed), [BlockKind::Iptc, BlockKind::Iptc]);
-        let in_sub_ifd = listed[1].range.clone();
-        // IFD0's copy is not removed in its place: the strip fails.
+        let (in_ifd0, in_sub_ifd) = (listed[0].range.clone(), listed[1].range.clone());
+        // Removing the copy the model lacks: IFD0's is not removed in its
+        // place; the strip fails.
         assert!(matches!(
             strip(&data, |b| b.range != in_sub_ifd),
+            Err(Error::Unsupported { .. })
+        ));
+        // Keeping it: the rewrite would lose it, reported as kept; the
+        // strip fails too.
+        assert!(matches!(
+            strip(&data, |b| b.range != in_ifd0),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -451,5 +458,60 @@ mod blocks {
             super::super::super::icc_profile(&out).unwrap().as_deref(),
             Some(&b"icc!!!"[..])
         );
+    }
+
+    #[test]
+    fn overlapping_values_are_decided_on_their_own() {
+        use crate::value::Value;
+
+        // Page 1's XMP is 16 bytes; page 2's, 6 bytes inside it. Rejecting
+        // the outer one keeps the inner one.
+        let mut data = chain(&[
+            &[(0x02BC, 1, b"<x:xmpmeta/>....")],
+            &[(0x02BC, 1, b"<b:b/>")],
+        ]);
+        let listed = blocks(&data).unwrap();
+        let (outer, inner) = (listed[0].range.start as u32, listed[1].range.start as u32);
+        let field = data
+            .windows(4)
+            .rposition(|w| w == inner.to_le_bytes())
+            .unwrap();
+        data[field..field + 4].copy_from_slice(&(outer + 2).to_le_bytes());
+        let listed = blocks(&data).unwrap();
+        assert_eq!(listed[1].range, u64::from(outer + 2)..u64::from(outer + 8));
+        let outer = listed[0].range.clone();
+        let (out, removed) = strip(&data, |b| b.range != outer).unwrap();
+        assert_eq!(removed.len(), 1);
+        let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            exif.entry(Tag::XML_PACKET).map(|e| e.value()),
+            Some(&Value::Byte(b":xmpme".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_table_read_as_short_and_as_long_is_read_both_ways() {
+        // The same 8 bytes at 34, read first as 2 LONG offsets (by IFD0,
+        // pointing past the file) and then as 4 SHORT ones (by IFD1,
+        // pointing at 128, 8, 192 and 8). Only the SHORT reading reaches the
+        // IFD at 128, which holds XMP: it must not be skipped as a table
+        // already read.
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        // IFD0 at 8: SubIFDs LONG, count 2, at 34; next IFD at 50.
+        data.extend_from_slice(&[1, 0, 0x4A, 0x01, 4, 0, 2, 0, 0, 0, 34, 0, 0, 0, 50, 0, 0, 0]);
+        // 26..34: unused; 34..42: the table.
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(&[128, 0, 8, 0, 192, 0, 8, 0]);
+        // 42..50: unused.
+        data.extend_from_slice(&[0; 8]);
+        // IFD1 at 50: SubIFDs SHORT, count 4, at 34.
+        data.extend_from_slice(&[1, 0, 0x4A, 0x01, 3, 0, 4, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0]);
+        data.resize(128, 0);
+        // At 128: an IFD holding XMP; at 192: an empty one.
+        data.extend_from_slice(&[1, 0, 0xBC, 0x02, 1, 0, 6, 0, 0, 0, 146, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(b"<x:x/>");
+        data.resize(192, 0);
+        data.extend_from_slice(&[0; 6]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
 }

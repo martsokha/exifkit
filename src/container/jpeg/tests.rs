@@ -859,4 +859,58 @@ mod blocks {
             [(PRIMARY + 10, 1000 + 10), (PRIMARY + 10, 1000)]
         );
     }
+
+    #[test]
+    fn the_marker_is_found_past_any_fill() {
+        use crate::container::Slice;
+
+        // 1,000 fill bytes, then the marker: found across read steps.
+        let mut data = vec![0xFF; 1000];
+        data.extend_from_slice(&[0xE2, 0, 2]);
+        let range = 0..data.len() as u64;
+        assert_eq!(
+            super::super::marker_in(&mut Slice(&data), &range).unwrap(),
+            Some(999)
+        );
+        // Nothing but fill, or no 0xFF before the marker byte: none.
+        assert_eq!(
+            super::super::marker_in(&mut Slice(&[0xFF; 8]), &(0..8)).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::super::marker_in(&mut Slice(&[0xE2, 0]), &(0..2)).unwrap(),
+            None
+        );
+        // A strip patches an MPF segment behind such a run.
+        use super::splice::{PRIMARY, mpf, mpf_fields};
+        let comment = segment(0xFE, b"a comment");
+        let filled = [vec![0xFF; 1000], mpf(1000)].concat();
+        let data = with_secondary(&[filled, comment.clone()]);
+        let (out, _) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        let cut = comment.len() as u32;
+        assert_eq!(mpf_fields(&out), (PRIMARY - cut, 1000 - cut));
+    }
+
+    #[test]
+    fn many_mpf_copies_and_cuts_are_patched_in_one_pass() {
+        use super::splice::{all_mpf_fields, mpf};
+        // 20,000 MPF segments, each followed by a comment: stripping the
+        // comments patches every segment by the comments after it.
+        const COUNT: u32 = 20_000;
+        let comment = segment(0xFE, b"c");
+        let cut = comment.len() as u32;
+        let segments: Vec<Vec<u8>> = (0..COUNT)
+            .flat_map(|_| [mpf(u32::MAX / 2), comment.clone()])
+            .collect();
+        let data = with_secondary(&segments);
+        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        assert_eq!(removed.len(), COUNT as usize);
+        // The secondary-image offsets: the first segment's moves by every
+        // comment, the last one's by the one after it. (The builder's
+        // primary size is too small for 20,000 cuts, so it stays.)
+        let offsets: Vec<u32> = all_mpf_fields(&out).iter().map(|&(_, o)| o).collect();
+        assert_eq!(offsets.len(), COUNT as usize);
+        assert_eq!(offsets[0], u32::MAX / 2 - COUNT * cut);
+        assert_eq!(offsets[COUNT as usize - 1], u32::MAX / 2 - cut);
+    }
 }

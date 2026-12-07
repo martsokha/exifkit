@@ -666,3 +666,68 @@ fn malformed_offset_schema_is_dropped() {
     assert_eq!(exif.offset_schema(), None);
     assert!(exif.ifd(IfdKind::Exif).unwrap().is_empty());
 }
+
+/// A 4 GiB stream that is zeros but for `head` at its start and `tail` at
+/// its end, so a value ending at 4 GiB can be read without storing it.
+#[cfg(feature = "std")]
+struct Sparse {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    at: u64,
+}
+
+#[cfg(feature = "std")]
+impl Sparse {
+    const LEN: u64 = 1 << 32;
+}
+
+#[cfg(feature = "std")]
+impl std::io::Read for Sparse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = Self::LEN.saturating_sub(self.at);
+        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let tail_at = Self::LEN - self.tail.len() as u64;
+        for (i, byte) in buf[..n].iter_mut().enumerate() {
+            let at = self.at + i as u64;
+            *byte = if at < self.head.len() as u64 {
+                self.head[at as usize]
+            } else if at >= tail_at {
+                self.tail[(at - tail_at) as usize]
+            } else {
+                0
+            };
+        }
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for Sparse {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.at = match to {
+            std::io::SeekFrom::Start(at) => at,
+            std::io::SeekFrom::End(back) => Self::LEN.saturating_add_signed(back),
+            std::io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+        };
+        Ok(self.at)
+    }
+}
+
+#[test]
+#[cfg(feature = "std")]
+fn a_value_ending_past_4_gib_records_its_range() {
+    // IFD0 { XMLPacket: 8 bytes at 2^32 - 8 }, the value at the very end.
+    let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    head.extend_from_slice(&[0xBC, 0x02, 1, 0, 8, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
+    head.extend_from_slice(&[0, 0, 0, 0]);
+    let stream = Sparse {
+        head,
+        tail: b"<x:x/>!!".to_vec(),
+        at: 0,
+    };
+    let (exif, _) = ExifReader::new().read_from(stream).unwrap();
+    let entry = exif.entry(Tag::XML_PACKET).unwrap();
+    assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
+    assert_eq!(entry.at, Some(0xFFFF_FFF8..1 << 32));
+}
