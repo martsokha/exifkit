@@ -1,10 +1,14 @@
-//! GPS helpers. See `docs/format.md` §5.
+//! Typed GPS access: coordinates in decimal degrees, altitude with its datum.
+//!
+//! [`Exif::gps`](crate::Exif::gps) gives a [`Gps`] view of the GPS IFD:
+//! latitude and longitude signed by hemisphere, and the altitude with the
+//! surface it is measured from.
 
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::value::{Rational, Value, ValueError};
 
-/// Which surface an altitude is measured from.
+/// Which surface an altitude is measured from: sea level or the ellipsoid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AltitudeDatum {
@@ -14,7 +18,7 @@ pub enum AltitudeDatum {
     SeaLevel,
 }
 
-/// An altitude with its datum.
+/// An altitude in meters, with the surface it is measured from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Altitude {
     /// Meters above (positive) or below (negative) the datum.
@@ -61,10 +65,13 @@ impl Gps<'_> {
         self.coordinate(Tag::GPS_LONGITUDE, Tag::GPS_LONGITUDE_REF, b'E', b'W')
     }
 
-    /// Latitude and longitude, if both are present and valid.
-    #[must_use]
-    pub fn coordinates(&self) -> Option<(f64, f64)> {
-        Some((self.latitude().ok()??, self.longitude().ok()??))
+    /// Latitude and longitude, if both are present.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gps::latitude`] and [`Gps::longitude`].
+    pub fn coordinates(&self) -> Result<Option<(f64, f64)>, ValueError> {
+        Ok(self.latitude()?.zip(self.longitude()?))
     }
 
     /// Altitude and the datum it is measured from.
@@ -148,7 +155,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::model::tests_support::exif_with;
+    use crate::exif::tests_support::exif_with;
 
     fn r(num: u32, den: u32) -> Rational {
         Rational::new(num, den)
@@ -168,7 +175,7 @@ mod tests {
                 Value::Rational(vec![r(151, 1), r(12, 1), r(3, 1)]),
             ),
         ]);
-        let (lat, lon) = exif.gps().coordinates().unwrap();
+        let (lat, lon) = exif.gps().coordinates().unwrap().unwrap();
         assert!((lat - -33.8651).abs() < 1e-4, "{lat}");
         assert!((lon - 151.200_833).abs() < 1e-4, "{lon}");
     }
@@ -185,7 +192,8 @@ mod tests {
             two.gps().latitude(),
             Err(ValueError::WrongCount { found: 2 })
         );
-        assert_eq!(Exif::new().gps().coordinates(), None);
+        assert_eq!(Exif::new().gps().coordinates(), Ok(None));
+        assert_eq!(zero_den.gps().coordinates(), Err(ValueError::Invalid));
     }
 
     #[test]

@@ -3,15 +3,15 @@
 use alloc::borrow::Cow;
 use core::fmt;
 
-use super::{Reader, Type};
+use super::{Type, View};
 
 /// Size of one IFD entry, in bytes.
 const ENTRY_LEN: u32 = 12;
 
-/// One IFD, parsed lazily from a [`Reader`].
+/// One IFD, parsed lazily from a [`View`]: its entries and next offset.
 #[derive(Debug, Clone, Copy)]
-pub struct RawIfd<'a> {
-    reader: Reader<'a>,
+pub(crate) struct RawIfd<'a> {
+    reader: View<'a>,
     offset: u32,
     declared: u16,
     available: u16,
@@ -22,7 +22,7 @@ impl<'a> RawIfd<'a> {
     /// out of bounds. Entries that run past the end of the data are dropped;
     /// see [`RawIfd::is_truncated`].
     #[must_use]
-    pub fn parse(reader: Reader<'a>, offset: u32) -> Option<Self> {
+    pub(crate) fn parse(reader: View<'a>, offset: u32) -> Option<Self> {
         let declared = reader.u16(offset)?;
         let room = u64::try_from(reader.len())
             .unwrap_or(u64::MAX)
@@ -39,38 +39,32 @@ impl<'a> RawIfd<'a> {
     }
 
     /// Returns the TIFF-relative offset of this IFD.
-    #[must_use]
-    pub const fn offset(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) const fn offset(&self) -> u32 {
         self.offset
     }
 
     /// Returns the entry count stored in the IFD.
-    #[must_use]
-    pub const fn declared_len(&self) -> u16 {
+    #[cfg(test)]
+    pub(crate) const fn declared_len(&self) -> u16 {
         self.declared
     }
 
     /// Returns how many entries are actually within bounds.
     #[must_use]
-    pub const fn len(&self) -> u16 {
+    pub(crate) const fn len(&self) -> u16 {
         self.available
-    }
-
-    /// Returns whether the IFD has no readable entries.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.available == 0
     }
 
     /// Returns whether some declared entries run past the end of the data.
     #[must_use]
-    pub const fn is_truncated(&self) -> bool {
+    pub(crate) const fn is_truncated(&self) -> bool {
         self.available < self.declared
     }
 
     /// Returns the entry at `index`, if it is within bounds.
     #[must_use]
-    pub fn entry(&self, index: u16) -> Option<RawEntry<'a>> {
+    pub(crate) fn entry(&self, index: u16) -> Option<RawEntry<'a>> {
         if index >= self.available {
             return None;
         }
@@ -89,7 +83,7 @@ impl<'a> RawIfd<'a> {
     }
 
     /// Iterates over the entries that are within bounds.
-    pub fn entries(&self) -> impl Iterator<Item = RawEntry<'a>> + use<'a> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = RawEntry<'a>> + use<'a> {
         let ifd = *self;
         (0..self.available).filter_map(move |i| ifd.entry(i))
     }
@@ -97,7 +91,7 @@ impl<'a> RawIfd<'a> {
     /// Returns the offset of the next IFD in the chain, or `None` if it is
     /// zero, missing or the IFD is truncated.
     #[must_use]
-    pub fn next(&self) -> Option<u32> {
+    pub(crate) fn next(&self) -> Option<u32> {
         if self.is_truncated() {
             return None;
         }
@@ -109,10 +103,10 @@ impl<'a> RawIfd<'a> {
     }
 }
 
-/// One 12-byte IFD entry.
+/// One 12-byte IFD entry: tag, type, count, and the value or its offset.
 #[derive(Debug, Clone, Copy)]
-pub struct RawEntry<'a> {
-    reader: Reader<'a>,
+pub(crate) struct RawEntry<'a> {
+    reader: View<'a>,
     offset: u32,
     /// Tag id.
     pub tag: u16,
@@ -124,10 +118,10 @@ pub struct RawEntry<'a> {
     pub field: [u8; 4],
 }
 
-/// Why an entry's data could not be read.
+/// Why an entry's value could not be read: unknown type, size or offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum DataError {
+pub(crate) enum DataError {
     /// The field type is unknown, so the data size cannot be computed.
     UnknownType(u16),
     /// `count × size` overflows.
@@ -152,13 +146,13 @@ impl fmt::Display for DataError {
 impl<'a> RawEntry<'a> {
     /// Returns the TIFF-relative offset of this entry.
     #[must_use]
-    pub const fn offset(&self) -> u32 {
+    pub(crate) const fn offset(&self) -> u32 {
         self.offset
     }
 
     /// Returns the field type, or `None` if it is unknown.
     #[must_use]
-    pub const fn ty(&self) -> Option<Type> {
+    pub(crate) const fn ty(&self) -> Option<Type> {
         Type::from_u16(self.type_id)
     }
 
@@ -167,7 +161,7 @@ impl<'a> RawEntry<'a> {
     /// # Errors
     ///
     /// Fails for an unknown type or when the size overflows `u32`.
-    pub fn byte_len(&self) -> Result<u32, DataError> {
+    pub(crate) fn byte_len(&self) -> Result<u32, DataError> {
         let ty = self.ty().ok_or(DataError::UnknownType(self.type_id))?;
         u32::from(ty.size())
             .checked_mul(self.count)
@@ -180,12 +174,50 @@ impl<'a> RawEntry<'a> {
     /// # Errors
     ///
     /// Fails like [`RawEntry::byte_len`].
-    pub fn data_offset(&self) -> Result<u32, DataError> {
+    pub(crate) fn data_offset(&self) -> Result<u32, DataError> {
         if self.byte_len()? <= 4 {
             self.offset.checked_add(8).ok_or(DataError::TooLarge)
         } else {
             Ok(self.reader.byte_order().u32(self.field))
         }
+    }
+
+    /// The offset at `index` of an IFD pointer entry, decoded by its type:
+    /// LONG and IFD, or SHORT, BYTE or UNDEFINED, which some writers use and
+    /// the model accepts alike.
+    /// Read on its own, so a long table is never held. `None` for another
+    /// type, or an offset past the end.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn pointer(&self, index: u32) -> Option<u32> {
+        // Only the values the entry declares are its pointers.
+        if index >= self.count {
+            return None;
+        }
+        let start = self.data_offset().ok()?;
+        match self.ty()? {
+            // As the walker reads them: a value a byte, for writers that
+            // store pointers as bytes.
+            Type::Byte | Type::Undefined => self
+                .reader
+                .bytes(start.checked_add(index)?, 1)
+                .and_then(|byte| byte.first().copied())
+                .map(u32::from),
+            Type::Short => self
+                .reader
+                .u16(start.checked_add(index.checked_mul(2)?)?)
+                .map(u32::from),
+            Type::Long | Type::Ifd => self.reader.u32(start.checked_add(index.checked_mul(4)?)?),
+            _ => None,
+        }
+    }
+
+    /// Whether the value lies inside the first `len` bytes of the block.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn in_file(&self, len: u64) -> bool {
+        let (Ok(start), Ok(size)) = (self.data_offset(), self.byte_len()) else {
+            return false;
+        };
+        u64::from(start).saturating_add(u64::from(size)) <= len
     }
 
     /// Returns the value data: borrowed from a TIFF block in memory, or read
@@ -195,7 +227,7 @@ impl<'a> RawEntry<'a> {
     ///
     /// Fails like [`RawEntry::byte_len`], or with
     /// [`DataError::OutOfBounds`] when the data is not inside the block.
-    pub fn data(&self) -> Result<Cow<'a, [u8]>, DataError> {
+    pub(crate) fn data(&self) -> Result<Cow<'a, [u8]>, DataError> {
         let len = self.byte_len()?;
         let offset = self.data_offset()?;
         self.reader
@@ -222,7 +254,7 @@ mod tests {
 
     #[test]
     fn parses_entries_and_data() {
-        let reader = Reader::new(TIFF, ByteOrder::LittleEndian);
+        let reader = View::new(TIFF, ByteOrder::LittleEndian);
         let ifd = RawIfd::parse(reader, 8).unwrap();
         assert_eq!(ifd.len(), 2);
         assert!(!ifd.is_truncated());
@@ -236,7 +268,7 @@ mod tests {
     #[test]
     fn truncated_ifd_keeps_what_fits() {
         let short = &TIFF[..30];
-        let ifd = RawIfd::parse(Reader::new(short, ByteOrder::LittleEndian), 8).unwrap();
+        let ifd = RawIfd::parse(View::new(short, ByteOrder::LittleEndian), 8).unwrap();
         assert_eq!(ifd.declared_len(), 2);
         assert_eq!(ifd.len(), 1);
         assert!(ifd.is_truncated());
@@ -247,7 +279,7 @@ mod tests {
     fn huge_counts_do_not_allocate_or_panic() {
         let mut data = TIFF.to_vec();
         data[14..18].copy_from_slice(&u32::MAX.to_le_bytes()); // count of entry 0
-        let ifd = RawIfd::parse(Reader::new(&data, ByteOrder::LittleEndian), 8).unwrap();
+        let ifd = RawIfd::parse(View::new(&data, ByteOrder::LittleEndian), 8).unwrap();
         let entry = ifd.entry(0).unwrap();
         assert_eq!(entry.byte_len(), Err(DataError::TooLarge));
         assert!(entry.data().is_err());

@@ -2,7 +2,7 @@
 
 #![no_main]
 
-use exifkit::{Namespace, Tag};
+use exifkit::tag::{Namespace, Tag};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|input: (u8, u16, &str)| {

@@ -1,8 +1,8 @@
 //! Writing the sample corpus back: every file survives read, write, read,
 //! and writing into a file leaves every byte outside the Exif data alone.
 
-// A test harness over trusted, pinned inputs: the library's no-panic lints
-// (docs/architecture.md#safety-model) do not apply here.
+// A test harness over trusted, pinned inputs: the no-panic lints the
+// library keeps for untrusted input do not apply here.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -12,16 +12,77 @@
 
 use std::fmt::Write as _;
 
-use common::{fixture, goldens, root};
-use exifkit::tag::Role;
-use exifkit::{Exif, FromValue, IfdKind, Tag, Value};
+use common::{fixture, goldens, root, stored_exif};
+use exifkit::ifd::IfdKind;
+use exifkit::tag::{Role, Tag};
+use exifkit::value::{FromValue, Value};
+use exifkit::{Exif, ExifReader, ExifWriter};
 
 mod common;
+
+/// The MakerNote's bytes, if the model has one.
+fn maker_note(exif: &Exif) -> Option<&[u8]> {
+    match exif.entry(Tag::MAKER_NOTE)?.value() {
+        Value::Undefined(bytes) if !bytes.is_empty() => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Where the MakerNote entry of a TIFF block points: the value offset of
+/// tag 0x927C in the Exif IFD, or else in IFD0. `None` if there is none or
+/// it is inline. Read from the block itself, not the model, so a writer
+/// that moved the MakerNote (even next to an identical copy) is caught.
+fn maker_note_at(tiff: &[u8]) -> Option<u32> {
+    let little = match tiff.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let bytes = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    // (type, count, value-or-offset) of `tag` in the IFD at `ifd`.
+    let entry = |ifd: u32, tag: u16| -> Option<(u16, u32, u32)> {
+        let ifd = usize::try_from(ifd).ok()?;
+        (0..usize::from(u16_at(ifd)?)).find_map(|i| {
+            let at = ifd + 2 + 12 * i;
+            if u16_at(at)? != tag {
+                return None;
+            }
+            Some((u16_at(at + 2)?, u32_at(at + 4)?, u32_at(at + 8)?))
+        })
+    };
+    let ifd0 = u32_at(4)?;
+    let (ty, count, offset) = entry(ifd0, 0x8769)
+        .and_then(|(_, _, exif)| entry(exif, 0x927C))
+        .or_else(|| entry(ifd0, 0x927C))?;
+    let size = match ty {
+        1 | 2 | 6 | 7 | 129 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 | 13 => 4,
+        5 | 10 | 12 => 8,
+        _ => return None,
+    };
+    (count.checked_mul(size)? > 4).then_some(offset)
+}
 
 /// What the writer cannot keep: entries of unknown type and duplicates.
 fn writable(exif: &Exif) -> Exif {
     let mut exif = exif.clone();
-    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::Ifd::kind).collect();
+    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::ifd::Ifd::kind).collect();
     for kind in kinds {
         let ifd = exif.ifd_mut(kind);
         ifd.retain(|e| !matches!(e.value(), Value::Unknown { .. }));
@@ -42,12 +103,12 @@ fn writable_with_source(exif: &Exif, source: &[u8]) -> Exif {
         ),
     ];
     let mut exif = writable(exif);
-    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::Ifd::kind).collect();
+    let kinds: Vec<IfdKind> = exif.ifds().iter().map(exifkit::ifd::Ifd::kind).collect();
     for kind in kinds {
         for (offsets_tag, lengths_tag) in pairs {
             let ifd = exif.ifd_mut(kind);
             let values = |tag| {
-                ifd.get(tag)
+                ifd.entry(tag)
                     .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
             };
             let Some(offsets) = values(offsets_tag) else {
@@ -92,7 +153,7 @@ fn writer_round_trips_the_corpus() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         let expected = writable(&exif);
@@ -106,34 +167,30 @@ fn writer_round_trips_the_corpus() {
         });
 
         // With the source TIFF block (not available for decoded PNG text).
-        let source = exifkit::container::locate(&data)
-            .ok()
-            .and_then(|(located, _)| {
-                let range = located
-                    .exif
-                    .filter(|_| located.encoding == exifkit::container::Encoding::Raw)?;
-                let start = usize::try_from(range.start).ok()?;
-                let end = usize::try_from(range.end).ok()?.min(data.len());
-                data.get(start..end)
-            });
+        let source = stored_exif(&data).map(|(_, block)| block);
         if let Some(source) = source {
-            let options = exifkit::WriteOptions::DEFAULT.source(source);
-            match exif.to_tiff_with(&options) {
-                Ok(bytes) => match Exif::from_tiff(&bytes) {
+            let options = exifkit::ExifWriter::new().source(source);
+            match options.encode(&exif) {
+                Ok(bytes) => match ExifReader::new().read(&bytes) {
                     Ok((back, _)) => {
                         preserved += 1;
                         if back != writable_with_source(&exif, source) {
                             let _ =
                                 writeln!(report, "{name}: preserving round trip changed the model");
                         }
-                        if exif.maker_note_offset().is_some() {
+                        // Anchored: the MakerNote entry points where it did,
+                        // so offsets inside it still point at the right data.
+                        if maker_note(&exif).is_some() {
                             anchored += 1;
-                            if back.maker_note_offset() != exif.maker_note_offset() {
+                            let (was, now) = (maker_note_at(source), maker_note_at(&bytes));
+                            if was.is_none() {
+                                let _ =
+                                    writeln!(report, "{name}: MakerNote not found in the source");
+                            }
+                            if was != now {
                                 let _ = writeln!(
                                     report,
-                                    "{name}: MakerNote moved from {:?} to {:?}",
-                                    exif.maker_note_offset(),
-                                    back.maker_note_offset()
+                                    "{name}: MakerNote moved from {was:?} to {now:?}"
                                 );
                             }
                         }
@@ -149,8 +206,8 @@ fn writer_round_trips_the_corpus() {
         }
 
         // Without the source: compact, unless image data is referenced.
-        match exif.to_tiff() {
-            Ok(bytes) => match Exif::from_tiff(&bytes) {
+        match ExifWriter::new().encode(&exif) {
+            Ok(bytes) => match ExifReader::new().read(&bytes) {
                 Ok((back, _)) => {
                     compact += 1;
                     if back != expected {
@@ -178,7 +235,7 @@ fn writer_round_trips_the_corpus() {
 /// every byte outside the Exif data is untouched: stripping Exif from the
 /// original and from the rewrite gives identical files.
 #[test]
-fn write_into_round_trips_and_keeps_image_data() {
+fn writer_keeps_image_data_and_round_trips() {
     let root = root();
     let mut paths = Vec::new();
     goldens(&root.join("tests/golden"), &mut paths);
@@ -194,36 +251,28 @@ fn write_into_round_trips_and_keeps_image_data() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         let name = rel.display();
-        let out = match exif.write_into(&data) {
+        let out = match ExifWriter::new().write(&exif, &data) {
             Ok(out) => out,
             Err(exifkit::Error::Unsupported { .. }) => {
                 refused += 1;
                 continue;
             }
             Err(err) => {
-                let _ = writeln!(report, "{name}: write_into failed: {err}");
+                let _ = writeln!(report, "{name}: write failed: {err}");
                 continue;
             }
         };
         written += 1;
-        let source = exifkit::container::locate(&data)
-            .ok()
-            .and_then(|(located, _)| {
-                let range = located
-                    .exif
-                    .filter(|_| located.encoding == exifkit::container::Encoding::Raw)?;
-                let block = data.get(range.start as usize..(range.end as usize).min(data.len()))?;
-                Some(block.strip_prefix(b"Exif\0\0").unwrap_or(block).to_vec())
-            });
+        let source = stored_exif(&data).map(|(_, block)| block.to_vec());
         let expected = match &source {
             Some(source) => writable_with_source(&exif, source),
             None => writable(&exif),
         };
-        match Exif::read(&out) {
+        match ExifReader::new().read(&out) {
             Ok((back, _)) if back == expected => {}
             Ok(_) => {
                 let _ = writeln!(report, "{name}: model changed");
@@ -234,14 +283,10 @@ fn write_into_round_trips_and_keeps_image_data() {
         }
         // Streaming gives exactly the same file.
         let mut streamed = Vec::new();
-        match exif.write_stream(
-            std::io::Cursor::new(&data),
-            &mut streamed,
-            &exifkit::WriteOptions::DEFAULT,
-        ) {
+        match ExifWriter::new().write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {
             Ok(()) if streamed == out => {}
             Ok(()) => {
-                let _ = writeln!(report, "{name}: write_stream differs from write_into");
+                let _ = writeln!(report, "{name}: write_stream differs from write");
             }
             Err(err) => {
                 let _ = writeln!(report, "{name}: write_stream failed: {err}");
@@ -263,7 +308,10 @@ fn write_into_round_trips_and_keeps_image_data() {
         if extras(&data) != extras(&out) {
             let _ = writeln!(report, "{name}: XMP or ICC changed");
         }
-        if let (Ok(before), Ok(after)) = (exifkit::remove_exif(&data), exifkit::remove_exif(&out)) {
+        if let (Ok(before), Ok(after)) = (
+            exifkit::container::remove_exif(&data),
+            exifkit::container::remove_exif(&out),
+        ) {
             untouched += 1;
             if before != after {
                 let _ = writeln!(report, "{name}: bytes outside the Exif data changed");
@@ -273,5 +321,160 @@ fn write_into_round_trips_and_keeps_image_data() {
     eprintln!(
         "corpus: wrote {written} files back ({untouched} checked byte for byte outside Exif); {refused} unsupported"
     );
-    assert!(report.is_empty(), "write_into failures:\n{report}");
+    assert!(report.is_empty(), "write failures:\n{report}");
+}
+
+/// Stripping every JPEG, PNG and TIFF sample leaves only the blocks it
+/// keeps, removes exactly the bytes of the blocks it reports (JPEG and
+/// PNG), and leaves a file that still reads.
+#[test]
+fn strip_leaves_only_rendering_blocks() {
+    use exifkit::container::{self, Block, BlockKind, Format};
+
+    let root = root();
+    let mut paths = Vec::new();
+    goldens(&root.join("tests/golden"), &mut paths);
+    paths.sort();
+    let external = root.join("tests/fixtures/external");
+    let mut report = String::new();
+    let (mut files, mut removed_blocks) = (0, 0);
+    for path in &paths {
+        let rel = path
+            .strip_prefix(root.join("tests/golden"))
+            .unwrap()
+            .with_extension("");
+        let Some(data) = fixture(&external.join(&rel)) else {
+            continue;
+        };
+        let format = container::detect(&data);
+        if !matches!(format, Some(Format::Jpeg | Format::Png | Format::Tiff)) {
+            continue;
+        }
+        let name = rel.display();
+        // A TIFF file's Exif is its structure: it is always kept.
+        let keep_exif = format == Some(Format::Tiff);
+        let keep = |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
+        let (out, removed) = match container::strip(&data, keep) {
+            Ok(result) => result,
+            // Files too broken to walk are refused, not half-stripped.
+            Err(exifkit::Error::Malformed { .. }) => continue,
+            Err(err) => {
+                let _ = writeln!(report, "{name}: {err}");
+                continue;
+            }
+        };
+        files += 1;
+        removed_blocks += removed.len();
+        let left = container::blocks(&out).unwrap();
+        let unwanted: Vec<_> = left.iter().filter(|b| !keep(b)).map(|b| b.kind).collect();
+        if !unwanted.is_empty() {
+            let _ = writeln!(report, "{name}: left {unwanted:?}");
+        }
+        if format != Some(Format::Tiff) {
+            // The output is the input with the removed ranges cut out.
+            let mut expected = Vec::new();
+            let mut at = 0;
+            for block in &removed {
+                let start = block.range.start as usize;
+                if block.kind == BlockKind::JfifThumbnail {
+                    // The JFIF header stays, with length 16 and a 0×0 thumbnail.
+                    expected.extend_from_slice(&data[at..start - 16]);
+                    expected.extend_from_slice(&[0, 16]);
+                    expected.extend_from_slice(&data[start - 14..start - 2]);
+                    expected.extend_from_slice(&[0, 0]);
+                } else {
+                    expected.extend_from_slice(&data[at..start]);
+                }
+                at = block.range.end as usize;
+            }
+            expected.extend_from_slice(&data[at..]);
+            if out != expected {
+                let _ = writeln!(report, "{name}: output is not the input minus its blocks");
+            }
+        } else if let Err(err) = ExifReader::new().read(&out) {
+            let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
+        }
+        // Stripping again finds nothing.
+        if !container::strip(&out, keep).unwrap().1.is_empty() {
+            let _ = writeln!(report, "{name}: a second strip removed more");
+        }
+    }
+    eprintln!("strip: {files} files, {removed_blocks} blocks removed");
+    assert!(report.is_empty(), "strip failures:\n{report}");
+}
+
+/// Every container function reads a stream exactly as it reads the same
+/// file in memory: the same blocks, the same stripped file, the same XMP
+/// and ICC profile, and the same errors.
+#[test]
+fn container_streams_match_slices() {
+    use std::io::Cursor;
+
+    use exifkit::container;
+
+    let root = root();
+    let mut paths = Vec::new();
+    goldens(&root.join("tests/golden"), &mut paths);
+    paths.sort();
+    let external = root.join("tests/fixtures/external");
+    let mut report = String::new();
+    let mut files = 0;
+    // Results compared by their output, or their error message.
+    fn show<T: std::fmt::Debug>(result: exifkit::Result<T>) -> String {
+        match result {
+            Ok(value) => format!("{value:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    }
+    for path in &paths {
+        let rel = path
+            .strip_prefix(root.join("tests/golden"))
+            .unwrap()
+            .with_extension("");
+        let Some(data) = fixture(&external.join(&rel)) else {
+            continue;
+        };
+        files += 1;
+        let name = rel.display();
+        let keep =
+            |b: &container::Block| b.kind.is_rendering() || b.kind == container::BlockKind::Exif;
+        let mut checks: Vec<(&str, String, String)> = vec![
+            (
+                "blocks",
+                show(container::blocks(&data)),
+                show(container::blocks_from(Cursor::new(&data))),
+            ),
+            (
+                "xmp",
+                show(container::xmp(&data).map(|x| x.map(|x| x.into_owned()))),
+                show(container::xmp_from(Cursor::new(&data))),
+            ),
+            (
+                "icc_profile",
+                show(container::icc_profile(&data).map(|x| x.map(|x| x.into_owned()))),
+                show(container::icc_profile_from(Cursor::new(&data))),
+            ),
+        ];
+        let mut streamed = Vec::new();
+        let stripped = container::strip_stream(Cursor::new(&data), &mut streamed, keep);
+        checks.push((
+            "strip",
+            show(container::strip(&data, keep)),
+            show(stripped.map(|removed| (streamed, removed))),
+        ));
+        let mut streamed = Vec::new();
+        let removed = container::remove_exif_stream(Cursor::new(&data), &mut streamed);
+        checks.push((
+            "remove_exif",
+            show(container::remove_exif(&data)),
+            show(removed.map(|()| streamed)),
+        ));
+        for (what, slice, stream) in checks {
+            if slice != stream {
+                let _ = writeln!(report, "{name}: {what} differs");
+            }
+        }
+    }
+    eprintln!("container streams: {files} files");
+    assert!(report.is_empty(), "stream mismatches:\n{report}");
 }

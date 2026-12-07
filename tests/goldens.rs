@@ -7,8 +7,8 @@
 //! compared after the same conversion or skipped (see `skip` and `compare`).
 //! See `tests/common/mod.rs` for where the samples come from.
 
-// A test harness over trusted, pinned inputs: the library's no-panic lints
-// (docs/architecture.md#safety-model) do not apply here.
+// A test harness over trusted, pinned inputs: the no-panic lints the
+// library keeps for untrusted input do not apply here.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -18,9 +18,12 @@
 
 use std::fmt::Write as _;
 
-use common::{fixture, goldens, root};
+use common::{fixture, goldens, root, stored_exif};
+use exifkit::ifd::{Entry, IfdKind};
+use exifkit::tag::{Namespace, Tag};
 use exifkit::tiff::ByteOrder;
-use exifkit::{EncodedText, Entry, Exif, IfdKind, Namespace, Rational, SRational, Tag, Value};
+use exifkit::value::{EncodedText, Rational, SRational, Value};
+use exifkit::{Exif, ExifReader};
 use serde_json::Value as Json;
 
 mod common;
@@ -82,6 +85,7 @@ fn skip(ns: Namespace, id: u16) -> bool {
             | 0x0201 // ThumbnailOffset: consumed into Exif::thumbnail
             | 0x02BC | 0x83BB | 0x8773 // XMP, IPTC, ICC: parsed into other groups
             | 0xC4A5 | 0xC634 // PrintIM, DNGPrivateData: parsed into other groups
+            | 0xEA1D // OffsetSchema: layout the writer recomputes, kept apart from the entries
         ),
         _ => false,
     }
@@ -302,7 +306,7 @@ fn find<'a>(exif: &'a Exif, kinds: &[IfdKind], tag: u16, copy: usize) -> Option<
         let ifd = exif.ifd(kind)?;
         let tag = Tag::new(namespace(kind), tag);
         if copy == 0 {
-            ifd.get(tag)
+            ifd.entry(tag)
         } else {
             ifd.duplicates()
                 .iter()
@@ -317,19 +321,17 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
     let entries = golden["entries"].as_array().cloned().unwrap_or_default();
     let mut problems = Vec::new();
     // ExifTool reports data offsets relative to the file; find where the
-    // TIFF block starts so they can be compared.
-    let base = match exifkit::container::locate(data) {
-        Ok((located, _)) => located.exif.map_or(0.0, |r| r.start as f64),
-        Err(_) => 0.0,
-    };
+    // TIFF block starts so they can be compared. A decoded block has no
+    // position in the file.
+    let base = stored_exif(data).map_or(0.0, |(start, _)| start as f64);
     // The streaming reader must agree with the in-memory one exactly.
-    let streamed = Exif::read_from(std::io::Cursor::new(data));
-    match (&streamed, Exif::read(data)) {
+    let streamed = ExifReader::new().read_from(std::io::Cursor::new(data));
+    match (&streamed, ExifReader::new().read(data)) {
         (Ok(a), Ok(b)) if *a == b => {}
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
         (a, b) => problems.push(format!("read_from and read disagree: {a:?} vs {b:?}")),
     }
-    let (exif, _diagnostics) = match Exif::read(data) {
+    let (exif, _diagnostics) = match ExifReader::new().read(data) {
         Ok(read) => read,
         Err(exifkit::Error::Unsupported { what }) if what.contains("enable the `") => {
             // Needs an optional feature this build lacks (`png-legacy` for
@@ -362,14 +364,6 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
         }
         stats.compared += 1;
         let theirs = &entry["value"];
-        if ns == Namespace::Main && id == 0xEA1D {
-            // OffsetSchema is layout, held apart from the entries.
-            let ours = exif.offset_schema().map(f64::from);
-            if ours.is_none_or(|o| !theirs.as_f64().is_some_and(|t| close(o, t))) {
-                problems.push(format!("OffsetSchema: exifkit {ours:?}, ExifTool {theirs}"));
-            }
-            continue;
-        }
         if ns == Namespace::Main && id == 0x0202 {
             // ThumbnailLength: exifkit extracts the thumbnail itself.
             let ours = exif.thumbnail().map(<[u8]>::len).map(|n| n as f64);

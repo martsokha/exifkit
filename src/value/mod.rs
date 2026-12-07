@@ -1,10 +1,29 @@
-//! Tag values. See `docs/api.md#data-model`.
+//! Tag values: exactly as stored, typed, and converted to and from Rust.
+//!
+//! A [`Value`] holds an entry's data with its field type. [`FromValue`] reads
+//! it as a Rust type, and [`IntoValue`] builds one for
+//! [`Exif::set`](crate::Exif::set), which checks it against the tag table.
+//!
+//! Some values span several tags or need decoding, and have a type of their
+//! own: [`DateTime`] joins a date with its sub-seconds and UTC offset,
+//! [`Gps`] reads coordinates and altitude from the GPS IFD, and
+//! [`EncodedText`] decodes `UserComment` and the other character-coded tags.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::tiff::{ByteOrder, Type};
+
+mod datetime;
+mod gps;
+mod set;
+mod text;
+
+pub use self::datetime::{DateTime, Offset, SubSec};
+pub use self::gps::{Altitude, AltitudeDatum, Gps};
+pub use self::set::IntoValue;
+pub use self::text::{Copyright, EncodedText, TextEncoding};
 
 /// An unsigned rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +83,7 @@ impl fmt::Display for SRational {
     }
 }
 
-/// The value of an IFD entry, exactly as stored.
+/// The value of an IFD entry, exactly as stored: one variant per field type.
 ///
 /// Text values (`Ascii`, `Utf8`) hold the stored bytes including any NUL
 /// terminator, so they round-trip byte for byte. Use [`Value::text`] for the
@@ -402,7 +421,7 @@ impl fmt::Display for ValueError {
 
 impl core::error::Error for ValueError {}
 
-/// Lossless conversion from a [`Value`] to a Rust type.
+/// Lossless conversion from a [`Value`] to a Rust type, failing on a mismatch.
 ///
 /// Conversions never lose information: a LONG converts to `u16` only if it
 /// fits, and a RATIONAL never converts to a float implicitly.
@@ -415,10 +434,6 @@ pub trait FromValue: Sized {
     fn from_value(value: &Value) -> Result<Self, ValueError>;
 }
 
-fn wrong_type(value: &Value) -> ValueError {
-    ValueError::WrongType { found: value.ty() }
-}
-
 fn single<T: Copy>(values: &[T]) -> Result<T, ValueError> {
     match values {
         [v] => Ok(*v),
@@ -428,29 +443,36 @@ fn single<T: Copy>(values: &[T]) -> Result<T, ValueError> {
     }
 }
 
-/// All unsigned integer values widened to `u32`.
-fn unsigned(value: &Value) -> Result<Vec<u32>, ValueError> {
-    Ok(match value {
-        Value::Byte(v) | Value::Undefined(v) => v.iter().copied().map(u32::from).collect(),
-        Value::Short(v) => v.iter().copied().map(u32::from).collect(),
-        Value::Long(v) | Value::Ifd(v) => v.clone(),
-        _ => return Err(wrong_type(value)),
-    })
-}
+impl Value {
+    /// The error for a value of a type a conversion does not take.
+    fn wrong_type(&self) -> ValueError {
+        ValueError::WrongType { found: self.ty() }
+    }
 
-/// All signed integer values widened to `i32`.
-fn signed(value: &Value) -> Result<Vec<i32>, ValueError> {
-    Ok(match value {
-        Value::SByte(v) => v.iter().copied().map(i32::from).collect(),
-        Value::SShort(v) => v.iter().copied().map(i32::from).collect(),
-        Value::SLong(v) => v.clone(),
-        _ => return Err(wrong_type(value)),
-    })
+    /// All unsigned integer values widened to `u32`.
+    fn unsigned(&self) -> Result<Vec<u32>, ValueError> {
+        Ok(match self {
+            Self::Byte(v) | Self::Undefined(v) => v.iter().copied().map(u32::from).collect(),
+            Self::Short(v) => v.iter().copied().map(u32::from).collect(),
+            Self::Long(v) | Self::Ifd(v) => v.clone(),
+            _ => return Err(self.wrong_type()),
+        })
+    }
+
+    /// All signed integer values widened to `i32`.
+    fn signed(&self) -> Result<Vec<i32>, ValueError> {
+        Ok(match self {
+            Self::SByte(v) => v.iter().copied().map(i32::from).collect(),
+            Self::SShort(v) => v.iter().copied().map(i32::from).collect(),
+            Self::SLong(v) => v.clone(),
+            _ => return Err(self.wrong_type()),
+        })
+    }
 }
 
 impl FromValue for u32 {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        single(&unsigned(value)?)
+        single(&value.unsigned()?)
     }
 }
 
@@ -468,19 +490,20 @@ impl FromValue for u8 {
 
 impl FromValue for i32 {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        single(&signed(value)?)
+        single(&value.signed()?)
     }
 }
 
 impl FromValue for Vec<u32> {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        unsigned(value)
+        value.unsigned()
     }
 }
 
 impl FromValue for Vec<u16> {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        unsigned(value)?
+        value
+            .unsigned()?
             .into_iter()
             .map(|v| u16::try_from(v).map_err(|_| ValueError::OutOfRange))
             .collect()
@@ -491,7 +514,7 @@ impl FromValue for Rational {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         match value {
             Value::Rational(v) => single(v),
-            _ => Err(wrong_type(value)),
+            _ => Err(value.wrong_type()),
         }
     }
 }
@@ -500,7 +523,7 @@ impl FromValue for Vec<Rational> {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         match value {
             Value::Rational(v) => Ok(v.clone()),
-            _ => Err(wrong_type(value)),
+            _ => Err(value.wrong_type()),
         }
     }
 }
@@ -509,14 +532,14 @@ impl FromValue for SRational {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         match value {
             Value::SRational(v) => single(v),
-            _ => Err(wrong_type(value)),
+            _ => Err(value.wrong_type()),
         }
     }
 }
 
 impl FromValue for String {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        let bytes = value.text_bytes().ok_or_else(|| wrong_type(value))?;
+        let bytes = value.text_bytes().ok_or_else(|| value.wrong_type())?;
         core::str::from_utf8(bytes)
             .map(Into::into)
             .map_err(|_| ValueError::InvalidText)

@@ -1,45 +1,69 @@
-//! Image containers: finding the Exif data in JPEG, TIFF, PNG and WebP.
-//! See `docs/containers.md`.
+//! Image containers: where the Exif and other metadata sit in each format.
 //!
-//! Each format's scanner works over an internal `Input` trait, so the same
-//! code reads a byte slice in place or a `Read + Seek` stream without
-//! loading the file.
+//! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
+//! [`xmp`] and [`icc_profile`] the other metadata as stored, and
+//! [`blocks()`] and [`strip`] list and remove every metadata block.
+//! [`remove_exif`] removes only the Exif data.
+//!
+//! Each format implements one internal trait, so every function treats every
+//! format alike, and each format's walk works over an internal `Input`
+//! trait, so the same code reads a byte slice in place or a `Read + Seek`
+//! stream without loading the file.
 
+mod blocks;
 #[cfg(feature = "jxl")]
 mod bmff;
+pub(crate) mod dispatch;
+mod exif;
 mod extras;
 mod input;
 #[cfg(feature = "jpeg")]
-mod jpeg;
+pub(crate) mod jpeg;
 #[cfg(feature = "jxl")]
-mod jxl;
-mod payload;
+pub(crate) mod jxl;
 mod pieces;
-mod splice;
+mod remove;
+#[cfg(feature = "tiff")]
+pub(crate) mod tiff;
 
+pub use self::blocks::{Block, BlockKind, blocks, strip};
+#[cfg(feature = "std")]
+pub use self::blocks::{blocks_from, strip_stream};
+#[cfg(feature = "jxl")]
+pub(crate) use self::exif::METADATA_LIMIT;
+pub use self::exif::exif;
+#[cfg(feature = "std")]
+pub use self::exif::exif_from;
 pub use self::extras::{icc_profile, xmp};
-#[cfg(any(all(feature = "png", feature = "inflate"), feature = "jxl"))]
-pub(crate) use self::payload::METADATA_LIMIT;
-#[cfg(feature = "jxl-brob")]
-pub(crate) use self::payload::decode_brob;
-pub(crate) use self::payload::{decodable, tiff_payload};
-pub(crate) use self::pieces::{Pieces, read_range};
-pub(crate) use self::splice::{Prepared, splice};
+#[cfg(feature = "std")]
+pub use self::extras::{icc_profile_from, xmp_from};
+pub(crate) use self::pieces::Pieces;
+pub use self::remove::remove_exif;
+#[cfg(feature = "std")]
+pub use self::remove::remove_exif_stream;
+#[cfg(all(
+    test,
+    any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+))]
+pub(crate) use self::remove::splice;
 #[cfg(feature = "png")]
-mod png;
+pub(crate) mod png;
 #[cfg(feature = "webp")]
-mod webp;
+pub(crate) mod webp;
 
 use core::fmt;
 use core::ops::Range;
 
-#[cfg(feature = "std")]
-pub(crate) use self::input::Stream;
+use self::dispatch::dispatch;
+#[cfg(feature = "container")]
+pub(crate) use self::input::InputExt;
 pub(crate) use self::input::{Input, Slice};
+#[cfg(feature = "std")]
+pub(crate) use self::input::{Skip, Stream};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 
-/// An image file format.
+/// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
@@ -70,7 +94,7 @@ impl fmt::Display for Format {
     }
 }
 
-/// How many leading bytes [`detect`] looks at.
+/// How many leading bytes [`detect`] looks at to tell the formats apart.
 pub const DETECT_LEN: usize = 16;
 
 /// Detects the format from the first bytes of a file (16 are enough).
@@ -129,17 +153,18 @@ pub fn detect(prefix: &[u8]) -> Option<Format> {
     }
 }
 
-/// How the Exif payload is stored in its container.
+/// How the Exif payload is stored in its container: raw, Brotli or hex text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Encoding {
+pub(crate) enum Encoding {
     /// The bytes at [`Located::exif`] are the TIFF block itself.
     Raw,
     /// JPEG XL `brob` box wrapping an `Exif` box: Brotli-compressed.
     /// [`Located::exif`] is the compressed data (feature `jxl-brob`).
+    #[cfg(feature = "jxl")]
     Brotli,
     /// PNG legacy text chunk ("Raw profile type exif"): hex text, and
     /// zlib-compressed when `compressed`. [`Located::exif`] is the chunk data.
+    #[cfg(feature = "png")]
     PngRawProfile {
         /// Whether the text is zlib-compressed (`zTXt`, compressed `iTXt`).
         compressed: bool,
@@ -148,38 +173,22 @@ pub enum Encoding {
     },
 }
 
-/// Where a file keeps its Exif data.
+/// Where a file keeps its Exif data: its format, byte range and encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Located {
+pub(crate) struct Located {
     /// The file format.
-    pub format: Format,
+    pub(crate) format: Format,
     /// Byte range of the Exif payload in the file, if there is one.
-    pub exif: Option<Range<u64>>,
+    pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
-    pub encoding: Encoding,
-}
-
-/// Finds the Exif data in a file held in memory.
-///
-/// Non-fatal problems (a second Exif block, a CRC mismatch, …) are returned
-/// as [`Diagnostics`].
-///
-/// # Errors
-///
-/// [`Error::UnknownFormat`] if the format is not recognized, or
-/// [`Error::Unsupported`] for a recognized format this build cannot read.
-pub fn locate(data: &[u8]) -> Result<(Located, Diagnostics)> {
-    let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
-    Ok((located, diagnostics))
+    pub(crate) encoding: Encoding,
 }
 
 /// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
-/// walk go on past the scan (see [`ReadOptions::scan_image_data`]); other
+/// walk go on past the scan (see [`ExifReader::scan_image_data`]); other
 /// formats ignore it.
 ///
-/// [`ReadOptions::scan_image_data`]: crate::ReadOptions::scan_image_data
+/// [`ExifReader::scan_image_data`]: crate::ExifReader::scan_image_data
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
@@ -211,65 +220,9 @@ impl Format {
         diagnostics: &mut Diagnostics,
         scan_image_data: bool,
     ) -> Result<Located> {
-        #[cfg(not(feature = "jpeg"))]
-        let _ = scan_image_data;
-        match self {
-            Self::Tiff => {
-                #[cfg(feature = "tiff")]
-                {
-                    let len = input.len()?.ok_or(Error::Unsupported {
-                        what: "TIFF stream of unknown length",
-                    })?;
-                    Ok(Located::raw(self, Some(0..len)))
-                }
-                #[cfg(not(feature = "tiff"))]
-                {
-                    let _ = input;
-                    Err(Error::Unsupported {
-                        what: "TIFF (enable the `tiff` feature)",
-                    })
-                }
-            }
-            Self::Jpeg => {
-                #[cfg(feature = "jpeg")]
-                return jpeg::locate(input, diagnostics, scan_image_data)
-                    .map(|exif| Located::raw(self, exif));
-                #[cfg(not(feature = "jpeg"))]
-                return Err(Error::Unsupported {
-                    what: "JPEG (enable the `jpeg` feature)",
-                });
-            }
-            Self::Png => {
-                #[cfg(feature = "png")]
-                return png::locate(input, diagnostics);
-                #[cfg(not(feature = "png"))]
-                return Err(Error::Unsupported {
-                    what: "PNG (enable the `png` feature)",
-                });
-            }
-            Self::WebP => {
-                #[cfg(feature = "webp")]
-                return webp::locate(input, diagnostics).map(|exif| Located::raw(self, exif));
-                #[cfg(not(feature = "webp"))]
-                return Err(Error::Unsupported {
-                    what: "WebP (enable the `webp` feature)",
-                });
-            }
-            Self::Jxl => {
-                #[cfg(feature = "jxl")]
-                return jxl::locate(input, diagnostics);
-                #[cfg(not(feature = "jxl"))]
-                return Err(Error::Unsupported {
-                    what: "JPEG XL (enable the `jxl` feature)",
-                });
-            }
-            Self::Heif => {
-                let _ = diagnostics;
-                Err(Error::Unsupported {
-                    what: "HEIF is not readable yet",
-                })
-            }
-        }
+        #[cfg(not(feature = "container"))]
+        let _ = (input, diagnostics, scan_image_data);
+        dispatch!(self, C => C::locate(input, diagnostics, scan_image_data))
     }
 }
 
@@ -285,18 +238,23 @@ impl Located {
     }
 }
 
-/// A structural error at `offset`: what the container walkers return when a
-/// file is too broken to rewrite safely.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp"))]
-pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Error {
-    Error::Malformed { offset, reason }
+impl Error {
+    /// A structural error at `offset`: what the container walkers return
+    /// when a file is too broken to rewrite safely.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+    pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Self {
+        Self::Malformed { offset, reason }
+    }
 }
 
-/// Reports that the container ends before a structure it declares.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
-pub(crate) fn truncated(diagnostics: &mut Diagnostics, offset: u64) {
-    use crate::diagnostic::{Diagnostic, DiagnosticKind};
-    diagnostics.push(Diagnostic::new(DiagnosticKind::TruncatedContainer).at(offset));
+impl Diagnostics {
+    /// Reports that the container ends at `offset`, before a structure it
+    /// declares.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+    pub(crate) fn truncated(&mut self, offset: u64) {
+        use crate::diagnostic::{Diagnostic, DiagnosticKind};
+        self.push(Diagnostic::new(DiagnosticKind::TruncatedContainer).at(offset));
+    }
 }
 
 #[cfg(test)]
@@ -324,10 +282,7 @@ mod tests {
     #[test]
     fn heif_and_jxl_are_reported_as_unsupported() {
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
-        assert!(matches!(locate(heic), Err(Error::Unsupported { .. })));
-        assert!(matches!(
-            locate(b"GIF89a......."),
-            Err(Error::UnknownFormat)
-        ));
+        assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
+        assert!(matches!(exif(b"GIF89a......."), Err(Error::UnknownFormat)));
     }
 }

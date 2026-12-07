@@ -31,11 +31,10 @@ jobs:
       fail-fast: false
       matrix:
         target:
-          - write_into
+          - write
           - roundtrip
           - read_any
           - tiff_parse
-          - tiff_header
           - tag_lookup
 
     steps:

@@ -179,7 +179,7 @@ fn reconstruction_data_pins_the_exif_size() {
     let out = splice(&data, None).unwrap();
     assert_eq!(out.len(), data.len());
     let tiff = tiff_at(&out, &find(&out).0);
-    let (exif, _) = crate::Exif::from_tiff(&tiff).unwrap();
+    let (exif, _) = crate::ExifReader::new().read(&tiff).unwrap();
     assert_eq!(exif.entries().count(), 0);
 }
 
@@ -239,20 +239,23 @@ fn jbrd_header(apps: &[u32], exif: u32) -> Vec<u8> {
 
 #[test]
 fn reads_what_reconstruction_records_about_exif() {
-    assert_eq!(recorded(&jbrd_header(&[2], 95)), Recorded::Exif(95));
+    assert_eq!(Recorded::parse(&jbrd_header(&[2], 95)), Recorded::Exif(95));
     assert_eq!(
-        recorded(&jbrd_header(&[1, 3, 2], 2468)),
+        Recorded::parse(&jbrd_header(&[1, 3, 2], 2468)),
         Recorded::Exif(2468)
     );
-    assert_eq!(recorded(&jbrd_header(&[], 0)), Recorded::Nothing);
-    assert_eq!(recorded(&jbrd_header(&[0, 1, 3], 0)), Recorded::Nothing);
-    assert_eq!(recorded(&[]), Recorded::Unreadable);
+    assert_eq!(Recorded::parse(&jbrd_header(&[], 0)), Recorded::Nothing);
     assert_eq!(
-        recorded(&jbrd_header(&[1, 2], 95)[..2]),
+        Recorded::parse(&jbrd_header(&[0, 1, 3], 0)),
+        Recorded::Nothing
+    );
+    assert_eq!(Recorded::parse(&[]), Recorded::Unreadable);
+    assert_eq!(
+        Recorded::parse(&jbrd_header(&[1, 2], 95)[..2]),
         Recorded::Unreadable
     );
     // A segment shorter than its own header, as libjxl rejects.
-    assert_eq!(recorded(&jbrd_header(&[2], 0)), Recorded::Unreadable);
+    assert_eq!(Recorded::parse(&jbrd_header(&[2], 0)), Recorded::Unreadable);
 }
 
 #[test]
@@ -283,6 +286,9 @@ fn broken_files_are_refused() {
 #[test]
 fn extracts_xmp() {
     let data = jxl(&[bx(b"xml ", b"<x/>"), bx(b"jxlc", &[0xFF, 0x0A])]);
-    assert_eq!(xmp(&data).unwrap().as_deref(), Some(&b"<x/>"[..]));
-    assert_eq!(xmp(&[0xFF, 0x0A]).unwrap(), None);
+    assert_eq!(
+        crate::container::xmp(&data).unwrap().as_deref(),
+        Some(&b"<x/>"[..])
+    );
+    assert_eq!(crate::container::xmp(&[0xFF, 0x0A]).unwrap(), None);
 }

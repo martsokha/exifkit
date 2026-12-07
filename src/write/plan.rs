@@ -11,12 +11,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::value::{encode, put32};
-use super::{MakerNotePolicy, WriteOptions};
+use super::{ExifWriter, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
+use crate::exif::Exif;
 use crate::ifd::IfdKind;
-use crate::model::Exif;
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type};
 use crate::value::FromValue;
@@ -30,6 +29,7 @@ enum Data {
     /// Offset of the thumbnail blob, known after layout.
     ThumbnailOffset,
     /// `OffsetSchema` for a moved MakerNote: `base + (new - original)`.
+    /// Resolved into bytes as soon as the layout places the MakerNote.
     Schema { base: i32, original: u32 },
 }
 
@@ -73,7 +73,6 @@ pub(super) struct Plan<'a> {
     thumbnail: Option<(&'a [u8], u64)>,
     /// Source ranges copied to the same offsets in the output.
     copies: Vec<Range<u64>>,
-    maker_note_at: Option<u64>,
     len: u64,
     magic: u16,
 }
@@ -101,7 +100,7 @@ impl Source for &[u8] {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "tiff"))]
 impl Source for crate::tiff::Paged<'_> {
     fn len(&self) -> u64 {
         crate::tiff::Paged::len(self)
@@ -126,34 +125,52 @@ const DATA_PAIRS: [(Tag, Tag); 3] = [
     ),
 ];
 
-/// Write order: IFD0's subtree first, the thumbnail and chain last, so the
-/// thumbnail blob (written after all tables) sits at the end.
-fn rank(kind: IfdKind) -> (u8, u16) {
-    match kind {
-        IfdKind::Primary => (0, 0),
-        IfdKind::Exif => (1, 0),
-        IfdKind::Interop => (2, 0),
-        IfdKind::Gps => (3, 0),
-        IfdKind::SubIfd(n) => (4, n),
-        IfdKind::Thumbnail => (5, 0),
-        IfdKind::Chain(n) => (6, n),
+impl crate::ifd::Ifd {
+    /// Whether the offset/length pair `tag` belongs to references data outside
+    /// `source` (or, for an offset without its length, starts outside it).
+    fn dangles(&self, tag: Tag, source_len: u64) -> bool {
+        let Some((offsets_tag, lengths_tag)) =
+            DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
+        else {
+            return false;
+        };
+        let Some(offsets) = self
+            .entry(offsets_tag)
+            .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
+        else {
+            return false;
+        };
+        let lengths = self
+            .entry(lengths_tag)
+            .and_then(|e| Vec::<u32>::from_value(e.value()).ok());
+        offsets.iter().enumerate().any(|(i, &offset)| {
+            let length = lengths
+                .as_ref()
+                .and_then(|l| l.get(i))
+                .copied()
+                .unwrap_or(0);
+            u64::from(offset).saturating_add(u64::from(length)) > source_len
+                || u64::from(offset) >= source_len
+        })
     }
 }
 
-/// The IFD whose pointer tag leads to `kind` in the output.
-fn parent_of(exif: &Exif, kind: IfdKind) -> Option<IfdKind> {
-    match kind {
-        IfdKind::Primary => None,
-        IfdKind::Exif | IfdKind::Gps => Some(IfdKind::Primary),
-        IfdKind::Interop => Some(IfdKind::Exif),
-        IfdKind::Thumbnail => Some(IfdKind::Primary),
-        IfdKind::Chain(2) => Some(IfdKind::Thumbnail),
-        IfdKind::Chain(n) => Some(IfdKind::Chain(n.saturating_sub(1))),
-        IfdKind::SubIfd(_) => Some(
-            exif.ifd(kind)
-                .and_then(|ifd| ifd.parent())
-                .unwrap_or(IfdKind::Primary),
-        ),
+impl Exif {
+    /// The IFD whose pointer tag leads to `kind` in the written block.
+    fn written_parent(&self, kind: IfdKind) -> Option<IfdKind> {
+        match kind {
+            IfdKind::Primary => None,
+            IfdKind::Exif | IfdKind::Gps => Some(IfdKind::Primary),
+            IfdKind::Interop => Some(IfdKind::Exif),
+            IfdKind::Thumbnail => Some(IfdKind::Primary),
+            IfdKind::Chain(2) => Some(IfdKind::Thumbnail),
+            IfdKind::Chain(n) => Some(IfdKind::Chain(n.saturating_sub(1))),
+            IfdKind::SubIfd(_) => Some(
+                self.ifd(kind)
+                    .and_then(crate::ifd::Ifd::parent)
+                    .unwrap_or(IfdKind::Primary),
+            ),
+        }
     }
 }
 
@@ -168,7 +185,7 @@ fn data_ranges(exif: &Exif, source_len: u64, skip_thumbnail_refs: bool) -> Resul
             {
                 continue;
             }
-            let (Some(offsets), Some(lengths)) = (ifd.get(offsets_tag), ifd.get(lengths_tag))
+            let (Some(offsets), Some(lengths)) = (ifd.entry(offsets_tag), ifd.entry(lengths_tag))
             else {
                 continue;
             };
@@ -220,34 +237,6 @@ fn kept_ranges(free: &[Range<u32>], also_free: Option<&Range<u32>>, len: u32) ->
     kept
 }
 
-/// Whether the offset/length pair `tag` belongs to references data outside
-/// `source` (or, for an offset without its length, starts outside it).
-fn dangles(ifd: &crate::model::Ifd, tag: Tag, source_len: u64) -> bool {
-    let Some((offsets_tag, lengths_tag)) =
-        DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
-    else {
-        return false;
-    };
-    let Some(offsets) = ifd
-        .get(offsets_tag)
-        .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
-    else {
-        return false;
-    };
-    let lengths = ifd
-        .get(lengths_tag)
-        .and_then(|e| Vec::<u32>::from_value(e.value()).ok());
-    offsets.iter().enumerate().any(|(i, &offset)| {
-        let length = lengths
-            .as_ref()
-            .and_then(|l| l.get(i))
-            .copied()
-            .unwrap_or(0);
-        u64::from(offset).saturating_add(u64::from(length)) > source_len
-            || u64::from(offset) >= source_len
-    })
-}
-
 /// `at` if the source holds exactly `bytes` there (past the header): the
 /// value is unchanged and can stay where it was.
 fn pinned_at(source: Option<&dyn Source>, at: Option<u32>, bytes: &[u8]) -> Option<u64> {
@@ -289,7 +278,7 @@ impl Allocator {
 }
 
 impl<'a> Plan<'a> {
-    pub(super) fn new(exif: &'a Exif, options: &WriteOptions<'a>) -> Result<Self> {
+    pub(super) fn new(exif: &'a Exif, options: &ExifWriter<'a>) -> Result<Self> {
         Self::with_source(
             exif,
             options,
@@ -297,11 +286,11 @@ impl<'a> Plan<'a> {
         )
     }
 
-    /// Plans with `source` instead of [`WriteOptions::source`], which may be
+    /// Plans with `source` instead of [`ExifWriter::source`], which may be
     /// a stream. The plan keeps no reference to it: copies are ranges.
     pub(crate) fn with_source(
         exif: &'a Exif,
-        options: &WriteOptions<'_>,
+        options: &ExifWriter<'_>,
         source: Option<&dyn Source>,
     ) -> Result<Self> {
         let order = options.byte_order.unwrap_or(exif.byte_order());
@@ -313,11 +302,11 @@ impl<'a> Plan<'a> {
         let mut add = |kind: IfdKind, kinds: &mut BTreeSet<(u8, u16)>| {
             let mut next = Some(kind);
             while let Some(k) = next {
-                if !kinds.insert(rank(k)) {
+                if !kinds.insert(k.write_rank()) {
                     break;
                 }
-                by_rank.insert(rank(k), k);
-                next = parent_of(exif, k);
+                by_rank.insert(k.write_rank(), k);
+                next = exif.written_parent(k);
             }
         };
         add(IfdKind::Primary, &mut kinds);
@@ -354,7 +343,7 @@ impl<'a> Plan<'a> {
             (None, _) if has_data_refs => {
                 return Err(Error::Unsupported {
                     what: "image data referenced by offset (strips, tiles or an unextracted \
-                           thumbnail) needs WriteOptions::source",
+                           thumbnail) needs ExifWriter::source",
                 });
             }
             (None, _) => Vec::new(),
@@ -377,13 +366,13 @@ impl<'a> Plan<'a> {
                 // so it is only located, never anchored.
                 [IfdKind::Exif, IfdKind::Primary].into_iter().find(|&kind| {
                     exif.ifd(kind)
-                        .is_some_and(|ifd| ifd.get(Tag::MAKER_NOTE).is_some())
+                        .is_some_and(|ifd| ifd.entry(Tag::MAKER_NOTE).is_some())
                 })
             })
-            .and_then(|kind| Some((kind, exif.ifd(kind)?.get(Tag::MAKER_NOTE)?)));
+            .and_then(|kind| Some((kind, exif.ifd(kind)?.entry(Tag::MAKER_NOTE)?)));
         let maker_note = maker_note.filter(|_| options.maker_note != MakerNotePolicy::Drop);
         let maker_note_len = maker_note
-            .and_then(|(_, e)| encode(e.value(), order))
+            .and_then(|(_, e)| e.value().encode(order))
             .map_or(0, |(ty, count, _)| {
                 u64::from(count).saturating_mul(u64::from(ty.size()))
             });
@@ -443,10 +432,10 @@ impl<'a> Plan<'a> {
                 IfdKind::SubIfd(_) => Tag::SUB_IFDS,
                 _ => continue,
             };
-            let Some(parent) = parent_of(exif, kind) else {
+            let Some(parent) = exif.written_parent(kind) else {
                 continue;
             };
-            let list = pointers.entry(rank(parent)).or_default();
+            let list = pointers.entry(parent.write_rank()).or_default();
             match list.iter_mut().find(|(id, _)| *id == tag.id()) {
                 Some((_, children)) => children.push(kind),
                 None => list.push((tag.id(), vec![kind])),
@@ -472,7 +461,7 @@ impl<'a> Plan<'a> {
                     // would point at unrelated bytes in the output: drop it.
                     if let Some(source) = source
                         && matches!(role, Role::DataOffset | Role::DataLength)
-                        && dangles(ifd, tag, source.len())
+                        && ifd.dangles(tag, source.len())
                     {
                         continue;
                     }
@@ -482,7 +471,7 @@ impl<'a> Plan<'a> {
                         continue;
                     }
                     // Unknown types cannot be written: their size is unknown.
-                    let Some((ty, count, bytes)) = encode(entry.value(), order) else {
+                    let Some((ty, count, bytes)) = entry.value().encode(order) else {
                         continue;
                     };
                     // An unchanged value keeps its source offset, so anything
@@ -500,7 +489,7 @@ impl<'a> Plan<'a> {
                     });
                 }
             }
-            for (id, children) in pointers.remove(&rank(kind)).unwrap_or_default() {
+            for (id, children) in pointers.remove(&kind.write_rank()).unwrap_or_default() {
                 entries.push(Out {
                     id,
                     ty: Type::Long,
@@ -528,7 +517,7 @@ impl<'a> Plan<'a> {
                     pin: None,
                 });
                 let mut bytes = Vec::with_capacity(4);
-                put32(&mut bytes, order, len);
+                order.put_u32(&mut bytes, len);
                 entries.push(Out {
                     id: Tag::JPEG_INTERCHANGE_FORMAT_LENGTH.id(),
                     ty: Type::Long,
@@ -546,7 +535,7 @@ impl<'a> Plan<'a> {
                     Schema::Moved { base, original } => Data::Schema { base, original },
                     Schema::Keep(value) => {
                         let mut bytes = Vec::with_capacity(4);
-                        put32(&mut bytes, order, value.cast_unsigned());
+                        order.put_u32(&mut bytes, value.cast_unsigned());
                         Data::Bytes(bytes)
                     }
                 };
@@ -620,6 +609,20 @@ impl<'a> Plan<'a> {
                 .unwrap_or_else(|| allocator.alloc(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
             (jpeg, at)
         });
+        // The moved MakerNote's place is known now: `OffsetSchema` gets its
+        // value here, so a value that does not fit fails `encoded_len` as
+        // it fails `encode`.
+        for entry in nodes.iter_mut().flat_map(|node| &mut node.entries) {
+            if let Data::Schema { base, original } = entry.data {
+                let new = maker_note_at.ok_or(layout_error())?;
+                let mut bytes = Vec::with_capacity(4);
+                order.put_u32(
+                    &mut bytes,
+                    schema_value(base, original, new)?.cast_unsigned(),
+                );
+                entry.data = Data::Bytes(bytes);
+            }
+        }
         let len = allocator.end();
         if len > u64::from(u32::MAX) {
             return Err(Error::TooLarge {
@@ -632,7 +635,6 @@ impl<'a> Plan<'a> {
             nodes,
             thumbnail,
             copies,
-            maker_note_at,
             len,
             magic: Header::TIFF,
         })
@@ -646,6 +648,7 @@ impl<'a> Plan<'a> {
     /// [`Error::Unsupported`] if the output byte order cannot carry it
     /// (RW2 and ORF `IIRS` are little-endian only): such a header would be
     /// unreadable, and writing 42 would silently change the format.
+    #[cfg(feature = "tiff")]
     pub(crate) fn with_magic(mut self, magic: u16) -> Result<Self> {
         if !Header::is_known(self.order, magic) {
             return Err(Error::Unsupported {
@@ -704,7 +707,7 @@ impl<'a> Plan<'a> {
                     ByteOrder::LittleEndian => [id.to_le_bytes(), ty.to_le_bytes()].concat(),
                     ByteOrder::BigEndian => [id.to_be_bytes(), ty.to_be_bytes()].concat(),
                 });
-                put32(&mut table, order, entry.count);
+                order.put_u32(&mut table, entry.count);
                 if bytes.len() <= 4 {
                     let mut field = [0u8; 4];
                     field
@@ -713,15 +716,14 @@ impl<'a> Plan<'a> {
                         .copy_from_slice(&bytes);
                     table.extend_from_slice(&field);
                 } else {
-                    put32(
+                    order.put_u32(
                         &mut table,
-                        order,
                         u32::try_from(entry.at).map_err(|_| layout_error())?,
                     );
                     items.push((entry.at, Item::Bytes(bytes)));
                 }
             }
-            put32(&mut table, order, self.next_of(node.kind).unwrap_or(0));
+            order.put_u32(&mut table, self.next_of(node.kind).unwrap_or(0));
             items.push((node.at, Item::Bytes(table)));
         }
         if let Some((jpeg, at)) = self.thumbnail {
@@ -804,34 +806,35 @@ impl<'a> Plan<'a> {
             Data::Bytes(raw) => bytes.clone_from(raw),
             Data::Tables(children) => {
                 for child in children {
-                    put32(
-                        &mut bytes,
-                        self.order,
-                        self.table(*child).ok_or(layout_error())?,
-                    );
+                    self.order
+                        .put_u32(&mut bytes, self.table(*child).ok_or(layout_error())?);
                 }
             }
             Data::ThumbnailOffset => {
                 let at = self.thumbnail.map_or(0, |(_, at)| at);
-                put32(
-                    &mut bytes,
-                    self.order,
-                    u32::try_from(at).map_err(|_| layout_error())?,
-                );
+                self.order
+                    .put_u32(&mut bytes, u32::try_from(at).map_err(|_| layout_error())?);
             }
-            Data::Schema { base, original } => {
-                let new = self.maker_note_at.ok_or(layout_error())?;
-                let moved = i64::try_from(new).unwrap_or(i64::MAX) - i64::from(*original);
-                let schema = i64::from(*base).saturating_add(moved);
-                let schema = i32::try_from(schema).map_err(|_| Error::TooLarge {
-                    size: usize::try_from(new).unwrap_or(usize::MAX),
-                    max: i32::MAX as usize,
-                })?;
-                put32(&mut bytes, self.order, schema.cast_unsigned());
-            }
+            // Resolved into bytes by the layout.
+            Data::Schema { .. } => return Err(layout_error()),
         }
         Ok(bytes)
     }
+}
+
+/// `OffsetSchema` for a MakerNote moved from `original` to `new`: `base`
+/// plus the distance moved.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`] if the value does not fit an SLONG.
+fn schema_value(base: i32, original: u32, new: u64) -> Result<i32> {
+    let moved = i64::try_from(new).unwrap_or(i64::MAX) - i64::from(original);
+    let value = i64::from(base).saturating_add(moved);
+    i32::try_from(value).map_err(|_| Error::TooLarge {
+        size: usize::try_from(new).unwrap_or(usize::MAX),
+        max: i32::MAX as usize,
+    })
 }
 
 const fn layout_error() -> Error {
@@ -845,4 +848,23 @@ const fn layout_error() -> Error {
 enum Item {
     Bytes(Vec<u8>),
     Copy(Range<u64>),
+}
+
+/// Rewriting a TIFF file, whose Exif data is its own structure: the model is
+/// written against the file (or a caller's source), keeping its magic
+/// number, and the image data is copied through by range.
+#[cfg(feature = "tiff")]
+impl Exif {
+    /// Plans a TIFF file rewritten against `source`, keeping `magic` (a raw
+    /// format's own). The pieces copy image data from `source` by range.
+    pub(crate) fn tiff_pieces(
+        &self,
+        options: &super::ExifWriter<'_>,
+        source: &dyn Source,
+        magic: u16,
+    ) -> Result<crate::container::Pieces> {
+        Plan::with_source(self, options, Some(source))?
+            .with_magic(magic)?
+            .pieces()
+    }
 }

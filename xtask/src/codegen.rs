@@ -220,7 +220,7 @@ fn render_enums(table: &Table) -> String {
     line(w, "");
     line(w, "use core::fmt;");
     line(w, "");
-    line(w, "use crate::typed::set::IntoValue;");
+    line(w, "use crate::value::IntoValue;");
     line(w, "use crate::tag::Tag;");
     line(w, "use crate::value::{FromValue, Value, ValueError};");
     for e in &table.enums {
@@ -241,7 +241,32 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
         .collect();
     let name = &e.name;
     line(w, "");
-    let _ = writeln!(w, "/// Values of {}.", links.join(", "));
+    // One rendered line in the module index; the tags follow below.
+    match users {
+        [tag] => {
+            let _ = writeln!(
+                w,
+                "/// Typed values of the `{}` tag, undefined ones included.",
+                tag.name
+            );
+            line(w, "///");
+            let _ = writeln!(w, "/// The values of {}.", links.join(""));
+        }
+        _ => {
+            let count = match users.len() {
+                2 => "two",
+                3 => "three",
+                4 => "four",
+                _ => "several",
+            };
+            let _ = writeln!(
+                w,
+                "/// Typed values of the {count} `{name}` tags, undefined ones included."
+            );
+            line(w, "///");
+            let _ = writeln!(w, "/// Used by {}.", links.join(", "));
+        }
+    }
     line(w, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]");
     line(w, "#[non_exhaustive]");
     let _ = writeln!(w, "pub enum {name} {{");

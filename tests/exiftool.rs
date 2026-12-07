@@ -3,8 +3,8 @@
 //! match ExifTool's. Ignored by default: needs `exiftool` on PATH and the
 //! downloaded samples.
 
-// A test harness over trusted, pinned inputs: the library's no-panic lints
-// (docs/architecture.md#safety-model) do not apply here.
+// A test harness over trusted, pinned inputs: the no-panic lints the
+// library keeps for untrusted input do not apply here.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -16,7 +16,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{fixture, goldens, root};
-use exifkit::{Exif, FromValue, Tag, Value};
+use exifkit::tag::Tag;
+use exifkit::value::{FromValue, Value};
+use exifkit::{ExifReader, ExifWriter};
 use serde_json::Value as Json;
 
 mod common;
@@ -160,7 +162,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         let Some(data) = fixture(&original) else {
             continue;
         };
-        let Ok((exif, _)) = Exif::read(&data) else {
+        let Ok((exif, _)) = ExifReader::new().read(&data) else {
             continue;
         };
         // An edit that forces relocation: a long new value in IFD0. It must
@@ -168,7 +170,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         let description = "exifkit ".repeat(40);
         let mut edited = exif.clone();
         let _ = edited.remove(Tag::IMAGE_DESCRIPTION);
-        if let Err(err) = edited.insert(exifkit::Entry::new(
+        if let Err(err) = edited.insert(exifkit::ifd::Entry::new(
             Tag::IMAGE_DESCRIPTION,
             Value::ascii(&description),
         )) {
@@ -179,7 +181,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         // description does not fit (a JPEG APP1 segment is at most 64 KiB; a
         // JXL file with `jbrd` keeps its Exif size). Any other failure is a
         // regression.
-        let file = match edited.write_into(&data) {
+        let file = match ExifWriter::new().write(&edited, &data) {
             Ok(file) => file,
             Err(exifkit::Error::Unsupported { .. } | exifkit::Error::TooLarge { .. }) => continue,
             Err(err) => {
@@ -234,7 +236,7 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
         // of the file (stripped samples), so those may go missing.
         let dangling = exif.ifds().iter().any(|ifd| {
             [Tag::STRIP_OFFSETS, Tag::TILE_OFFSETS].iter().any(|&tag| {
-                ifd.get(tag)
+                ifd.entry(tag)
                     .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
                     .is_some_and(|offsets| offsets.iter().any(|&o| o as usize >= data.len()))
             })

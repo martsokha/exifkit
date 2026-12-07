@@ -1,4 +1,8 @@
-//! Tag identity and the static tag table. See `docs/format.md` §6.
+//! Tag identity, the static tag table, and the typed values of enum tags.
+//!
+//! [`Tag`] has a constant for every tag of Exif 3.1, TIFF 6.0 and DNG, and
+//! [`Tag::info`] describes it: name, IFD, field types and count. Enumerated
+//! tags such as `Orientation` have a typed value, like [`Orientation`].
 //!
 //! The table lives in `data/tags.toml`. `cargo xtask codegen` turns it into
 //! `generated.rs` and `enums.rs`, which are committed and must not be edited.
@@ -13,7 +17,7 @@ use self::generated::{NAMES, TAGS};
 use crate::ifd::IfdKind;
 use crate::tiff::Type;
 
-/// A tag id space.
+/// A tag id space: the main IFDs, the GPS IFD or the Interoperability IFD.
 ///
 /// IFD0, IFD1, the Exif IFD and SubIFDs share one id space ([`Main`]). The GPS
 /// and Interoperability IFDs reuse low ids, so each needs its own.
@@ -30,7 +34,7 @@ pub enum Namespace {
     Interop,
 }
 
-/// A tag: an id within a [`Namespace`].
+/// A tag: an id within a [`Namespace`], with a constant for every known tag.
 ///
 /// Known tags are available as associated constants, such as
 /// [`Tag::ORIENTATION`]. Unknown tags are just as valid: build them with
@@ -106,7 +110,7 @@ impl fmt::Display for Tag {
     }
 }
 
-/// How many values a tag holds.
+/// How many values a tag holds: any number, a fixed number, or one of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
     /// Any number of values.
@@ -129,7 +133,7 @@ impl Count {
     }
 }
 
-/// What the writer does with a tag.
+/// What the writer does with a tag: write it as is, or compute it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Role {
@@ -141,13 +145,14 @@ pub enum Role {
     DataOffset,
     /// The length of image or thumbnail data. Computed by the writer.
     DataLength,
-    /// The vendor MakerNote blob. See `docs/writing.md`.
+    /// The vendor MakerNote blob, placed as
+    /// [`MakerNotePolicy`](crate::MakerNotePolicy) says.
     MakerNote,
     /// Another value the writer computes, such as `OffsetSchema`.
     Computed,
 }
 
-/// Which document defines a tag.
+/// Which document defines a tag: TIFF, TIFF/EP, Exif, DNG and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Origin {
@@ -167,7 +172,7 @@ pub enum Origin {
     Other,
 }
 
-/// An Exif version, such as 2.32 or 3.0.
+/// An Exif version, such as 2.32 or 3.0, as the tag table records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     /// Major version.
@@ -184,7 +189,7 @@ impl Version {
     }
 }
 
-/// Whether a string tag is ASCII, UTF-8 or either.
+/// Whether a string tag holds ASCII, UTF-8 or either, as the spec allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringKind {
     /// ASCII only.
@@ -195,7 +200,7 @@ pub enum StringKind {
     Utf8,
 }
 
-/// Static description of a known tag.
+/// Static description of a known tag: name, IFD, types, count and role.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct TagInfo {

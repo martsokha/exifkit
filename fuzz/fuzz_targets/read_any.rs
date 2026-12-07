@@ -6,11 +6,12 @@
 use std::io::Cursor;
 
 use exifkit::Exif;
+use exifkit::ExifReader;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let in_memory = Exif::read(data);
-    let streamed = Exif::read_from(Cursor::new(data));
+    let in_memory = ExifReader::new().read(data);
+    let streamed = ExifReader::new().read_from(Cursor::new(data));
     match (&in_memory, &streamed) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),
         (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),

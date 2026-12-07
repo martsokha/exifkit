@@ -22,8 +22,8 @@ participating, you are expected to uphold this code.
    git remote add upstream https://github.com/martsokha/exifkit.git
    ```
 
-Read [`docs/README.md`](docs/README.md) first. Design decisions live there,
-and a PR that changes documented behavior updates the doc in the same PR.
+A PR that changes documented behavior updates the documentation in the same
+PR: the rustdoc, and the README and CHANGELOG where they describe it.
 
 ## Development Setup
 
@@ -89,8 +89,9 @@ See [`fuzz/README.md`](fuzz/README.md). Fuzzing needs nightly and
 
 2. Make your changes following our code style. Parsing code must never
    panic on input: no indexing, `unwrap` or `expect` on data from the
-   input, and use checked arithmetic (see
-   [`docs/architecture.md`](docs/architecture.md#safety-model)).
+   input, and use checked arithmetic. A file is untrusted input, so a bad
+   offset or length must become a diagnostic or an error, never a panic or an
+   unbounded allocation.
 
 3. Add tests for any new functionality. Every bug fix adds a fixture or a
    fuzz-corpus entry that reproduces it.

@@ -5,12 +5,12 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Entry, Exif, Ifd, ReadOptions, SourceLayout, default_parent, rank_of};
-use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
-use crate::ifd::IfdKind;
-use crate::limits::Limit;
+use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
+use crate::exif::{Exif, SourceLayout};
+use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
-use crate::tiff::{DataError, Header, RawEntry, RawIfd, Reader};
+use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
 use crate::value::{FromValue, Value};
 
 /// Bad entries after which the rest of an IFD is treated as garbage.
@@ -28,8 +28,8 @@ struct Task {
 /// Walks the IFD graph with an explicit stack, a visited set and resource
 /// limits, so it always terminates and memory stays linear in the input.
 pub(super) struct Walker<'a, 'o> {
-    reader: Reader<'a>,
-    options: &'o ReadOptions,
+    reader: View<'a>,
+    options: &'o ExifReader,
     diagnostics: Diagnostics,
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
@@ -53,7 +53,7 @@ pub(super) struct Walker<'a, 'o> {
 }
 
 impl<'a, 'o> Walker<'a, 'o> {
-    pub(super) fn new(reader: Reader<'a>, options: &'o ReadOptions) -> Self {
+    pub(super) fn new(reader: View<'a>, options: &'o ExifReader) -> Self {
         Self {
             reader,
             options,
@@ -129,7 +129,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             for _ in 0..=u16::MAX {
                 let IfdKind::SubIfd(n) = kind else {
                     let chain = if let IfdKind::Chain(n) = kind { n } else { 0 };
-                    path.push((rank_of(kind), chain));
+                    path.push((kind.rank(), chain));
                     break;
                 };
                 let Some(&(parent, index)) = self.sub_ifd_slots.get(&n) else {
@@ -180,7 +180,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 IfdKind::Chain(n) | IfdKind::SubIfd(n) => n,
                 _ => 0,
             };
-            (u8::from(*kind != IfdKind::Exif), rank_of(*kind), inner)
+            (u8::from(*kind != IfdKind::Exif), kind.rank(), inner)
         };
         let chosen = self
             .maker_note_candidates
@@ -361,7 +361,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             );
         }
         if let Some(next) = raw.next()
-            && let Some(next_kind) = next_in_chain(kind)
+            && let Some(next_kind) = kind.next_in_chain()
         {
             self.stack.push(Task {
                 kind: next_kind,
@@ -377,7 +377,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     fn is_sony_ilce(&self) -> bool {
         self.ifds
             .get(&IfdKind::Primary)
-            .and_then(|ifd| ifd.get(Tag::MODEL))
+            .and_then(|ifd| ifd.entry(Tag::MODEL))
             .and_then(|entry| entry.value().text())
             .is_some_and(|model| model.starts_with("ILCE"))
     }
@@ -406,12 +406,24 @@ impl<'a, 'o> Walker<'a, 'o> {
         };
 
         if kind == IfdKind::Thumbnail && self.options.load_thumbnail {
-            if tag == Tag::JPEG_INTERCHANGE_FORMAT {
-                thumbnail.offset = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
-                return;
-            }
-            if tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH {
-                thumbnail.length = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
+            let slot = match tag {
+                Tag::JPEG_INTERCHANGE_FORMAT => Some(&mut thumbnail.offset),
+                Tag::JPEG_INTERCHANGE_FORMAT_LENGTH => Some(&mut thumbnail.length),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                // As for any repeated tag, the first is used and the others
+                // are kept as duplicates.
+                if slot.is_some() {
+                    self.report(
+                        Diagnostic::new(DiagnosticKind::DuplicateTag)
+                            .in_ifd(kind)
+                            .for_tag(tag),
+                    );
+                    ifd.duplicates.push(Entry::new(tag, value));
+                } else {
+                    *slot = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
+                }
                 return;
             }
         }
@@ -439,11 +451,13 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.check(kind, tag, &value, raw.count);
         let mut entry = Entry::new(tag, value);
-        entry.source = raw
-            .byte_len()
-            .ok()
-            .filter(|&len| len > 4)
-            .and_then(|_| raw.data_offset().ok());
+        let len = raw.byte_len().ok();
+        let start = raw.data_offset().ok();
+        // In 64 bits: a value may end past 4 GiB in a large TIFF file.
+        entry.at = start
+            .zip(len)
+            .map(|(start, len)| u64::from(start)..u64::from(start) + u64::from(len));
+        entry.source = len.filter(|&len| len > 4).and(start);
         ifd.entries.push(entry);
     }
 
@@ -612,7 +626,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 // not change that. Only SubIFDs hang off different IFDs.
                 self.stack.push(Task {
                     kind: target,
-                    parent: default_parent(target),
+                    parent: target.default_parent(),
                     offset,
                     depth,
                 });
@@ -678,12 +692,5 @@ fn merge(mut ranges: Vec<core::ops::Range<u32>>) -> Vec<core::ops::Range<u32>> {
     merged
 }
 
-/// The kind of the IFD that follows `kind` in the IFD0 chain.
-fn next_in_chain(kind: IfdKind) -> Option<IfdKind> {
-    match kind {
-        IfdKind::Primary => Some(IfdKind::Thumbnail),
-        IfdKind::Thumbnail => Some(IfdKind::Chain(2)),
-        IfdKind::Chain(n) => n.checked_add(1).map(IfdKind::Chain),
-        _ => None,
-    }
-}
+#[cfg(test)]
+mod tests;

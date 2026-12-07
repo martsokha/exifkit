@@ -1,29 +1,33 @@
-//! Non-fatal problems found while reading. See `docs/api.md#diagnostics`.
+//! Problems found while reading that do not stop it, and how serious each is.
+//!
+//! Reading is lenient: an offset out of bounds, a cycle or a truncated value
+//! is skipped and reported as a [`Diagnostic`], and the rest of the file is
+//! still read. [`ExifReader::strict`](crate::ExifReader::strict) makes
+//! the first error-level diagnostic fail the read instead.
 
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::ifd::IfdKind;
-use crate::limits::Limit;
 use crate::tag::Tag;
 use crate::tiff::Type;
 
-/// How serious a [`Diagnostic`] is.
+/// How serious a [`Diagnostic`] is: whether data may be wrong or missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
     /// Some data could not be read and is missing from the result.
-    /// With [`ReadOptions::strict`](crate::ReadOptions::strict) this fails the read.
+    /// With [`ExifReader::strict`](crate::ExifReader::strict) this fails the read.
     Error,
 }
 
-/// What a [`Diagnostic`] is about.
+/// What a [`Diagnostic`] is about: a bad offset, a cycle, a duplicate and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
     /// An entry has a field type this crate does not know. It is kept as
-    /// [`Value::Unknown`](crate::Value::Unknown).
+    /// [`Value::Unknown`](crate::value::Value::Unknown).
     UnknownType(u16),
     /// A known tag has a type the spec does not allow. The value is kept as
     /// stored.
@@ -161,7 +165,7 @@ impl DiagnosticKind {
     }
 }
 
-/// A non-fatal problem found while reading.
+/// A problem found while reading that does not stop it, and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Diagnostic {
@@ -171,18 +175,16 @@ pub struct Diagnostic {
     pub ifd: Option<IfdKind>,
     /// The tag it concerns, if any.
     pub tag: Option<Tag>,
-    /// The byte offset involved, if any. From [`Exif::read`](crate::Exif::read)
-    /// and friends it is relative to the start of the file, except inside a
-    /// decoded legacy PNG text chunk, where it is relative to the decoded TIFF
-    /// block. From [`Exif::from_tiff`](crate::Exif::from_tiff) it is relative
-    /// to the TIFF block.
+    /// The byte offset involved, if any: relative to the start of the file,
+    /// or of the TIFF structure when reading a bare Exif block or a decoded
+    /// one (a compressed JPEG XL box, a legacy PNG text chunk).
     pub offset: Option<u64>,
 }
 
 impl Diagnostic {
     /// Creates a diagnostic.
     #[must_use]
-    pub const fn new(kind: DiagnosticKind) -> Self {
+    pub(crate) const fn new(kind: DiagnosticKind) -> Self {
         Self {
             kind,
             ifd: None,
@@ -193,21 +195,21 @@ impl Diagnostic {
 
     /// Sets the IFD.
     #[must_use]
-    pub const fn in_ifd(mut self, ifd: IfdKind) -> Self {
+    pub(crate) const fn in_ifd(mut self, ifd: IfdKind) -> Self {
         self.ifd = Some(ifd);
         self
     }
 
     /// Sets the tag.
     #[must_use]
-    pub const fn for_tag(mut self, tag: Tag) -> Self {
+    pub(crate) const fn for_tag(mut self, tag: Tag) -> Self {
         self.tag = Some(tag);
         self
     }
 
     /// Sets the offset.
     #[must_use]
-    pub fn at(mut self, offset: impl Into<u64>) -> Self {
+    pub(crate) fn at(mut self, offset: impl Into<u64>) -> Self {
         self.offset = Some(offset.into());
         self
     }
@@ -243,7 +245,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-/// The diagnostics collected while reading.
+/// The diagnostics collected while reading, in the order they were found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Diagnostics(Vec<Diagnostic>);
 
@@ -314,5 +316,37 @@ impl IntoIterator for Diagnostics {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
+    }
+}
+
+/// Which [`Limits`](crate::Limits) field a file exceeded, as errors and diagnostics report
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Limit {
+    /// [`Limits::max_depth`](field@crate::Limits::max_depth).
+    Depth,
+    /// [`Limits::max_ifds`](field@crate::Limits::max_ifds).
+    Ifds,
+    /// [`Limits::max_entries`](field@crate::Limits::max_entries).
+    Entries,
+    /// [`Limits::max_sub_ifds`](field@crate::Limits::max_sub_ifds).
+    SubIfds,
+    /// [`Limits::max_alloc`](field@crate::Limits::max_alloc).
+    Alloc,
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata).
+    Metadata,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Depth => "ifd nesting depth",
+            Self::Ifds => "number of ifds",
+            Self::Entries => "entries per ifd",
+            Self::SubIfds => "sub-ifds per ifd",
+            Self::Alloc => "allocation budget",
+            Self::Metadata => "metadata block size",
+        })
     }
 }

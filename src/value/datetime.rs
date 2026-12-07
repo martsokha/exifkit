@@ -1,8 +1,14 @@
-//! Exif date and time values. See `docs/format.md` §4.
+//! Exif dates and times, with their sub-second and UTC-offset tags merged.
+//!
+//! A [`DateTime`] joins a `DateTime*` tag with its `SubSecTime*` and
+//! `OffsetTime*` companions, as
+//! [`Exif::date_time_original`](crate::Exif::date_time_original) reads them
+//! and [`Exif::set_date_time_original`](crate::Exif::set_date_time_original)
+//! writes all three back.
 
 use core::fmt;
 
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::value::{FromValue, Value, ValueError};
 
@@ -117,8 +123,10 @@ impl fmt::Display for SubSec {
     }
 }
 
-/// A date and time from the Exif `DateTime*` tags, with the matching
-/// sub-second and UTC-offset tags merged in.
+/// A date and time from the `DateTime*` tags, with sub-seconds and offset.
+///
+/// The sub-seconds come from the matching `SubSecTime*` tag and the UTC
+/// offset from the matching `OffsetTime*` tag; either may be missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DateTime {
     /// Year, e.g. 2026.
@@ -354,7 +362,7 @@ mod tests {
 
     #[test]
     fn merges_subsec_and_offset() {
-        use crate::model::tests_support::exif_with;
+        use crate::exif::tests_support::exif_with;
         let exif = exif_with(&[
             (Tag::DATE_TIME_ORIGINAL, Value::ascii("2026:01:30 12:34:56")),
             (Tag::SUB_SEC_TIME_ORIGINAL, Value::ascii("12")),

@@ -1,18 +1,19 @@
-//! Typed writing: [`IntoValue`] and [`Exif::set`]. See `docs/api.md#typed-access`.
+//! Typed writing: [`IntoValue`], and [`Exif::set`] checking it against the tag table.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::IfdKind;
-use crate::model::{Entry, Exif};
+use crate::exif::Exif;
+use crate::ifd::{Entry, IfdKind};
 use crate::tag::{StringKind, Tag, TagInfo, Version};
 use crate::tiff::{ByteOrder, Type};
-use crate::typed::datetime::{DateTime, Offset, SubSec};
-use crate::typed::text::{Copyright, EncodedText, TextEncoding};
-use crate::value::{Rational, SRational, Value, ValueError};
+use crate::value::{
+    Copyright, DateTime, EncodedText, Offset, Rational, SRational, SubSec, TextEncoding, Value,
+    ValueError,
+};
 
-/// Converts a Rust value into the [`Value`] a tag expects.
+/// Converts a Rust value into the [`Value`] a tag expects, picking its type.
 ///
 /// The tag's table entry picks the field type: an integer becomes the
 /// tag's preferred integer type (or a RATIONAL `n/1` for rational-only
@@ -472,8 +473,8 @@ impl Exif {
     /// store a non-conforming value on purpose, use [`Exif::insert`].
     ///
     /// ```
-    /// use exifkit::tag::Orientation;
-    /// use exifkit::{Exif, Tag};
+    /// use exifkit::Exif;
+    /// use exifkit::tag::{Orientation, Tag};
     ///
     /// let mut exif = Exif::new();
     /// exif.set(Tag::ARTIST, "Jane Doe")?;
@@ -504,7 +505,7 @@ impl Exif {
     fn require_version_3(&mut self) {
         let current = self
             .ifd(IfdKind::Exif)
-            .and_then(|ifd| ifd.get(Tag::EXIF_VERSION))
+            .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
             .and_then(|e| match e.value() {
                 Value::Undefined(v) => Some(v.clone()),
                 _ => None,

@@ -9,7 +9,8 @@
 
 use std::process::ExitCode;
 
-use exifkit::{Exif, IfdKind};
+use exifkit::ExifReader;
+use exifkit::ifd::IfdKind;
 
 fn main() -> ExitCode {
     let Some(path) = std::env::args().nth(1) else {
@@ -23,7 +24,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (exif, diagnostics) = match Exif::read(&data) {
+    let (exif, diagnostics) = match ExifReader::new().read(&data) {
         Ok(read) => read,
         Err(err) => {
             eprintln!("{path}: {err}");

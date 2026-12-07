@@ -1,6 +1,18 @@
-//! IFD identity. See `docs/format.md` §2.
+//! The IFDs of the Exif model, their entries, and which IFD is which.
+//!
+//! An [`Exif`](crate::Exif) is a tree of [`Ifd`]s: IFD0 and IFD1 for the image
+//! and its thumbnail, the Exif, GPS and Interoperability IFDs, further pages
+//! and SubIFDs. [`IfdKind`] names each, and each holds [`Entry`]s sorted by
+//! tag id.
 
-/// Which IFD in the Exif graph an entry lives in.
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::error::{Error, Result};
+use crate::tag::{Namespace, Role, Tag};
+use crate::value::{FromValue, Value};
+
+/// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum IfdKind {
@@ -18,4 +30,305 @@ pub enum IfdKind {
     Interop,
     /// A SubIFD, pointed to by `SubIFDs` (0x014A). Holds its index.
     SubIfd(u16),
+}
+
+/// One entry of an IFD: a tag and its value, exactly as stored.
+///
+/// Equality compares the tag and value, not where the value sat in the
+/// source.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub(crate) tag: Tag,
+    pub(crate) value: Value,
+    /// Offset of the value's data in the source block, if it was out of line.
+    pub(crate) source: Option<u32>,
+    /// Where the value sat in the source block: its data's range, inside
+    /// the entry itself for an inline value. What identifies the entry to a
+    /// strip, which removes it by the block it listed.
+    pub(crate) at: Option<core::ops::Range<u64>>,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag && self.value == other.value
+    }
+}
+
+impl Eq for Entry {}
+
+impl Entry {
+    /// Creates an entry.
+    #[must_use]
+    pub const fn new(tag: Tag, value: Value) -> Self {
+        Self {
+            tag,
+            value,
+            source: None,
+            at: None,
+        }
+    }
+
+    /// Returns the tag.
+    #[must_use]
+    pub const fn tag(&self) -> Tag {
+        self.tag
+    }
+
+    /// Returns the value.
+    #[must_use]
+    pub const fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Consumes the entry, returning its value.
+    #[must_use]
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+}
+
+impl fmt::Display for Entry {
+    /// Formats as `Name: value`, describing enumerated values
+    /// (`Orientation: Rotate 90 CW`).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(info) = self.tag.info()
+            && let Ok(raw) = u16::from_value(&self.value)
+            && let Some(desc) = info.describe(raw)
+        {
+            return write!(f, "{}: {desc}", self.tag);
+        }
+        write!(f, "{}: {}", self.tag, self.value)
+    }
+}
+
+/// One IFD of the model: its entries, sorted by tag id, and its duplicates.
+///
+/// Pointer tags (`ExifIFDPointer`, `SubIFDs`, …) are not entries: the model
+/// holds the IFDs they point to, and the writer recomputes them.
+///
+/// Equality compares content (kind, parent, entries, duplicates), not the
+/// offset the IFD was read from.
+#[derive(Debug, Clone)]
+pub struct Ifd {
+    pub(crate) kind: IfdKind,
+    pub(crate) parent: Option<IfdKind>,
+    pub(crate) offset: Option<u32>,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) duplicates: Vec<Entry>,
+}
+
+impl PartialEq for Ifd {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.parent == other.parent
+            && self.entries == other.entries
+            && self.duplicates == other.duplicates
+    }
+}
+
+impl Eq for Ifd {}
+
+impl Ifd {
+    /// Creates an empty IFD.
+    #[must_use]
+    pub const fn new(kind: IfdKind) -> Self {
+        Self {
+            kind,
+            parent: kind.default_parent(),
+            offset: None,
+            entries: Vec::new(),
+            duplicates: Vec::new(),
+        }
+    }
+
+    /// Returns which IFD this is.
+    #[must_use]
+    pub const fn kind(&self) -> IfdKind {
+        self.kind
+    }
+
+    /// Returns the tag namespace of this IFD.
+    #[must_use]
+    pub const fn namespace(&self) -> Namespace {
+        self.kind.namespace()
+    }
+
+    /// Returns the IFD whose pointer tag leads here (`ExifIFDPointer`,
+    /// `SubIFDs`, …), or `None` for IFDs in the IFD0 chain.
+    #[must_use]
+    pub const fn parent(&self) -> Option<IfdKind> {
+        self.parent
+    }
+
+    /// Returns the TIFF-relative offset this IFD was read from, if any.
+    #[must_use]
+    pub const fn offset(&self) -> Option<u32> {
+        self.offset
+    }
+
+    /// Returns the entries, sorted by tag id.
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Returns entries whose tag appeared more than once in the source IFD,
+    /// after the first occurrence. They are kept so nothing is lost.
+    #[must_use]
+    pub fn duplicates(&self) -> &[Entry] {
+        &self.duplicates
+    }
+
+    /// Returns the entry for `tag`, if present.
+    #[must_use]
+    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
+        self.entries
+            .binary_search_by_key(&tag, |e| e.tag)
+            .ok()
+            .and_then(|i| self.entries.get(i))
+    }
+
+    /// Returns the number of entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether the IFD has no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Inserts an entry, replacing and returning any entry with the same tag.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidEntry`] if the tag belongs to another namespace (for
+    /// example a GPS tag in IFD0), or is one the writer computes itself:
+    /// IFD pointers, image-data offsets and lengths, and `OffsetSchema`.
+    pub fn insert(&mut self, entry: Entry) -> Result<Option<Entry>> {
+        let tag = entry.tag;
+        if tag.namespace() != self.namespace() {
+            return Err(Error::InvalidEntry {
+                tag,
+                reason: "tag belongs to another IFD's namespace",
+            });
+        }
+        if tag
+            .info()
+            .is_some_and(|info| info.role != Role::Value && info.role != Role::MakerNote)
+        {
+            return Err(Error::InvalidEntry {
+                tag,
+                reason: "tag is computed by the writer",
+            });
+        }
+        Ok(match self.entries.binary_search_by_key(&tag, |e| e.tag) {
+            Ok(i) => self
+                .entries
+                .get_mut(i)
+                .map(|slot| core::mem::replace(slot, entry)),
+            Err(i) => {
+                self.entries.insert(i, entry);
+                None
+            }
+        })
+    }
+
+    /// Removes and returns the entry for `tag`. Duplicates of the tag are
+    /// removed too.
+    pub fn remove(&mut self, tag: Tag) -> Option<Entry> {
+        self.duplicates.retain(|e| e.tag != tag);
+        let index = self.entries.binary_search_by_key(&tag, |e| e.tag).ok()?;
+        Some(self.entries.remove(index))
+    }
+
+    /// Drops the duplicate entries kept from the source. The writer does
+    /// this anyway, since a TIFF IFD holds each tag once.
+    pub fn clear_duplicates(&mut self) {
+        self.duplicates.clear();
+    }
+
+    /// Keeps only the entries for which `keep` returns `true`.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+        self.entries.retain(&mut keep);
+        self.duplicates.retain(keep);
+    }
+
+    /// Sorts entries by tag id and moves repeated tags to `duplicates`,
+    /// keeping the first occurrence. Returns the duplicated tags.
+    pub(crate) fn normalize(&mut self) -> Vec<Tag> {
+        self.entries.sort_by_key(|e| e.tag);
+        let mut kept: Vec<Entry> = Vec::with_capacity(self.entries.len());
+        let mut repeated = Vec::new();
+        for entry in self.entries.drain(..) {
+            if kept.last().is_some_and(|last| last.tag == entry.tag) {
+                repeated.push(entry.tag);
+                self.duplicates.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        repeated
+    }
+}
+
+impl IfdKind {
+    /// A stable order for IFD kinds that are not SubIFDs.
+    pub(crate) const fn rank(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::Exif => 1,
+            Self::Interop => 2,
+            Self::Gps => 3,
+            Self::Thumbnail => 4,
+            Self::Chain(_) => 5,
+            Self::SubIfd(_) => 6,
+        }
+    }
+
+    /// Where the writer puts this IFD: IFD0's subtree first, the thumbnail
+    /// and chain last, so the thumbnail blob (written after all tables)
+    /// sits at the end.
+    pub(crate) const fn write_rank(self) -> (u8, u16) {
+        match self {
+            Self::Primary => (0, 0),
+            Self::Exif => (1, 0),
+            Self::Interop => (2, 0),
+            Self::Gps => (3, 0),
+            Self::SubIfd(n) => (4, n),
+            Self::Thumbnail => (5, 0),
+            Self::Chain(n) => (6, n),
+        }
+    }
+
+    /// The parent an IFD of this kind normally has.
+    pub(crate) const fn default_parent(self) -> Option<Self> {
+        match self {
+            Self::Primary | Self::Thumbnail | Self::Chain(_) => None,
+            Self::Exif | Self::Gps | Self::SubIfd(_) => Some(Self::Primary),
+            Self::Interop => Some(Self::Exif),
+        }
+    }
+
+    /// The tag namespace of an IFD of this kind.
+    pub(crate) const fn namespace(self) -> Namespace {
+        match self {
+            Self::Gps => Namespace::Gps,
+            Self::Interop => Namespace::Interop,
+            _ => Namespace::Main,
+        }
+    }
+
+    /// The kind of the IFD that follows this one in the IFD0 chain.
+    pub(crate) fn next_in_chain(self) -> Option<Self> {
+        match self {
+            Self::Primary => Some(Self::Thumbnail),
+            Self::Thumbnail => Some(Self::Chain(2)),
+            Self::Chain(n) => n.checked_add(1).map(Self::Chain),
+            _ => None,
+        }
+    }
 }

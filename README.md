@@ -6,12 +6,9 @@
 
 Read, edit and write Exif metadata in pure Rust.
 
-> **Status:** early development. Reading, editing and writing work for JPEG,
-> TIFF (including DNG, NEF, CR2, ORF, RW2 and other TIFF-based raw files), PNG,
-> WebP and JPEG XL. HEIF/AVIF is next. See
-> [`docs/`](https://github.com/martsokha/exifkit/tree/main/docs) for the
-> design and [`docs/roadmap.md`](https://github.com/martsokha/exifkit/blob/main/docs/roadmap.md)
-> for progress.
+> **Status:** early development, so the API may still change. Reading,
+> editing and writing work for JPEG, TIFF (including DNG, NEF, CR2, ORF, RW2
+> and other TIFF-based raw files), PNG, WebP and JPEG XL. HEIF/AVIF is next.
 
 ## Features
 
@@ -20,8 +17,9 @@ Read, edit and write Exif metadata in pure Rust.
 - **Robust on hostile input**: never panics, terminates on cyclic IFDs and
   caps memory use. Malformed data produces diagnostics and a partial
   result, not a failed parse.
-- **Read and write in every common container**: JPEG, TIFF, PNG, WebP,
-  HEIF/HEIC/AVIF and JPEG XL. Only the metadata segment is rewritten.
+- **Read and write in every common container**: JPEG, TIFF, PNG, WebP and
+  JPEG XL, with HEIF/HEIC/AVIF to come. Only the metadata segment is
+  rewritten.
 - **Typed and checked**: `exif.set(Tag::ORIENTATION, Orientation::Rotate90)`
   picks the field type from the tag table and rejects values the spec does
   not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed.
@@ -29,27 +27,37 @@ Read, edit and write Exif metadata in pure Rust.
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
   not left behind. Rationals are stored exactly.
-- **Streaming**: `read_from` reads only the metadata from any `Read + Seek`,
-  and `write_stream` copies image data through without holding it in memory.
-- **XMP and ICC**: the raw XMP packet and ICC profile are readable, and
-  always preserved byte for byte.
+- **Files or bare blocks**: `ExifReader` reads image files and bare Exif
+  blocks alike, and `ExifWriter` writes into files or encodes a bare block.
+  Both are configured once and reused.
+- **Streaming**: `ExifReader::read_from` reads only the metadata from any
+  `Read + Seek`, and `ExifWriter::write_stream` copies image data through
+  without holding it in memory. A TIFF or raw file is walked in place.
+- **Exif, XMP and ICC as stored**: `container::exif`, `xmp` and
+  `icc_profile` return the raw blocks. Writing Exif preserves the others
+  byte for byte.
+- **Metadata stripping**: list every metadata block of a JPEG, PNG or TIFF
+  file, and remove all but those the image needs to render. A TIFF file's
+  Exif is its structure, so it keeps it; a strip that cannot rewrite a TIFF
+  file whole refuses rather than lose data.
 - **Small**: no dependencies by default, and `no_std + alloc` compatible.
 
 ## Usage
 
 ```rust,no_run
-use exifkit::tag::Orientation;
-use exifkit::{Exif, IfdKind, Tag};
+use exifkit::{ExifReader, ExifWriter};
+use exifkit::ifd::IfdKind;
+use exifkit::tag::{Orientation, Tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // JPEG, TIFF, PNG or WebP; the format is detected. `Exif::read_from`
-    // takes any `Read + Seek` and reads only the metadata.
+    // JPEG, TIFF, PNG, WebP or JPEG XL; the format is detected.
+    // `ExifReader::read_from` takes any `Read + Seek` and reads only the metadata.
     let data = std::fs::read("photo.jpg")?;
-    let (exif, diagnostics) = Exif::read(&data)?;
+    let (exif, diagnostics) = ExifReader::new().read(&data)?;
 
     let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
     let taken = exif.date_time_original()?; // DateTimeOriginal + sub-seconds + offset
-    let position = exif.gps().coordinates(); // decimal degrees
+    let position = exif.gps().coordinates()?; // decimal degrees
 
     println!("{orientation:?} {taken:?} {position:?}");
     for entry in exif.entries().map(|(_, entry)| entry) {
@@ -66,7 +74,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
     exif.set(Tag::ORIENTATION, Orientation::Normal)?;
     exif.remove_ifd(IfdKind::Gps); // strip the location
-    std::fs::write("photo.jpg", exif.write_into(&data)?)?;
+    std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
+    Ok(())
+}
+```
+
+`ExifReader` and `ExifWriter` are settings, not handles to a file: build one
+once and use it for any number of files, or for bare Exif blocks.
+
+```rust,no_run
+use exifkit::container;
+use exifkit::tiff::ByteOrder;
+use exifkit::{ExifReader, ExifWriter, Limits};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Fail on the first error instead of returning a partial result, and
+    // cap memory use tighter than the default.
+    let limits = Limits::DEFAULT.max_metadata(1 << 20);
+    let reader = ExifReader::new().strict(true).limits(limits);
+    let writer = ExifWriter::new().byte_order(ByteOrder::BigEndian);
+
+    for path in ["a.jpg", "b.png", "c.webp"] {
+        let data = std::fs::read(path)?;
+        let (exif, _) = reader.read(&data)?;
+        // The Exif block on its own: the TIFF structure, as stored in the
+        // file. (A TIFF file is its own block, image data included.)
+        let Some(block) = container::exif(&data)? else {
+            continue;
+        };
+        assert_eq!(reader.read(&block)?.0, exif);
+        // A new block, for a format exifkit does not write itself: encoded
+        // against the old one, it is a minimal diff of it.
+        let new: Vec<u8> = writer.source(&block).encode(&exif)?;
+        println!("{path}: {} bytes of Exif", new.len());
+    }
+    Ok(())
+}
+```
+
+To remove metadata, list a file's blocks and keep only those the image
+needs to render: its ICC profile, JFIF and Adobe segments, and the PNG
+color and transparency chunks.
+
+```rust,no_run
+use exifkit::container;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jpg")?;
+    for block in container::blocks(&data)? {
+        println!("{:?} at {:?}", block.kind, block.range);
+    }
+    let (clean, removed) = container::strip(&data, |block| block.kind.is_rendering())?;
+    println!("removed {} blocks", removed.len());
+    std::fs::write("photo-clean.jpg", clean)?;
     Ok(())
 }
 ```
@@ -76,9 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 exifkit targets **CIPA DC-008-2026 (Exif 3.1)**, also published as JEITA
 CP-3451H, and reads every earlier Exif version. The standard is free to
 download from [CIPA's standards page](https://www.cipa.jp/e/std/std-sec.html).
-It is copyrighted, so it is not included in this repository. Design notes
-and a summary of the format live in
-[`docs/`](https://github.com/martsokha/exifkit/tree/main/docs).
+It is copyrighted, so it is not included in this repository.
 
 ## Feature flags
 
@@ -86,17 +144,17 @@ and a summary of the format live in
 |--------------|---------|------------------------------------------------------|
 | `std`        | yes     | `Read + Seek` APIs and `std::error::Error`           |
 | `jpeg`       | yes     | JPEG container                                       |
-| `tiff`       | yes     | TIFF container, and TIFF-based raw files (DNG, ORF, RW2…) |
+| `tiff`       | yes     | Writing, listing and stripping TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
-| `heif`       | yes     | HEIF/HEIC/AVIF container                             |
+| `heif`       | yes     | HEIF/HEIC/AVIF container (detected, not yet read)    |
 | `jxl`        | yes     | JPEG XL `Exif` box                                   |
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |
-| `serde`      | no      | `Serialize`/`Deserialize` for the model              |
-| `jiff`       | no      | Conversions to and from `jiff` date-time types       |
-| `chrono`     | no      | Conversions to and from `chrono` date-time types     |
+| `serde`      | no      | Reserved: `Serialize`/`Deserialize` for the model    |
+| `jiff`       | no      | Reserved: conversions to and from `jiff` types       |
+| `chrono`     | no      | Reserved: conversions to and from `chrono` types     |
 
 ## Changelog
 

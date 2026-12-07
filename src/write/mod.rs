@@ -1,20 +1,30 @@
-//! Writing an [`Exif`] back into a TIFF block. See `docs/writing.md`.
+//! Writing the model: as an Exif block, and into image files.
+//!
+//! [`ExifWriter`] encodes the model as an Exif block, choosing its layout,
+//! and puts that block into an image file, copying the rest byte for byte,
+//! in memory or between streams.
 
 mod file;
 mod plan;
+#[cfg(feature = "container")]
+mod source;
 #[cfg(test)]
 mod tests;
 mod value;
 
 use alloc::vec::Vec;
 
-pub use self::file::remove_exif;
 use crate::error::Result;
-use crate::model::Exif;
+use crate::exif::Exif;
 use crate::tiff::ByteOrder;
 
-/// What to do with the MakerNote, whose internal offsets often assume it
-/// stays where the camera wrote it. See `docs/writing.md#makernote`.
+/// What to do with the MakerNote, whose offsets assume it stays in place.
+///
+/// A MakerNote is a vendor's own block inside the Exif IFD. Most vendors
+/// store offsets in it that count from the start of the TIFF block, so if
+/// the writer moves it, those offsets point at the wrong bytes and vendor
+/// tools can no longer read it. `OffsetSchema` (0xEA1D) records how far it
+/// moved, which some readers apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MakerNotePolicy {
@@ -31,73 +41,101 @@ pub enum MakerNotePolicy {
     Drop,
 }
 
-/// Options for writing.
+/// Writes Exif data into image files, or encodes it as a bare Exif block.
+///
+/// It writes into JPEG, TIFF, PNG, WebP and JPEG XL files. Writing into a
+/// file changes only its Exif data and the bookkeeping that keeps the file
+/// consistent; the image data and every other segment, chunk or box are
+/// copied byte for byte. The bookkeeping:
+///
+/// - JPEG: every MPF segment gets the new offsets of the images it indexes
+///   and the primary image's new size.
+/// - PNG: extra `eXIf` chunks and legacy raw-profile Exif text chunks are
+///   dropped, so the new `eXIf` chunk is the only Exif.
+/// - WebP: the `VP8X` chunk gets its Exif flag (a simple file gains one,
+///   built from its bitstream header), and the RIFF size changes.
+/// - JPEG XL: a bare codestream is wrapped in a container to carry the
+///   `Exif` box, and with JPEG reconstruction data the `Exif` box keeps its
+///   size, so the original JPEG can still be rebuilt.
+///
+/// The new block is a minimal diff of the file's own: unchanged values, the
+/// MakerNote and data the model does not understand keep their offsets.
+/// Configure it once and write any number of files with it.
+///
+/// ```no_run
+/// # fn main() -> exifkit::Result<()> {
+/// use exifkit::{ExifReader, ExifWriter};
+/// use exifkit::tag::Tag;
+///
+/// let data = std::fs::read("photo.jpg")?;
+/// let (mut exif, _) = ExifReader::new().read(&data)?;
+/// exif.set(Tag::ARTIST, "Jane Doe")?;
+/// // A new file: overwriting the original in place could leave it broken
+/// // if the write fails (see `write_stream` for a safe replace).
+/// std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct WriteOptions<'a> {
-    /// Byte order of the output. `None` keeps [`Exif::byte_order`].
-    pub byte_order: Option<ByteOrder>,
-    /// What to do with the MakerNote.
-    pub maker_note: MakerNotePolicy,
-    /// The TIFF block the model was read from. With it, image data the model
-    /// only references by offset (strips, tiles, an unextracted thumbnail) is
-    /// kept at its original offsets and copied over. Without it, such
-    /// references cannot be written.
-    pub source: Option<&'a [u8]>,
-    /// Caps for decoding the file's own Exif block, which
-    /// [`Exif::write_into`] and [`Exif::write_stream`] use as the source:
-    /// [`Limits::max_metadata`](crate::Limits::max_metadata) bounds how much
-    /// of it is read and decoded.
-    pub limits: crate::limits::Limits,
+pub struct ExifWriter<'a> {
+    pub(crate) byte_order: Option<ByteOrder>,
+    pub(crate) maker_note: MakerNotePolicy,
+    pub(crate) source: Option<&'a [u8]>,
+    pub(crate) limits: crate::Limits,
 }
 
-impl<'a> WriteOptions<'a> {
-    /// The default options: keep the byte order, anchor the MakerNote, no source.
-    pub const DEFAULT: Self = Self {
-        byte_order: None,
-        maker_note: MakerNotePolicy::Anchor,
-        source: None,
-        limits: crate::limits::Limits::DEFAULT,
-    };
+impl<'a> ExifWriter<'a> {
+    /// A writer that keeps the model's byte order, anchors the MakerNote,
+    /// and has no source.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            byte_order: None,
+            maker_note: MakerNotePolicy::Anchor,
+            source: None,
+            limits: crate::Limits::DEFAULT,
+        }
+    }
 
-    /// Sets [`WriteOptions::byte_order`].
+    /// The byte order of the output. Default: the model's
+    /// ([`Exif::byte_order`]).
     #[must_use]
     pub const fn byte_order(mut self, order: ByteOrder) -> Self {
         self.byte_order = Some(order);
         self
     }
 
-    /// Sets [`WriteOptions::maker_note`].
+    /// What to do with the MakerNote. Default: [`MakerNotePolicy::Anchor`].
     #[must_use]
     pub const fn maker_note(mut self, policy: MakerNotePolicy) -> Self {
         self.maker_note = policy;
         self
     }
 
-    /// Sets [`WriteOptions::limits`].
+    /// Caps for reading a file's own Exif block, which
+    /// [`ExifWriter::write`] uses as the source:
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bounds it,
+    /// stored and decoded, as for [`ExifReader`](crate::ExifReader). Default:
+    /// [`Limits::DEFAULT`](crate::Limits::DEFAULT).
     #[must_use]
-    pub const fn limits(mut self, limits: crate::limits::Limits) -> Self {
+    pub const fn limits(mut self, limits: crate::Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Sets [`WriteOptions::source`].
+    /// The block the model was read from, for [`ExifWriter::encode`]. With
+    /// it, image data the model only references by offset (strips, tiles, an
+    /// unextracted thumbnail) is kept at its original offsets and copied
+    /// over; without it, such references cannot be written. Writing into a
+    /// file uses the file's own block unless this is set. Default: none.
     #[must_use]
     pub const fn source(mut self, source: &'a [u8]) -> Self {
         self.source = Some(source);
         self
     }
-}
 
-impl Default for WriteOptions<'_> {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl Exif {
-    /// Writes the metadata as a TIFF block (what goes after `Exif\0\0` in a
-    /// JPEG), with the default [`WriteOptions`].
+    /// Encodes `exif` as a bare Exif block: the TIFF structure, without the
+    /// `Exif\0\0` a JPEG puts before it.
     ///
     /// Reading the result back gives an equal model, except for what cannot
     /// be written: entries of unknown type (their size is unknown) and
@@ -107,30 +145,27 @@ impl Exif {
     ///
     /// - [`Error::Unsupported`](crate::Error::Unsupported) if the model
     ///   references image data by offset and no source is given.
+    /// - [`Error::Malformed`](crate::Error::Malformed) if offsets the model
+    ///   keeps point outside the source.
     /// - [`Error::TooLarge`](crate::Error::TooLarge) above 4 GiB.
     /// - With [`MakerNotePolicy::RequireAnchored`], if the MakerNote cannot
     ///   stay where it was.
-    pub fn to_tiff(&self) -> Result<Vec<u8>> {
-        self.to_tiff_with(&WriteOptions::DEFAULT)
+    pub fn encode(&self, exif: &Exif) -> Result<Vec<u8>> {
+        plan::Plan::new(exif, self)?.serialize(self.source)
     }
 
-    /// Writes the metadata as a TIFF block.
+    /// The exact size [`ExifWriter::encode`] would produce, without encoding.
     ///
     /// # Errors
     ///
-    /// As [`Exif::to_tiff`], plus
-    /// [`Error::Malformed`](crate::Error::Malformed) if offsets the model
-    /// keeps point outside `options.source`.
-    pub fn to_tiff_with(&self, options: &WriteOptions<'_>) -> Result<Vec<u8>> {
-        plan::Plan::new(self, options)?.serialize(options.source)
+    /// As [`ExifWriter::encode`].
+    pub fn encoded_len(&self, exif: &Exif) -> Result<usize> {
+        Ok(plan::Plan::new(exif, self)?.len())
     }
+}
 
-    /// The exact size [`Exif::to_tiff_with`] would produce, without writing.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::to_tiff_with`].
-    pub fn encoded_len(&self, options: &WriteOptions<'_>) -> Result<usize> {
-        Ok(plan::Plan::new(self, options)?.len())
+impl Default for ExifWriter<'_> {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -3,16 +3,23 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::pieces::{Pieces, read_range};
-use super::{Input, Slice, malformed, truncated};
+use super::blocks::{Block, BlockKind};
+use super::dispatch::Container;
+use super::extras::payload::Payload;
+use super::pieces::Pieces;
+use super::{Format, Input, Located};
+use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
-use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, Reader};
+use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
 
 const SOI: [u8; 2] = [0xFF, 0xD8];
 const APP0: u8 = 0xE0;
 const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
+const APP13: u8 = 0xED;
+const APP14: u8 = 0xEE;
+const COM: u8 = 0xFE;
 const SOS: u8 = 0xDA;
 const EOI: u8 = 0xD9;
 /// MP Entry tag of the MP Index IFD.
@@ -53,7 +60,7 @@ pub(super) fn locate(
         if let Some(file_len) = file_len
             && segment.end > file_len
         {
-            truncated(diagnostics, segment.start);
+            diagnostics.truncated(segment.start);
             range.end = file_len.max(range.start);
         }
         if found.is_none() {
@@ -74,7 +81,7 @@ pub(super) fn locate(
         },
     ) = walk.end
     {
-        truncated(diagnostics, at);
+        diagnostics.truncated(at);
     }
     Ok(found)
 }
@@ -100,11 +107,39 @@ impl Segment {
         self.marker_at.saturating_add(4)
     }
 
-    /// The payload, from a file held in memory.
-    fn payload_bytes<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        let at = |o: u64| usize::try_from(o).unwrap_or(usize::MAX);
-        data.get(at(self.payload())..at(self.end))
-            .unwrap_or_default()
+    /// What metadata this segment holds, or `None` for a structural one.
+    /// Reads the first bytes of an application segment's payload, where its
+    /// signature is.
+    fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
+        if self.exif.is_some() {
+            return Ok(Some(BlockKind::Exif));
+        }
+        if self.marker == COM {
+            return Ok(Some(BlockKind::Comment));
+        }
+        let Some(app) = self.marker.checked_sub(APP0).filter(|&n| n < 16) else {
+            return Ok(None);
+        };
+        let mut head = [0u8; XMP_EXTENSION.len()];
+        let available = usize::try_from(self.end.saturating_sub(self.payload())).unwrap_or(0);
+        let head = head
+            .get_mut(..available.min(XMP_EXTENSION.len()))
+            .unwrap_or_default();
+        if !input.read_at(self.payload(), head)? {
+            return Ok(Some(BlockKind::JpegApp(app)));
+        }
+        let head = &*head;
+        Ok(Some(match self.marker {
+            APP0 if head.starts_with(b"JFIF\0") => BlockKind::Jfif,
+            APP0 if head.starts_with(b"JFXX\0") => BlockKind::Jfxx,
+            APP1 if head.starts_with(XMP_SIGNATURE) => BlockKind::Xmp,
+            APP1 if head.starts_with(XMP_EXTENSION) => BlockKind::ExtendedXmp,
+            APP2 if head.starts_with(ICC_SIGNATURE) => BlockKind::Icc,
+            APP2 if head.starts_with(b"MPF\0") => BlockKind::Mpf,
+            APP13 if head.starts_with(b"Photoshop 3.0\0") => BlockKind::Photoshop,
+            APP14 if head.starts_with(b"Adobe") => BlockKind::Adobe,
+            _ => BlockKind::JpegApp(app),
+        }))
     }
 
     /// Whether this is the MPF APP2 segment.
@@ -152,13 +187,16 @@ impl ExifHeader {
 /// Why a [`Walk`] stopped.
 #[derive(Clone, Copy)]
 enum End {
-    /// At EOI. What follows (secondary MPF images) is not this image's.
-    Eoi,
+    /// At EOI; `end` is where the image ends, after the marker. What
+    /// follows (secondary MPF images, say) is not this image's.
+    Eoi { end: u64 },
     /// At the first SOS, as asked.
     Scan,
     /// The file ends where a marker could start: a truncated file before
     /// the scan, a scan running to the end of the file after it.
     Eof { at: u64, after_scan: bool },
+    /// Reading the input failed; the error was returned.
+    Failed,
     /// Before the scan, a structure that cannot be walked past;
     /// `truncated` if the file ends inside it.
     Broken {
@@ -187,7 +225,7 @@ struct Walk<'a, I> {
     end: Option<End>,
     /// The input's length, read once at SOI (`Stream::len` seeks).
     len: Option<u64>,
-    block: Block,
+    block: ScanBlock,
 }
 
 impl<'a, I: Input> Walk<'a, I> {
@@ -199,7 +237,7 @@ impl<'a, I: Input> Walk<'a, I> {
             after_scan: false,
             end: None,
             len: None,
-            block: Block {
+            block: ScanBlock {
                 data: Vec::new(),
                 at: 0,
             },
@@ -264,7 +302,11 @@ impl<'a, I: Input> Walk<'a, I> {
                 return Ok(broken(start, "truncated JPEG marker", true));
             };
             match marker {
-                EOI => return Ok(Err(End::Eoi)),
+                EOI => {
+                    return Ok(Err(End::Eoi {
+                        end: marker_at.saturating_add(2),
+                    }));
+                }
                 SOS if !self.scan_image_data => return Ok(Err(End::Scan)),
                 _ => {}
             }
@@ -317,7 +359,7 @@ impl<I: Input> Iterator for Walk<'_, I> {
                 None
             }
             Err(err) => {
-                self.end = Some(End::Eoi);
+                self.end = Some(End::Failed);
                 Some(Err(err))
             }
         }
@@ -334,13 +376,13 @@ const fn is_standalone(marker: u8) -> bool {
 /// it means each byte of the scan is read once, however many segments sit
 /// between the scans.
 #[derive(Default)]
-struct Block {
+struct ScanBlock {
     data: Vec<u8>,
     /// Where `data` starts in the file.
     at: u64,
 }
 
-impl Block {
+impl ScanBlock {
     /// The bytes from `from` on: those already held, or a new block read
     /// there. `None` at the end of the `len`-byte input.
     fn from(&mut self, input: &mut impl Input, from: u64, len: u64) -> Result<Option<&[u8]>> {
@@ -379,7 +421,7 @@ impl Block {
 /// sequentially and only once. A run of `FF` bytes may straddle two blocks.
 fn next_marker(
     input: &mut impl Input,
-    block: &mut Block,
+    block: &mut ScanBlock,
     from: u64,
     len: u64,
 ) -> Result<Option<u64>> {
@@ -420,7 +462,11 @@ fn next_marker(
 /// `scan_image_data`, else up to the first SOS. Unlike reading, a broken
 /// structure before the scan is an error. A segment after the scan that runs
 /// past the end of the file is cut there.
-fn segments(input: &mut impl Input, len: u64, scan_image_data: bool) -> Result<Vec<Segment>> {
+fn segments(
+    input: &mut impl Input,
+    len: u64,
+    scan_image_data: bool,
+) -> Result<(Vec<Segment>, End)> {
     let mut walk = Walk::new(input, scan_image_data);
     let segments = walk
         .by_ref()
@@ -428,17 +474,58 @@ fn segments(input: &mut impl Input, len: u64, scan_image_data: bool) -> Result<V
             let mut segment = segment?;
             if segment.end > len {
                 if !segment.after_scan {
-                    return Err(malformed(segment.start, "truncated JPEG segment"));
+                    return Err(Error::malformed(segment.start, "truncated JPEG segment"));
                 }
                 segment.end = len;
             }
             Ok(segment)
         })
         .collect::<Result<Vec<_>>>()?;
-    if let Some(End::Broken { at, reason, .. }) = walk.end {
-        return Err(malformed(at, reason));
+    match walk.end {
+        Some(End::Broken { at, reason, .. }) => Err(Error::malformed(at, reason)),
+        Some(end) => Ok((segments, end)),
+        // The walk runs until it ends.
+        None => Ok((segments, End::Failed)),
     }
-    Ok(segments)
+}
+
+/// Length of a JFIF APP0 payload without a thumbnail: `JFIF\0`, version,
+/// units, X and Y density, thumbnail width and height.
+pub(super) const JFIF_HEADER: u64 = 14;
+
+/// The metadata blocks of a JPEG, `len` bytes long: its application and
+/// comment segments up to EOI, then the bytes after EOI. A thumbnail inside
+/// a JFIF segment is a block of its own, within the segment's range.
+pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
+    let (segments, end) = segments(input, len, true)?;
+    let mut blocks = Vec::new();
+    for segment in &segments {
+        let Some(kind) = segment.kind(input)? else {
+            continue;
+        };
+        blocks.push(Block {
+            kind,
+            range: segment.start..segment.end,
+        });
+        // Anything after the JFIF header is the thumbnail: width × height
+        // RGB pixels (and, in a malformed file, whatever follows them).
+        let thumbnail = segment.payload().saturating_add(JFIF_HEADER);
+        if kind == BlockKind::Jfif && thumbnail < segment.end {
+            blocks.push(Block {
+                kind: BlockKind::JfifThumbnail,
+                range: thumbnail..segment.end,
+            });
+        }
+    }
+    if let End::Eoi { end } = end
+        && end < len
+    {
+        blocks.push(Block {
+            kind: BlockKind::Trailer,
+            range: end..len,
+        });
+    }
+    Ok(blocks)
 }
 
 /// A JPEG walked once for rewriting, to EOI: its segments and its MPF
@@ -446,8 +533,8 @@ fn segments(input: &mut impl Input, len: u64, scan_image_data: bool) -> Result<V
 /// ([`Layout::plan`]) come from it, so the file is walked only once.
 pub(crate) struct Layout {
     segments: Vec<Segment>,
-    /// Index of the MPF segment, before the scan.
-    mpf: Option<usize>,
+    /// Indices of the MPF segments: in a valid file one, before the scan.
+    mpfs: Vec<usize>,
     len: u64,
 }
 
@@ -463,15 +550,18 @@ enum Fate {
 impl Layout {
     /// Walks `input`, `len` bytes long.
     pub(crate) fn new(input: &mut impl Input, len: u64) -> Result<Self> {
-        let segments = segments(input, len, true)?;
-        let mut mpf = None;
+        let (segments, _) = segments(input, len, true)?;
+        let mut mpfs = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
-            if !segment.after_scan && segment.is_mpf(input)? {
-                mpf = Some(index);
-                break;
+            if segment.is_mpf(input)? {
+                mpfs.push(index);
             }
         }
-        Ok(Self { segments, mpf, len })
+        Ok(Self {
+            segments,
+            mpfs,
+            len,
+        })
     }
 
     /// The TIFF block of the first Exif APP1 segment, the one a write
@@ -540,36 +630,36 @@ impl Layout {
                 size(now).saturating_sub(size(original))
             })
             .collect();
-        let growth = |from: usize| {
-            let inserted = match insert_at {
-                Some(at) if at >= from => size(new_len),
-                _ => 0,
-            };
-            changes
+        // Where the file changes size, all before EOI: each segment that is
+        // replaced or dropped, and the new one where it is inserted.
+        let mut resized: Vec<(u64, i64)> = segments
+            .iter()
+            .zip(&changes)
+            .filter(|(_, change)| **change != 0)
+            .map(|(segment, &change)| (segment.start, change))
+            .collect();
+        if let Some(at) = insert_at {
+            let position = segments
+                .get(at)
+                .map_or_else(|| segments.last().map_or(2, |s| s.end), |s| s.start);
+            resized.push((position, size(new_len)));
+        }
+        let patched = patch_mpfs(
+            input,
+            self.mpfs
                 .iter()
-                .skip(from)
-                .fold(inserted, |sum, &change| sum.saturating_add(change))
-        };
-        // The MPF segment records where the secondary images are, relative to
-        // itself (they move by what changes behind it), and the primary
-        // image's size (which changes by everything up to EOI).
-        let patched_mpf = match self.mpf {
-            Some(m) => {
-                let (moved, grown) = (growth(m.saturating_add(1)), growth(0));
-                match segments.get(m).filter(|_| moved != 0 || grown != 0) {
-                    Some(s) => patch_mpf(&read_range(input, s.marker_at..s.end)?, moved, grown)
-                        .map(|patched| (m, patched)),
-                    None => None,
-                }
-            }
-            None => None,
-        };
+                .filter_map(|&m| segments.get(m))
+                .map(|s| s.start..s.end),
+            &resized,
+        )?;
 
         let mut out = Pieces::default();
         out.bytes(SOI);
         // Where the last segment ended: the bytes up to the next one are
         // scan data, copied as they are.
         let mut copied_to = 2u64;
+        // In file order, as the segments are: each is taken by its own.
+        let mut patched = patched.into_iter().peekable();
         for (index, (segment, fate)) in segments.iter().zip(&fates).enumerate() {
             out.copy(copied_to..segment.start);
             copied_to = segment.end;
@@ -578,12 +668,13 @@ impl Layout {
             {
                 out.bytes(new.clone());
             }
-            match (fate, &new_segment, &patched_mpf) {
+            let replacement = patched.next_if(|(range, _)| range.end == segment.end);
+            match (fate, &new_segment, replacement) {
                 (Fate::Replace, Some(new), _) => out.bytes(new.clone()),
                 (Fate::Replace | Fate::Drop, ..) => {}
-                (Fate::Keep, _, Some((m, patched))) if *m == index => {
-                    out.copy(segment.start..segment.marker_at);
-                    out.bytes(patched.clone());
+                (Fate::Keep, _, Some((range, piece))) => {
+                    out.copy(segment.start..range.start);
+                    out.extend(piece);
                 }
                 (Fate::Keep, ..) => out.copy(segment.start..segment.end),
             }
@@ -596,6 +687,81 @@ impl Layout {
         out.copy(copied_to..self.len);
         Ok(out)
     }
+}
+
+/// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
+/// file order) planned to be patched for a rewrite that changes the file's
+/// size by `delta` at each `(at, delta)` of `resized`, all before EOI. A
+/// rewrite never changes what an MPF segment means: each records its
+/// secondary images' offsets from itself, which move by what changes after
+/// it, and the primary image's size, which changes by everything before
+/// EOI. So every one is patched, a stray copy too; in a valid file there
+/// is one. Returns, in file order, the range of each segment to replace
+/// (from its marker) and the piece that patches it as it is written. A
+/// segment neither change moves is left out; one that cannot be parsed is
+/// copied as it is when written.
+///
+/// The changes after each segment come from running totals over the sorted
+/// changes, so many segments and changes cost one sort, not their product.
+/// Planning reads only what finds each marker (the fill bytes before it, in
+/// small steps); each segment is read and patched only as it is written,
+/// one at a time.
+fn patch_mpfs(
+    input: &mut impl Input,
+    mpfs: impl IntoIterator<Item = Range<u64>>,
+    resized: &[(u64, i64)],
+) -> Result<Vec<(Range<u64>, Pieces)>> {
+    let mut resized = resized.to_vec();
+    resized.sort_unstable_by_key(|&(at, _)| at);
+    // `before[i]`: the total change of the first `i` positions.
+    let mut before = Vec::with_capacity(resized.len().saturating_add(1));
+    before.push(0i64);
+    for &(_, delta) in &resized {
+        let sum = before.last().copied().unwrap_or(0).saturating_add(delta);
+        before.push(sum);
+    }
+    let grown = before.last().copied().unwrap_or(0);
+    let mut patched = Vec::new();
+    for mpf in mpfs {
+        let first_after = resized.partition_point(|&(at, _)| at < mpf.end);
+        let moved = grown.saturating_sub(before.get(first_after).copied().unwrap_or(0));
+        if grown == 0 && moved == 0 {
+            continue;
+        }
+        let Some(marker) = marker_in(input, &mpf)? else {
+            continue;
+        };
+        let mut piece = Pieces::default();
+        piece.patched(
+            marker..mpf.end,
+            alloc::boxed::Box::new(move |segment| patch_mpf(segment, moved, grown)),
+        );
+        patched.push((marker..mpf.end, piece));
+    }
+    Ok(patched)
+}
+
+/// Where the marker of the segment listed as `range` is: past the fill
+/// bytes (0xFF) that may precede it, read in small steps so a long run of
+/// them is never held. `None` if the range is all fill.
+fn marker_in(input: &mut impl Input, range: &Range<u64>) -> Result<Option<u64>> {
+    const STEP: u64 = 256;
+    let mut buf = [0u8; STEP as usize];
+    let mut at = range.start;
+    while at < range.end {
+        let n = usize::try_from(range.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+        let step = buf.get_mut(..n).unwrap_or_default();
+        if !input.read_at(at, step)? {
+            return Ok(None);
+        }
+        // The marker is the last 0xFF before the first other byte.
+        if let Some(code) = step.iter().position(|&b| b != 0xFF) {
+            let code = at.saturating_add(u64::try_from(code).unwrap_or(0));
+            return Ok(code.checked_sub(1).filter(|&m| m >= range.start));
+        }
+        at = at.saturating_add(STEP);
+    }
+    Ok(None)
 }
 
 /// An APP1 segment holding `tiff`.
@@ -628,7 +794,7 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
     let mp = segment.get(mp_start..)?;
     let header = TiffHeader::parse(mp).ok()?;
     let order = header.byte_order;
-    let reader = Reader::new(mp, order);
+    let reader = View::new(mp, order);
     let ifd = RawIfd::parse(reader, header.ifd0_offset)?;
     let entry = ifd.entries().find(|e| e.tag == MP_ENTRY)?;
     let at = usize::try_from(entry.data_offset().ok()?).ok()?;
@@ -667,39 +833,44 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
 }
 
 const XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const XMP_EXTENSION: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const ICC_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
 
-/// The standard XMP packet: the first APP1 segment with the XMP signature.
-/// Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not merged in.
-pub(super) fn xmp(data: &[u8]) -> Result<Option<&[u8]>> {
-    let segments = segments(
-        &mut Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-        false,
-    )?;
-    Ok(segments
-        .iter()
-        .filter(|s| s.marker == APP1)
-        .find_map(|s| s.payload_bytes(data).strip_prefix(XMP_SIGNATURE)))
+/// Where the standard XMP packet is: the first APP1 segment with the XMP
+/// signature. Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not
+/// merged in.
+pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    let (segments, _) = segments(input, len, false)?;
+    for segment in &segments {
+        if segment.kind(input)? == Some(BlockKind::Xmp) {
+            let start = segment.payload().saturating_add(XMP_SIGNATURE.len() as u64);
+            return Ok(Some(Payload::plain(start..segment.end)));
+        }
+    }
+    Ok(None)
 }
 
-/// The ICC profile: APP2 `ICC_PROFILE` segments, each with a 1-based
-/// sequence number and the total count, joined in sequence order.
-pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let segments = segments(
-        &mut Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-        false,
-    )?;
-    let mut chunks: Vec<(u8, u8, &[u8], u64)> = Vec::new();
-    for segment in segments.iter().filter(|s| s.marker == APP2) {
-        let Some(rest) = segment.payload_bytes(data).strip_prefix(ICC_SIGNATURE) else {
+/// Where the ICC profile is: APP2 `ICC_PROFILE` segments, each with a
+/// 1-based sequence number and the total count, joined in sequence order.
+pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    let (segments, _) = segments(input, len, false)?;
+    let mut chunks: Vec<(u8, u8, Range<u64>, u64)> = Vec::new();
+    for segment in &segments {
+        if segment.kind(input)? != Some(BlockKind::Icc) {
             continue;
+        }
+        let at = segment.payload().saturating_add(ICC_SIGNATURE.len() as u64);
+        let header = match at.saturating_add(2) <= segment.end {
+            true => input.array::<2>(at)?,
+            false => None,
         };
-        let &[seq, count, ref body @ ..] = rest else {
-            return Err(malformed(segment.start, "truncated ICC_PROFILE segment"));
+        let Some([seq, count]) = header else {
+            return Err(Error::malformed(
+                segment.start,
+                "truncated ICC_PROFILE segment",
+            ));
         };
-        chunks.push((seq, count, body, segment.start));
+        chunks.push((seq, count, at.saturating_add(2)..segment.end, segment.start));
     }
     let Some(&(_, count, _, first)) = chunks.first() else {
         return Ok(None);
@@ -712,17 +883,93 @@ pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
             .enumerate()
             .all(|(i, &(seq, c, ..))| usize::from(seq) == i.saturating_add(1) && c == count);
     if !complete {
-        return Err(malformed(
+        return Err(Error::malformed(
             first,
             "ICC_PROFILE segments are missing or inconsistent",
         ));
     }
-    Ok(Some(
-        chunks
+    Ok(Some(Payload::Plain(
+        chunks.into_iter().map(|(_, _, body, _)| body).collect(),
+    )))
+}
+
+/// JPEG: Exif in an APP1 segment.
+pub(crate) struct Jpeg;
+
+impl Container for Jpeg {
+    fn locate(
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        scan_image_data: bool,
+    ) -> Result<Located> {
+        locate(input, diagnostics, scan_image_data).map(|exif| Located::raw(Format::Jpeg, exif))
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        Layout::new(input, len)?.plan(input, tiff)
+    }
+
+    /// The file is walked once, to EOI: the same walk gives the old Exif
+    /// block (the writer's source) and the plan.
+    fn write(
+        exif: &crate::Exif,
+        input: &mut impl Input,
+        options: &crate::ExifWriter<'_>,
+    ) -> Result<Pieces> {
+        let len = input.known_len()?;
+        let layout = Layout::new(input, len)?;
+        let located = Located::raw(Format::Jpeg, layout.exif());
+        let tiff = options.block_for(exif, input, &located)?;
+        layout.plan(input, Some(&tiff))
+    }
+
+    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
+        let len = input.known_len()?;
+        blocks(input, len)
+    }
+
+    /// The blocks are cut out byte for byte, and every kept MPF segment is
+    /// patched for what the cut moves, as a write patches them. They are
+    /// found among the listed blocks, so only they are read; the file is
+    /// not walked again.
+    fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        let len = input.known_len()?;
+        // Where the cut shrinks the file before EOI: each removed block, but
+        // one inside a block already counted, or the trailer after EOI.
+        let mut resized = Vec::new();
+        let mut cut_to = 0u64;
+        for block in removed {
+            if block.range.end <= cut_to || block.kind == BlockKind::Trailer {
+                continue;
+            }
+            let size = i64::try_from(block.range.end.saturating_sub(block.range.start))
+                .unwrap_or(i64::MAX);
+            resized.push((block.range.start, size.saturating_neg()));
+            cut_to = block.range.end;
+        }
+        // The kept MPF segments: `removed` is a subsequence of `listed`, both
+        // in file order, so one pass finds them.
+        let mut gone = removed.iter().peekable();
+        let mpfs: Vec<Range<u64>> = listed
             .iter()
-            .flat_map(|&(_, _, body, _)| body.iter().copied())
-            .collect(),
-    ))
+            .filter(|block| gone.next_if(|r| r == block).is_none())
+            .filter(|block| block.kind == BlockKind::Mpf)
+            .map(|block| block.range.clone())
+            .collect();
+        let patched = patch_mpfs(input, mpfs, &resized)?;
+        Ok(super::blocks::cut(removed, len, patched))
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        xmp(input, len)
+    }
+
+    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        icc(input, len)
+    }
 }
 
 #[cfg(test)]

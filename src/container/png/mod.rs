@@ -4,8 +4,12 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::blocks::{Block, BlockKind};
+use super::dispatch::Container;
+use super::extras::payload::Payload;
 use super::pieces::Pieces;
-use super::{Encoding, Format, Input, Located, malformed, truncated};
+use super::{Encoding, Format, Input, Located};
+use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 
@@ -39,22 +43,176 @@ pub(crate) const CRC_TABLE: [u32; 256] = {
     table
 };
 
-/// Computes the CRC-32 of the given byte runs, as one stream.
-pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for part in parts {
-        for &byte in *part {
-            let index = usize::from((c as u8) ^ byte);
-            c = CRC_TABLE.get(index).copied().unwrap_or(0) ^ (c >> 8);
+/// A CRC-32 computed as bytes arrive.
+struct Crc32(u32);
+
+impl Crc32 {
+    const fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let index = usize::from((self.0 as u8) ^ byte);
+            self.0 = CRC_TABLE.get(index).copied().unwrap_or(0) ^ (self.0 >> 8);
         }
     }
-    c ^ 0xFFFF_FFFF
+
+    const fn finish(&self) -> u32 {
+        self.0 ^ 0xFFFF_FFFF
+    }
+}
+
+/// Computes the CRC-32 of the given byte runs, as one stream.
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = Crc32::new();
+    for part in parts {
+        crc.update(part);
+    }
+    crc.finish()
 }
 
 struct Chunk {
     kind: [u8; 4],
     data: Range<u64>,
     crc: Option<u32>,
+}
+
+impl Chunk {
+    /// Verifies a chunk's CRC, reporting a mismatch as a warning.
+    fn check_crc(&self, input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<()> {
+        let Some(expected) = self.crc else {
+            return Ok(());
+        };
+        // Read in fixed steps, so a chunk of any size is checked in bounded
+        // memory, before (and whether or not) its payload is read.
+        const STEP: u64 = 64 * 1024;
+        let mut crc = Crc32::new();
+        crc.update(&self.kind);
+        let len = self.data.end.saturating_sub(self.data.start);
+        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
+        let mut at = self.data.start;
+        while at < self.data.end {
+            let n = usize::try_from(self.data.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+            let step = buf.get_mut(..n).unwrap_or_default();
+            // A chunk cut short is reported by the walk; there is no CRC to check.
+            if !input.read_at(at, step)? {
+                return Ok(());
+            }
+            crc.update(step);
+            at = at.saturating_add(STEP);
+        }
+        if crc.finish() != expected {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(self.data.start));
+        }
+        Ok(())
+    }
+
+    /// If a text chunk carries an Exif raw profile, returns how to decode it.
+    fn raw_profile(&self, input: &mut impl Input) -> Result<Option<Encoding>> {
+        self.raw_profile_with(input, RAW_PROFILE_KEYWORDS)
+    }
+
+    /// If a text chunk is a raw profile under one of `keywords`, returns how to
+    /// decode it.
+    fn raw_profile_with(
+        &self,
+        input: &mut impl Input,
+        keywords: &[&[u8]],
+    ) -> Result<Option<Encoding>> {
+        let longest = keywords.iter().map(|k| k.len()).max().unwrap_or(0);
+        let mut head = [0u8; 32];
+        let available = usize::try_from(self.data.end.saturating_sub(self.data.start)).unwrap_or(0);
+        let head = head.get_mut(..available.min(32)).unwrap_or_default();
+        if head.len() <= longest || !input.read_at(self.data.start, head)? {
+            return Ok(None);
+        }
+        let Some(keyword) = keywords
+            .iter()
+            .find(|k| head.starts_with(k) && head.get(k.len()) == Some(&0))
+        else {
+            return Ok(None);
+        };
+        let after = keyword.len().saturating_add(1);
+        Ok(match &self.kind {
+            b"tEXt" => Some((false, after)),
+            // compression method byte (0 = zlib)
+            b"zTXt" => Some((true, after.saturating_add(1))),
+            // compression flag, method, then language and translated keyword (NUL-terminated)
+            b"iTXt" => {
+                let flag = head.get(after).copied().unwrap_or(0) == 1;
+                let fields = self
+                    .data
+                    .start
+                    .saturating_add(u64::try_from(after).unwrap_or(u64::MAX))
+                    .saturating_add(2);
+                text_start(input, fields, self.data.end)?.map(|start| {
+                    let offset = start.saturating_sub(self.data.start);
+                    (flag, usize::try_from(offset).unwrap_or(usize::MAX))
+                })
+            }
+            _ => None,
+        }
+        .map(|(compressed, text_offset)| Encoding::PngRawProfile {
+            compressed,
+            text_offset: u32::try_from(text_offset).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// Whether a raw profile's payload is Exif: `Some(true)` or
+    /// `Some(false)` once its first bytes are decoded, `None` if they
+    /// cannot be (it is malformed). Its text is read only as far as those
+    /// bytes need, so telling a chunk's kind costs little in any usual
+    /// profile however large, and never more than the default
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows its
+    /// text.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitExceeded`] for a profile whose first bytes lie past
+    /// that (whitespace before the hex, say): it is never taken for text,
+    /// or for Exif, unread.
+    #[cfg(feature = "png-legacy")]
+    fn is_exif_payload(&self, input: &mut impl Input, encoding: Encoding) -> Result<Option<bool>> {
+        /// Enough of the payload for `Exif\0\0` and a TIFF header.
+        const HEAD: usize = 10;
+        let Encoding::PngRawProfile {
+            compressed,
+            text_offset,
+        } = encoding
+        else {
+            return Ok(None);
+        };
+        let start = self.data.start.saturating_add(u64::from(text_offset));
+        let cap = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
+        // A malformed profile is just text; a limit or I/O error stands.
+        let malformed = |err: Error| match err {
+            Error::Malformed { .. } => Ok(None),
+            err => Err(err),
+        };
+        let mut profile = match profile::Profile::open(input, start..self.data.end, compressed, cap)
+        {
+            Ok(profile) => profile,
+            Err(err) => return malformed(err),
+        };
+        let mut head = Vec::with_capacity(HEAD);
+        while head.len() < HEAD {
+            match profile.next() {
+                Ok(Some(byte)) => head.push(byte),
+                Ok(None) => break,
+                Err(err) => return malformed(err),
+            }
+        }
+        let tiff = head.strip_prefix(b"Exif\0\0").unwrap_or(&head);
+        Ok(Some(
+            tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*"),
+        ))
+    }
+
+    #[cfg(not(feature = "png-legacy"))]
+    fn is_exif_payload(&self, _: &mut impl Input, _: Encoding) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 /// Finds the Exif payload. `eXIf` wins over a legacy raw profile; any
@@ -72,7 +230,7 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
             b"IDAT" => seen_idat = true,
             b"IEND" => break,
             b"eXIf" => {
-                check_crc(input, &chunk, diagnostics)?;
+                chunk.check_crc(input, diagnostics)?;
                 if found.is_some() {
                     diagnostics
                         .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
@@ -87,13 +245,13 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
                 found = Some((chunk.data, Encoding::Raw));
             }
             b"tEXt" | b"zTXt" | b"iTXt" => {
-                if let Some(encoding) = raw_profile(input, &chunk)? {
+                if let Some(encoding) = chunk.raw_profile(input)? {
                     if legacy.is_some() {
                         diagnostics.push(
                             Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start),
                         );
                     } else {
-                        check_crc(input, &chunk, diagnostics)?;
+                        chunk.check_crc(input, diagnostics)?;
                         legacy = Some((chunk.data, encoding));
                     }
                 }
@@ -132,20 +290,20 @@ fn next_chunk(
         // A clean end of file (no IEND) is common enough to not report;
         // a partial header is a truncation.
         if input.array::<1>(*at)?.is_some() {
-            truncated(diagnostics, *at);
+            diagnostics.truncated(*at);
         }
         return Ok(None);
     };
     let len = u32::from_be_bytes([l0, l1, l2, l3]);
     if len > MAX_CHUNK {
-        truncated(diagnostics, *at);
+        diagnostics.truncated(*at);
         return Ok(None);
     }
     let start = at.saturating_add(8);
     let end = start.saturating_add(u64::from(len));
     let crc = input.array::<4>(end)?.map(u32::from_be_bytes);
     if crc.is_none() {
-        truncated(diagnostics, *at);
+        diagnostics.truncated(*at);
     }
     let mut data = start..end;
     if let Some(file_len) = input.len()? {
@@ -159,87 +317,37 @@ fn next_chunk(
     }))
 }
 
-/// Verifies a chunk's CRC, reporting a mismatch as a warning.
-fn check_crc(input: &mut impl Input, chunk: &Chunk, diagnostics: &mut Diagnostics) -> Result<()> {
-    let Some(expected) = chunk.crc else {
-        return Ok(());
-    };
-    // Exif chunks are small; reading one to verify it is cheap.
-    let len = usize::try_from(chunk.data.end.saturating_sub(chunk.data.start)).unwrap_or(0);
-    let mut data = alloc::vec![0u8; len];
-    if !input.read_at(chunk.data.start, &mut data)? {
-        return Ok(());
-    }
-    if crc32(&[&chunk.kind, &data]) != expected {
-        diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(chunk.data.start));
-    }
-    Ok(())
-}
-
-/// If a text chunk carries an Exif raw profile, returns how to decode it.
-fn raw_profile(input: &mut impl Input, chunk: &Chunk) -> Result<Option<Encoding>> {
-    raw_profile_with(input, chunk, RAW_PROFILE_KEYWORDS)
-}
-
-/// If a text chunk is a raw profile under one of `keywords`, returns how to
-/// decode it.
-fn raw_profile_with(
-    input: &mut impl Input,
-    chunk: &Chunk,
-    keywords: &[&[u8]],
-) -> Result<Option<Encoding>> {
-    let longest = keywords.iter().map(|k| k.len()).max().unwrap_or(0);
-    let mut head = [0u8; 32];
-    let available = usize::try_from(chunk.data.end.saturating_sub(chunk.data.start)).unwrap_or(0);
-    let head = head.get_mut(..available.min(32)).unwrap_or_default();
-    if head.len() <= longest || !input.read_at(chunk.data.start, head)? {
-        return Ok(None);
-    }
-    let Some(keyword) = keywords
-        .iter()
-        .find(|k| head.starts_with(k) && head.get(k.len()) == Some(&0))
-    else {
+/// Where an `iTXt` chunk's text starts, given where its language tag does:
+/// past the language tag and the translated keyword, each NUL-terminated
+/// and of any length. `None` if the chunk ends first.
+fn text_start(input: &mut impl Input, fields: u64, end: u64) -> Result<Option<u64>> {
+    let Some(keyword) = past_nul(input, fields, end)? else {
         return Ok(None);
     };
-    let after = keyword.len().saturating_add(1);
-    Ok(match &chunk.kind {
-        b"tEXt" => Some((false, after)),
-        // compression method byte (0 = zlib)
-        b"zTXt" => Some((true, after.saturating_add(1))),
-        // compression flag, method, then language and translated keyword (NUL-terminated)
-        b"iTXt" => {
-            let flag = head.get(after).copied().unwrap_or(0) == 1;
-            let mut rest = vec_from(input, chunk, after.saturating_add(2))?;
-            let skip = (0..2).try_fold(0usize, |offset, _| {
-                rest.get(offset..)?
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| offset + p + 1)
-            });
-            rest.clear();
-            skip.map(|s| (flag, after.saturating_add(2).saturating_add(s)))
+    past_nul(input, keyword, end)
+}
+
+/// Just past the first NUL in `from..end`, read in small steps so a field
+/// of any length is found in bounded memory. `None` if there is none.
+fn past_nul(input: &mut impl Input, from: u64, end: u64) -> Result<Option<u64>> {
+    const STEP: u64 = 256;
+    let mut buf = [0u8; STEP as usize];
+    let mut at = from;
+    while at < end {
+        let n = usize::try_from(end.saturating_sub(at).min(STEP)).unwrap_or(0);
+        let step = buf.get_mut(..n).unwrap_or_default();
+        if !input.read_at(at, step)? {
+            return Ok(None);
         }
-        _ => None,
+        if let Some(nul) = step.iter().position(|&b| b == 0) {
+            return Ok(Some(
+                at.saturating_add(u64::try_from(nul).unwrap_or(0))
+                    .saturating_add(1),
+            ));
+        }
+        at = at.saturating_add(STEP);
     }
-    .map(|(compressed, text_offset)| Encoding::PngRawProfile {
-        compressed,
-        text_offset: u32::try_from(text_offset).unwrap_or(u32::MAX),
-    }))
-}
-
-fn vec_from(input: &mut impl Input, chunk: &Chunk, from: usize) -> Result<alloc::vec::Vec<u8>> {
-    let start = chunk
-        .data
-        .start
-        .saturating_add(u64::try_from(from).unwrap_or(u64::MAX));
-    let len = usize::try_from(chunk.data.end.saturating_sub(start)).unwrap_or(0);
-    // The iTXt header (language, translated keyword) is short; cap the read.
-    let mut buf = alloc::vec![0u8; len.min(1024)];
-    Ok(if input.read_at(start, &mut buf)? {
-        buf
-    } else {
-        alloc::vec::Vec::new()
-    })
+    Ok(None)
 }
 
 /// Decodes an ImageMagick raw profile: optional zlib, then
@@ -250,52 +358,27 @@ pub(super) fn decode_raw_profile(
     compressed: bool,
     limit: usize,
 ) -> Result<alloc::vec::Vec<u8>> {
-    use crate::error::Error;
-    use crate::limits::Limit;
+    profile::decode(text, compressed, limit)
+}
 
-    let malformed = |reason| Error::Malformed { offset: 0, reason };
-    let inflated;
-    let text = if compressed {
-        inflated = inflate(text, limit)?;
-        &inflated[..]
-    } else {
-        text
-    };
-    // Skip "\n<name>\n", then read the decimal length.
-    let mut lines = text.splitn(4, |&b| b == b'\n');
-    let (Some(_), Some(_), Some(len_line), Some(hex)) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
-    else {
-        return Err(malformed("malformed PNG raw profile"));
-    };
-    let len: usize = core::str::from_utf8(len_line)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| malformed("malformed PNG raw profile length"))?;
-    if len > limit {
-        return Err(Error::LimitExceeded(Limit::Metadata));
-    }
-    let mut out = alloc::vec::Vec::with_capacity(len);
-    let mut digits = hex.iter().filter(|b| !b.is_ascii_whitespace());
-    while out.len() < len {
-        let (Some(hi), Some(lo)) = (digits.next(), digits.next()) else {
-            return Err(malformed("PNG raw profile shorter than its length"));
-        };
-        let nibble = |b: u8| char::from(b).to_digit(16);
-        let (Some(hi), Some(lo)) = (nibble(*hi), nibble(*lo)) else {
-            return Err(malformed("invalid hex in PNG raw profile"));
-        };
-        out.push(u8::try_from(hi * 16 + lo).unwrap_or(0));
-    }
-    Ok(out)
+/// The most bytes a raw profile's text may take for a block of at most
+/// `max` bytes: its hex, two characters a byte, three with the line breaks
+/// writers add, and the name-and-length header before it. Shared by every
+/// check of a raw profile's text, stored or inflated, so a block within
+/// `max` is never refused for its encoding.
+pub(crate) const fn raw_profile_text_cap(max: usize) -> usize {
+    /// The most bytes the header may take: its name and its length, on
+    /// lines of their own.
+    const HEADER: usize = 128;
+    max.saturating_mul(3).saturating_add(HEADER)
 }
 
 /// Inflates zlib data, failing past `limit` output bytes.
 #[cfg(feature = "inflate")]
-fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(super) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).map_err(|e| {
         if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
-            Error::LimitExceeded(crate::limits::Limit::Metadata)
+            Error::LimitExceeded(crate::diagnostic::Limit::Metadata)
         } else {
             Error::Malformed {
                 offset: 0,
@@ -305,60 +388,36 @@ fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Splits a chunk's data at its NUL-terminated keyword.
-fn keyword<'a>(data: &'a [u8], span: &Span) -> Option<(&'a [u8], &'a [u8])> {
-    let body = span.body(data);
-    let nul = body.iter().position(|&b| b == 0)?;
-    Some((body.get(..nul)?, body.get(nul.saturating_add(1)..)?))
-}
-
-/// Output cap for inflating a PNG metadata chunk. Absolute, since ICC
-/// lookup tables and padded XMP compress far better than any fixed ratio;
-/// inflating stops at the cap, so a zlib bomb still cannot exhaust memory.
-#[cfg(feature = "inflate")]
-const INFLATE_LIMIT: usize = super::METADATA_LIMIT;
-
-/// The XMP packet: the `iTXt` chunk with keyword `XML:com.adobe.xmp`.
-pub(super) fn xmp(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
-    use alloc::borrow::Cow;
-
-    let (spans, _) = spans(
-        &mut super::Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-    )?;
+/// Where the XMP packet is: the `iTXt` chunk with keyword
+/// `XML:com.adobe.xmp`, or with `png-legacy` an ImageMagick
+/// `Raw profile type xmp` text chunk when there is none.
+pub(super) fn xmp(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    const KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+    let (spans, _) = spans(input, len)?;
     for span in spans.iter().filter(|s| &s.kind == b"iTXt") {
-        let Some((b"XML:com.adobe.xmp", rest)) = keyword(data, span) else {
+        // Keyword, NUL, compression flag and method, language, NUL,
+        // translated keyword, NUL, then the text.
+        let head = span.head(input, KEYWORD.len() + 2)?;
+        let Some(&[flag, _method]) = head.strip_prefix(KEYWORD) else {
             continue;
         };
-        // Compression flag and method, then language and translated keyword.
-        let &[flag, _method, ref rest @ ..] = rest else {
+        let data = span.data();
+        let fields = data.start.saturating_add(KEYWORD.len() as u64 + 2);
+        let Some(start) = text_start(input, fields, data.end)? else {
             continue;
         };
-        let mut fields = rest.splitn(3, |&b| b == 0);
-        let (Some(_), Some(_), Some(text)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        if flag == 0 {
-            return Ok(Some(Cow::Borrowed(text)));
-        }
-        #[cfg(feature = "inflate")]
-        return inflate(text, INFLATE_LIMIT).map(|t| Some(Cow::Owned(t)));
-        #[cfg(not(feature = "inflate"))]
-        return Err(Error::Unsupported {
-            what: "compressed PNG XMP (enable the `inflate` feature)",
-        });
+        let range = start..data.end;
+        return Ok(Some(match flag {
+            0 => Payload::plain(range),
+            _ => Payload::Zlib {
+                range,
+                what: "compressed PNG XMP (enable the `inflate` feature)",
+            },
+        }));
     }
+    // **quirk:** ImageMagick stores XMP as a hex raw profile, like its
+    // legacy Exif profiles.
     #[cfg(feature = "png-legacy")]
-    if let Some(xmp) = legacy_xmp(data, &spans)? {
-        return Ok(Some(Cow::Owned(xmp)));
-    }
-    Ok(None)
-}
-
-/// **quirk:** ImageMagick stores XMP as a hex `Raw profile type xmp` text
-/// chunk, like its legacy Exif profiles. Read when there is no `iTXt` XMP.
-#[cfg(feature = "png-legacy")]
-fn legacy_xmp(data: &[u8], spans: &[Span]) -> Result<Option<Vec<u8>>> {
     for span in spans
         .iter()
         .filter(|s| matches!(&s.kind, b"tEXt" | b"zTXt" | b"iTXt"))
@@ -368,45 +427,45 @@ fn legacy_xmp(data: &[u8], spans: &[Span]) -> Result<Option<Vec<u8>>> {
             data: span.data(),
             crc: None,
         };
-        let found = raw_profile_with(&mut super::Slice(data), &chunk, &[b"Raw profile type xmp"])?;
-        let Some(Encoding::PngRawProfile {
+        if let Some(Encoding::PngRawProfile {
             compressed,
             text_offset,
-        }) = found
-        else {
-            continue;
-        };
-        let text = span
-            .body(data)
-            .get(index(u64::from(text_offset))..)
-            .unwrap_or_default();
-        return decode_raw_profile(text, compressed, INFLATE_LIMIT).map(Some);
+        }) = chunk.raw_profile_with(input, &[b"Raw profile type xmp"])?
+        {
+            let start = chunk.data.start.saturating_add(u64::from(text_offset));
+            return Ok(Some(Payload::RawProfile {
+                range: start..chunk.data.end,
+                compressed,
+            }));
+        }
     }
     Ok(None)
 }
 
-/// The ICC profile: the `iCCP` chunk, inflated.
-pub(super) fn icc(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let (spans, _) = spans(
-        &mut super::Slice(data),
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-    )?;
+/// Where the ICC profile is: the `iCCP` chunk, zlib-compressed.
+pub(super) fn icc(input: &mut impl Input, len: u64) -> Result<Option<Payload>> {
+    let (spans, _) = spans(input, len)?;
     let Some(span) = spans.iter().find(|s| &s.kind == b"iCCP") else {
         return Ok(None);
     };
-    // Profile name, NUL, compression method (0 = zlib), then the data.
-    let Some((_, &[0, ref compressed @ ..])) = keyword(data, span) else {
-        return Err(malformed(span.start, "invalid iCCP chunk"));
+    // Profile name (1 to 79 bytes), NUL, compression method (0 = zlib),
+    // then the data.
+    let head = span.head(input, 81)?;
+    let Some(name) = head
+        .iter()
+        .position(|&b| b == 0)
+        .filter(|&nul| head.get(nul.saturating_add(1)) == Some(&0))
+    else {
+        return Err(Error::malformed(span.start, "invalid iCCP chunk"));
     };
-    #[cfg(feature = "inflate")]
-    return inflate(compressed, INFLATE_LIMIT).map(Some);
-    #[cfg(not(feature = "inflate"))]
-    {
-        let _ = compressed;
-        Err(Error::Unsupported {
-            what: "PNG ICC profile (enable the `inflate` feature)",
-        })
-    }
+    let start = span
+        .data()
+        .start
+        .saturating_add(u64::try_from(name.saturating_add(2)).unwrap_or(u64::MAX));
+    Ok(Some(Payload::Zlib {
+        range: start..span.data().end,
+        what: "PNG ICC profile (enable the `inflate` feature)",
+    }))
 }
 
 /// A chunk as byte offsets into the file: `start..end` covers length,
@@ -418,42 +477,66 @@ struct Span {
 }
 
 impl Span {
+    /// The first bytes of a chunk's data, up to `max`.
+    fn head(&self, input: &mut impl Input, max: usize) -> Result<Vec<u8>> {
+        let data = self.data();
+        let len = usize::try_from(data.end.saturating_sub(data.start)).unwrap_or(usize::MAX);
+        let mut buf = alloc::vec![0u8; len.min(max)];
+        Ok(if input.read_at(data.start, &mut buf)? {
+            buf
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Whether a text chunk carries an Exif raw profile. `Raw profile type exif`
+    /// always does. `Raw profile type APP1` is a generic APP1 container that
+    /// can hold XMP too, so it counts only if its payload decodes to Exif;
+    /// without `png-legacy` it cannot be decoded and is kept.
+    fn is_raw_profile(&self, input: &mut impl Input) -> Result<bool> {
+        const EXIF: &[u8; 22] = b"Raw profile type exif\0";
+        if !matches!(&self.kind, b"tEXt" | b"zTXt" | b"iTXt") {
+            return Ok(false);
+        }
+        let chunk = Chunk {
+            kind: self.kind,
+            data: self.data(),
+            crc: None,
+        };
+        let Some(encoding) = chunk.raw_profile(input)? else {
+            return Ok(false);
+        };
+        if input.array::<22>(chunk.data.start)?.as_ref() == Some(EXIF) {
+            return Ok(true);
+        }
+        Ok(chunk.is_exif_payload(input, encoding)? == Some(true))
+    }
+
     /// The chunk's data range (without length, type and CRC).
     fn data(&self) -> Range<u64> {
         self.start.saturating_add(8)..self.end.saturating_sub(4)
     }
-
-    /// The chunk's data, from a file held in memory.
-    fn body<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        let range = self.data();
-        data.get(index(range.start)..index(range.end))
-            .unwrap_or_default()
-    }
-}
-
-fn index(offset: u64) -> usize {
-    usize::try_from(offset).unwrap_or(usize::MAX)
 }
 
 /// Splits a PNG into its chunks, through IEND, reading only chunk headers.
 /// Returns them and where the bytes after IEND (copied verbatim) start.
 fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
     if input.array::<8>(0)? != Some(SIGNATURE) {
-        return Err(malformed(0, "not a PNG"));
+        return Err(Error::malformed(0, "not a PNG"));
     }
     let mut spans = Vec::new();
     let mut at = 8u64;
     while at < len {
         let Some([l0, l1, l2, l3, k0, k1, k2, k3]) = input.array::<8>(at)? else {
-            return Err(malformed(at, "truncated PNG chunk"));
+            return Err(Error::malformed(at, "truncated PNG chunk"));
         };
         let length = u32::from_be_bytes([l0, l1, l2, l3]);
         if length > MAX_CHUNK {
-            return Err(malformed(at, "invalid PNG chunk length"));
+            return Err(Error::malformed(at, "invalid PNG chunk length"));
         }
         let end = at.saturating_add(12).saturating_add(u64::from(length));
         if end > len {
-            return Err(malformed(at, "truncated PNG chunk"));
+            return Err(Error::malformed(at, "truncated PNG chunk"));
         }
         let kind = [k0, k1, k2, k3];
         spans.push(Span {
@@ -469,56 +552,79 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
     Ok((spans, at))
 }
 
-/// Whether a text chunk carries an Exif raw profile. `Raw profile type exif`
-/// always does. `Raw profile type APP1` is a generic APP1 container that
-/// can hold XMP too, so it counts only if its payload decodes to Exif;
-/// without `png-legacy` it cannot be decoded and is kept.
-fn is_raw_profile(input: &mut impl Input, span: &Span) -> Result<bool> {
-    const EXIF: &[u8; 22] = b"Raw profile type exif\0";
-    if !matches!(&span.kind, b"tEXt" | b"zTXt" | b"iTXt") {
-        return Ok(false);
+impl Span {
+    /// What metadata this chunk holds, or `None` for a critical chunk (the
+    /// image itself). Reads a text chunk's keyword.
+    fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
+        // Critical chunks have an upper-case first letter.
+        if self.kind.first().is_some_and(u8::is_ascii_uppercase) {
+            return Ok(None);
+        }
+        Ok(Some(match &self.kind {
+            b"eXIf" => BlockKind::Exif,
+            b"iCCP" => BlockKind::Icc,
+            b"tIME" => BlockKind::Time,
+            b"tEXt" | b"zTXt" | b"iTXt" => self.text_kind(input)?,
+            kind => BlockKind::PngChunk(*kind),
+        }))
     }
-    let chunk = Chunk {
-        kind: span.kind,
-        data: span.data(),
-        crc: None,
-    };
-    let Some(encoding) = raw_profile(input, &chunk)? else {
-        return Ok(false);
-    };
-    if input.array::<22>(chunk.data.start)?.as_ref() == Some(EXIF) {
-        return Ok(true);
+
+    /// What a text chunk holds, by its keyword.
+    fn text_kind(&self, input: &mut impl Input) -> Result<BlockKind> {
+        let chunk = Chunk {
+            kind: self.kind,
+            data: self.data(),
+            crc: None,
+        };
+        // `Raw profile type APP1` holds Exif or XMP, which only decoding
+        // tells apart. One this build cannot decode is just text.
+        if let Some(encoding) = chunk.raw_profile_with(input, &[b"Raw profile type APP1"])? {
+            return Ok(match chunk.is_exif_payload(input, encoding)? {
+                Some(true) => BlockKind::Exif,
+                Some(false) => BlockKind::Xmp,
+                None => BlockKind::Text,
+            });
+        }
+        if self.is_raw_profile(input)? {
+            return Ok(BlockKind::Exif);
+        }
+        // Keywords are 1 to 79 bytes, then NUL.
+        let mut head = [0u8; 80];
+        let available = usize::try_from(self.end.saturating_sub(self.data().start)).unwrap_or(0);
+        let head = head.get_mut(..available.min(80)).unwrap_or_default();
+        if !input.read_at(self.data().start, head)? {
+            return Ok(BlockKind::Text);
+        }
+        let keyword = head.split(|&b| b == 0).next().unwrap_or_default();
+        Ok(match keyword {
+            b"XML:com.adobe.xmp" | b"Raw profile type xmp" => BlockKind::Xmp,
+            b"Raw profile type iptc" => BlockKind::Iptc,
+            b"Raw profile type 8bim" => BlockKind::Photoshop,
+            _ => BlockKind::Text,
+        })
     }
-    is_exif_payload(input, &chunk, encoding)
 }
 
-#[cfg(feature = "png-legacy")]
-fn is_exif_payload(input: &mut impl Input, chunk: &Chunk, encoding: Encoding) -> Result<bool> {
-    // Cap the work on huge profiles; an Exif profile that big is kept.
-    const MAX: u64 = 1 << 24;
-    let Encoding::PngRawProfile {
-        compressed,
-        text_offset,
-    } = encoding
-    else {
-        return Ok(false);
-    };
-    let start = chunk.data.start.saturating_add(u64::from(text_offset));
-    if start >= chunk.data.end || chunk.data.end.saturating_sub(start) > MAX {
-        return Ok(false);
+/// The metadata blocks of a PNG, `len` bytes long: its ancillary chunks
+/// through IEND, then the bytes after IEND.
+pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
+    let (spans, rest) = spans(input, len)?;
+    let mut blocks = Vec::new();
+    for span in &spans {
+        if let Some(kind) = span.kind(input)? {
+            blocks.push(Block {
+                kind,
+                range: span.start..span.end,
+            });
+        }
     }
-    let text = super::pieces::read_range(input, start..chunk.data.end)?;
-    Ok(
-        decode_raw_profile(&text, compressed, 1 << 24).is_ok_and(|payload| {
-            let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(&payload);
-            tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*")
-        }),
-    )
-}
-
-#[cfg(not(feature = "png-legacy"))]
-fn is_exif_payload(_: &mut impl Input, _: &Chunk, _: Encoding) -> Result<bool> {
-    Ok(false)
+    if rest < len {
+        blocks.push(Block {
+            kind: BlockKind::Trailer,
+            range: rest..len,
+        });
+    }
+    Ok(blocks)
 }
 
 /// An `eXIf` chunk holding `tiff`.
@@ -571,7 +677,7 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
             }
             continue;
         }
-        if &span.kind == b"eXIf" || is_raw_profile(input, span)? {
+        if &span.kind == b"eXIf" || span.is_raw_profile(input)? {
             continue;
         }
         out.copy(span.start..span.end);
@@ -585,5 +691,37 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
     Ok(out)
 }
 
+/// PNG: Exif in an `eXIf` chunk, or a legacy raw-profile text chunk.
+pub(crate) struct Png;
+
+impl Container for Png {
+    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+        locate(input, diagnostics)
+    }
+
+    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = input.known_len()?;
+        plan(input, len, tiff)
+    }
+
+    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
+        let len = input.known_len()?;
+        blocks(input, len)
+    }
+
+    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        xmp(input, len)
+    }
+
+    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
+        let len = input.known_len()?;
+        icc(input, len)
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(feature = "png-legacy")]
+mod profile;
