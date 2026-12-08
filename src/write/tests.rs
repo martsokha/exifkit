@@ -622,6 +622,21 @@ fn a_clean_write_does_not_copy_what_it_writes() {
 }
 
 #[test]
+fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
+    // IFD1 references from inside the header to the end: the thumbnail's
+    // bytes are its last part.
+    let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
+    let source = block_with_ifd1(&[(0x0201, 4), (0x0202, len)], THUMB);
+    let (mut exif, _) = ExifReader::new()
+        .load_thumbnail(false)
+        .read(&source)
+        .unwrap();
+    exif.strip(Strip::THUMBNAIL);
+    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+    assert!(!has(&out, THUMB), "a removed thumbnail stayed");
+}
+
+#[test]
 fn a_thumbnail_past_the_end_is_freed_up_to_it() {
     // IFD1 says the thumbnail runs 11 bytes past the end of the block.
     let at = u32::try_from(tail_at(2)).unwrap();

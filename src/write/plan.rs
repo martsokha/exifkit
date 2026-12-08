@@ -220,8 +220,9 @@ impl Exif {
     }
 
     /// The source ranges the model's offset/length pairs reference,
-    /// duplicate tags included, within `[Header::LEN, source_len)` (a range
-    /// running past the end is cut there); sorted and merged. Copies of a
+    /// duplicate tags included, cut to `[Header::LEN, source_len)` (a range
+    /// overlapping the header or running past the end keeps the part
+    /// within); sorted and merged. Copies of a
     /// pair match up in file order when they are as many, else only the
     /// first copies, the pair readers use, do: an unpaired offset has no
     /// known extent.
@@ -238,9 +239,10 @@ impl Exif {
                 };
                 for (offsets, lengths) in offsets.iter().zip(&lengths).take(pairs) {
                     for (at, len) in u32s(offsets.value()).zip(u32s(lengths.value())) {
+                        let start = at.max(Header::LEN as u32);
                         let end = at.saturating_add(len).min(source_len);
-                        if at as usize >= Header::LEN && at < end {
-                            ranges.push(at..end);
+                        if start < end {
+                            ranges.push(start..end);
                         }
                     }
                 }
