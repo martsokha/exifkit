@@ -102,8 +102,8 @@ impl<'a, 'o> Walker<'a, 'o> {
         self.renumber_sub_ifds();
         self.choose_maker_note();
         // The ranges the data references cover, charged like any decoded
-        // value; past the budget, none are recorded, so a removed
-        // reference's data is kept rather than guessed at.
+        // value; past the budget, none are recorded, and a write keeps only
+        // what the model references.
         let count = crate::write::reference_count(self.ifds.values());
         let track = self.charge(
             count.saturating_mul(core::mem::size_of::<core::ops::Range<u32>>()),
@@ -121,13 +121,13 @@ impl<'a, 'o> Walker<'a, 'o> {
                 maker_note: self.maker_note_range,
                 maker_note_ifd: self.maker_note_ifd,
                 thumbnail: self.thumbnail_at,
-                referenced: Vec::new(),
+                referenced: None,
             }),
         };
         if track {
             let referenced = exif.referenced(u32::try_from(self.reader.len()).unwrap_or(u32::MAX));
             if let Some(layout) = &mut exif.layout {
-                layout.referenced = referenced;
+                layout.referenced = Some(referenced);
             }
         }
         (exif, self.diagnostics)

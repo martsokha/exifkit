@@ -143,8 +143,12 @@ pub(crate) struct SourceLayout {
     pub(crate) thumbnail: Option<u32>,
     /// The ranges the model's offset/length pairs referenced when it was
     /// read ([`Exif::referenced`]): a range no longer referenced when
-    /// writing is freed, however its reference was removed.
-    pub(crate) referenced: Vec<core::ops::Range<u32>>,
+    /// writing is freed, however its reference was removed. `None` if they
+    /// were not recorded (past the reader's allocation budget): what was
+    /// removed is then unknown, so the writer keeps only what the model
+    /// references, as with
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced).
+    pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
 }
 
 /// Sorts `ranges` and merges the ones that overlap or touch, in place: the

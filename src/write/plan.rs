@@ -439,10 +439,14 @@ impl<'a> Plan<'a> {
         });
         let mut reserved = match (source, layout) {
             // Data a removed reference pointed at is freed too, however the
-            // reference was removed.
-            (Some(_), Some(layout)) if options.preserve_unreferenced => {
+            // reference was removed. Without the references read, what was
+            // removed is unknown: only what the model references is kept.
+            (Some(_), Some(layout))
+                if let Some(referenced) = &layout.referenced
+                    && options.preserve_unreferenced =>
+            {
                 let mut free = layout.free.clone();
-                free.extend(subtract(&layout.referenced, &exif.referenced(layout.len)));
+                free.extend(subtract(referenced, &exif.referenced(layout.len)));
                 kept_ranges(&free, layout.maker_note.as_ref(), layout.len)
             }
             (Some(source), _) => exif.data_ranges(source.len(), thumbnail.is_some())?,

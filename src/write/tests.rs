@@ -11,7 +11,7 @@ use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Namespace, Tag};
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};
-use crate::{ExifReader, ExifWriter};
+use crate::{ExifReader, ExifWriter, Strip};
 
 fn read(data: &[u8]) -> Exif {
     let (exif, diagnostics) = ExifReader::new()
@@ -521,6 +521,33 @@ fn removed_strips_are_freed() {
 }
 
 #[test]
+fn removed_data_goes_when_the_references_were_not_recorded() {
+    let (source, _) = unextracted_thumbnail();
+    // The smallest budget the read fits in without recording the
+    // references: their charge is the read's last.
+    let read = |max_alloc: usize| {
+        let limits = crate::Limits::DEFAULT.max_alloc(Some(max_alloc));
+        ExifReader::new()
+            .load_thumbnail(false)
+            .limits(limits)
+            .read(&source)
+            .unwrap()
+            .0
+    };
+    let mut exif = (0..4096)
+        .map(read)
+        .find(|exif| {
+            exif.ifd(IfdKind::Thumbnail)
+                .is_some_and(|ifd| ifd.entries().len() == 2)
+        })
+        .unwrap();
+    assert!(exif.layout.as_ref().unwrap().referenced.is_none());
+    exif.strip(Strip::THUMBNAIL);
+    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+    assert!(!has(&out, THUMB), "a removed thumbnail stayed");
+}
+
+#[test]
 fn data_another_reference_shares_stays() {
     // IFD0's strip and IFD1's thumbnail point at the same bytes, the strip
     // in any unsigned type the writer takes.
@@ -547,7 +574,7 @@ fn data_another_reference_shares_stays() {
         // As if read so: the layout records both references.
         let len_of_source = u32::try_from(source.len()).unwrap();
         let referenced = exif.referenced(len_of_source);
-        exif.layout.as_mut().unwrap().referenced = referenced;
+        exif.layout.as_mut().unwrap().referenced = Some(referenced);
         exif.remove_ifd(IfdKind::Thumbnail);
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(

@@ -144,6 +144,11 @@ impl<'a> ExifWriter<'a> {
     /// the MakerNote, and some raw formats may no longer decode. Drop the
     /// MakerNote ([`MakerNotePolicy::Drop`]) when redacting.
     ///
+    /// A model whose read ran out of its allocation budget
+    /// ([`Limit::Alloc`](crate::diagnostic::Limit::Alloc)) may not know what
+    /// it referenced when read, so what was removed since: it is written as
+    /// with `false`, so that removed data cannot stay.
+    ///
     /// ```
     /// use exifkit::{ExifWriter, MakerNotePolicy};
     ///
