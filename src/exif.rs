@@ -241,9 +241,10 @@ impl Exif {
     /// `true`, replacing entries with the same tag. Returns how many entries
     /// were copied.
     ///
-    /// A tag the target holds in IFD0 or the Exif IFD is replaced where the
-    /// target has it, whichever of the two `other` had it in, so lookups
-    /// return the copied value.
+    /// IFD0 and the Exif IFD take the same tags. A known tag is replaced
+    /// where the target has it, whichever of the two `other` had it in,
+    /// preferring the IFD the spec places it in; one the target lacks goes
+    /// in that IFD. Lookups return the copied value.
     ///
     /// How to show the image ([`Category::Image`](crate::tag::Category::Image):
     /// orientation, color profile and space, resolution) only fills gaps: a
@@ -317,17 +318,30 @@ impl Exif {
                 if !(copyable && keep(kind, entry)) {
                     continue;
                 }
-                // IFD0 and the Exif IFD take the same tags: replace the
-                // target's value where it is, so lookups see the copy.
+                // IFD0 and the Exif IFD take the same tags. A known tag goes
+                // where the target has it, preferring the IFD the spec
+                // places it in, and there if the target has it in neither:
+                // lookups see the copy, and `ExifVersion` stays where the
+                // version guard reads it.
                 let pair = [IfdKind::Primary, IfdKind::Exif];
                 let to = match entry.tag.info() {
-                    Some(_) if pair.contains(&kind) => pair
-                        .into_iter()
-                        .find(|&k| {
+                    Some(info) if pair.contains(&kind) && pair.contains(&info.ifd()) => {
+                        let home = info.ifd();
+                        let away = if home == IfdKind::Primary {
+                            IfdKind::Exif
+                        } else {
+                            IfdKind::Primary
+                        };
+                        let holds = |k| {
                             self.ifd(k)
                                 .is_some_and(|own| own.entry(entry.tag).is_some())
-                        })
-                        .unwrap_or(kind),
+                        };
+                        if !holds(home) && holds(away) {
+                            away
+                        } else {
+                            home
+                        }
+                    }
                     _ => kind,
                 };
                 // A fresh entry: the donor's offsets mean nothing here.
@@ -660,6 +674,74 @@ mod tests {
         assert_eq!(
             exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
             Some("Canon")
+        );
+    }
+
+    #[test]
+    fn merge_keeps_exif_version_where_the_guard_reads_it() {
+        let version = |v: &[u8]| Entry::new(Tag::EXIF_VERSION, Value::Undefined(v.to_vec()));
+        let from = |kind, v: &[u8]| {
+            let mut other = Exif::new();
+            other.ifd_mut(kind).insert(version(v)).unwrap();
+            other
+        };
+        // In both IFDs, the 0230 lands in the Exif IFD, so 0220 cannot
+        // lower it afterwards.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(version(b"0220"))
+            .unwrap();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(version(b"0220"))
+            .unwrap();
+        assert_eq!(exif.merge(&from(IfdKind::Exif, b"0230"), |_, _| true), 1);
+        assert_eq!(exif.merge(&from(IfdKind::Exif, b"0220"), |_, _| true), 0);
+        assert_eq!(exif.exif_version().as_deref(), Some(&b"0230"[..]));
+        assert!(
+            exif.ifd(IfdKind::Primary)
+                .unwrap()
+                .entry(Tag::EXIF_VERSION)
+                .is_none()
+        );
+
+        // Misplaced in the donor, it lands in the target's Exif IFD.
+        let mut exif = Exif::new();
+        assert_eq!(exif.merge(&from(IfdKind::Primary, b"0232"), |_, _| true), 1);
+        assert_eq!(exif.exif_version().as_deref(), Some(&b"0232"[..]));
+        assert!(
+            exif.ifd(IfdKind::Primary)
+                .is_none_or(|ifd| ifd.entry(Tag::EXIF_VERSION).is_none())
+        );
+    }
+
+    #[test]
+    fn merge_keeps_one_copy_in_the_spec_ifd() {
+        let date =
+            |v: &str| Entry::new(Tag::DATE_TIME_ORIGINAL, Value::Ascii(v.as_bytes().to_vec()));
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Primary)
+            .insert(date("2024:05:01 12:00:00"))
+            .unwrap();
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(date("2020:01:01 00:00:00"))
+            .unwrap();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(date("2020:01:01 00:00:00"))
+            .unwrap();
+        assert_eq!(exif.merge(&other, |_, _| true), 1);
+        let dates: Vec<IfdKind> = exif
+            .entries()
+            .filter(|(_, e)| e.tag() == Tag::DATE_TIME_ORIGINAL)
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(dates, [IfdKind::Exif]);
+        assert_eq!(
+            exif.get::<String>(Tag::DATE_TIME_ORIGINAL)
+                .unwrap()
+                .as_deref(),
+            Some("2024:05:01 12:00:00")
         );
     }
 
