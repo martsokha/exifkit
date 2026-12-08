@@ -15,10 +15,10 @@ use super::{ExifWriter, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
-use crate::ifd::IfdKind;
+use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type};
-use crate::value::FromValue;
+use crate::value::{FromValue, Value};
 
 /// Where an entry's value comes from.
 enum Data {
@@ -219,31 +219,93 @@ impl Exif {
         Ok(ranges)
     }
 
-    /// Marks the bytes of a thumbnail no longer referenced as free, so the
-    /// writer zeroes them instead of keeping them in place: only inside the
-    /// source block, and only clear of every other image data reference and
-    /// of the MakerNote, whose bytes must stay.
-    pub(crate) fn free_thumbnail(&mut self, range: Range<u32>) {
-        let Some(layout) = &self.layout else {
-            return;
-        };
-        let wide = u64::from(range.start)..u64::from(range.end);
-        let inside = !range.is_empty() && range.end <= layout.len;
-        let clear_of_data = self
-            .data_ranges(u64::from(layout.len), false)
-            .is_ok_and(|ranges| !ranges.iter().any(|r| overlaps(r, &wide)));
-        let clear_of_maker_note = layout
-            .maker_note
-            .as_ref()
-            .is_none_or(|m| !overlaps(&(u64::from(m.start)..u64::from(m.end)), &wide));
-        if inside
-            && clear_of_data
-            && clear_of_maker_note
-            && let Some(layout) = &mut self.layout
-        {
-            layout.free.push(range);
+    /// The source ranges the model's offset/length pairs reference,
+    /// duplicate tags included, cut to `[Header::LEN, source_len)` (a range
+    /// overlapping the header or running past the end keeps the part
+    /// within); sorted and merged. Copies of a
+    /// pair match up in file order when they are as many, else only the
+    /// first copies, the pair readers use, do: an unpaired offset has no
+    /// known extent.
+    pub(crate) fn referenced(&self, source_len: u32) -> Vec<Range<u32>> {
+        let mut ranges = Vec::new();
+        for ifd in self.ifds() {
+            for (offsets_tag, lengths_tag) in DATA_PAIRS {
+                let offsets: Vec<&Entry> = copies(ifd, offsets_tag).collect();
+                let lengths: Vec<&Entry> = copies(ifd, lengths_tag).collect();
+                let pairs = if offsets.len() == lengths.len() {
+                    offsets.len()
+                } else {
+                    1
+                };
+                for (offsets, lengths) in offsets.iter().zip(&lengths).take(pairs) {
+                    for (at, len) in u32s(offsets.value()).zip(u32s(lengths.value())) {
+                        let start = at.max(Header::LEN as u32);
+                        let end = at.saturating_add(len).min(source_len);
+                        if start < end {
+                            ranges.push(start..end);
+                        }
+                    }
+                }
+            }
+        }
+        crate::exif::merge_ranges(ranges)
+    }
+}
+
+/// How many ranges [`Exif::referenced`] can collect from `ifds`, at most:
+/// what reading charges before collecting them.
+pub(crate) fn reference_count<'a>(ifds: impl Iterator<Item = &'a crate::ifd::Ifd>) -> usize {
+    ifds.map(|ifd| {
+        DATA_PAIRS
+            .iter()
+            .flat_map(|&(offsets_tag, _)| copies(ifd, offsets_tag))
+            .map(|entry| u32s(entry.value()).count())
+            .sum::<usize>()
+    })
+    .sum()
+}
+
+/// Every copy of `tag` in `ifd`: the kept entry, then its duplicates in
+/// file order.
+fn copies(ifd: &crate::ifd::Ifd, tag: Tag) -> impl Iterator<Item = &Entry> {
+    ifd.entry(tag)
+        .into_iter()
+        .chain(ifd.duplicates.iter().filter(move |e| e.tag == tag))
+}
+
+/// The values of an unsigned entry, as `u32`s; nothing for another type.
+fn u32s(value: &Value) -> impl Iterator<Item = u32> + '_ {
+    value.unsigned_iter().into_iter().flatten()
+}
+
+/// The parts of `from` not in `minus`; both sorted and merged.
+fn subtract<T: Copy + Ord>(from: &[Range<T>], minus: &[Range<T>]) -> Vec<Range<T>> {
+    let mut out = Vec::new();
+    let mut cut = minus.iter().peekable();
+    for range in from {
+        let mut start = range.start;
+        while let Some(m) = cut.peek() {
+            if m.end <= start {
+                cut.next();
+                continue;
+            }
+            if m.start >= range.end {
+                break;
+            }
+            if m.start > start {
+                out.push(start..m.start);
+            }
+            start = start.max(m.end);
+            if m.end >= range.end {
+                break;
+            }
+            cut.next();
+        }
+        if start < range.end {
+            out.push(start..range.end);
         }
     }
+    out
 }
 
 /// The parts of `[Header::LEN, len)` not covered by `free` (sorted, merged)
@@ -269,15 +331,26 @@ fn kept_ranges(free: &[Range<u32>], also_free: Option<&Range<u32>>, len: u32) ->
     kept
 }
 
-/// `at` if the source holds exactly `bytes` there (past the header): the
-/// value is unchanged and can stay where it was.
-fn pinned_at(source: Option<&dyn Source>, at: Option<u32>, bytes: &[u8]) -> Option<u64> {
+/// `at` if the source holds exactly `bytes` there (past the header) and
+/// they do not overlap `anchor`, the anchored MakerNote's range: the value
+/// is unchanged and can stay where it was. Pinned values agree where they
+/// overlap, as each matches the source; the anchored MakerNote need not,
+/// so a value in its range moves instead.
+fn pinned_at(
+    source: Option<&dyn Source>,
+    at: Option<u32>,
+    bytes: &[u8],
+    anchor: Option<&Range<u64>>,
+) -> Option<u64> {
     let at = at?;
     if (at as usize) < Header::LEN || bytes.len() <= 4 {
         return None;
     }
     let start = u64::from(at);
     let end = start.checked_add(u64::try_from(bytes.len()).ok()?)?;
+    if anchor.is_some_and(|anchor| overlaps(&(start..end), anchor)) {
+        return None;
+    }
     (*source?.get(start..end)? == *bytes).then_some(start)
 }
 
@@ -351,7 +424,8 @@ impl<'a> Plan<'a> {
 
         // With the source this model was read from, every byte the model
         // does not account for (MakerNote data, image strips, vendor data
-        // referenced by offset, padding) stays in place. A source the model
+        // referenced by offset, padding) stays in place, unless the writer
+        // is told not to preserve unreferenced bytes. A source the model
         // was not read from only keeps the image data it references.
         let layout = source.and_then(|source| {
             exif.layout
@@ -366,10 +440,18 @@ impl<'a> Plan<'a> {
             })
         });
         let mut reserved = match (source, layout) {
-            (Some(_), Some(layout)) => {
-                kept_ranges(&layout.free, layout.maker_note.as_ref(), layout.len)
+            // Data a removed reference pointed at is freed too, however the
+            // reference was removed. Without the references read, what was
+            // removed is unknown: only what the model references is kept.
+            (Some(_), Some(layout))
+                if let Some(referenced) = &layout.referenced
+                    && options.preserve_unreferenced =>
+            {
+                let mut free = layout.free.clone();
+                free.extend(subtract(referenced, &exif.referenced(layout.len)));
+                kept_ranges(&free, layout.maker_note.as_ref(), layout.len)
             }
-            (Some(source), None) => exif.data_ranges(source.len(), thumbnail.is_some())?,
+            (Some(source), _) => exif.data_ranges(source.len(), thumbnail.is_some())?,
             (None, _) if has_data_refs => {
                 return Err(Error::Unsupported {
                     what: "image data referenced by offset (strips, tiles or an unextracted \
@@ -378,12 +460,17 @@ impl<'a> Plan<'a> {
             }
             (None, _) => Vec::new(),
         };
+        // What is copied from the source as is: merged, since references
+        // may overlap. Bytes written at their source offset (an unchanged
+        // value or thumbnail) are taken out below, once known.
         let copies: Vec<Range<u64>> = match source {
-            Some(source) => reserved
-                .iter()
-                .filter(|r| r.end <= source.len())
-                .cloned()
-                .collect(),
+            Some(source) => crate::exif::merge_ranges(
+                reserved
+                    .iter()
+                    .filter(|r| r.end <= source.len())
+                    .cloned()
+                    .collect(),
+            ),
             None => Vec::new(),
         };
 
@@ -428,7 +515,8 @@ impl<'a> Plan<'a> {
             }
             MakerNotePolicy::Move | MakerNotePolicy::Drop => false,
         };
-        if anchored && let Some(range) = &anchor_range {
+        let anchor = anchor_range.as_ref().filter(|_| anchored);
+        if let Some(range) = anchor {
             reserved.push(range.clone());
         }
         reserved.sort_by_key(|r| r.start);
@@ -507,7 +595,7 @@ impl<'a> Plan<'a> {
                     // An unchanged value keeps its source offset, so anything
                     // that points into it (an embedded MakerNote, vendor data)
                     // stays valid.
-                    let pin = pinned_at(layout_source, entry.source, &bytes);
+                    let pin = pinned_at(layout_source, entry.source, &bytes, anchor);
                     entries.push(Out {
                         id: tag.id(),
                         ty,
@@ -587,21 +675,26 @@ impl<'a> Plan<'a> {
             });
         }
 
-        // Pinned values and an unchanged thumbnail keep their offsets.
+        // Pinned values and an unchanged thumbnail keep their offsets. They
+        // are written, so they are not copied too.
+        let mut held = Vec::new();
         for node in &nodes {
             for entry in &node.entries {
                 if let Some(at) = entry.pin {
-                    reserved.push(at..at.saturating_add(entry.byte_len()));
+                    held.push(at..at.saturating_add(entry.byte_len()));
                 }
             }
         }
         let thumbnail_pin = thumbnail.and_then(|jpeg| {
             let at = layout.and_then(|l| l.thumbnail)?;
-            pinned_at(layout_source, Some(at), jpeg)
+            pinned_at(layout_source, Some(at), jpeg, anchor)
         });
         if let (Some(at), Some(jpeg)) = (thumbnail_pin, thumbnail) {
-            reserved.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
+            held.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
         }
+        let held = crate::exif::merge_ranges(held);
+        let copies = subtract(&copies, &held);
+        reserved.extend(held);
         reserved.sort_by_key(|r| r.start);
 
         // Layout.
@@ -896,5 +989,49 @@ impl Exif {
         Plan::with_source(self, options, Some(source))?
             .with_magic(magic)?
             .pieces()
+    }
+}
+
+#[cfg(test)]
+mod subtract_tests {
+    use alloc::vec::Vec;
+    use core::ops::Range;
+
+    use super::subtract;
+
+    /// `subtract`, with ranges written as `(start, end)`.
+    fn cut(from: &[(u32, u32)], minus: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let ranges = |pairs: &[(u32, u32)]| -> Vec<Range<u32>> {
+            pairs.iter().map(|&(start, end)| start..end).collect()
+        };
+        subtract(&ranges(from), &ranges(minus))
+            .into_iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    #[test]
+    fn subtract_cuts_what_overlaps() {
+        // No overlap, and nothing to cut.
+        assert_eq!(cut(&[(10, 20)], &[(0, 5), (30, 40)]), [(10, 20)]);
+        assert_eq!(cut(&[(10, 20)], &[]), [(10, 20)]);
+        // Touching ends are not an overlap.
+        assert_eq!(cut(&[(10, 20)], &[(5, 10), (20, 25)]), [(10, 20)]);
+        // Partial overlap at either end, and a cut in the middle.
+        assert_eq!(cut(&[(10, 20)], &[(5, 12)]), [(12, 20)]);
+        assert_eq!(cut(&[(10, 20)], &[(18, 25)]), [(10, 18)]);
+        assert_eq!(cut(&[(10, 20)], &[(13, 15)]), [(10, 13), (15, 20)]);
+        // Covered whole.
+        assert!(cut(&[(10, 20)], &[(10, 20)]).is_empty());
+        assert!(cut(&[(10, 20)], &[(0, 30)]).is_empty());
+        // One cut across several ranges, and several cuts in one.
+        assert_eq!(
+            cut(&[(0, 10), (20, 30), (40, 50)], &[(5, 45)]),
+            [(0, 5), (45, 50)]
+        );
+        assert_eq!(
+            cut(&[(0, 30)], &[(2, 4), (10, 12), (28, 40)]),
+            [(0, 2), (4, 10), (12, 28)]
+        );
     }
 }

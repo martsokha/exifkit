@@ -70,7 +70,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `RIGHTS`, `DESCRIPTION`, `CAPTURE`, `EMBEDDED`, `MAKER_NOTE`, `PERSONAL`,
   `THUMBNAIL`, `UNKNOWN`, `ALL`), never how the pixels are stored and
   shown. A thumbnail that was not extracted goes too, its bytes zeroed
-  where IFD1 gives its offset and length. A raw file needs its Make, Model and MakerNote to decode, so strip one with
+  where IFD1 gives its offset and length. A raw file needs its Make, Model
+  and MakerNote to decode, so strip one with
   `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`. (#14)
 - `Exif::merge` copies another model's metadata in, leaving out what
   belongs to the file holding the pixels (layout tags, IFD1 and later
@@ -88,6 +89,15 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   file's own block: unchanged values, the MakerNote and data the model does
   not understand keep their offsets. On 122 real files, ExifTool reads an
   edited file exactly like the original apart from the edit.
+- Removed values are zeroed, and so is the data of a removed reference (an
+  unextracted thumbnail, strips), however it was removed. Where an IFD
+  repeats a reference with more offsets than lengths, only the first pair
+  has a known extent, so the other offsets' data stays.
+  `ExifWriter::preserve_unreferenced(false)` zeroes that too, and every
+  other byte of the old block the model does not reference, such as data
+  an earlier tool unlinked but left behind: for redaction. It also loses
+  vendor data that only the MakerNote's own offsets reach, so drop the
+  MakerNote when redacting. (#25)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
 - A TIFF file is rewritten only from metadata read from it: a model from

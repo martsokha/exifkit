@@ -239,7 +239,7 @@ fn writer_keeps_image_data_and_round_trips() {
     goldens(&root.join("tests/golden"), &mut paths);
     paths.sort();
     let external = root.join("tests/fixtures/external");
-    let (mut written, mut untouched, mut refused) = (0, 0, 0);
+    let (mut written, mut untouched, mut refused, mut differ) = (0, 0, 0, 0);
     let mut report = String::new();
     for path in &paths {
         let rel = path
@@ -290,6 +290,35 @@ fn writer_keeps_image_data_and_round_trips() {
                 let _ = writeln!(report, "{name}: write_stream failed: {err}");
             }
         }
+        // Leaving out unreferenced bytes never changes the model or the
+        // rest of the file, and streams the same.
+        let clean = ExifWriter::new().preserve_unreferenced(false);
+        match clean.write(&exif, &data) {
+            Ok(cleaned) => {
+                if cleaned != out {
+                    differ += 1;
+                }
+                let model = |file: &[u8]| ExifReader::new().read(file).ok().map(|(m, _)| m);
+                if model(&cleaned) != model(&out) {
+                    let _ = writeln!(report, "{name}: a clean write changed the model");
+                }
+                if exifkit::container::remove_exif(&cleaned).ok()
+                    != exifkit::container::remove_exif(&out).ok()
+                {
+                    let _ = writeln!(report, "{name}: a clean write changed bytes outside Exif");
+                }
+                let mut streamed = Vec::new();
+                match clean.write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {
+                    Ok(()) if streamed == cleaned => {}
+                    _ => {
+                        let _ = writeln!(report, "{name}: a clean write_stream differs");
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(report, "{name}: a clean write failed: {err}");
+            }
+        }
         // XMP and ICC are never touched by an Exif write.
         let extras = |file: &[u8]| {
             (
@@ -317,7 +346,7 @@ fn writer_keeps_image_data_and_round_trips() {
         }
     }
     eprintln!(
-        "corpus: wrote {written} files back ({untouched} checked byte for byte outside Exif); {refused} unsupported"
+        "corpus: wrote {written} files back ({untouched} checked byte for byte outside Exif); {refused} unsupported; {differ} lose unreferenced bytes in a clean write"
     );
     assert!(report.is_empty(), "write failures:\n{report}");
 }
