@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
-use crate::exif::{Exif, SourceLayout};
+use crate::exif::{Exif, SourceLayout, merge_ranges};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
@@ -101,7 +101,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.renumber_sub_ifds();
         self.choose_maker_note();
-        let exif = Exif {
+        let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
@@ -109,12 +109,17 @@ impl<'a, 'o> Walker<'a, 'o> {
             offset_schema: self.offset_schema,
             layout: Some(SourceLayout {
                 len: u32::try_from(self.reader.len()).unwrap_or(u32::MAX),
-                free: merge(self.free),
+                free: merge_ranges(self.free),
                 maker_note: self.maker_note_range,
                 maker_note_ifd: self.maker_note_ifd,
                 thumbnail: self.thumbnail_at,
+                referenced: Vec::new(),
             }),
         };
+        let referenced = exif.referenced(u32::try_from(self.reader.len()).unwrap_or(u32::MAX));
+        if let Some(layout) = &mut exif.layout {
+            layout.referenced = referenced;
+        }
         (exif, self.diagnostics)
     }
 
@@ -677,19 +682,6 @@ impl<'a, 'o> Walker<'a, 'o> {
 struct ThumbnailRefs {
     offset: Option<(Option<u32>, Entry)>,
     length: Option<(Option<u32>, Entry)>,
-}
-
-/// Sorts and merges ranges.
-fn merge(mut ranges: Vec<core::ops::Range<u32>>) -> Vec<core::ops::Range<u32>> {
-    ranges.sort_by_key(|r| r.start);
-    let mut merged: Vec<core::ops::Range<u32>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-    merged
 }
 
 #[cfg(test)]

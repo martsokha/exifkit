@@ -103,11 +103,12 @@ impl Strip {
     /// edit to its pixels: extracted or not, its references go too. IFD1
     /// itself stays, and so does a TIFF page's image data in it.
     ///
-    /// Rewriting a TIFF file in place keeps the bytes no tag bounds. An
-    /// unextracted thumbnail's bytes are freed where IFD1 gives its offset
-    /// and length, but those of a duplicate offset that has no length of
-    /// its own stay. Write the metadata into a fresh file to be rid of
-    /// them.
+    /// The writer zeroes an unextracted thumbnail's bytes where IFD1 gives
+    /// its offset and length. A duplicate offset with no length of its own
+    /// has no known extent, so its bytes stay, as any bytes no tag bounds
+    /// do; write with
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
+    /// to be rid of those too.
     pub const THUMBNAIL: Self = Self(1 << 10);
     /// When: [`Category::Time`]. GPS time goes with [`LOCATION`](Self::LOCATION).
     pub const TIME: Self = Self(1 << 1);

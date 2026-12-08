@@ -141,6 +141,23 @@ pub(crate) struct SourceLayout {
     /// [`Exif::maker_note_offset`] describe.
     pub(crate) maker_note_ifd: Option<IfdKind>,
     pub(crate) thumbnail: Option<u32>,
+    /// The ranges the model's offset/length pairs referenced when it was
+    /// read ([`Exif::referenced`]): a range no longer referenced when
+    /// writing is freed, however its reference was removed.
+    pub(crate) referenced: Vec<core::ops::Range<u32>>,
+}
+
+/// Sorts `ranges` and merges the ones that overlap or touch.
+pub(crate) fn merge_ranges(mut ranges: Vec<core::ops::Range<u32>>) -> Vec<core::ops::Range<u32>> {
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<core::ops::Range<u32>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 impl PartialEq for Exif {
@@ -512,11 +529,9 @@ impl Exif {
     /// Removes the thumbnail, held or still referenced from IFD1, and
     /// returns whether there was one. A thumbnail the reader did not extract
     /// is referenced by IFD1's `JPEGInterchangeFormat`; every copy of the
-    /// reference goes, and the bytes of each offset and length paired in
-    /// file order are freed when that is safe. An offset with no length to
-    /// pair has no known extent, so its bytes stay. In a TIFF page (IFD1
-    /// with strips or tiles of its own), `JPEGInterchangeFormat` can be the
-    /// image itself, and stays.
+    /// reference goes, and the writer frees the bytes they no longer
+    /// reference. In a TIFF page (IFD1 with strips or tiles of its own),
+    /// `JPEGInterchangeFormat` can be the image itself, and stays.
     fn remove_thumbnail(&mut self) -> bool {
         let held = self.thumbnail.take().is_some();
         let Some(ifd1) = self
@@ -529,35 +544,9 @@ impl Exif {
         if ifd1.entry(Tag::STRIP_OFFSETS).is_some() || ifd1.entry(Tag::TILE_OFFSETS).is_some() {
             return held;
         }
-        // Every copy, the kept one first and its duplicates in file order.
-        let copies = |ifd: &Ifd, tag: Tag| -> Vec<Option<u32>> {
-            ifd.entry(tag)
-                .into_iter()
-                .chain(ifd.duplicates.iter().filter(|e| e.tag == tag))
-                .map(|e| u32::from_value(e.value()).ok())
-                .collect()
-        };
-        let offsets = copies(ifd1, Tag::JPEG_INTERCHANGE_FORMAT);
-        let lengths = copies(ifd1, Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
-        ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT);
-        ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
-        // Copies pair up in file order only when they match in number;
-        // otherwise only the first, the pair readers use, is known to
-        // belong together. An unpaired copy's bytes stay, as any bytes no
-        // tag bounds do.
-        let pairs = if offsets.len() == lengths.len() {
-            offsets.len()
-        } else {
-            1
-        };
-        for (at, len) in offsets.iter().zip(&lengths).take(pairs) {
-            if let (Some(at), Some(len)) = (at, len)
-                && let Some(end) = at.checked_add(*len)
-            {
-                self.free_thumbnail(*at..end);
-            }
-        }
-        held || !offsets.is_empty() || !lengths.is_empty()
+        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT).is_some();
+        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some();
+        held || offset || length
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if

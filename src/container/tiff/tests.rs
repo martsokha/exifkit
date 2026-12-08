@@ -1167,6 +1167,22 @@ mod own_file {
     }
 
     #[test]
+    fn a_tiff_file_can_leave_out_unreferenced_bytes() {
+        let mut data = tiff(&[7, 8, 9]);
+        data.extend_from_slice(b"ORPHANSECRET");
+        let exif = read(&data);
+        let has = |out: &[u8]| out.windows(12).any(|w| w == b"ORPHANSECRET");
+        assert!(has(&ExifWriter::new().write(&exif, &data).unwrap()));
+        let out = ExifWriter::new()
+            .preserve_unreferenced(false)
+            .write(&exif, &data)
+            .unwrap();
+        assert!(!has(&out), "unreferenced bytes survived");
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+        assert_eq!(read(&out), exif);
+    }
+
+    #[test]
     fn the_check_reads_references_within_the_budget() {
         // The write's budget is smaller than the file's strip arrays.
         let target = tiff(&[7, 8, 9]);

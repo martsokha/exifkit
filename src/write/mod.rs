@@ -60,6 +60,9 @@ pub enum MakerNotePolicy {
 ///
 /// The new block is a minimal diff of the file's own: unchanged values, the
 /// MakerNote and data the model does not understand keep their offsets.
+/// Removed values, and the data of removed references, are zeroed; see
+/// [`ExifWriter::preserve_unreferenced`] to zero everything else the model
+/// does not reference too.
 /// Configure it once and write any number of files with it.
 ///
 /// ```no_run
@@ -82,11 +85,12 @@ pub struct ExifWriter<'a> {
     pub(crate) maker_note: MakerNotePolicy,
     pub(crate) source: Option<&'a [u8]>,
     pub(crate) limits: crate::Limits,
+    pub(crate) preserve_unreferenced: bool,
 }
 
 impl<'a> ExifWriter<'a> {
     /// A writer that keeps the model's byte order, anchors the MakerNote,
-    /// and has no source.
+    /// preserves unreferenced bytes, and has no source.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -94,6 +98,7 @@ impl<'a> ExifWriter<'a> {
             maker_note: MakerNotePolicy::Anchor,
             source: None,
             limits: crate::Limits::DEFAULT,
+            preserve_unreferenced: true,
         }
     }
 
@@ -120,6 +125,34 @@ impl<'a> ExifWriter<'a> {
     #[must_use]
     pub const fn limits(mut self, limits: crate::Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Whether to keep the bytes of the old Exif block that the model does
+    /// not reference: data an earlier tool unlinked but left behind, stale
+    /// padding, and vendor data only the MakerNote's own offsets reach.
+    /// Default: `true`, so a rewrite is a minimal diff of the old block.
+    ///
+    /// Either way, the data of a reference removed from the model (an
+    /// unextracted thumbnail, strips) is zeroed, and so are removed values.
+    /// With `false`, only what the model holds is kept: its values, the
+    /// MakerNote among them, and the image data it points at. Every other
+    /// byte of the old block is zeroed, which is what a redaction wants.
+    /// The price is vendor data outside the MakerNote that only the
+    /// MakerNote's own offsets point at: vendor tools may no longer read
+    /// the MakerNote, and some raw formats may no longer decode. Drop the
+    /// MakerNote ([`MakerNotePolicy::Drop`]) when redacting.
+    ///
+    /// ```
+    /// use exifkit::{ExifWriter, MakerNotePolicy};
+    ///
+    /// let redact = ExifWriter::new()
+    ///     .preserve_unreferenced(false)
+    ///     .maker_note(MakerNotePolicy::Drop);
+    /// ```
+    #[must_use]
+    pub const fn preserve_unreferenced(mut self, preserve: bool) -> Self {
+        self.preserve_unreferenced = preserve;
         self
     }
 

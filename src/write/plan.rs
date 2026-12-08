@@ -219,31 +219,74 @@ impl Exif {
         Ok(ranges)
     }
 
-    /// Marks the bytes of a thumbnail no longer referenced as free, so the
-    /// writer zeroes them instead of keeping them in place: only inside the
-    /// source block, and only clear of every other image data reference and
-    /// of the MakerNote, whose bytes must stay.
-    pub(crate) fn free_thumbnail(&mut self, range: Range<u32>) {
-        let Some(layout) = &self.layout else {
-            return;
-        };
-        let wide = u64::from(range.start)..u64::from(range.end);
-        let inside = !range.is_empty() && range.end <= layout.len;
-        let clear_of_data = self
-            .data_ranges(u64::from(layout.len), false)
-            .is_ok_and(|ranges| !ranges.iter().any(|r| overlaps(r, &wide)));
-        let clear_of_maker_note = layout
-            .maker_note
-            .as_ref()
-            .is_none_or(|m| !overlaps(&(u64::from(m.start)..u64::from(m.end)), &wide));
-        if inside
-            && clear_of_data
-            && clear_of_maker_note
-            && let Some(layout) = &mut self.layout
-        {
-            layout.free.push(range);
+    /// The source ranges the model's offset/length pairs reference,
+    /// duplicate tags included, within `[Header::LEN, source_len)`; sorted
+    /// and merged. Copies of a pair match up in file order when they are as
+    /// many, else only the first copies, the pair readers use, do: an
+    /// unpaired offset has no known extent.
+    pub(crate) fn referenced(&self, source_len: u32) -> Vec<Range<u32>> {
+        let mut ranges = Vec::new();
+        for ifd in self.ifds() {
+            let copies = |tag: Tag| -> Vec<Vec<u32>> {
+                ifd.entry(tag)
+                    .into_iter()
+                    .chain(ifd.duplicates.iter().filter(|e| e.tag == tag))
+                    .map(|e| Vec::<u32>::from_value(e.value()).unwrap_or_default())
+                    .collect()
+            };
+            for (offsets_tag, lengths_tag) in DATA_PAIRS {
+                let offsets = copies(offsets_tag);
+                let lengths = copies(lengths_tag);
+                let pairs = if offsets.len() == lengths.len() {
+                    offsets.len()
+                } else {
+                    1
+                };
+                for (offsets, lengths) in offsets.iter().zip(&lengths).take(pairs) {
+                    for (&at, &len) in offsets.iter().zip(lengths) {
+                        if let Some(end) = at.checked_add(len)
+                            && at as usize >= Header::LEN
+                            && at < end
+                            && end <= source_len
+                        {
+                            ranges.push(at..end);
+                        }
+                    }
+                }
+            }
+        }
+        crate::exif::merge_ranges(ranges)
+    }
+}
+
+/// The parts of `from` not in `minus`; both sorted and merged.
+fn subtract(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
+    let mut out = Vec::new();
+    let mut cut = minus.iter().peekable();
+    for range in from {
+        let mut start = range.start;
+        while let Some(m) = cut.peek() {
+            if m.end <= start {
+                cut.next();
+                continue;
+            }
+            if m.start >= range.end {
+                break;
+            }
+            if m.start > start {
+                out.push(start..m.start);
+            }
+            start = start.max(m.end);
+            if m.end >= range.end {
+                break;
+            }
+            cut.next();
+        }
+        if start < range.end {
+            out.push(start..range.end);
         }
     }
+    out
 }
 
 /// The parts of `[Header::LEN, len)` not covered by `free` (sorted, merged)
@@ -351,7 +394,8 @@ impl<'a> Plan<'a> {
 
         // With the source this model was read from, every byte the model
         // does not account for (MakerNote data, image strips, vendor data
-        // referenced by offset, padding) stays in place. A source the model
+        // referenced by offset, padding) stays in place, unless the writer
+        // is told not to preserve unreferenced bytes. A source the model
         // was not read from only keeps the image data it references.
         let layout = source.and_then(|source| {
             exif.layout
@@ -366,10 +410,14 @@ impl<'a> Plan<'a> {
             })
         });
         let mut reserved = match (source, layout) {
-            (Some(_), Some(layout)) => {
-                kept_ranges(&layout.free, layout.maker_note.as_ref(), layout.len)
+            // Data a removed reference pointed at is freed too, however the
+            // reference was removed.
+            (Some(_), Some(layout)) if options.preserve_unreferenced => {
+                let mut free = layout.free.clone();
+                free.extend(subtract(&layout.referenced, &exif.referenced(layout.len)));
+                kept_ranges(&free, layout.maker_note.as_ref(), layout.len)
             }
-            (Some(source), None) => exif.data_ranges(source.len(), thumbnail.is_some())?,
+            (Some(source), _) => exif.data_ranges(source.len(), thumbnail.is_some())?,
             (None, _) if has_data_refs => {
                 return Err(Error::Unsupported {
                     what: "image data referenced by offset (strips, tiles or an unextracted \
@@ -896,5 +944,49 @@ impl Exif {
         Plan::with_source(self, options, Some(source))?
             .with_magic(magic)?
             .pieces()
+    }
+}
+
+#[cfg(test)]
+mod subtract_tests {
+    use alloc::vec::Vec;
+    use core::ops::Range;
+
+    use super::subtract;
+
+    /// `subtract`, with ranges written as `(start, end)`.
+    fn cut(from: &[(u32, u32)], minus: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let ranges = |pairs: &[(u32, u32)]| -> Vec<Range<u32>> {
+            pairs.iter().map(|&(start, end)| start..end).collect()
+        };
+        subtract(&ranges(from), &ranges(minus))
+            .into_iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    }
+
+    #[test]
+    fn subtract_cuts_what_overlaps() {
+        // No overlap, and nothing to cut.
+        assert_eq!(cut(&[(10, 20)], &[(0, 5), (30, 40)]), [(10, 20)]);
+        assert_eq!(cut(&[(10, 20)], &[]), [(10, 20)]);
+        // Touching ends are not an overlap.
+        assert_eq!(cut(&[(10, 20)], &[(5, 10), (20, 25)]), [(10, 20)]);
+        // Partial overlap at either end, and a cut in the middle.
+        assert_eq!(cut(&[(10, 20)], &[(5, 12)]), [(12, 20)]);
+        assert_eq!(cut(&[(10, 20)], &[(18, 25)]), [(10, 18)]);
+        assert_eq!(cut(&[(10, 20)], &[(13, 15)]), [(10, 13), (15, 20)]);
+        // Covered whole.
+        assert!(cut(&[(10, 20)], &[(10, 20)]).is_empty());
+        assert!(cut(&[(10, 20)], &[(0, 30)]).is_empty());
+        // One cut across several ranges, and several cuts in one.
+        assert_eq!(
+            cut(&[(0, 10), (20, 30), (40, 50)], &[(5, 45)]),
+            [(0, 5), (45, 50)]
+        );
+        assert_eq!(
+            cut(&[(0, 30)], &[(2, 4), (10, 12), (28, 40)]),
+            [(0, 2), (4, 10), (12, 28)]
+        );
     }
 }
