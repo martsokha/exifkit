@@ -2,9 +2,44 @@ mod blocks {
     use alloc::vec::Vec;
 
     use crate::container::blocks::tests::*;
-    use crate::container::{BlockKind, blocks, strip};
+    use crate::container::{Block, BlockKind, blocks, strip};
     use crate::error::Error;
     use crate::tag::Tag;
+
+    fn has(data: &[u8], bytes: &[u8]) -> bool {
+        data.windows(bytes.len()).any(|w| w == bytes)
+    }
+
+    /// Strips `data` with `keep`, as a slice and (with `std`) as a stream,
+    /// which must give the same file and removed list. A TIFF strip rewrites
+    /// the file, so a removed value is gone only because the writer leaves
+    /// its bytes out: none of `gone` may be left in the file, and every one
+    /// of `kept` must be.
+    fn strip_checked(
+        data: &[u8],
+        keep: impl Fn(&Block) -> bool,
+        gone: &[&[u8]],
+        kept: &[&[u8]],
+    ) -> (Vec<u8>, Vec<Block>) {
+        let (out, removed) = strip(data, &keep).unwrap();
+        #[cfg(feature = "std")]
+        {
+            let mut streamed = Vec::new();
+            let removed_streamed =
+                crate::container::strip_stream(std::io::Cursor::new(data), &mut streamed, &keep)
+                    .unwrap();
+            assert_eq!(streamed, out, "strip_stream wrote another file");
+            assert_eq!(removed_streamed, removed);
+        }
+        for bytes in gone {
+            assert!(has(data, bytes), "{bytes:?} is not in the input");
+            assert!(!has(&out, bytes), "{bytes:?} was left in the file");
+        }
+        for bytes in kept {
+            assert!(has(&out, bytes), "{bytes:?} was lost");
+        }
+        (out, removed)
+    }
 
     /// IFD0 with ImageWidth, XMLPacket, IPTCNAA, Photoshop and
     /// InterColorProfile, each value 6 bytes after the IFD.
@@ -44,7 +79,12 @@ mod blocks {
         let data = sample();
         assert_eq!(kinds(&blocks(&data).unwrap()), [Xmp, Iptc, Photoshop, Icc]);
         // No Exif IFD here, so there is no Exif to keep or refuse.
-        let (out, removed) = strip(&data, rendering).unwrap();
+        let (out, removed) = strip_checked(
+            &data,
+            rendering,
+            &[b"<x:x/>", b"iptc!!", b"8BIM!!"],
+            &[b"icc!!!"],
+        );
         assert_eq!(kinds(&removed), [Xmp, Iptc, Photoshop]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
@@ -235,7 +275,12 @@ mod blocks {
         assert_eq!(kinds(&listed), [Xmp, Iptc, Xmp]);
         let first = listed[0].range.clone();
         let inline = listed[1].range.clone();
-        let (out, removed) = strip(&data, |b| b.range != first && b.range != inline).unwrap();
+        let (out, removed) = strip_checked(
+            &data,
+            |b| b.range != first && b.range != inline,
+            &[b"<a:a/>"],
+            &[b"<b:b/>"],
+        );
         assert_eq!(kinds(&removed), [Xmp, Iptc]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         let held: Vec<_> = exif
@@ -288,7 +333,9 @@ mod blocks {
             .unwrap();
         data[field..field + 4].copy_from_slice(&first.to_le_bytes());
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        // Page 2's own `<b:b/>` is referenced by nothing, even in the input,
+        // so like any unreferenced bytes it stays where it was.
+        let (out, removed) = strip_checked(&data, |b| b.kind != BlockKind::Xmp, &[b"<a:a/>"], &[]);
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert!(blocks(&out).unwrap().is_empty());
     }
@@ -922,11 +969,283 @@ mod large {
             len: 1 << 32,
             at: 0,
         };
+        let (exif, _) = crate::ExifReader::new().read(source).unwrap();
         let mut out = Vec::new();
         crate::ExifWriter::new()
             .source(source)
-            .write_stream(&crate::Exif::new(), stream, &mut out)
+            .write_stream(&exif, stream, &mut out)
             .unwrap();
         assert!(out.starts_with(b"II*\0"));
+    }
+}
+
+mod own_file {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use crate::error::Error;
+    use crate::ifd::{Entry, IfdKind};
+    use crate::tag::Tag;
+    use crate::value::Value;
+    use crate::{Exif, ExifReader, ExifWriter};
+
+    /// Where IFD0's next-IFD field sits in [`tiff`]: after the header and
+    /// nine entries.
+    const NEXT_IFD_AT: usize = 8 + 2 + 9 * 12;
+    /// Where [`tiff`]'s strip starts: right after IFD0.
+    const STRIP_AT: usize = NEXT_IFD_AT + 4;
+
+    /// A one-row, 8-bit grayscale TIFF holding `pixels`, in one strip after
+    /// IFD0.
+    fn tiff(pixels: &[u8]) -> Vec<u8> {
+        let width = u32::try_from(pixels.len()).unwrap();
+        let entries: [(u16, u16, u32); 9] = [
+            (0x0100, 4, width),
+            (0x0101, 3, 1),
+            (0x0102, 3, 8),
+            (0x0103, 3, 1),
+            (0x0106, 3, 1),
+            (0x0111, 4, STRIP_AT as u32),
+            (0x0115, 3, 1),
+            (0x0116, 3, 1),
+            (0x0117, 4, width),
+        ];
+        let mut data = b"II*\0\x08\0\0\0".to_vec();
+        data.extend_from_slice(&9u16.to_le_bytes());
+        for (tag, ty, value) in entries {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&ty.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            if ty == 3 {
+                data.extend_from_slice(&u16::try_from(value).unwrap().to_le_bytes());
+                data.extend_from_slice(&[0, 0]);
+            } else {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(pixels);
+        data
+    }
+
+    fn read(data: &[u8]) -> Exif {
+        ExifReader::new().read(data).unwrap().0
+    }
+
+    /// The bytes the file's strip points at.
+    fn strip_of(data: &[u8]) -> Vec<u8> {
+        let exif = read(data);
+        let at = exif.get::<u32>(Tag::STRIP_OFFSETS).unwrap().unwrap();
+        let len = exif.get::<u32>(Tag::STRIP_BYTE_COUNTS).unwrap().unwrap();
+        data[at as usize..(at + len) as usize].to_vec()
+    }
+
+    /// [`tiff`] with IFD1 holding a 4-byte JPEG thumbnail after the strip.
+    fn with_thumbnail(pixels: &[u8]) -> Vec<u8> {
+        let mut data = tiff(pixels);
+        let ifd1 = u32::try_from(data.len()).unwrap();
+        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
+        let jpeg_at = ifd1 + 2 + 2 * 12 + 4;
+        data.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(0x0201u16, jpeg_at), (0x0202, 4)] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
+        data
+    }
+
+    #[test]
+    fn metadata_read_without_the_thumbnail_is_written() {
+        // The model keeps IFD1's thumbnail references as entries; a walk
+        // with the default options would extract them instead.
+        let data = with_thumbnail(&[7, 8, 9]);
+        let (exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert!(
+            exif.ifd(IfdKind::Thumbnail)
+                .unwrap()
+                .entry(Tag::JPEG_INTERCHANGE_FORMAT)
+                .is_some()
+        );
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        assert_eq!(read(&out).thumbnail(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn a_thumbnail_not_extracted_is_stripped() {
+        let data = with_thumbnail(&[7, 8, 9]);
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        assert_eq!(read(&out).thumbnail(), None);
+        assert!(!out.windows(4).any(|w| w == b"\xFF\xD8\xFF\xD9"));
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn a_thumbnail_overlapping_the_image_keeps_the_image() {
+        // IFD1's thumbnail reference points at the strip: removing the
+        // reference must not free the strip's bytes.
+        let mut data = with_thumbnail(&[7, 8, 9]);
+        let ifd1 = data.len() - 4 - 4 - 2 * 12 - 2;
+        let field = ifd1 + 2 + 8;
+        data[field..field + 4].copy_from_slice(&u32::try_from(STRIP_AT).unwrap().to_le_bytes());
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn every_copy_of_an_unextracted_thumbnail_is_freed() {
+        // IFD1 references two thumbnails, by two offset/length pairs.
+        let mut data = tiff(&[7, 8, 9]);
+        let ifd1 = u32::try_from(data.len()).unwrap();
+        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
+        let first = ifd1 + 2 + 4 * 12 + 4;
+        data.extend_from_slice(&4u16.to_le_bytes());
+        for (tag, value) in [
+            (0x0201u16, first),
+            (0x0201, first + 4),
+            (0x0202, 4),
+            (0x0202, 4),
+        ] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9");
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        for payload in [b"\xFF\xD8\x01\xD9", b"\xFF\xD8\x02\xD9"] {
+            assert!(
+                !out.windows(4).any(|w| w == payload),
+                "{payload:?} was left"
+            );
+        }
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn only_a_known_thumbnail_pair_is_freed() {
+        // Three offsets and two lengths: only the first pair is known to
+        // belong together, so the other two spans stay.
+        let mut data = tiff(&[7, 8, 9]);
+        let ifd1 = u32::try_from(data.len()).unwrap();
+        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
+        let first = ifd1 + 2 + 5 * 12 + 4;
+        data.extend_from_slice(&5u16.to_le_bytes());
+        for (tag, value) in [
+            (0x0201u16, first),
+            (0x0201, first + 4),
+            (0x0201, first + 8),
+            (0x0202, 4),
+            (0x0202, 4),
+        ] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9\xFF\xD8\x03\xD9");
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        let left = |payload: &[u8]| out.windows(4).any(|w| w == payload);
+        assert!(!left(b"\xFF\xD8\x01\xD9"));
+        assert!(left(b"\xFF\xD8\x02\xD9"));
+        assert!(left(b"\xFF\xD8\x03\xD9"));
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn the_check_reads_references_within_the_budget() {
+        // The write's budget is smaller than the file's strip arrays.
+        let target = tiff(&[7, 8, 9]);
+        let exif = read(&target);
+        let limits = crate::Limits::DEFAULT.max_metadata(2);
+        let result = ExifWriter::new().limits(limits).write(&exif, &target);
+        assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
+    }
+
+    #[test]
+    fn metadata_from_another_tiff_is_refused() {
+        // The model would copy a two-byte strip from the target's offsets.
+        let source = tiff(&[1, 2]);
+        let target = tiff(&[7, 8, 9]);
+        let result = ExifWriter::new().write(&read(&source), &target);
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn metadata_without_the_image_is_refused() {
+        // A model with no strips (built from scratch, or read from a JPEG)
+        // would write a TIFF file without its image.
+        let target = tiff(&[7, 8, 9]);
+        let result = ExifWriter::new().write(&Exif::new(), &target);
+        assert!(
+            matches!(result, Err(Error::Unsupported { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn metadata_read_from_the_file_is_written() {
+        let target = tiff(&[7, 8, 9]);
+        let mut exif = read(&target);
+        exif.set(Tag::ARTIST, "Jane").unwrap();
+        let out = ExifWriter::new().write(&exif, &target).unwrap();
+        assert_eq!(
+            read(&out).get::<String>(Tag::ARTIST).unwrap().as_deref(),
+            Some("Jane")
+        );
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
+    fn merged_metadata_lands_on_a_reencoded_tiff() {
+        let mut source = read(&tiff(&[1, 2]));
+        source.set(Tag::MAKE, "Canon").unwrap();
+        source.set(Tag::ORIENTATION, 6u16).unwrap();
+        source
+            .set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")
+            .unwrap();
+        source.set(Tag::GPS_LATITUDE_REF, "N").unwrap();
+        source
+            .insert(Entry::new(
+                Tag::MAKER_NOTE,
+                Value::Undefined(b"vendor".to_vec()),
+            ))
+            .unwrap();
+
+        let target = tiff(&[7, 8, 9]);
+        let mut exif = read(&target);
+        // Make, Orientation, DateTimeOriginal, GPSLatitudeRef: not the
+        // MakerNote, nor the source's layout.
+        assert_eq!(exif.merge(&source, |_, _| true), 4);
+        let out = ExifWriter::new().write(&exif, &target).unwrap();
+
+        let back = read(&out);
+        assert_eq!(
+            back.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            Some("Canon")
+        );
+        assert_eq!(back.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+        assert!(back.entry(Tag::DATE_TIME_ORIGINAL).is_some());
+        assert!(back.ifd(IfdKind::Gps).is_some());
+        assert!(back.entry(Tag::MAKER_NOTE).is_none());
+        assert_eq!(back.get::<u32>(Tag::IMAGE_WIDTH).unwrap(), Some(3));
+        assert_eq!(strip_of(&out), [7, 8, 9]);
     }
 }

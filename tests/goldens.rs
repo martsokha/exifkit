@@ -175,7 +175,7 @@ fn joined(value: &Value) -> Option<String> {
 fn compare(tag: Tag, ours: &Value, theirs: &Json, base: f64) -> bool {
     let data_offset = tag
         .info()
-        .is_some_and(|i| i.role == exifkit::tag::Role::DataOffset);
+        .is_some_and(|i| i.role() == exifkit::tag::Role::DataOffset);
     if data_offset
         && base > 0.0
         && let Some(values) = f64s(ours)

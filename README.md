@@ -40,13 +40,18 @@ Read, edit and write Exif metadata in pure Rust.
   file, and remove all but those the image needs to render. A TIFF file's
   Exif is its structure, so it keeps it; a strip that cannot rewrite a TIFF
   file whole refuses rather than lose data.
+- **Privacy presets**: every tag has a category (location, time, device,
+  person and so on), so `exif.strip(Strip::LOCATION | Strip::PERSONAL)`
+  removes a whole group, and `Exif::retain` filters by any rule. The presets
+  keep how the pixels are stored and shown (layout, orientation, color) and
+  the structure. A raw file also needs its Make, Model and MakerNote to
+  decode: strip one with `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`.
 - **Small**: no dependencies by default, and `no_std + alloc` compatible.
 
 ## Usage
 
 ```rust,no_run
-use exifkit::{ExifReader, ExifWriter};
-use exifkit::ifd::IfdKind;
+use exifkit::{ExifReader, ExifWriter, Strip};
 use exifkit::tag::{Orientation, Tag};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut exif = exif;
     exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
     exif.set(Tag::ORIENTATION, Orientation::Normal)?;
-    exif.remove_ifd(IfdKind::Gps); // strip the location
+    exif.strip(Strip::LOCATION | Strip::PERSONAL); // the GPS IFD, names, serial numbers
     std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
     Ok(())
 }

@@ -1,0 +1,347 @@
+//! [`Strip`]: groups of metadata to remove with [`Exif::strip`](crate::Exif::strip).
+
+use core::fmt;
+use core::ops::{BitOr, BitOrAssign, Sub, SubAssign};
+
+use crate::tag::{Category, Tag};
+
+/// Groups of metadata for [`Exif::strip`](crate::Exif::strip) to remove,
+/// combined with `|`:
+///
+/// ```
+/// use exifkit::Strip;
+///
+/// let what = Strip::LOCATION | Strip::PERSONAL | Strip::THUMBNAIL;
+/// assert!(what.contains(Strip::LOCATION));
+/// ```
+///
+/// Most follow a tag [`Category`]. How the pixels are stored and shown
+/// ([`Category::Layout`], [`Category::Image`]) and what holds the model
+/// together ([`Category::Structure`]) are never removed.
+///
+/// A raw file (NEF, CR2, ORF and the like) needs more: raw decoders tell
+/// the camera by `Make` and `Model`, and some read settings such as white
+/// balance from the MakerNote. [`DEVICE`](Self::DEVICE),
+/// [`MAKER_NOTE`](Self::MAKER_NOTE) and [`ALL`](Self::ALL) remove them, and
+/// the file may then no longer decode. To strip a raw file, keep them:
+///
+/// ```
+/// use exifkit::{Exif, Strip};
+/// use exifkit::tag::Tag;
+///
+/// let mut exif = Exif::new();
+/// exif.set(Tag::MAKE, "Nikon")?;
+/// exif.set(Tag::BODY_SERIAL_NUMBER, "3001234")?;
+/// exif.strip(Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE);
+/// assert!(exif.entry(Tag::MAKE).is_some());
+/// // Serial numbers are personal: [`PERSONAL`](Strip::PERSONAL) takes them.
+/// assert!(exif.entry(Tag::BODY_SERIAL_NUMBER).is_none());
+/// # Ok::<(), exifkit::Error>(())
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Strip(u16);
+
+impl Strip {
+    /// Everything above but [`UNKNOWN`](Self::UNKNOWN): what is left is how
+    /// the pixels are stored and shown, the structure, and the tags the
+    /// table does not know. Not for a raw file: see above.
+    pub const ALL: Self = Self(
+        Self::LOCATION.0
+            | Self::TIME.0
+            | Self::DEVICE.0
+            | Self::PERSON.0
+            | Self::RIGHTS.0
+            | Self::DESCRIPTION.0
+            | Self::CAPTURE.0
+            | Self::EMBEDDED.0
+            | Self::MAKER_NOTE.0
+            | Self::PERSONAL.0
+            | Self::THUMBNAIL.0,
+    );
+    /// Exposure, focus, flash and the rest of how the photo was taken:
+    /// [`Category::Capture`].
+    pub const CAPTURE: Self = Self(1 << 6);
+    /// Titles, descriptions, comments, keywords, ratings:
+    /// [`Category::Description`].
+    pub const DESCRIPTION: Self = Self(1 << 5);
+    /// What made the image: [`Category::Device`], serial numbers included.
+    pub const DEVICE: Self = Self(1 << 2);
+    /// XMP and IPTC carried in TIFF tags: [`Category::Embedded`].
+    pub const EMBEDDED: Self = Self(1 << 7);
+    /// Every flag, by name.
+    const FLAGS: [(Self, &'static str); 12] = [
+        (Self::LOCATION, "LOCATION"),
+        (Self::TIME, "TIME"),
+        (Self::DEVICE, "DEVICE"),
+        (Self::PERSON, "PERSON"),
+        (Self::RIGHTS, "RIGHTS"),
+        (Self::DESCRIPTION, "DESCRIPTION"),
+        (Self::CAPTURE, "CAPTURE"),
+        (Self::EMBEDDED, "EMBEDDED"),
+        (Self::MAKER_NOTE, "MAKER_NOTE"),
+        (Self::PERSONAL, "PERSONAL"),
+        (Self::THUMBNAIL, "THUMBNAIL"),
+        (Self::UNKNOWN, "UNKNOWN"),
+    ];
+    /// Where: the GPS IFD, every tag in it (known or not) included.
+    pub const LOCATION: Self = Self(1 << 0);
+    /// The vendor MakerNote: [`Category::Vendor`].
+    pub const MAKER_NOTE: Self = Self(1 << 8);
+    /// Nothing.
+    pub const NONE: Self = Self(0);
+    /// Who: [`Category::Person`].
+    pub const PERSON: Self = Self(1 << 3);
+    /// Every tag that can identify a person, whatever its category: names,
+    /// owner and serial numbers, the host computer (see
+    /// [`TagInfo::is_personal`](crate::tag::TagInfo::is_personal)).
+    pub const PERSONAL: Self = Self(1 << 9);
+    /// The copyright notice and the machine-learning opt-out:
+    /// [`Category::Rights`]. Not in [`PERSONAL`](Self::PERSONAL), since
+    /// removing an opt-out is the wrong default.
+    pub const RIGHTS: Self = Self(1 << 4);
+    /// The IFD1 JPEG thumbnail, which shows the image as it was before any
+    /// edit to its pixels: extracted or not, its references go too. IFD1
+    /// itself stays, and so does a TIFF page's image data in it.
+    ///
+    /// Rewriting a TIFF file in place keeps the bytes no tag bounds. An
+    /// unextracted thumbnail's bytes are freed where IFD1 gives its offset
+    /// and length, but those of a duplicate offset that has no length of
+    /// its own stay. Write the metadata into a fresh file to be rid of
+    /// them.
+    pub const THUMBNAIL: Self = Self(1 << 10);
+    /// When: [`Category::Time`]. GPS time goes with [`LOCATION`](Self::LOCATION).
+    pub const TIME: Self = Self(1 << 1);
+    /// Tags the tag table does not know. Not in [`ALL`](Self::ALL): in a
+    /// TIFF or raw file, an unknown tag in an image IFD may be needed to
+    /// decode the image (DNG tags, for example).
+    pub const UNKNOWN: Self = Self(1 << 11);
+
+    /// Whether every group in `other` is in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether `self` names nothing.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether these groups remove `tag`. The GPS IFD's unknown tags are
+    /// removed with the IFD, by [`Exif::strip`](crate::Exif::strip).
+    pub(crate) fn removes(self, tag: Tag) -> bool {
+        let Some(info) = tag.info() else {
+            return self.contains(Self::UNKNOWN);
+        };
+        let group = match info.category() {
+            Category::Location => Self::LOCATION,
+            Category::Time => Self::TIME,
+            Category::Device => Self::DEVICE,
+            Category::Person => Self::PERSON,
+            Category::Rights => Self::RIGHTS,
+            Category::Description => Self::DESCRIPTION,
+            Category::Capture => Self::CAPTURE,
+            Category::Embedded => Self::EMBEDDED,
+            Category::Vendor => Self::MAKER_NOTE,
+            Category::Layout | Category::Image | Category::Structure => Self::NONE,
+        };
+        (!group.is_empty() && self.contains(group))
+            || (info.is_personal() && self.contains(Self::PERSONAL))
+    }
+}
+
+impl BitOr for Strip {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Strip {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// All but: the groups of `self` that are not in `rhs`.
+impl Sub for Strip {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 & !rhs.0)
+    }
+}
+
+impl SubAssign for Strip {
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 &= !rhs.0;
+    }
+}
+
+impl fmt::Debug for Strip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            return f.write_str("Strip(NONE)");
+        }
+        f.write_str("Strip(")?;
+        let mut first = true;
+        for (flag, name) in Self::FLAGS {
+            if self.contains(flag) {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use super::Strip;
+    use crate::Exif;
+    use crate::ifd::{Entry, IfdKind};
+    use crate::tag::{Category, Namespace, Tag};
+    use crate::value::Value;
+
+    fn photo() -> Exif {
+        let mut exif = Exif::new();
+        for (tag, value) in [
+            (Tag::MAKE, "Canon"),
+            (Tag::BODY_SERIAL_NUMBER, "123"),
+            (Tag::ARTIST, "Jane"),
+            (Tag::COPYRIGHT, "Jane"),
+            (Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00"),
+            (Tag::IMAGE_DESCRIPTION, "A cat"),
+            (Tag::GPS_LATITUDE_REF, "N"),
+        ] {
+            exif.set(tag, value).unwrap();
+        }
+        exif.set(Tag::ORIENTATION, 6u16).unwrap();
+        exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+            .unwrap();
+        exif.set(
+            Tag::LEARNING_OPT_OUT_IN,
+            Value::Undefined(alloc::vec![0, 1, 0, 1]),
+        )
+        .unwrap();
+        exif.set(Tag::EXPOSURE_TIME, crate::value::Rational::new(1, 250))
+            .unwrap();
+        // An unknown tag in IFD0 and one in the GPS IFD.
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Main, 0xC000),
+            Value::Short(alloc::vec![1]),
+        ))
+        .unwrap();
+        exif.insert(Entry::new(
+            Tag::new(Namespace::Gps, 0x0F00),
+            Value::Short(alloc::vec![1]),
+        ))
+        .unwrap();
+        exif.set_thumbnail(Some(alloc::vec![0xFF, 0xD8, 0xFF, 0xD9]));
+        exif
+    }
+
+    fn has(exif: &Exif, tag: Tag) -> bool {
+        exif.entry(tag).is_some()
+    }
+
+    #[test]
+    fn location_removes_the_gps_ifd_unknown_tags_included() {
+        let mut exif = photo();
+        assert_eq!(exif.strip(Strip::LOCATION), 2);
+        assert!(exif.ifd(IfdKind::Gps).is_none());
+        assert!(has(&exif, Tag::MAKE));
+    }
+
+    #[test]
+    fn personal_keeps_the_opt_out_and_takes_serial_numbers() {
+        let mut exif = photo();
+        assert_eq!(exif.strip(Strip::PERSONAL), 2);
+        assert!(!has(&exif, Tag::ARTIST));
+        assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
+        assert!(has(&exif, Tag::MAKE));
+        assert!(has(&exif, Tag::LEARNING_OPT_OUT_IN));
+        assert!(has(&exif, Tag::COPYRIGHT));
+    }
+
+    #[test]
+    fn groups_combine() {
+        let mut exif = photo();
+        assert_eq!(
+            exif.strip(Strip::DEVICE | Strip::TIME | Strip::THUMBNAIL),
+            4
+        );
+        assert!(!has(&exif, Tag::MAKE));
+        assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
+        assert!(!has(&exif, Tag::DATE_TIME_ORIGINAL));
+        assert!(exif.thumbnail().is_none());
+        // IFD1 stays: in a TIFF file it can be a page.
+        assert!(exif.ifd(IfdKind::Thumbnail).is_some());
+        assert!(has(&exif, Tag::ARTIST));
+    }
+
+    #[test]
+    fn all_keeps_what_renders_the_structure_and_unknown_tags() {
+        let mut exif = photo();
+        let removed = exif.strip(Strip::ALL);
+        // Eight entries, the GPS IFD with its two, and the thumbnail.
+        assert_eq!(removed, 11);
+        let left: alloc::vec::Vec<Tag> = exif.entries().map(|(_, e)| e.tag()).collect();
+        assert_eq!(
+            left,
+            [
+                Tag::ORIENTATION,
+                Tag::new(Namespace::Main, 0xC000),
+                Tag::EXIF_VERSION
+            ]
+        );
+        assert_eq!(exif.strip(Strip::UNKNOWN), 1);
+    }
+
+    #[test]
+    fn nothing_removes_nothing() {
+        let mut exif = photo();
+        let before = exif.clone();
+        assert_eq!(exif.strip(Strip::NONE), 0);
+        assert_eq!(exif, before);
+    }
+
+    #[test]
+    fn all_is_every_group_but_unknown() {
+        for (flag, name) in Strip::FLAGS {
+            assert_eq!(Strip::ALL.contains(flag), flag != Strip::UNKNOWN, "{name}");
+        }
+    }
+
+    #[test]
+    fn never_removes_layout_image_or_structure() {
+        for info in Tag::all() {
+            if matches!(
+                info.category(),
+                Category::Layout | Category::Image | Category::Structure
+            ) {
+                assert!(
+                    !(Strip::ALL | Strip::UNKNOWN).removes(info.tag()),
+                    "{}",
+                    info.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn debug_names_the_groups() {
+        assert_eq!(format!("{:?}", Strip::NONE), "Strip(NONE)");
+        assert_eq!(
+            format!("{:?}", Strip::TIME | Strip::LOCATION),
+            "Strip(LOCATION | TIME)"
+        );
+    }
+}

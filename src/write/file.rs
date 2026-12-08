@@ -15,8 +15,10 @@ impl ExifWriter<'_> {
     ///
     /// - [`Error::UnknownFormat`](crate::Error::UnknownFormat), or
     ///   [`Error::Unsupported`](crate::Error::Unsupported) for HEIF, formats
-    ///   whose feature is disabled, and a TIFF file of 4 GiB or more (past
-    ///   what a TIFF offset reaches).
+    ///   whose feature is disabled, a TIFF file of 4 GiB or more (past
+    ///   what a TIFF offset reaches), and a TIFF file `exif` was not read
+    ///   from: its image data is copied by the model's offsets, so carry
+    ///   metadata onto another TIFF file with [`Exif::merge`].
     /// - [`Error::TooLarge`](crate::Error::TooLarge) if the block does not
     ///   fit, notably over 65,527 bytes in a JPEG APP1 segment.
     /// - [`Error::Malformed`](crate::Error::Malformed) if the file is too

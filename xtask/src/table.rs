@@ -49,6 +49,7 @@ pub struct Tag {
     pub since: Option<String>,
     #[serde(rename = "enum")]
     pub enum_name: Option<String>,
+    pub category: Category,
     #[serde(default)]
     pub personal: bool,
     #[serde(default = "yes")]
@@ -146,6 +147,23 @@ pub enum Origin {
     Adobe,
     Microsoft,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Category {
+    Layout,
+    Image,
+    Capture,
+    Device,
+    Time,
+    Location,
+    Person,
+    Rights,
+    Description,
+    Embedded,
+    Vendor,
+    Structure,
 }
 
 impl Tag {
@@ -258,6 +276,22 @@ fn validate(table: &Table) -> Result<(), String> {
         let const_name = tag.const_name();
         if !is_ident(&const_name) {
             errors.push(format!("{label}: bad constant name {const_name:?}"));
+        }
+        // Categories that follow from the role or namespace, so a row
+        // cannot contradict them.
+        let implied = match (tag.role, tag.ns) {
+            (Role::Pointer, _) => Some(Category::Structure),
+            (Role::DataOffset | Role::DataLength, _) => Some(Category::Layout),
+            (Role::MakerNote, _) => Some(Category::Vendor),
+            (_, Namespace::Gps) => Some(Category::Location),
+            _ => None,
+        };
+        if let Some(implied) = implied
+            && tag.category != implied
+        {
+            errors.push(format!(
+                "{label}: category must be {implied:?} for its role or namespace"
+            ));
         }
         if let Some(other) = consts.insert(const_name.clone(), label) {
             errors.push(format!(
