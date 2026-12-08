@@ -69,8 +69,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   removes groups named by `Strip` (`LOCATION`, `TIME`, `DEVICE`, `PERSON`,
   `RIGHTS`, `DESCRIPTION`, `CAPTURE`, `EMBEDDED`, `MAKER_NOTE`, `PERSONAL`,
   `THUMBNAIL`, `UNKNOWN`, `ALL`), never how the pixels are stored and
-  shown. A thumbnail that was not extracted goes too, its bytes zeroed. A
-  raw file needs its Make, Model and MakerNote to decode, so strip one with
+  shown. A thumbnail that was not extracted goes too, its bytes zeroed
+  where IFD1 gives its offset and length. A raw file needs its Make, Model and MakerNote to decode, so strip one with
   `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`. (#14)
 - `Exif::merge` copies another model's metadata in, leaving out what
   belongs to the file holding the pixels (layout tags, IFD1 and later

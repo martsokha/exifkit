@@ -439,7 +439,16 @@ impl Exif {
         let lengths = copies(ifd1, Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
         ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT);
         ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
-        for (at, len) in offsets.iter().zip(&lengths) {
+        // Copies pair up in file order only when they match in number;
+        // otherwise only the first, the pair readers use, is known to
+        // belong together. An unpaired copy's bytes stay, as any bytes no
+        // tag bounds do.
+        let pairs = if offsets.len() == lengths.len() {
+            offsets.len()
+        } else {
+            1
+        };
+        for (at, len) in offsets.iter().zip(&lengths).take(pairs) {
             if let (Some(at), Some(len)) = (at, len)
                 && let Some(end) = at.checked_add(*len)
             {

@@ -1134,6 +1134,39 @@ mod own_file {
     }
 
     #[test]
+    fn only_a_known_thumbnail_pair_is_freed() {
+        // Three offsets and two lengths: only the first pair is known to
+        // belong together, so the other two spans stay.
+        let mut data = tiff(&[7, 8, 9]);
+        let ifd1 = u32::try_from(data.len()).unwrap();
+        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
+        let first = ifd1 + 2 + 5 * 12 + 4;
+        data.extend_from_slice(&5u16.to_le_bytes());
+        for (tag, value) in [
+            (0x0201u16, first),
+            (0x0201, first + 4),
+            (0x0201, first + 8),
+            (0x0202, 4),
+            (0x0202, 4),
+        ] {
+            data.extend_from_slice(&tag.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9\xFF\xD8\x03\xD9");
+        let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
+        assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        let left = |payload: &[u8]| out.windows(4).any(|w| w == payload);
+        assert!(!left(b"\xFF\xD8\x01\xD9"));
+        assert!(left(b"\xFF\xD8\x02\xD9"));
+        assert!(left(b"\xFF\xD8\x03\xD9"));
+        assert_eq!(strip_of(&out), [7, 8, 9]);
+    }
+
+    #[test]
     fn the_check_reads_references_within_the_budget() {
         // The write's budget is smaller than the file's strip arrays.
         let target = tiff(&[7, 8, 9]);

@@ -102,6 +102,12 @@ impl Strip {
     /// The IFD1 JPEG thumbnail, which shows the image as it was before any
     /// edit to its pixels: extracted or not, its references go too. IFD1
     /// itself stays, and so does a TIFF page's image data in it.
+    ///
+    /// Rewriting a TIFF file in place keeps the bytes no tag bounds. An
+    /// unextracted thumbnail's bytes are freed where IFD1 gives its offset
+    /// and length, but those of a duplicate offset that has no length of
+    /// its own stay. Write the metadata into a fresh file to be rid of
+    /// them.
     pub const THUMBNAIL: Self = Self(1 << 10);
     /// When: [`Category::Time`]. GPS time goes with [`LOCATION`](Self::LOCATION).
     pub const TIME: Self = Self(1 << 1);
