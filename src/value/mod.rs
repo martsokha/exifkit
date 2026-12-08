@@ -460,14 +460,30 @@ impl Value {
         ValueError::WrongType { found: self.ty() }
     }
 
+    /// All unsigned integer values widened to `u32`, read in place; `None`
+    /// for a value of another type. The one rule for which types are
+    /// unsigned: [`FromValue`] and the writer's planner both use it.
+    pub(crate) fn unsigned_iter(&self) -> Option<impl Iterator<Item = u32> + '_> {
+        let (bytes, shorts, longs): (&[u8], &[u16], &[u32]) = match self {
+            Self::Byte(v) | Self::Undefined(v) => (v, &[], &[]),
+            Self::Short(v) => (&[], v, &[]),
+            Self::Long(v) | Self::Ifd(v) => (&[], &[], v),
+            _ => return None,
+        };
+        Some(
+            bytes
+                .iter()
+                .map(|&v| u32::from(v))
+                .chain(shorts.iter().map(|&v| u32::from(v)))
+                .chain(longs.iter().copied()),
+        )
+    }
+
     /// All unsigned integer values widened to `u32`.
     fn unsigned(&self) -> Result<Vec<u32>, ValueError> {
-        Ok(match self {
-            Self::Byte(v) | Self::Undefined(v) => v.iter().copied().map(u32::from).collect(),
-            Self::Short(v) => v.iter().copied().map(u32::from).collect(),
-            Self::Long(v) | Self::Ifd(v) => v.clone(),
-            _ => return Err(self.wrong_type()),
-        })
+        self.unsigned_iter()
+            .map(Iterator::collect)
+            .ok_or_else(|| self.wrong_type())
     }
 
     /// All signed integer values widened to `i32`.

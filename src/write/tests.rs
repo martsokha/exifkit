@@ -1,8 +1,8 @@
 //! ExifWriter tests.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use super::*;
 use crate::error::Error;
@@ -210,6 +210,37 @@ fn anchoring_falls_back_or_fails() {
     let back = read(&dropped.encode(&exif).unwrap());
     assert!(back.entry(Tag::MAKER_NOTE).is_none());
     assert_eq!(back.offset_schema(), None);
+}
+
+#[test]
+fn an_enlarged_anchored_maker_note_moves_the_value_it_runs_into() {
+    let mut exif = camera();
+    exif.insert(Entry::new(
+        Tag::MAKER_NOTE,
+        Value::Undefined(b"0123456789".to_vec()),
+    ))
+    .unwrap();
+    // Written right after the MakerNote, and unchanged: pinned.
+    exif.insert(Entry::new(
+        Tag::CAMERA_OWNER_NAME,
+        Value::ascii("ABCDEFGHI"),
+    ))
+    .unwrap();
+    let options = ExifWriter::new().maker_note(MakerNotePolicy::Move);
+    let source = options.encode(&exif).unwrap();
+    let mut exif = read(&source);
+    let original = exif.maker_note_offset().unwrap();
+    exif.insert(Entry::new(
+        Tag::MAKER_NOTE,
+        Value::Undefined(b"0123456789zzzzzzzzzz".to_vec()),
+    ))
+    .unwrap();
+    for policy in [MakerNotePolicy::Anchor, MakerNotePolicy::RequireAnchored] {
+        let options = ExifWriter::new().maker_note(policy).source(&source);
+        let back = read(&options.encode(&exif).unwrap());
+        assert_eq!(back.maker_note_offset(), Some(original), "{policy:?}");
+        assert_eq!(back, exif, "{policy:?}");
+    }
 }
 
 /// A TIFF with one 16-byte strip at offset 100, as a TIFF file has.
@@ -491,27 +522,39 @@ fn removed_strips_are_freed() {
 
 #[test]
 fn data_another_reference_shares_stays() {
-    // IFD0's strip and IFD1's thumbnail point at the same bytes.
+    // IFD0's strip and IFD1's thumbnail point at the same bytes, the strip
+    // in any unsigned type the writer takes.
     let at = u32::try_from(tail_at(2)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
-    let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], THUMB);
-    let (mut exif, _) = ExifReader::new()
-        .load_thumbnail(false)
-        .read(&source)
-        .unwrap();
-    let ifd0 = exif.ifd_mut(IfdKind::Primary);
-    ifd0.entries
-        .push(Entry::new(Tag::STRIP_OFFSETS, Value::Long(vec![at])));
-    ifd0.entries
-        .push(Entry::new(Tag::STRIP_BYTE_COUNTS, Value::Long(vec![len])));
-    ifd0.normalize();
-    // As if read so: the layout records both references.
-    let len_of_source = u32::try_from(source.len()).unwrap();
-    let referenced = exif.referenced(len_of_source);
-    exif.layout.as_mut().unwrap().referenced = referenced;
-    exif.remove_ifd(IfdKind::Thumbnail);
-    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(has(&out, THUMB), "data the strip still references went");
+    let byte = |v: u32| vec![u8::try_from(v).unwrap()];
+    let strips: [(Value, Value); 3] = [
+        (Value::Long(vec![at]), Value::Long(vec![len])),
+        (Value::Byte(byte(at)), Value::Byte(byte(len))),
+        (Value::Undefined(byte(at)), Value::Undefined(byte(len))),
+    ];
+    for (offsets, lengths) in strips {
+        let what = format!("{offsets:?}");
+        let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], THUMB);
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(false)
+            .read(&source)
+            .unwrap();
+        let ifd0 = exif.ifd_mut(IfdKind::Primary);
+        ifd0.entries.push(Entry::new(Tag::STRIP_OFFSETS, offsets));
+        ifd0.entries
+            .push(Entry::new(Tag::STRIP_BYTE_COUNTS, lengths));
+        ifd0.normalize();
+        // As if read so: the layout records both references.
+        let len_of_source = u32::try_from(source.len()).unwrap();
+        let referenced = exif.referenced(len_of_source);
+        exif.layout.as_mut().unwrap().referenced = referenced;
+        exif.remove_ifd(IfdKind::Thumbnail);
+        let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+        assert!(
+            has(&out, THUMB),
+            "data the {what} strip still references went"
+        );
+    }
 }
 
 /// A block whose IFD1 holds `ifd1`, read with the thumbnail extracted, and

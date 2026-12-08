@@ -271,17 +271,9 @@ fn copies(ifd: &crate::ifd::Ifd, tag: Tag) -> impl Iterator<Item = &Entry> {
         .chain(ifd.duplicates.iter().filter(move |e| e.tag == tag))
 }
 
-/// The values of a SHORT or LONG entry, as `u32`s; nothing for another type.
+/// The values of an unsigned entry, as `u32`s; nothing for another type.
 fn u32s(value: &Value) -> impl Iterator<Item = u32> + '_ {
-    let (shorts, longs): (&[u16], &[u32]) = match value {
-        Value::Short(v) => (v, &[]),
-        Value::Long(v) => (&[], v),
-        _ => (&[], &[]),
-    };
-    shorts
-        .iter()
-        .map(|&v| u32::from(v))
-        .chain(longs.iter().copied())
+    value.unsigned_iter().into_iter().flatten()
 }
 
 /// The parts of `from` not in `minus`; both sorted and merged.
@@ -337,15 +329,26 @@ fn kept_ranges(free: &[Range<u32>], also_free: Option<&Range<u32>>, len: u32) ->
     kept
 }
 
-/// `at` if the source holds exactly `bytes` there (past the header): the
-/// value is unchanged and can stay where it was.
-fn pinned_at(source: Option<&dyn Source>, at: Option<u32>, bytes: &[u8]) -> Option<u64> {
+/// `at` if the source holds exactly `bytes` there (past the header) and
+/// they do not overlap `anchor`, the anchored MakerNote's range: the value
+/// is unchanged and can stay where it was. Pinned values agree where they
+/// overlap, as each matches the source; the anchored MakerNote need not,
+/// so a value in its range moves instead.
+fn pinned_at(
+    source: Option<&dyn Source>,
+    at: Option<u32>,
+    bytes: &[u8],
+    anchor: Option<&Range<u64>>,
+) -> Option<u64> {
     let at = at?;
     if (at as usize) < Header::LEN || bytes.len() <= 4 {
         return None;
     }
     let start = u64::from(at);
     let end = start.checked_add(u64::try_from(bytes.len()).ok()?)?;
+    if anchor.is_some_and(|anchor| overlaps(&(start..end), anchor)) {
+        return None;
+    }
     (*source?.get(start..end)? == *bytes).then_some(start)
 }
 
@@ -506,7 +509,8 @@ impl<'a> Plan<'a> {
             }
             MakerNotePolicy::Move | MakerNotePolicy::Drop => false,
         };
-        if anchored && let Some(range) = &anchor_range {
+        let anchor = anchor_range.as_ref().filter(|_| anchored);
+        if let Some(range) = anchor {
             reserved.push(range.clone());
         }
         reserved.sort_by_key(|r| r.start);
@@ -585,7 +589,7 @@ impl<'a> Plan<'a> {
                     // An unchanged value keeps its source offset, so anything
                     // that points into it (an embedded MakerNote, vendor data)
                     // stays valid.
-                    let pin = pinned_at(layout_source, entry.source, &bytes);
+                    let pin = pinned_at(layout_source, entry.source, &bytes, anchor);
                     entries.push(Out {
                         id: tag.id(),
                         ty,
@@ -677,7 +681,7 @@ impl<'a> Plan<'a> {
         }
         let thumbnail_pin = thumbnail.and_then(|jpeg| {
             let at = layout.and_then(|l| l.thumbnail)?;
-            pinned_at(layout_source, Some(at), jpeg)
+            pinned_at(layout_source, Some(at), jpeg, anchor)
         });
         if let (Some(at), Some(jpeg)) = (thumbnail_pin, thumbnail) {
             held.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
