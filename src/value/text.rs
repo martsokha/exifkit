@@ -58,7 +58,8 @@ impl TryFrom<EncodedTextRepr> for EncodedText {
 
     /// Refuses parts that the bytes they store do not parse back to (an
     /// `Invalid` value shorter than a prefix, or one whose bytes start with
-    /// a valid prefix).
+    /// a valid prefix). The encoding is checked against the prefix, not the
+    /// text: a read keeps bytes its encoding does not allow.
     fn try_from(repr: EncodedTextRepr) -> Result<Self, Self::Error> {
         let text = Self::from_parts(repr.encoding, repr.data, repr.order);
         match Self::parse(&text.to_bytes(), text.order) {

@@ -126,14 +126,17 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   as a read leaves it. `Offset` and `SubSec` are the text the tags hold
   (`"+09:00"`, `"05"`), and only that exact text is read back. In a text
   format a NaN or infinite float is its bit pattern in hex, so it survives
-  with its payload; a binary format carries the float itself. `EncodedText`
-  must match its encoding.
+  with its payload; a binary format carries the float itself. An
+  `EncodedText`'s encoding must match the prefix its bytes would carry;
+  the text itself is not checked, since a read keeps bytes its encoding
+  does not allow (an `Ascii` comment with byte 255, say).
 - `jiff`: conversions between `DateTime` and `jiff`'s `civil::DateTime`,
   `Timestamp` and `ZonedDateTime` (the last two need the offset, else
   `ValueError::NoOffset`), and between `Offset` and `tz::Offset`. A
   conversion that would lose something fails (a year past 9999 with
   `ValueError::OutOfRange`), except that `civil::DateTime`, having no
-  offset, leaves it out, and a leap second becomes 59, as in `jiff`.
+  offset, leaves it out, a `ZonedDateTime`'s time-zone name is not
+  recorded (only its offset), and a leap second becomes 59, as in `jiff`.
   `SubSec::from_nanos` gives the fewest digits.
 - Both build without `std`.
 
