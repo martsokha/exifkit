@@ -10,6 +10,7 @@ use crate::value::{Rational, Value, ValueError};
 
 /// Which surface an altitude is measured from: sea level or the ellipsoid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum AltitudeDatum {
     /// The ellipsoidal surface of the geodetic system (what GNSS reports).
@@ -20,8 +21,10 @@ pub enum AltitudeDatum {
 
 /// An altitude in meters, with the surface it is measured from.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Altitude {
     /// Meters above (positive) or below (negative) the datum.
+    #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
     pub meters: f64,
     /// The surface the altitude is measured from.
     pub datum: AltitudeDatum,

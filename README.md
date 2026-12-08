@@ -157,9 +157,8 @@ It is copyrighted, so it is not included in this repository.
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |
-| `serde`      | no      | Reserved: `Serialize`/`Deserialize` for the model    |
-| `jiff`       | no      | Reserved: conversions to and from `jiff` types       |
-| `chrono`     | no      | Reserved: conversions to and from `chrono` types     |
+| `serde`      | no      | `Serialize`/`Deserialize` for the model, values, tags, diagnostics and blocks |
+| `jiff`       | no      | Conversions between `DateTime`/`Offset` and `jiff`'s `civil::DateTime`, `Timestamp`, `ZonedDateTime` and `tz::Offset` |
 
 ## Changelog
 

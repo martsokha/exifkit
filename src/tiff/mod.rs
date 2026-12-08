@@ -19,6 +19,7 @@ use crate::error::{Error, Result};
 
 /// Byte order of a TIFF structure: little-endian `II` or big-endian `MM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ByteOrder {
     /// `II`: little-endian (Intel).
     LittleEndian,
@@ -81,6 +82,7 @@ impl ByteOrder {
 
 /// The field type of an IFD entry, from BYTE to the Exif 3.0 UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Type {
     /// 1: 8-bit unsigned integer.

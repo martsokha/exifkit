@@ -14,6 +14,7 @@ use crate::value::{FromValue, Value};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum IfdKind {
     /// IFD0: the primary image.
@@ -37,14 +38,17 @@ pub enum IfdKind {
 /// Equality compares the tag and value, not where the value sat in the
 /// source.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
     pub(crate) tag: Tag,
     pub(crate) value: Value,
     /// Offset of the value's data in the source block, if it was out of line.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) source: Option<u32>,
     /// Where the value sat in the source block: its data's range, inside
     /// the entry itself for an inline value. What identifies the entry to a
     /// strip, which removes it by the block it listed.
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) at: Option<core::ops::Range<u64>>,
 }
 
@@ -109,12 +113,83 @@ impl fmt::Display for Entry {
 /// Equality compares content (kind, parent, entries, duplicates), not the
 /// offset the IFD was read from.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "IfdRepr"))]
 pub struct Ifd {
     pub(crate) kind: IfdKind,
     pub(crate) parent: Option<IfdKind>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) offset: Option<u32>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) duplicates: Vec<Entry>,
+}
+
+/// An [`Ifd`] as serialized, checked before it becomes one.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct IfdRepr {
+    kind: IfdKind,
+    parent: Option<IfdKind>,
+    entries: Vec<Entry>,
+    duplicates: Vec<Entry>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<IfdRepr> for Ifd {
+    type Error = &'static str;
+
+    /// Refuses what a read never gives and the writer cannot place: an
+    /// entry of another namespace (a GPS tag in IFD0, say), an IFD pointer,
+    /// an unknown value of a type a read decodes, a chain IFD
+    /// numbered below 2 (IFD0 and IFD1 have kinds of their own), a parent
+    /// other than the kind's own, or a SubIFD hanging off itself or an IFD
+    /// outside the main namespace. Sorts the entries, moving repeated tags
+    /// to the duplicates, as a read leaves them. Whether a SubIFD's parent
+    /// exists is checked with the whole model.
+    fn try_from(repr: IfdRepr) -> core::result::Result<Self, Self::Error> {
+        if matches!(repr.kind, IfdKind::Chain(n) if n < 2) {
+            return Err("a chain IFD is numbered from 2");
+        }
+        let parent_ok = match repr.kind {
+            IfdKind::SubIfd(_) => repr
+                .parent
+                .is_some_and(|parent| parent != repr.kind && parent.namespace() == Namespace::Main),
+            kind => repr.parent == kind.default_parent(),
+        };
+        if !parent_ok {
+            return Err("an IFD's parent is not one it can hang off");
+        }
+        let namespace = repr.kind.namespace();
+        for entry in repr.entries.iter().chain(&repr.duplicates) {
+            if entry.tag.namespace() != namespace {
+                return Err("an entry's tag belongs to another IFD's namespace");
+            }
+            // A read follows a pointer instead of keeping it; the writer
+            // writes its own.
+            if entry
+                .tag
+                .info()
+                .is_some_and(|info| matches!(info.role(), Role::Pointer(_)))
+            {
+                return Err("an entry is an IFD pointer, which the writer computes");
+            }
+            // A read gives an unknown value only for a type it cannot decode.
+            if let Value::Unknown { type_id, .. } = entry.value
+                && crate::tiff::Type::from_u16(type_id).is_some()
+            {
+                return Err("an unknown value has a type id a read decodes");
+            }
+        }
+        let mut ifd = Self {
+            kind: repr.kind,
+            parent: repr.parent,
+            offset: None,
+            entries: repr.entries,
+            duplicates: repr.duplicates,
+        };
+        ifd.normalize();
+        Ok(ifd)
+    }
 }
 
 impl PartialEq for Ifd {

@@ -13,6 +13,8 @@ use crate::tag::Tag;
 use crate::value::{FromValue, Value, ValueError};
 
 /// A UTC offset, as recorded by the `OffsetTime*` tags (`"+09:00"`).
+///
+/// With `serde`, it is the same text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Offset {
     minutes: i16,
@@ -78,6 +80,7 @@ impl fmt::Display for Offset {
 /// Fractional seconds, as recorded by the `SubSecTime*` tags.
 ///
 /// The digits are kept exactly: `"05"` (50 ms) and `"5"` (500 ms) differ.
+/// With `serde`, it is the same digits, as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubSec {
     value: u32,
@@ -104,6 +107,22 @@ impl SubSec {
         Ok(Some(Self { value, digits }))
     }
 
+    /// Creates sub-seconds from nanoseconds, in the fewest digits that hold
+    /// them (at least one): 500,000,000 is `"5"`, 50,000,000 is `"05"`.
+    /// Returns `None` for a second or more.
+    #[must_use]
+    pub const fn from_nanos(nanos: u32) -> Option<Self> {
+        if nanos >= 1_000_000_000 {
+            return None;
+        }
+        let (mut value, mut digits) = (nanos, 9);
+        while digits > 1 && value % 10 == 0 {
+            value /= 10;
+            digits -= 1;
+        }
+        Some(Self { value, digits })
+    }
+
     /// Returns the fraction in nanoseconds.
     #[must_use]
     pub fn nanos(self) -> u32 {
@@ -123,11 +142,68 @@ impl fmt::Display for SubSec {
     }
 }
 
+/// `Offset` and `SubSec` serialize as the text the tags hold, and only the
+/// text they write back is read: `"5 "` and `"+09:00\0"` are refused.
+#[cfg(feature = "serde")]
+mod text_serde {
+    use alloc::string::String;
+    use core::fmt::Display;
+
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Offset, SubSec};
+    use crate::value::ValueError;
+
+    /// Parses `text` with `parse`, and refuses it unless the value writes
+    /// it back exactly.
+    fn strict<'de, D, T>(
+        d: D,
+        parse: fn(&str) -> Result<Option<T>, ValueError>,
+    ) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Display,
+    {
+        let text = String::deserialize(d)?;
+        parse(&text)
+            .ok()
+            .flatten()
+            .filter(|value| alloc::format!("{value}") == text)
+            .ok_or_else(|| D::Error::custom(alloc::format!("invalid value {text:?}")))
+    }
+
+    impl Serialize for Offset {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_str(self)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Offset {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            strict(d, Offset::parse)
+        }
+    }
+
+    impl Serialize for SubSec {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_str(self)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SubSec {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            strict(d, SubSec::parse)
+        }
+    }
+}
+
 /// A date and time from the `DateTime*` tags, with sub-seconds and offset.
 ///
 /// The sub-seconds come from the matching `SubSecTime*` tag and the UTC
 /// offset from the matching `OffsetTime*` tag; either may be missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DateTime {
     /// Year, e.g. 2026.
     pub year: u16,

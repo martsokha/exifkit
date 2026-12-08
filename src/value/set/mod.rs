@@ -338,16 +338,7 @@ impl IntoValue for SubSec {
 /// The 8-byte character-code prefix, then the text.
 impl IntoValue for EncodedText {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
-        let prefix: &[u8; 8] = match self.encoding() {
-            TextEncoding::Ascii => b"ASCII\0\0\0",
-            TextEncoding::Unicode => b"UNICODE\0",
-            TextEncoding::Jis => b"JIS\0\0\0\0\0",
-            TextEncoding::Undefined => &[0; 8],
-            TextEncoding::Invalid => return Ok(Value::Undefined(self.data().to_vec())),
-        };
-        let mut bytes = prefix.to_vec();
-        bytes.extend_from_slice(self.data());
-        Ok(Value::Undefined(bytes))
+        Ok(Value::Undefined(self.to_bytes()))
     }
 }
 

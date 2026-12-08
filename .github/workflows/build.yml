@@ -145,7 +145,9 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-nostd-
 
       - name: Build without std
-        run: cargo build --no-default-features --target thumbv7em-none-eabihf
+        run: |
+          cargo build --no-default-features --target thumbv7em-none-eabihf
+          cargo build --no-default-features --features serde,jiff --target thumbv7em-none-eabihf
 
   wasm:
     name: wasm
@@ -178,6 +180,7 @@ jobs:
         run: |
           cargo build --target wasm32-unknown-unknown
           cargo build --target wasm32-unknown-unknown --features png-legacy
+          cargo build --target wasm32-unknown-unknown --features serde,jiff
 
   features:
     name: Features
@@ -209,7 +212,7 @@ jobs:
       # features they need (`required-features`) and are skipped otherwise.
       - name: Clippy and tests per feature
         run: |
-          for features in "" jpeg png png-legacy inflate webp tiff jxl jxl-brob std; do
+          for features in "" jpeg png png-legacy inflate webp tiff jxl jxl-brob std serde jiff "serde jiff std"; do
             echo "::group::--no-default-features --features '$features'"
             cargo clippy -p exifkit --all-targets --no-default-features --features "$features" -- -D warnings
             cargo test -p exifkit --lib --no-default-features --features "$features"

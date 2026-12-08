@@ -15,6 +15,7 @@ use crate::value::{Value, ValueError};
 
 /// The character code named by the 8-byte prefix of an encoded text value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TextEncoding {
     /// `"ASCII\0\0\0"`.
@@ -30,11 +31,42 @@ pub enum TextEncoding {
 }
 
 /// An encoded text value: an 8-byte character-code prefix, then the text.
+///
+/// With `serde`, a value read back must be one [`parse`](Self::parse)
+/// gives for the bytes it stores: an encoding that matches its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "EncodedTextRepr"))]
 pub struct EncodedText {
     encoding: TextEncoding,
     data: Vec<u8>,
     order: ByteOrder,
+}
+
+/// An [`EncodedText`] as serialized, checked before it becomes one.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct EncodedTextRepr {
+    encoding: TextEncoding,
+    data: Vec<u8>,
+    order: ByteOrder,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<EncodedTextRepr> for EncodedText {
+    type Error = &'static str;
+
+    /// Refuses parts that the bytes they store do not parse back to (an
+    /// `Invalid` value shorter than a prefix, or one whose bytes start with
+    /// a valid prefix). The encoding is checked against the prefix, not the
+    /// text: a read keeps bytes its encoding does not allow.
+    fn try_from(repr: EncodedTextRepr) -> Result<Self, Self::Error> {
+        let text = Self::from_parts(repr.encoding, repr.data, repr.order);
+        match Self::parse(&text.to_bytes(), text.order) {
+            Ok(parsed) if parsed == text => Ok(text),
+            _ => Err("the encoding does not match the text"),
+        }
+    }
 }
 
 impl EncodedText {
@@ -71,6 +103,21 @@ impl EncodedText {
             data,
             order,
         })
+    }
+
+    /// Returns the bytes the value stores: the prefix, then the text (the
+    /// whole value for [`TextEncoding::Invalid`]).
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let prefix: &[u8; 8] = match self.encoding {
+            TextEncoding::Ascii => b"ASCII\0\0\0",
+            TextEncoding::Unicode => b"UNICODE\0",
+            TextEncoding::Jis => b"JIS\0\0\0\0\0",
+            TextEncoding::Undefined => &[0; 8],
+            TextEncoding::Invalid => return self.data.clone(),
+        };
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(&self.data);
+        bytes
     }
 
     /// Assembles a value from its parts.
@@ -153,6 +200,7 @@ fn decode_utf16(data: &[u8], order: ByteOrder) -> String {
 
 /// The `Copyright` tag: photographer and editor copyright, NUL separated.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Copyright {
     /// The photographer's copyright notice.
     pub photographer: Option<String>,

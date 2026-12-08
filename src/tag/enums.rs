@@ -10,7 +10,13 @@ use crate::value::{FromValue, IntoValue, Value, ValueError};
 /// Typed values of the `Compression` tag, undefined ones included.
 ///
 /// The values of [`Tag::COMPRESSION`](crate::tag::Tag::COMPRESSION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Compression {
     /// Uncompressed (1).
@@ -147,7 +153,13 @@ impl fmt::Display for Compression {
 /// Typed values of the `PhotometricInterpretation` tag, undefined ones included.
 ///
 /// The values of [`Tag::PHOTOMETRIC_INTERPRETATION`](crate::tag::Tag::PHOTOMETRIC_INTERPRETATION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum PhotometricInterpretation {
     /// White is zero (0).
@@ -284,7 +296,13 @@ impl fmt::Display for PhotometricInterpretation {
 /// Typed values of the `Orientation` tag, undefined ones included.
 ///
 /// The values of [`Tag::ORIENTATION`](crate::tag::Tag::ORIENTATION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Orientation {
     /// Horizontal (normal) (1).
@@ -409,7 +427,13 @@ impl fmt::Display for Orientation {
 /// Typed values of the `PlanarConfiguration` tag, undefined ones included.
 ///
 /// The values of [`Tag::PLANAR_CONFIGURATION`](crate::tag::Tag::PLANAR_CONFIGURATION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum PlanarConfiguration {
     /// Chunky (interleaved) (1).
@@ -496,7 +520,13 @@ impl fmt::Display for PlanarConfiguration {
 /// Typed values of the two `ResolutionUnit` tags, undefined ones included.
 ///
 /// Used by [`Tag::RESOLUTION_UNIT`](crate::tag::Tag::RESOLUTION_UNIT), [`Tag::FOCAL_PLANE_RESOLUTION_UNIT`](crate::tag::Tag::FOCAL_PLANE_RESOLUTION_UNIT).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum ResolutionUnit {
     /// No absolute unit (1).
@@ -588,7 +618,13 @@ impl fmt::Display for ResolutionUnit {
 /// Typed values of the `YCbCrPositioning` tag, undefined ones included.
 ///
 /// The values of [`Tag::Y_CB_CR_POSITIONING`](crate::tag::Tag::Y_CB_CR_POSITIONING).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum YCbCrPositioning {
     /// Centered (1).
@@ -674,7 +710,13 @@ impl fmt::Display for YCbCrPositioning {
 /// Typed values of the `ExposureProgram` tag, undefined ones included.
 ///
 /// The values of [`Tag::EXPOSURE_PROGRAM`](crate::tag::Tag::EXPOSURE_PROGRAM).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum ExposureProgram {
     /// Not defined (0).
@@ -805,7 +847,13 @@ impl fmt::Display for ExposureProgram {
 /// Typed values of the `SensitivityType` tag, undefined ones included.
 ///
 /// The values of [`Tag::SENSITIVITY_TYPE`](crate::tag::Tag::SENSITIVITY_TYPE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum SensitivityType {
     /// Unknown (0).
@@ -930,7 +978,13 @@ impl fmt::Display for SensitivityType {
 /// Typed values of the `MeteringMode` tag, undefined ones included.
 ///
 /// The values of [`Tag::METERING_MODE`](crate::tag::Tag::METERING_MODE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum MeteringMode {
     /// Unknown (0).
@@ -1055,7 +1109,13 @@ impl fmt::Display for MeteringMode {
 /// Typed values of the `LightSource` tag, undefined ones included.
 ///
 /// The values of [`Tag::LIGHT_SOURCE`](crate::tag::Tag::LIGHT_SOURCE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum LightSource {
     /// Unknown (0).
@@ -1324,7 +1384,13 @@ impl fmt::Display for LightSource {
 /// Typed values of the `ColorSpace` tag, undefined ones included.
 ///
 /// The values of [`Tag::COLOR_SPACE`](crate::tag::Tag::COLOR_SPACE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum ColorSpace {
     /// sRGB (1).
@@ -1410,7 +1476,13 @@ impl fmt::Display for ColorSpace {
 /// Typed values of the `SensingMethod` tag, undefined ones included.
 ///
 /// The values of [`Tag::SENSING_METHOD`](crate::tag::Tag::SENSING_METHOD).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum SensingMethod {
     /// Not defined (1).
@@ -1529,7 +1601,13 @@ impl fmt::Display for SensingMethod {
 /// Typed values of the `FileSource` tag, undefined ones included.
 ///
 /// The values of [`Tag::FILE_SOURCE`](crate::tag::Tag::FILE_SOURCE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum FileSource {
     /// Others (0).
@@ -1630,7 +1708,13 @@ impl fmt::Display for FileSource {
 /// Typed values of the `SceneType` tag, undefined ones included.
 ///
 /// The values of [`Tag::SCENE_TYPE`](crate::tag::Tag::SCENE_TYPE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum SceneType {
     /// Directly photographed (1).
@@ -1711,7 +1795,13 @@ impl fmt::Display for SceneType {
 /// Typed values of the `CustomRendered` tag, undefined ones included.
 ///
 /// The values of [`Tag::CUSTOM_RENDERED`](crate::tag::Tag::CUSTOM_RENDERED).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum CustomRendered {
     /// Normal process (0).
@@ -1798,7 +1888,13 @@ impl fmt::Display for CustomRendered {
 /// Typed values of the `ExposureMode` tag, undefined ones included.
 ///
 /// The values of [`Tag::EXPOSURE_MODE`](crate::tag::Tag::EXPOSURE_MODE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum ExposureMode {
     /// Auto exposure (0).
@@ -1893,7 +1989,13 @@ impl fmt::Display for ExposureMode {
 /// Typed values of the `WhiteBalance` tag, undefined ones included.
 ///
 /// The values of [`Tag::WHITE_BALANCE`](crate::tag::Tag::WHITE_BALANCE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum WhiteBalance {
     /// Auto white balance (0).
@@ -1980,7 +2082,13 @@ impl fmt::Display for WhiteBalance {
 /// Typed values of the `SceneCaptureType` tag, undefined ones included.
 ///
 /// The values of [`Tag::SCENE_CAPTURE_TYPE`](crate::tag::Tag::SCENE_CAPTURE_TYPE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum SceneCaptureType {
     /// Standard (0).
@@ -2081,7 +2189,13 @@ impl fmt::Display for SceneCaptureType {
 /// Typed values of the `GainControl` tag, undefined ones included.
 ///
 /// The values of [`Tag::GAIN_CONTROL`](crate::tag::Tag::GAIN_CONTROL).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum GainControl {
     /// None (0).
@@ -2188,7 +2302,13 @@ impl fmt::Display for GainControl {
 /// Typed values of the `Contrast` tag, undefined ones included.
 ///
 /// The values of [`Tag::CONTRAST`](crate::tag::Tag::CONTRAST).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Contrast {
     /// Normal (0).
@@ -2279,7 +2399,13 @@ impl fmt::Display for Contrast {
 /// Typed values of the `Saturation` tag, undefined ones included.
 ///
 /// The values of [`Tag::SATURATION`](crate::tag::Tag::SATURATION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Saturation {
     /// Normal (0).
@@ -2371,7 +2497,13 @@ impl fmt::Display for Saturation {
 /// Typed values of the `Sharpness` tag, undefined ones included.
 ///
 /// The values of [`Tag::SHARPNESS`](crate::tag::Tag::SHARPNESS).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Sharpness {
     /// Normal (0).
@@ -2462,7 +2594,13 @@ impl fmt::Display for Sharpness {
 /// Typed values of the `SubjectDistanceRange` tag, undefined ones included.
 ///
 /// The values of [`Tag::SUBJECT_DISTANCE_RANGE`](crate::tag::Tag::SUBJECT_DISTANCE_RANGE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum SubjectDistanceRange {
     /// Unknown (0).
@@ -2563,7 +2701,13 @@ impl fmt::Display for SubjectDistanceRange {
 /// Typed values of the three `Correction` tags, undefined ones included.
 ///
 /// Used by [`Tag::DISTORTION_CORRECTION`](crate::tag::Tag::DISTORTION_CORRECTION), [`Tag::CHROMATIC_ABERRATION_CORRECTION`](crate::tag::Tag::CHROMATIC_ABERRATION_CORRECTION), [`Tag::SHADING_CORRECTION`](crate::tag::Tag::SHADING_CORRECTION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum Correction {
     /// Not applied (0).
@@ -2649,7 +2793,13 @@ impl fmt::Display for Correction {
 /// Typed values of the `NoiseReduction` tag, undefined ones included.
 ///
 /// The values of [`Tag::NOISE_REDUCTION`](crate::tag::Tag::NOISE_REDUCTION).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum NoiseReduction {
     /// Not applied (0).
@@ -2750,7 +2900,13 @@ impl fmt::Display for NoiseReduction {
 /// Typed values of the `GPSAltitudeRef` tag, undefined ones included.
 ///
 /// The values of [`Tag::GPS_ALTITUDE_REF`](crate::tag::Tag::GPS_ALTITUDE_REF).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum AltitudeRef {
     /// Positive ellipsoidal height (at or above the ellipsoidal surface) (0).
@@ -2861,7 +3017,13 @@ impl fmt::Display for AltitudeRef {
 /// Typed values of the `CompositeImage` tag, undefined ones included.
 ///
 /// The values of [`Tag::COMPOSITE_IMAGE`](crate::tag::Tag::COMPOSITE_IMAGE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 #[non_exhaustive]
 pub enum CompositeImage {
     /// Unknown (0).
