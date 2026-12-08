@@ -139,7 +139,8 @@ impl TryFrom<IfdRepr> for Ifd {
     type Error = &'static str;
 
     /// Refuses what a read never gives and the writer cannot place: an
-    /// entry of another namespace (a GPS tag in IFD0, say), a chain IFD
+    /// entry of another namespace (a GPS tag in IFD0, say), an IFD pointer,
+    /// an unknown value of a type a read decodes, a chain IFD
     /// numbered below 2 (IFD0 and IFD1 have kinds of their own), a parent
     /// other than the kind's own, or a SubIFD hanging off itself or an IFD
     /// outside the main namespace. Sorts the entries, moving repeated tags
@@ -159,13 +160,25 @@ impl TryFrom<IfdRepr> for Ifd {
             return Err("an IFD's parent is not one it can hang off");
         }
         let namespace = repr.kind.namespace();
-        if repr
-            .entries
-            .iter()
-            .chain(&repr.duplicates)
-            .any(|entry| entry.tag.namespace() != namespace)
-        {
-            return Err("an entry's tag belongs to another IFD's namespace");
+        for entry in repr.entries.iter().chain(&repr.duplicates) {
+            if entry.tag.namespace() != namespace {
+                return Err("an entry's tag belongs to another IFD's namespace");
+            }
+            // A read follows a pointer instead of keeping it; the writer
+            // writes its own.
+            if entry
+                .tag
+                .info()
+                .is_some_and(|info| matches!(info.role(), Role::Pointer(_)))
+            {
+                return Err("an entry is an IFD pointer, which the writer computes");
+            }
+            // A read gives an unknown value only for a type it cannot decode.
+            if let Value::Unknown { type_id, .. } = entry.value
+                && crate::tiff::Type::from_u16(type_id).is_some()
+            {
+                return Err("an unknown value has a type id a read decodes");
+            }
         }
         let mut ifd = Self {
             kind: repr.kind,

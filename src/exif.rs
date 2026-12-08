@@ -47,11 +47,15 @@ struct ExifRepr {
 impl TryFrom<ExifRepr> for Exif {
     type Error = &'static str;
 
-    /// Refuses two IFDs of the same kind, and a SubIFD whose parent is not
-    /// in the model (IFD0 always is: the writer writes it) or that leads
-    /// back to itself. Sorts the IFDs as a read does, and gives a
-    /// thumbnail its IFD1, as [`Exif::set_thumbnail`] does.
+    /// Refuses two IFDs of the same kind, a page of the IFD0 chain whose
+    /// predecessor is not in the model, and a SubIFD whose parent is not
+    /// (IFD0 always is: the writer writes it) or that leads back to itself.
+    /// Sorts the IFDs as a read does, and gives a thumbnail its IFD1, as
+    /// [`Exif::set_thumbnail`] does.
     fn try_from(mut repr: ExifRepr) -> core::result::Result<Self, Self::Error> {
+        if repr.thumbnail.is_some() && !repr.ifds.iter().any(|ifd| ifd.kind == IfdKind::Thumbnail) {
+            repr.ifds.push(Ifd::new(IfdKind::Thumbnail));
+        }
         repr.ifds.sort_by_key(Ifd::kind);
         if repr
             .ifds
@@ -60,24 +64,56 @@ impl TryFrom<ExifRepr> for Exif {
         {
             return Err("two IFDs of the same kind");
         }
-        let find = |kind: IfdKind| repr.ifds.iter().find(|ifd| ifd.kind == kind);
-        for ifd in &repr.ifds {
-            // Up the SubIFD parents: each must exist, and there are at most
-            // as many steps as IFDs unless they loop.
-            let mut kind = ifd.kind;
-            let mut steps = 0;
-            while let IfdKind::SubIfd(_) = kind {
-                let Some(parent) = find(kind)
-                    .and_then(|ifd| ifd.parent)
-                    .filter(|&p| p == IfdKind::Primary || find(p).is_some())
-                else {
-                    return Err("a SubIFD's parent is not in the model");
-                };
-                steps += 1;
-                if steps > repr.ifds.len() {
-                    return Err("SubIFD parents loop");
+        let ifds = &repr.ifds;
+        let index = |kind: IfdKind| ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok();
+        for ifd in ifds {
+            // The writer links each page to the one before it.
+            let before = match ifd.kind {
+                IfdKind::Chain(2) => IfdKind::Thumbnail,
+                IfdKind::Chain(n) => IfdKind::Chain(n.saturating_sub(1)),
+                _ => continue,
+            };
+            if index(before).is_none() {
+                return Err("a chain IFD's predecessor is not in the model");
+            }
+        }
+        // Up the SubIFD parents: each must exist, and the walk must not come
+        // back to an IFD on its own path. Each IFD is walked once.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Seen {
+            No,
+            OnPath,
+            Checked,
+        }
+        let mut seen = alloc::vec![Seen::No; ifds.len()];
+        let mut path = Vec::new();
+        for start in 0..ifds.len() {
+            let mut at = start;
+            while let Some(ifd) = ifds.get(at)
+                && let IfdKind::SubIfd(_) = ifd.kind
+            {
+                match seen.get(at) {
+                    Some(Seen::Checked) => break,
+                    Some(Seen::OnPath) => return Err("SubIFD parents loop"),
+                    _ => {}
                 }
-                kind = parent;
+                if let Some(slot) = seen.get_mut(at) {
+                    *slot = Seen::OnPath;
+                }
+                path.push(at);
+                match ifd.parent {
+                    Some(IfdKind::Primary) => break,
+                    parent => {
+                        at = parent
+                            .and_then(index)
+                            .ok_or("a SubIFD's parent is not in the model")?;
+                    }
+                }
+            }
+            for i in path.drain(..) {
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = Seen::Checked;
+                }
             }
         }
         let mut exif = Self {
@@ -933,9 +969,16 @@ mod serde_tests {
     #[test]
     fn ifds_and_entries_come_back_sorted() {
         let mut json = serde_json::to_value(photo()).unwrap();
-        json["ifds"].as_array_mut().unwrap().reverse();
-        let entries = json["ifds"][2]["entries"].as_array_mut().unwrap();
+        let ifds = json["ifds"].as_array_mut().unwrap();
+        ifds.reverse();
+        let primary = ifds
+            .iter_mut()
+            .find(|ifd| ifd["kind"] == "Primary")
+            .unwrap();
+        let entries = primary["entries"].as_array_mut().unwrap();
+        assert!(entries.len() > 1);
         entries.reverse();
+        assert!(entries[0]["tag"]["id"].as_u64() > entries[1]["tag"]["id"].as_u64());
         let back: Exif = serde_json::from_value(json).unwrap();
         assert_eq!(back, photo());
     }
@@ -1061,6 +1104,81 @@ mod serde_tests {
         ifds.push(ifd(json!({ "SubIfd": 1 }), json!({ "SubIfd": 0 })));
         ifds.push(ifd(json!({ "Chain": 2 }), json!(null)));
         serde_json::from_value::<Exif>(json).unwrap();
+
+        // A page after a gap in the chain: the writer cannot link it.
+        refused(ifd(json!({ "Chain": 3 }), json!(null)), "predecessor");
+        let mut json = serde_json::to_value(Exif::new()).unwrap();
+        json["ifds"]
+            .as_array_mut()
+            .unwrap()
+            .push(ifd(json!({ "Chain": 2 }), json!(null)));
+        let err = serde_json::from_value::<Exif>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("predecessor"), "{err}");
+    }
+
+    #[test]
+    fn entries_a_read_never_gives_are_refused() {
+        use serde_json::json;
+
+        let primary = |entry| {
+            let mut json = serde_json::to_value(photo()).unwrap();
+            json["ifds"][0]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry);
+            serde_json::from_value::<Exif>(json).map_err(|e| e.to_string())
+        };
+        let unknown = |type_id: u16| {
+            json!({
+                "tag": { "ns": "Main", "id": 0xC123 },
+                "value": { "Unknown": { "type_id": type_id, "count": 1, "field": [0, 0, 0, 0] } },
+            })
+        };
+        let err = primary(json!({
+            "tag": { "ns": "Main", "id": 0x8769 },
+            "value": { "Long": [26] },
+        }))
+        .unwrap_err();
+        assert!(err.contains("pointer"), "{err}");
+        let err = primary(unknown(3)).unwrap_err();
+        assert!(err.contains("type id"), "{err}");
+        // A type id a read cannot decode is what `Unknown` is for.
+        primary(unknown(99)).unwrap();
+    }
+
+    #[test]
+    fn a_thumbnails_ifd1_can_be_a_subifd_parent() {
+        let json = serde_json::json!({
+            "byte_order": "LittleEndian",
+            "ifds": [ifd(serde_json::json!({ "SubIfd": 0 }), serde_json::json!("Thumbnail"))],
+            "thumbnail": [255, 216, 255, 217],
+        });
+        let exif: Exif = serde_json::from_value(json).unwrap();
+        assert!(exif.ifd(IfdKind::Thumbnail).is_some());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_long_subifd_chain_is_checked_quickly() {
+        // Each SubIFD hangs off the one before: walking every path anew
+        // would take millions of steps.
+        let mut json = serde_json::to_value(Exif::new()).unwrap();
+        let ifds = json["ifds"].as_array_mut().unwrap();
+        ifds.push(ifd(
+            serde_json::json!({ "SubIfd": 0 }),
+            serde_json::json!("Primary"),
+        ));
+        for n in 1..3000u16 {
+            ifds.push(ifd(
+                serde_json::json!({ "SubIfd": n }),
+                serde_json::json!({ "SubIfd": n - 1 }),
+            ));
+        }
+        let started = std::time::Instant::now();
+        serde_json::from_value::<Exif>(json).unwrap();
+        assert!(started.elapsed() < core::time::Duration::from_secs(1));
     }
 
     #[test]

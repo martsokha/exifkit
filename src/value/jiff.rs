@@ -7,9 +7,11 @@
 //! | [`DateTime`] | [`civil::DateTime`] | the wall-clock time; the offset is not used |
 //! | [`DateTime`] | [`Timestamp`], [`ZonedDateTime`] | needs the offset |
 //!
-//! A conversion that would lose something fails instead. Two exceptions,
-//! both jiff's own conventions: a leap second (second 60) becomes 59, and a
-//! [`Timestamp`] becomes a date and time in UTC.
+//! A conversion that would lose something fails instead, with three
+//! exceptions. A [`civil::DateTime`] has no offset, so converting to one
+//! leaves the offset out. The other two are jiff's own conventions: a leap
+//! second (second 60) becomes 59, and a [`Timestamp`] becomes a date and
+//! time in UTC.
 
 use ::jiff::tz::{self, TimeZone};
 use ::jiff::{Timestamp, ZonedDateTime, civil};

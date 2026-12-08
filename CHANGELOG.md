@@ -132,7 +132,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Timestamp` and `ZonedDateTime` (the last two need the offset, else
   `ValueError::NoOffset`), and between `Offset` and `tz::Offset`. A
   conversion that would lose something fails (a year past 9999 with
-  `ValueError::OutOfRange`); a leap second becomes 59, as in `jiff`.
+  `ValueError::OutOfRange`), except that `civil::DateTime`, having no
+  offset, leaves it out, and a leap second becomes 59, as in `jiff`.
   `SubSec::from_nanos` gives the fewest digits.
 - Both build without `std`.
 

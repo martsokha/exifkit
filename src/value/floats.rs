@@ -97,6 +97,12 @@ impl<'de, F: Float> Deserialize<'de> for Kept<F> {
             return F::deserialize(d).map(Self);
         }
         match Written::deserialize(d)? {
+            // Some text formats parse `inf` and `nan` as numbers; the
+            // contract writes them as bits, which keeps a NaN's payload.
+            Written::Number(n) if !n.is_finite() => Err(D::Error::custom(format!(
+                "{n} must be written as 0x and {} lowercase hex digits",
+                F::DIGITS
+            ))),
             Written::Number(n) => F::from_f64(n)
                 .map(Self)
                 .ok_or_else(|| D::Error::custom(format!("{n} is too large for the float"))),
@@ -153,5 +159,23 @@ pub(crate) mod one {
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>, F: Float>(d: D) -> Result<F, D::Error> {
         Ok(Kept::deserialize(d)?.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error;
+
+    use super::Kept;
+
+    #[test]
+    fn non_finite_numbers_are_refused_in_text() {
+        let read =
+            |n: f64| Kept::<f64>::deserialize(IntoDeserializer::<Error>::into_deserializer(n));
+        assert!(read(1.5).is_ok());
+        assert!(read(f64::INFINITY).is_err());
+        assert!(read(f64::NAN).is_err());
     }
 }
