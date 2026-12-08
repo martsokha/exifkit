@@ -15,10 +15,10 @@ use super::{ExifWriter, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
-use crate::ifd::IfdKind;
+use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type};
-use crate::value::FromValue;
+use crate::value::{FromValue, Value};
 
 /// Where an entry's value comes from.
 enum Data {
@@ -220,35 +220,26 @@ impl Exif {
     }
 
     /// The source ranges the model's offset/length pairs reference,
-    /// duplicate tags included, within `[Header::LEN, source_len)`; sorted
-    /// and merged. Copies of a pair match up in file order when they are as
-    /// many, else only the first copies, the pair readers use, do: an
-    /// unpaired offset has no known extent.
+    /// duplicate tags included, within `[Header::LEN, source_len)` (a range
+    /// running past the end is cut there); sorted and merged. Copies of a
+    /// pair match up in file order when they are as many, else only the
+    /// first copies, the pair readers use, do: an unpaired offset has no
+    /// known extent.
     pub(crate) fn referenced(&self, source_len: u32) -> Vec<Range<u32>> {
         let mut ranges = Vec::new();
         for ifd in self.ifds() {
-            let copies = |tag: Tag| -> Vec<Vec<u32>> {
-                ifd.entry(tag)
-                    .into_iter()
-                    .chain(ifd.duplicates.iter().filter(|e| e.tag == tag))
-                    .map(|e| Vec::<u32>::from_value(e.value()).unwrap_or_default())
-                    .collect()
-            };
             for (offsets_tag, lengths_tag) in DATA_PAIRS {
-                let offsets = copies(offsets_tag);
-                let lengths = copies(lengths_tag);
+                let offsets: Vec<&Entry> = copies(ifd, offsets_tag).collect();
+                let lengths: Vec<&Entry> = copies(ifd, lengths_tag).collect();
                 let pairs = if offsets.len() == lengths.len() {
                     offsets.len()
                 } else {
                     1
                 };
                 for (offsets, lengths) in offsets.iter().zip(&lengths).take(pairs) {
-                    for (&at, &len) in offsets.iter().zip(lengths) {
-                        if let Some(end) = at.checked_add(len)
-                            && at as usize >= Header::LEN
-                            && at < end
-                            && end <= source_len
-                        {
+                    for (at, len) in u32s(offsets.value()).zip(u32s(lengths.value())) {
+                        let end = at.saturating_add(len).min(source_len);
+                        if at as usize >= Header::LEN && at < end {
                             ranges.push(at..end);
                         }
                     }
@@ -259,8 +250,42 @@ impl Exif {
     }
 }
 
+/// How many ranges [`Exif::referenced`] can collect from `ifds`, at most:
+/// what reading charges before collecting them.
+pub(crate) fn reference_count<'a>(ifds: impl Iterator<Item = &'a crate::ifd::Ifd>) -> usize {
+    ifds.map(|ifd| {
+        DATA_PAIRS
+            .iter()
+            .flat_map(|&(offsets_tag, _)| copies(ifd, offsets_tag))
+            .map(|entry| u32s(entry.value()).count())
+            .sum::<usize>()
+    })
+    .sum()
+}
+
+/// Every copy of `tag` in `ifd`: the kept entry, then its duplicates in
+/// file order.
+fn copies(ifd: &crate::ifd::Ifd, tag: Tag) -> impl Iterator<Item = &Entry> {
+    ifd.entry(tag)
+        .into_iter()
+        .chain(ifd.duplicates.iter().filter(move |e| e.tag == tag))
+}
+
+/// The values of a SHORT or LONG entry, as `u32`s; nothing for another type.
+fn u32s(value: &Value) -> impl Iterator<Item = u32> + '_ {
+    let (shorts, longs): (&[u16], &[u32]) = match value {
+        Value::Short(v) => (v, &[]),
+        Value::Long(v) => (&[], v),
+        _ => (&[], &[]),
+    };
+    shorts
+        .iter()
+        .map(|&v| u32::from(v))
+        .chain(longs.iter().copied())
+}
+
 /// The parts of `from` not in `minus`; both sorted and merged.
-fn subtract(from: &[Range<u32>], minus: &[Range<u32>]) -> Vec<Range<u32>> {
+fn subtract<T: Copy + Ord>(from: &[Range<T>], minus: &[Range<T>]) -> Vec<Range<T>> {
     let mut out = Vec::new();
     let mut cut = minus.iter().peekable();
     for range in from {
@@ -426,12 +451,17 @@ impl<'a> Plan<'a> {
             }
             (None, _) => Vec::new(),
         };
+        // What is copied from the source as is: merged, since references
+        // may overlap. Bytes written at their source offset (an unchanged
+        // value or thumbnail) are taken out below, once known.
         let copies: Vec<Range<u64>> = match source {
-            Some(source) => reserved
-                .iter()
-                .filter(|r| r.end <= source.len())
-                .cloned()
-                .collect(),
+            Some(source) => crate::exif::merge_ranges(
+                reserved
+                    .iter()
+                    .filter(|r| r.end <= source.len())
+                    .cloned()
+                    .collect(),
+            ),
             None => Vec::new(),
         };
 
@@ -635,11 +665,13 @@ impl<'a> Plan<'a> {
             });
         }
 
-        // Pinned values and an unchanged thumbnail keep their offsets.
+        // Pinned values and an unchanged thumbnail keep their offsets. They
+        // are written, so they are not copied too.
+        let mut held = Vec::new();
         for node in &nodes {
             for entry in &node.entries {
                 if let Some(at) = entry.pin {
-                    reserved.push(at..at.saturating_add(entry.byte_len()));
+                    held.push(at..at.saturating_add(entry.byte_len()));
                 }
             }
         }
@@ -648,8 +680,11 @@ impl<'a> Plan<'a> {
             pinned_at(layout_source, Some(at), jpeg)
         });
         if let (Some(at), Some(jpeg)) = (thumbnail_pin, thumbnail) {
-            reserved.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
+            held.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
         }
+        let held = crate::exif::merge_ranges(held);
+        let copies = subtract(&copies, &held);
+        reserved.extend(held);
         reserved.sort_by_key(|r| r.start);
 
         // Layout.

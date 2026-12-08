@@ -101,6 +101,14 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.renumber_sub_ifds();
         self.choose_maker_note();
+        // The ranges the data references cover, charged like any decoded
+        // value; past the budget, none are recorded, so a removed
+        // reference's data is kept rather than guessed at.
+        let count = crate::write::reference_count(self.ifds.values());
+        let track = self.charge(
+            count.saturating_mul(core::mem::size_of::<core::ops::Range<u32>>()),
+            IfdKind::Primary,
+        );
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
@@ -116,9 +124,11 @@ impl<'a, 'o> Walker<'a, 'o> {
                 referenced: Vec::new(),
             }),
         };
-        let referenced = exif.referenced(u32::try_from(self.reader.len()).unwrap_or(u32::MAX));
-        if let Some(layout) = &mut exif.layout {
-            layout.referenced = referenced;
+        if track {
+            let referenced = exif.referenced(u32::try_from(self.reader.len()).unwrap_or(u32::MAX));
+            if let Some(layout) = &mut exif.layout {
+                layout.referenced = referenced;
+            }
         }
         (exif, self.diagnostics)
     }

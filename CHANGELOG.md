@@ -90,10 +90,14 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   not understand keep their offsets. On 122 real files, ExifTool reads an
   edited file exactly like the original apart from the edit.
 - Removed values are zeroed, and so is the data of a removed reference (an
-  unextracted thumbnail, strips), however it was removed.
-  `ExifWriter::preserve_unreferenced(false)` also zeroes every other byte
-  of the old block the model does not reference, such as data an earlier
-  tool unlinked but left behind: for redaction. (#25)
+  unextracted thumbnail, strips), however it was removed. Where an IFD
+  repeats a reference with more offsets than lengths, only the first pair
+  has a known extent, so the other offsets' data stays.
+  `ExifWriter::preserve_unreferenced(false)` zeroes that too, and every
+  other byte of the old block the model does not reference, such as data
+  an earlier tool unlinked but left behind: for redaction. It also loses
+  vendor data that only the MakerNote's own offsets reach, so drop the
+  MakerNote when redacting. (#25)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
 - A TIFF file is rewritten only from metadata read from it: a model from

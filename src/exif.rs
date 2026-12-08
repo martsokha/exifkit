@@ -147,17 +147,30 @@ pub(crate) struct SourceLayout {
     pub(crate) referenced: Vec<core::ops::Range<u32>>,
 }
 
-/// Sorts `ranges` and merges the ones that overlap or touch.
-pub(crate) fn merge_ranges(mut ranges: Vec<core::ops::Range<u32>>) -> Vec<core::ops::Range<u32>> {
+/// Sorts `ranges` and merges the ones that overlap or touch, in place: the
+/// result holds no more memory than its ranges need.
+pub(crate) fn merge_ranges<T: Copy + Ord>(
+    mut ranges: Vec<core::ops::Range<T>>,
+) -> Vec<core::ops::Range<T>> {
     ranges.sort_by_key(|r| r.start);
-    let mut merged: Vec<core::ops::Range<u32>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
+    let mut kept: usize = 0;
+    for i in 0..ranges.len() {
+        let Some(&core::ops::Range { start, end }) = ranges.get(i) else {
+            break;
+        };
+        match kept.checked_sub(1).and_then(|last| ranges.get_mut(last)) {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => {
+                if let Some(slot) = ranges.get_mut(kept) {
+                    *slot = start..end;
+                }
+                kept += 1;
+            }
         }
     }
-    merged
+    ranges.truncate(kept);
+    ranges.shrink_to_fit();
+    ranges
 }
 
 impl PartialEq for Exif {

@@ -14,6 +14,7 @@ mod value;
 
 use alloc::vec::Vec;
 
+pub(crate) use self::plan::reference_count;
 use crate::error::Result;
 use crate::exif::Exif;
 use crate::tiff::ByteOrder;

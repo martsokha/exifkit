@@ -27,8 +27,10 @@ Read, edit and write Exif metadata in pure Rust.
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
   not left behind, and `ExifWriter::preserve_unreferenced(false)` zeroes
-  every other byte the model does not reference, for redaction. Rationals
-  are stored exactly.
+  every other byte the model does not reference, for redaction. That also
+  loses vendor data only the MakerNote's own offsets reach, so vendor tools
+  may no longer read the MakerNote: redact with `MakerNotePolicy::Drop`.
+  Rationals are stored exactly.
 - **Files or bare blocks**: `ExifReader` reads image files and bare Exif
   blocks alike, and `ExifWriter` writes into files or encodes a bare block.
   Both are configured once and reused.

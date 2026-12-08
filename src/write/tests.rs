@@ -514,6 +514,62 @@ fn data_another_reference_shares_stays() {
     assert!(has(&out, THUMB), "data the strip still references went");
 }
 
+/// A block whose IFD1 holds `ifd1`, read with the thumbnail extracted, and
+/// given an IFD0 strip of `len` bytes at `at`.
+fn with_ifd0_strip(ifd1: &[(u16, u32)], tail: &[u8], at: u32, len: u32) -> (Vec<u8>, Exif) {
+    let source = block_with_ifd1(ifd1, tail);
+    let (mut exif, _) = ExifReader::new().read(&source).unwrap();
+    let ifd0 = exif.ifd_mut(IfdKind::Primary);
+    ifd0.entries
+        .push(Entry::new(Tag::STRIP_OFFSETS, Value::Long(vec![at])));
+    ifd0.entries
+        .push(Entry::new(Tag::STRIP_BYTE_COUNTS, Value::Long(vec![len])));
+    ifd0.normalize();
+    (source, exif)
+}
+
+#[test]
+fn a_clean_write_copies_overlapping_data_once() {
+    // IFD1's strip and IFD0's overlap.
+    let at = u32::try_from(tail_at(2)).unwrap();
+    let (source, exif) = with_ifd0_strip(&[(0x0111, at), (0x0117, 8)], b"PIXELSXY", at + 2, 4);
+    let clean = ExifWriter::new().preserve_unreferenced(false);
+    let out = clean.source(&source).encode(&exif).unwrap();
+    assert!(has(&out, b"PIXELSXY"));
+}
+
+#[test]
+fn a_clean_write_does_not_copy_what_it_writes() {
+    // The extracted thumbnail stays at its offset, which IFD0's strip
+    // references too.
+    let at = u32::try_from(tail_at(2)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap();
+    let (source, exif) = with_ifd0_strip(&[(0x0201, at), (0x0202, len)], THUMB, at, len);
+    assert!(exif.thumbnail().is_some());
+    let clean = ExifWriter::new().preserve_unreferenced(false);
+    let out = clean.source(&source).encode(&exif).unwrap();
+    assert!(has(&out, THUMB));
+}
+
+#[test]
+fn a_thumbnail_past_the_end_is_freed_up_to_it() {
+    // IFD1 says the thumbnail runs 11 bytes past the end of the block.
+    let at = u32::try_from(tail_at(2)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap() + 11;
+    let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], THUMB);
+    let (mut exif, _) = ExifReader::new().read(&source).unwrap();
+    assert!(exif.thumbnail().is_none());
+    assert!(
+        exif.ifd(IfdKind::Thumbnail)
+            .unwrap()
+            .entry(Tag::JPEG_INTERCHANGE_FORMAT)
+            .is_some()
+    );
+    exif.remove_ifd(IfdKind::Thumbnail);
+    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+    assert!(!has(&out, THUMB), "the thumbnail's bytes survived");
+}
+
 #[test]
 fn unreferenced_bytes_can_be_left_out() {
     let (source, exif) = unextracted_thumbnail();

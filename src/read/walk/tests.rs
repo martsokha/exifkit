@@ -452,6 +452,41 @@ fn allocation_budget_stops_the_walk() {
 }
 
 #[test]
+fn reference_tracking_is_charged_to_the_budget() {
+    // IFD0 holding two 256-value LONG arrays: as strip offsets and lengths,
+    // or under private tags, which walk the same but reference nothing.
+    let block = |offsets: u16, lengths: u16| {
+        let mut t = Tiff::new();
+        let values: Vec<u8> = (0..256u32).flat_map(|v| (v * 4).to_le_bytes()).collect();
+        let a = t.blob(&values);
+        let b = t.blob(&values);
+        let ifd0 = t.ifd(&[(offsets, LONG, 256, a), (lengths, LONG, 256, b)], 0);
+        t.root(ifd0)
+    };
+    let over = |data: &[u8], max_alloc: usize| {
+        let mut limits = Limits::DEFAULT;
+        limits.max_alloc = Some(max_alloc);
+        let (_, diagnostics) = ExifReader::new().limits(limits).read(data).unwrap();
+        diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc))
+    };
+    let private = block(0xC000, 0xC001);
+    let strips = block(0x0111, 0x0117);
+    // The smallest budget the walk itself fits in.
+    let (mut low, mut high) = (0, 1 << 20);
+    while low < high {
+        let mid = (low + high) / 2;
+        if over(&private, mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    assert!(over(&strips, low), "the references were not charged");
+    let ranges = 256 * core::mem::size_of::<core::ops::Range<u32>>();
+    assert!(!over(&strips, low + ranges));
+}
+
+#[test]
 fn invalid_ifd0_is_lenient_by_default() {
     let data = Tiff::new().root(1000); // IFD0 past the end of the data
     let (exif, diagnostics) = read(&data);
