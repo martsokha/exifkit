@@ -1,8 +1,11 @@
-//! [`Strip`]: groups of metadata to remove with [`Exif::strip`](crate::Exif::strip).
+//! [`Strip`]: groups of metadata to remove, and [`Exif::strip`](crate::Exif::strip),
+//! which removes them.
 
 use core::fmt;
 use core::ops::{BitOr, BitOrAssign, Sub, SubAssign};
 
+use crate::exif::Exif;
+use crate::ifd::IfdKind;
 use crate::tag::{Category, Tag};
 
 /// Groups of metadata for [`Exif::strip`](crate::Exif::strip) to remove,
@@ -198,6 +201,61 @@ impl fmt::Debug for Strip {
             }
         }
         f.write_str(")")
+    }
+}
+
+impl Exif {
+    /// Removes the groups of metadata `what` names, and returns how many
+    /// entries were removed, counting the thumbnail as one.
+    ///
+    /// ```
+    /// use exifkit::{Exif, Strip};
+    /// use exifkit::tag::Tag;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(Tag::MAKE, "Canon")?;
+    /// exif.set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")?;
+    /// exif.set(Tag::ORIENTATION, 1u16)?;
+    ///
+    /// assert_eq!(exif.strip(Strip::DEVICE | Strip::TIME), 2);
+    /// assert!(exif.entry(Tag::ORIENTATION).is_some());
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    pub fn strip(&mut self, what: Strip) -> usize {
+        let mut removed = 0;
+        if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
+            removed += 1;
+        }
+        // The whole GPS IFD: every tag in it is a location, known or not.
+        if what.contains(Strip::LOCATION)
+            && let Some(gps) = self.remove_ifd(IfdKind::Gps)
+        {
+            removed += gps.entries.len() + gps.duplicates.len();
+        }
+        removed + self.retain(|_, entry| !what.removes(entry.tag))
+    }
+
+    /// Removes the thumbnail, held or still referenced from IFD1, and
+    /// returns whether there was one. A thumbnail the reader did not extract
+    /// is referenced by IFD1's `JPEGInterchangeFormat`; every copy of the
+    /// reference goes, and the writer frees the bytes they no longer
+    /// reference. In a TIFF page (IFD1 with strips or tiles of its own),
+    /// `JPEGInterchangeFormat` can be the image itself, and stays.
+    fn remove_thumbnail(&mut self) -> bool {
+        let held = self.thumbnail.take().is_some();
+        let Some(ifd1) = self
+            .ifds
+            .iter_mut()
+            .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+        else {
+            return held;
+        };
+        if ifd1.entry(Tag::STRIP_OFFSETS).is_some() || ifd1.entry(Tag::TILE_OFFSETS).is_some() {
+            return held;
+        }
+        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT).is_some();
+        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some();
+        held || offset || length
     }
 }
 

@@ -22,13 +22,21 @@ pub(crate) mod jpeg;
 #[cfg(feature = "jxl")]
 pub(crate) mod jxl;
 mod pieces;
+#[cfg(feature = "png")]
+pub(crate) mod png;
 mod remove;
 #[cfg(feature = "tiff")]
 pub(crate) mod tiff;
+#[cfg(feature = "webp")]
+pub(crate) mod webp;
+
+use core::fmt;
+use core::ops::Range;
 
 pub use self::blocks::{Block, BlockKind, blocks, retain_blocks};
 #[cfg(feature = "std")]
 pub use self::blocks::{blocks_from, retain_blocks_stream};
+use self::dispatch::dispatch;
 #[cfg(feature = "jxl")]
 pub(crate) use self::exif::METADATA_LIMIT;
 pub use self::exif::exif;
@@ -37,6 +45,11 @@ pub use self::exif::exif_from;
 pub use self::extras::{icc_profile, xmp};
 #[cfg(feature = "std")]
 pub use self::extras::{icc_profile_from, xmp_from};
+#[cfg(feature = "container")]
+pub(crate) use self::input::InputExt;
+pub(crate) use self::input::{Input, Slice};
+#[cfg(feature = "std")]
+pub(crate) use self::input::{Skip, Stream};
 pub(crate) use self::pieces::Pieces;
 pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
@@ -46,20 +59,6 @@ pub use self::remove::remove_exif_stream;
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
 pub(crate) use self::remove::splice;
-#[cfg(feature = "png")]
-pub(crate) mod png;
-#[cfg(feature = "webp")]
-pub(crate) mod webp;
-
-use core::fmt;
-use core::ops::Range;
-
-use self::dispatch::dispatch;
-#[cfg(feature = "container")]
-pub(crate) use self::input::InputExt;
-pub(crate) use self::input::{Input, Slice};
-#[cfg(feature = "std")]
-pub(crate) use self::input::{Skip, Stream};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
@@ -77,9 +76,10 @@ pub enum Format {
     Png,
     /// WebP.
     WebP,
-    /// HEIF, HEIC or AVIF. Detected, not yet readable (milestone M3).
+    /// HEIF, HEIC or AVIF. Detected, but reported as unsupported until
+    /// issue #15.
     Heif,
-    /// JPEG XL. Detected, not yet readable (milestone M3).
+    /// JPEG XL, a bare codestream or the container.
     Jxl,
 }
 
@@ -227,13 +227,14 @@ impl Format {
 }
 
 impl Located {
-    /// A payload stored as the TIFF block itself.
-    #[cfg(any(feature = "tiff", feature = "jpeg", feature = "webp"))]
-    const fn raw(format: Format, exif: Option<Range<u64>>) -> Self {
+    /// A file of `format` whose Exif payload, if it has one, is at `exif`,
+    /// stored as `encoding` says.
+    #[cfg(feature = "container")]
+    const fn new(format: Format, exif: Option<Range<u64>>, encoding: Encoding) -> Self {
         Self {
             format,
             exif,
-            encoding: Encoding::Raw,
+            encoding,
         }
     }
 }
@@ -241,7 +242,13 @@ impl Located {
 impl Error {
     /// A structural error at `offset`: what the container walkers return
     /// when a file is too broken to rewrite safely.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "tiff",
+        feature = "jxl"
+    ))]
     pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Self {
         Self::Malformed { offset, reason }
     }
@@ -292,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn heif_and_jxl_are_reported_as_unsupported() {
+    fn heif_is_unsupported_and_unknown_formats_are_refused() {
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
         assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
         assert!(matches!(exif(b"GIF89a......."), Err(Error::UnknownFormat)));

@@ -1,5 +1,6 @@
 //! Loading and validating `data/tags.toml`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::ToShoutySnakeCase;
@@ -60,7 +61,7 @@ pub struct Tag {
     pub target: Option<Ifd>,
     #[serde(default)]
     pub origin: Origin,
-    pub since: Option<String>,
+    pub since: Option<Version>,
     #[serde(rename = "enum")]
     pub enum_name: Option<String>,
     pub category: Category,
@@ -74,6 +75,34 @@ pub struct Tag {
 
 fn yes() -> bool {
     true
+}
+
+/// An Exif version, as `since` gives it: "2.3" or "2.32".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Version {
+    pub major: u8,
+    /// In hundredths, as `ExifVersion` writes it: "2.3" has 30, "2.32" has 32.
+    pub minor: u8,
+}
+
+impl TryFrom<String> for Version {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let parsed = text.split_once('.').and_then(|(major, minor)| {
+            let minor = match minor.len() {
+                1 => minor.parse::<u8>().ok()?.checked_mul(10)?,
+                2 => minor.parse().ok()?,
+                _ => return None,
+            };
+            Some(Self {
+                major: major.parse().ok()?,
+                minor,
+            })
+        });
+        parsed.ok_or_else(|| format!("bad `since` {text:?}, expected e.g. \"2.31\""))
+    }
 }
 
 #[derive(
@@ -235,26 +264,11 @@ impl Tag {
     }
 
     /// The generated constant name.
-    pub fn const_name(&self) -> String {
-        self.const_name
-            .clone()
-            .unwrap_or_else(|| self.name.to_shouty_snake_case())
-    }
-
-    /// `since`, parsed as `(major, minor)`.
-    pub fn since(&self) -> Result<Option<(u8, u8)>, String> {
-        let Some(since) = &self.since else {
-            return Ok(None);
-        };
-        let parsed = since
-            .split_once('.')
-            .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
-        parsed.map(Some).ok_or_else(|| {
-            format!(
-                "{}: bad `since` {since:?}, expected e.g. \"2.31\"",
-                self.name
-            )
-        })
+    pub fn const_name(&self) -> Cow<'_, str> {
+        self.const_name.as_deref().map_or_else(
+            || Cow::Owned(self.name.to_shouty_snake_case()),
+            Cow::Borrowed,
+        )
     }
 }
 
@@ -272,7 +286,19 @@ impl Table {
     /// header.
     fn validate(&self) -> Result<(), String> {
         let mut errors = Vec::new();
+        self.validate_enums(&mut errors);
+        self.validate_tags(&mut errors);
+        self.validate_enum_usage(&mut errors);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n       "))
+        }
+    }
 
+    /// Checks that enum names are unique, and each enum's variants and
+    /// values.
+    fn validate_enums(&self, errors: &mut Vec<String>) {
         let mut enum_names = BTreeSet::new();
         for e in &self.enums {
             if !enum_names.insert(e.name.as_str()) {
@@ -295,11 +321,13 @@ impl Table {
                 }
             }
         }
+    }
 
+    /// Checks each tag, and that ids, names and constant names are unique.
+    fn validate_tags(&self, errors: &mut Vec<String>) {
         let mut ids = BTreeMap::new();
         let mut names = BTreeMap::new();
         let mut consts = BTreeMap::new();
-        let mut used_enums = BTreeSet::new();
         for tag in &self.tags {
             let label = &tag.name;
             if let Some(other) = ids.insert((tag.ns, tag.id), label) {
@@ -314,87 +342,99 @@ impl Table {
             if !is_ident(&const_name) {
                 errors.push(format!("{label}: bad constant name {const_name:?}"));
             }
-            // Categories that follow from the role or namespace, so a row
-            // cannot contradict them.
-            let implied = match (tag.role, tag.ns) {
-                (Role::Pointer, _) => Some(Category::Structure),
-                (Role::DataOffset | Role::DataLength, _) => Some(Category::Layout),
-                (Role::MakerNote, _) => Some(Category::Vendor),
-                (_, Namespace::Gps) => Some(Category::Location),
-                _ => None,
-            };
-            if let Some(implied) = implied
-                && tag.category != implied
-            {
-                errors.push(format!(
-                    "{label}: category must be {implied:?} for its role or namespace"
-                ));
-            }
             if let Some(other) = consts.insert(const_name.clone(), label) {
                 errors.push(format!(
                     "{label}: constant {const_name} already used by {other}"
                 ));
             }
-            if tag.types.is_empty() {
-                errors.push(format!("{label}: `types` is empty"));
+            self.validate_tag(tag, errors);
+        }
+    }
+
+    /// Checks one tag's fields against each other and the enums.
+    fn validate_tag(&self, tag: &Tag, errors: &mut Vec<String>) {
+        let label = &tag.name;
+        // Categories that follow from the role or namespace, so a row
+        // cannot contradict them.
+        let implied = match (tag.role, tag.ns) {
+            (Role::Pointer, _) => Some(Category::Structure),
+            (Role::DataOffset | Role::DataLength, _) => Some(Category::Layout),
+            (Role::MakerNote, _) => Some(Category::Vendor),
+            (_, Namespace::Gps) => Some(Category::Location),
+            _ => None,
+        };
+        if let Some(implied) = implied
+            && tag.category != implied
+        {
+            errors.push(format!(
+                "{label}: category must be {implied:?} for its role or namespace"
+            ));
+        }
+        if tag.types.is_empty() {
+            errors.push(format!("{label}: `types` is empty"));
+        }
+        if let Count::OneOf(counts) = &tag.count
+            && counts.is_empty()
+        {
+            errors.push(format!("{label}: `count` list is empty"));
+        }
+        match (tag.role, tag.target) {
+            (Role::Pointer, None) => errors.push(format!("{label}: pointer without `target`")),
+            (Role::Pointer, Some(Ifd::Primary | Ifd::Thumbnail)) => {
+                errors.push(format!("{label}: pointer target must be a sub-IFD"));
             }
-            if let Count::OneOf(counts) = &tag.count
-                && counts.is_empty()
+            (Role::Pointer, Some(_)) | (_, None) => {}
+            (_, Some(_)) => errors.push(format!("{label}: `target` on a non-pointer")),
+        }
+        if let Some(enum_name) = &tag.enum_name {
+            if !self.enums.iter().any(|e| &e.name == enum_name) {
+                errors.push(format!("{label}: unknown enum {enum_name}"));
+            }
+            if !tag
+                .types
+                .iter()
+                .all(|t| matches!(t, Type::Short | Type::Byte | Type::Undefined))
             {
-                errors.push(format!("{label}: `count` list is empty"));
-            }
-            match (tag.role, tag.target) {
-                (Role::Pointer, None) => errors.push(format!("{label}: pointer without `target`")),
-                (Role::Pointer, Some(Ifd::Primary | Ifd::Thumbnail)) => {
-                    errors.push(format!("{label}: pointer target must be a sub-IFD"));
-                }
-                (Role::Pointer, Some(_)) | (_, None) => {}
-                (_, Some(_)) => errors.push(format!("{label}: `target` on a non-pointer")),
-            }
-            if let Some(enum_name) = &tag.enum_name {
-                used_enums.insert(enum_name.as_str());
-                if !enum_names.contains(enum_name.as_str()) {
-                    errors.push(format!("{label}: unknown enum {enum_name}"));
-                }
-                if !tag
-                    .types
-                    .iter()
-                    .all(|t| matches!(t, Type::Short | Type::Byte | Type::Undefined))
-                {
-                    errors.push(format!(
-                        "{label}: enums need byte, short or undefined types"
-                    ));
-                }
-            }
-            if tag.layout.is_some() && tag.types != [Type::Undefined] {
-                errors.push(format!("{label}: a layout is for UNDEFINED data only"));
-            }
-            if let Some(unit) = tag.unit {
-                // A lens specification is four rationals; every other unit
-                // shows one number.
-                let (types, count): (&[Type], u32) = match unit {
-                    Unit::Lens => (&[Type::Rational], 4),
-                    _ => (
-                        &[
-                            Type::Byte,
-                            Type::Short,
-                            Type::Long,
-                            Type::Rational,
-                            Type::Srational,
-                        ],
-                        1,
-                    ),
-                };
-                if !tag.types.iter().all(|t| types.contains(t))
-                    || !matches!(tag.count, Count::Fixed(n) if n == count)
-                {
-                    errors.push(format!("{label}: unit {unit:?} needs {count} of {types:?}"));
-                }
-            }
-            if let Err(err) = tag.since() {
-                errors.push(err);
+                errors.push(format!(
+                    "{label}: enums need byte, short or undefined types"
+                ));
             }
         }
+        if tag.layout.is_some() && tag.types != [Type::Undefined] {
+            errors.push(format!("{label}: a layout is for UNDEFINED data only"));
+        }
+        if let Some(unit) = tag.unit {
+            // A lens specification is four rationals; every other unit
+            // shows one number.
+            let (types, count): (&[Type], u32) = match unit {
+                Unit::Lens => (&[Type::Rational], 4),
+                _ => (
+                    &[
+                        Type::Byte,
+                        Type::Short,
+                        Type::Long,
+                        Type::Rational,
+                        Type::Srational,
+                    ],
+                    1,
+                ),
+            };
+            if !tag.types.iter().all(|t| types.contains(t))
+                || !matches!(tag.count, Count::Fixed(n) if n == count)
+            {
+                errors.push(format!("{label}: unit {unit:?} needs {count} of {types:?}"));
+            }
+        }
+    }
+
+    /// Checks that every enum is used by a tag or is a field's, and not
+    /// both.
+    fn validate_enum_usage(&self, errors: &mut Vec<String>) {
+        let used_enums: BTreeSet<&str> = self
+            .tags
+            .iter()
+            .filter_map(|t| t.enum_name.as_deref())
+            .collect();
         for e in &self.enums {
             let used = used_enums.contains(e.name.as_str());
             match &e.part_of {
@@ -412,12 +452,6 @@ impl Table {
                 _ => {}
             }
         }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("\n       "))
-        }
     }
 }
 
@@ -432,6 +466,21 @@ fn is_ident(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use heck::ToShoutySnakeCase;
+
+    use super::Version;
+
+    #[test]
+    fn versions() {
+        for (text, major, minor) in [("2.3", 2, 30), ("2.32", 2, 32), ("3.0", 3, 0)] {
+            assert_eq!(
+                Version::try_from(text.to_owned()),
+                Ok(Version { major, minor })
+            );
+        }
+        for text in ["2", "2.", "2.321", "x.1", "2.x"] {
+            assert!(Version::try_from(text.to_owned()).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn constant_names() {

@@ -283,7 +283,7 @@ const fn malformed(reason: &'static str) -> Error {
 /// [`Error::LimitExceeded`] for a profile declaring more than `limit`
 /// bytes, or whose text is over [`raw_profile_text_cap`] of it; [`Error::Malformed`]
 /// for one that does not decode.
-pub(super) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
+pub(in crate::container) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
     let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let mut input = crate::container::Slice(text);
     let mut profile = Profile::open(&mut input, 0..len, compressed, raw_profile_text_cap(limit))?;

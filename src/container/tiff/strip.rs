@@ -1,0 +1,319 @@
+//! Stripping a TIFF file's metadata blocks: the model, read from the file,
+//! loses the entries behind the removed blocks and is written back, once
+//! checked to lose nothing else.
+
+use alloc::collections::BTreeSet;
+
+use super::{PHOTOSHOP, is_exif_or_gps_pointer};
+use crate::ExifReader;
+use crate::container::{Block, BlockKind};
+use crate::diagnostic::{DiagnosticKind, Diagnostics};
+use crate::error::{Error, Result};
+use crate::exif::Exif;
+use crate::ifd::IfdKind;
+use crate::tag::{Namespace, Tag};
+use crate::tiff::{RawIfd, View};
+use crate::value::{FromValue, Value};
+
+/// The model of the TIFF file `reader` reads, IFD0 at `ifd0`, without the
+/// `removed` blocks of those `listed`, ready to write.
+///
+/// # Errors
+///
+/// As [`check_links`] and [`Strip::apply`].
+pub(super) fn stripped(
+    reader: View<'_>,
+    ifd0: u32,
+    listed: &[Block],
+    removed: &[Block],
+) -> Result<Exif> {
+    let (exif, diagnostics) = ExifReader::new().walk(reader, ifd0);
+    check_links(reader, &exif)?;
+    // Where IFD0 itself points for Exif and GPS: the only Exif and GPS IFDs
+    // the rewrite keeps where they were.
+    let ifd0_pointers = RawIfd::parse(reader, ifd0)
+        .into_iter()
+        .flat_map(|ifd| ifd.entries())
+        .filter(|e| is_exif_or_gps_pointer(e.tag))
+        .filter_map(|e| e.pointer(0).map(u64::from))
+        .collect();
+    let strip = Strip {
+        exif,
+        listed,
+        removed,
+        ifd0_pointers,
+    };
+    strip.apply(&diagnostics)
+}
+
+/// The tags a TIFF file's blocks are, other than its Exif.
+const BLOCK_TAGS: [Tag; 4] = [
+    Tag::XML_PACKET,
+    Tag::IPTC_NAA,
+    Tag::new(Namespace::Main, PHOTOSHOP),
+    Tag::INTER_COLOR_PROFILE,
+];
+
+impl BlockKind {
+    /// The tag a TIFF file's block of this kind is, other than its Exif.
+    const fn tiff_tag(self) -> Option<Tag> {
+        match self {
+            Self::Xmp => Some(BLOCK_TAGS[0]),
+            Self::Iptc => Some(BLOCK_TAGS[1]),
+            Self::Photoshop => Some(BLOCK_TAGS[2]),
+            Self::Icc => Some(BLOCK_TAGS[3]),
+            _ => None,
+        }
+    }
+}
+
+/// Makes sure the file has no link the model drops, which the rewrite would
+/// lose without a block to report: the rewrite puts the Exif and GPS
+/// pointers in IFD0 only, and gives an IFD outside the IFD0 chain no next
+/// IFD. Read from the file, IFD by IFD, since the model keeps neither.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for an Exif or GPS pointer outside IFD0 (shared
+/// with IFD0's or not), or an IFD that a SubIFD, Exif, GPS or Interop IFD
+/// chains to.
+fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
+    for ifd in exif.ifds() {
+        let Some(raw) = ifd.offset().and_then(|offset| RawIfd::parse(view, offset)) else {
+            continue;
+        };
+        if ifd.kind() != IfdKind::Primary && raw.entries().any(|e| is_exif_or_gps_pointer(e.tag)) {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file with an Exif or GPS pointer outside IFD0",
+            });
+        }
+        let in_chain = matches!(
+            ifd.kind(),
+            IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_)
+        );
+        if !in_chain
+            && raw
+                .next()
+                .is_some_and(|next| RawIfd::parse(view, next).is_some())
+        {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file with an IFD chained after a SubIFD, Exif, GPS or Interop IFD",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Makes sure the model read every IFD of the file, so a rewrite from it
+/// loses none, whatever blocks it holds. A read that stopped at a limit
+/// missed the IFDs past it ([`Error::LimitExceeded`]); one that dropped an
+/// IFD (too corrupt to read, or a second Exif or GPS IFD) lost it, and one
+/// that reached an IFD twice (a SubIFD two IFDs share, or a loop) keeps
+/// only one way to it ([`Error::Unsupported`]).
+fn holds_the_whole_file(diagnostics: &Diagnostics) -> Result<()> {
+    for diagnostic in diagnostics {
+        match diagnostic.kind {
+            DiagnosticKind::LimitExceeded(limit) => return Err(Error::LimitExceeded(limit)),
+            DiagnosticKind::CorruptIfd | DiagnosticKind::DuplicateIfd | DiagnosticKind::Cycle => {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file with an IFD the rewrite would drop",
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A strip of a TIFF file: the model it is rewritten from, the blocks the
+/// inventory listed, and those the strip removes (a subsequence of them, in
+/// file order). The file is rewritten from the model, so the strip holds
+/// only if the model removes exactly the removed blocks and keeps every
+/// other one.
+struct Strip<'a> {
+    exif: Exif,
+    listed: &'a [Block],
+    removed: &'a [Block],
+    /// Where IFD0 points for its Exif and GPS IFDs, read from the file.
+    ifd0_pointers: BTreeSet<u64>,
+}
+
+impl Strip<'_> {
+    /// The model without the removed blocks, ready to write.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if the strip would remove the file's Exif, or
+    /// cannot hold: a block it removes or keeps the model does not hold, or
+    /// two different kept copies of a tag in one IFD;
+    /// [`Error::LimitExceeded`] if the model's read stopped at a limit.
+    fn apply(mut self, diagnostics: &Diagnostics) -> Result<Exif> {
+        if self
+            .removed
+            .iter()
+            .any(|block| block.kind == BlockKind::Exif)
+        {
+            return Err(Error::Unsupported {
+                what: "removing Exif from a TIFF file (its metadata is the file's structure)",
+            });
+        }
+        holds_the_whole_file(diagnostics)?;
+        self.remove_blocks()?;
+        self.keep_one_copy()?;
+        self.check_kept()?;
+        self.check_writable()?;
+        Ok(self.exif)
+    }
+
+    /// Makes sure the rewrite keeps every entry that is not a removed
+    /// block. The writer cannot write an entry of an unknown type (its size
+    /// is unknown), and keeps one copy of a repeated tag: such an entry
+    /// would vanish while the strip reports only the blocks it removed, so
+    /// it is an error. A repeated copy with the same value loses nothing.
+    /// A data reference pointing outside the file is dropped too, but its
+    /// data was never there.
+    fn check_writable(&self) -> Result<()> {
+        // An extracted thumbnail's references are no entries: the model
+        // keeps the thumbnail, and the offset it was read from.
+        let extracted = |tag: Tag| match tag {
+            Tag::JPEG_INTERCHANGE_FORMAT => self.exif.layout.as_ref()?.thumbnail,
+            Tag::JPEG_INTERCHANGE_FORMAT_LENGTH => u32::try_from(self.exif.thumbnail()?.len()).ok(),
+            _ => None,
+        };
+        for ifd in self.exif.ifds() {
+            let unknown = ifd
+                .entries()
+                .iter()
+                .any(|e| matches!(e.value(), Value::Unknown { .. }));
+            let lost_copy = ifd
+                .duplicates()
+                .iter()
+                .any(|copy| match ifd.entry(copy.tag()) {
+                    Some(kept) => kept.value() != copy.value(),
+                    None => extracted(copy.tag())
+                        .is_none_or(|kept| u32::from_value(copy.value()).ok() != Some(kept)),
+                });
+            if unknown || lost_copy {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file with an entry the rewrite cannot keep (of an unknown type, or a repeated tag)",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the entries behind the removed blocks, and only those:
+    /// another page's copy of the same tag stays. Each block must match an
+    /// entry the model holds, or its bytes would be left behind (the writer
+    /// keeps data it does not account for) while reported as removed.
+    fn remove_blocks(&mut self) -> Result<()> {
+        for block in self.removed {
+            let Some(tag) = block.kind.tiff_tag() else {
+                continue;
+            };
+            if !self.remove_entries(tag, &block.range) {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file whose model does not hold every block it lists",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the entries for `tag` whose value sat exactly in `range` of
+    /// the file, as the walker recorded it: every entry with that range
+    /// goes, since the block is their shared bytes; one that only starts
+    /// there stays. Returns whether any was found.
+    fn remove_entries(&mut self, tag: Tag, range: &core::ops::Range<u64>) -> bool {
+        let mut found = false;
+        for ifd in &mut self.exif.ifds {
+            for list in [&mut ifd.entries, &mut ifd.duplicates] {
+                list.retain(|e| {
+                    let matches = e.tag() == tag && e.at.as_ref() == Some(range);
+                    found |= matches;
+                    !matches
+                });
+            }
+        }
+        found
+    }
+
+    /// Makes sure every copy the strip keeps survives the rewrite. A TIFF
+    /// IFD holds each tag once, and the writer drops the copies after the
+    /// first: where the first copy was removed, the next one takes its
+    /// place. A copy left over with the same bytes as the one kept loses
+    /// nothing; one with other bytes (a malformed file) would vanish while
+    /// being reported as kept, so it is an error.
+    fn keep_one_copy(&mut self) -> Result<()> {
+        for ifd in &mut self.exif.ifds {
+            for tag in BLOCK_TAGS {
+                if ifd.entry(tag).is_none()
+                    && let Some(index) = ifd.duplicates.iter().position(|e| e.tag() == tag)
+                {
+                    let entry = ifd.duplicates.remove(index);
+                    let at = ifd
+                        .entries
+                        .binary_search_by_key(&tag, |e| e.tag())
+                        .unwrap_or_else(|at| at);
+                    ifd.entries.insert(at, entry);
+                }
+                let kept = ifd.entry(tag).and_then(|e| e.at.clone());
+                if ifd
+                    .duplicates
+                    .iter()
+                    .any(|e| e.tag() == tag && e.at != kept)
+                {
+                    return Err(Error::Unsupported {
+                        what: "stripping a TIFF IFD that keeps two different copies of a tag",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure the model holds every listed block the strip keeps. A
+    /// kept block the model does not hold (in an IFD it dropped, or of a
+    /// type the writer cannot write) would vanish while being reported as
+    /// kept: that is an error. A kept Exif block is an Exif or GPS IFD the
+    /// model holds at that offset, which IFD0 points to (the model gives an
+    /// Exif IFD found elsewhere IFD0 as parent, so the rewrite would move
+    /// it); any other is an entry with exactly that range.
+    fn check_kept(&self) -> Result<()> {
+        let held: BTreeSet<(u16, u64, u64)> = self
+            .exif
+            .ifds()
+            .iter()
+            .flat_map(|ifd| ifd.entries())
+            .filter(|e| !matches!(e.value(), Value::Unknown { .. }))
+            .filter_map(|e| Some((e.tag().id(), e.at.as_ref()?.start, e.at.as_ref()?.end)))
+            .collect();
+        let ifds: BTreeSet<u64> = self
+            .exif
+            .ifds()
+            .iter()
+            .filter(|ifd| matches!(ifd.kind(), IfdKind::Exif | IfdKind::Gps))
+            .filter_map(|ifd| ifd.offset().map(u64::from))
+            .collect();
+        let mut removed = self.removed.iter().peekable();
+        for block in self.listed {
+            if removed.next_if(|r| *r == block).is_some() {
+                continue;
+            }
+            let (start, end) = (block.range.start, block.range.end);
+            let kept = match (block.kind, block.kind.tiff_tag()) {
+                (BlockKind::Exif, _) => {
+                    ifds.contains(&start) && self.ifd0_pointers.contains(&start)
+                }
+                (_, Some(tag)) => held.contains(&(tag.id(), start, end)),
+                _ => true,
+            };
+            if !kept {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file whose model does not hold every block it keeps",
+                });
+            }
+        }
+        Ok(())
+    }
+}

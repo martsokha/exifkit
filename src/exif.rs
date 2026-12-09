@@ -3,11 +3,11 @@
 
 use alloc::vec::Vec;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::tag::{Namespace, Tag};
+use crate::tag::{Namespace, Tag, Version};
 use crate::tiff::ByteOrder;
-use crate::value::{FromValue, ValueError};
+use crate::value::{FromValue, IntoValue, Value, ValueError};
 
 /// Exif metadata: a tree of IFDs and their entries, with typed access.
 ///
@@ -27,12 +27,12 @@ pub struct Exif {
     pub(crate) ifds: Vec<Ifd>,
     pub(crate) thumbnail: Option<Vec<u8>>,
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) maker_note_offset: Option<u32>,
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) offset_schema: Option<i32>,
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) layout: Option<SourceLayout>,
 }
+
+/// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
+/// a tag in whichever of the two the target already has it in.
+const PRIMARY_AND_EXIF: [IfdKind; 2] = [IfdKind::Primary, IfdKind::Exif];
 
 /// An [`Exif`] as serialized, checked before it becomes one.
 #[cfg(feature = "serde")]
@@ -68,12 +68,10 @@ impl TryFrom<ExifRepr> for Exif {
         let index = |kind: IfdKind| ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok();
         for ifd in ifds {
             // The writer links each page to the one before it.
-            let before = match ifd.kind {
-                IfdKind::Chain(2) => IfdKind::Thumbnail,
-                IfdKind::Chain(n) => IfdKind::Chain(n.saturating_sub(1)),
-                _ => continue,
-            };
-            if index(before).is_none() {
+            if let IfdKind::Chain(_) = ifd.kind
+                && let Some(before) = ifd.kind.prev_in_chain()
+                && index(before).is_none()
+            {
                 return Err("a chain IFD's predecessor is not in the model");
             }
         }
@@ -136,10 +134,12 @@ impl TryFrom<ExifRepr> for Exif {
 pub(crate) struct SourceLayout {
     pub(crate) len: u32,
     pub(crate) free: Vec<core::ops::Range<u32>>,
-    pub(crate) maker_note: Option<core::ops::Range<u32>>,
-    /// The IFD holding the MakerNote that `maker_note` and
-    /// [`Exif::maker_note_offset`] describe.
-    pub(crate) maker_note_ifd: Option<IfdKind>,
+    /// The MakerNote the reader tracked: the IFD holding it, and where its
+    /// data sat.
+    pub(crate) maker_note: Option<(IfdKind, core::ops::Range<u32>)>,
+    /// The source's `OffsetSchema` (0xEA1D): how far an earlier writer
+    /// moved the MakerNote.
+    pub(crate) offset_schema: Option<i32>,
     pub(crate) thumbnail: Option<u32>,
     /// The ranges the model's offset/length pairs referenced when it was
     /// read ([`Exif::referenced`]): a range no longer referenced when
@@ -151,30 +151,15 @@ pub(crate) struct SourceLayout {
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
 }
 
-/// Sorts `ranges` and merges the ones that overlap or touch, in place: the
-/// result holds no more memory than its ranges need.
-pub(crate) fn merge_ranges<T: Copy + Ord>(
-    mut ranges: Vec<core::ops::Range<T>>,
-) -> Vec<core::ops::Range<T>> {
-    ranges.sort_by_key(|r| r.start);
-    let mut kept: usize = 0;
-    for i in 0..ranges.len() {
-        let Some(&core::ops::Range { start, end }) = ranges.get(i) else {
-            break;
-        };
-        match kept.checked_sub(1).and_then(|last| ranges.get_mut(last)) {
-            Some(last) if start <= last.end => last.end = last.end.max(end),
-            _ => {
-                if let Some(slot) = ranges.get_mut(kept) {
-                    *slot = start..end;
-                }
-                kept += 1;
-            }
+/// The version an `ExifVersion` value declares: four ASCII digits, stored
+/// as UNDEFINED, as the spec says, or as ASCII or BYTE, as some writers do.
+fn version_of(value: &Value) -> Option<Version> {
+    match value {
+        Value::Undefined(bytes) | Value::Ascii(bytes) | Value::Byte(bytes) => {
+            Version::from_digits(bytes)
         }
+        _ => None,
     }
-    ranges.truncate(kept);
-    ranges.shrink_to_fit();
-    ranges
 }
 
 impl PartialEq for Exif {
@@ -201,8 +186,6 @@ impl Exif {
             byte_order: ByteOrder::LittleEndian,
             ifds: Vec::new(),
             thumbnail: None,
-            maker_note_offset: None,
-            offset_schema: None,
             layout: None,
         }
     }
@@ -271,15 +254,16 @@ impl Exif {
     /// Returns the TIFF-relative offset of the MakerNote data in the source,
     /// used to keep the MakerNote in place when writing.
     #[must_use]
-    pub(crate) const fn maker_note_offset(&self) -> Option<u32> {
-        self.maker_note_offset
+    pub(crate) fn maker_note_offset(&self) -> Option<u32> {
+        let (_, range) = self.layout.as_ref()?.maker_note.as_ref()?;
+        Some(range.start)
     }
 
     /// Returns the source's `OffsetSchema` (0xEA1D): how far an earlier
     /// writer moved the MakerNote. The writer keeps it consistent.
     #[must_use]
-    pub(crate) const fn offset_schema(&self) -> Option<i32> {
-        self.offset_schema
+    pub(crate) fn offset_schema(&self) -> Option<i32> {
+        self.layout.as_ref()?.offset_schema
     }
 
     /// Returns the IFD of the given kind, creating it if it is missing.
@@ -334,6 +318,63 @@ impl Exif {
             removed = removed.or(entry);
         }
         removed
+    }
+
+    /// Sets a tag to a typed value, in the IFD the spec places it in, and
+    /// returns the previous value.
+    ///
+    /// The value is converted with [`IntoValue`] and checked against the
+    /// tag table: allowed type, count, and for enumerations a defined
+    /// value. Text needing UTF-8 and tags introduced in Exif 3.0 raise
+    /// `ExifVersion` to `"0300"` (adding it if missing), since older
+    /// readers do not expect them. Unknown tags are stored unchecked. To
+    /// store a non-conforming value on purpose, use [`Exif::insert`].
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::tag::{Orientation, Tag};
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(Tag::ARTIST, "Jane Doe")?;
+    /// exif.set(Tag::ORIENTATION, Orientation::Rotate180)?;
+    /// exif.set(Tag::X_RESOLUTION, 300u32)?; // RATIONAL 300/1
+    /// assert!(exif.set(Tag::ORIENTATION, 42u16).is_err()); // not a defined value
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidValue`] if the value does not fit the tag.
+    /// - [`Error::InvalidEntry`] for tags the writer computes (pointers,
+    ///   data offsets and lengths).
+    pub fn set<T: IntoValue>(&mut self, tag: Tag, value: T) -> Result<Option<Value>> {
+        let invalid = |error| Error::InvalidValue { tag, error };
+        let value = value.into_value(tag).map_err(invalid)?;
+        if let Some(info) = tag.info() {
+            info.check(&value).map_err(invalid)?;
+        }
+        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag);
+        let previous = self.insert(Entry::new(tag, value))?;
+        if v3 {
+            self.require_version_3();
+        }
+        Ok(previous.map(Entry::into_value))
+    }
+
+    /// Raises `ExifVersion` to `"0300"` if it is lower or missing. Only the
+    /// Exif IFD's counts: that is where readers look for it, so one
+    /// misplaced elsewhere does not spare the model its own.
+    fn require_version_3(&mut self) {
+        let declared = self
+            .ifd(IfdKind::Exif)
+            .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
+            .and_then(|entry| version_of(entry.value()));
+        if declared.is_none_or(|v| v < Version::new(3, 0)) {
+            let _ = self.insert(Entry::new(
+                Tag::EXIF_VERSION,
+                Value::Undefined(b"0300".to_vec()),
+            ));
+        }
     }
 
     /// Keeps only the entries for which `keep` returns `true`, in every IFD,
@@ -416,12 +457,6 @@ impl Exif {
     /// # }
     /// ```
     pub fn merge(&mut self, other: &Self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
-        use crate::tag::{Category, Role};
-
-        let version_of = |entry: &Entry| match &entry.value {
-            crate::value::Value::Undefined(bytes) => bytes.clone(),
-            _ => Vec::new(),
-        };
         let mut copied = 0;
         let mut version_3 = false;
         for ifd in &other.ifds {
@@ -433,67 +468,24 @@ impl Exif {
                 continue;
             }
             for entry in &ifd.entries {
-                let copyable = match entry.tag.info() {
-                    Some(info) if info.role() != Role::Value => false,
-                    // The higher version wins; the copied values raise it
-                    // further below, as `set` would.
-                    Some(_) if entry.tag == Tag::EXIF_VERSION => self
-                        .exif_version()
-                        .is_none_or(|own| own < version_of(entry)),
-                    Some(info) => match info.category() {
-                        Category::Layout => false,
-                        // How to show the image is the target's, if it says,
-                        // in IFD0 or the Exif IFD (IFD1 is another image).
-                        Category::Image => [IfdKind::Primary, IfdKind::Exif]
-                            .iter()
-                            .all(|&k| self.ifd(k).is_none_or(|own| own.entry(entry.tag).is_none())),
-                        _ => true,
-                    },
-                    None => kind != IfdKind::Primary,
-                };
-                if !(copyable && keep(kind, entry)) {
+                if !(self.mergeable(kind, entry) && keep(kind, entry)) {
                     continue;
                 }
-                // IFD0 and the Exif IFD take the same tags. A known tag goes
-                // where the target has it, preferring the IFD the spec
-                // places it in, and there if the target has it in neither:
-                // lookups see the copy, and `ExifVersion` stays where the
-                // version guard reads it.
-                let pair = [IfdKind::Primary, IfdKind::Exif];
-                let to = match entry.tag.info() {
-                    Some(info) if pair.contains(&kind) && pair.contains(&info.ifd()) => {
-                        let home = info.ifd();
-                        let away = if home == IfdKind::Primary {
-                            IfdKind::Exif
-                        } else {
-                            IfdKind::Primary
-                        };
-                        let holds = |k| {
-                            self.ifd(k)
-                                .is_some_and(|own| own.entry(entry.tag).is_some())
-                        };
-                        if !holds(home) && holds(away) {
-                            away
-                        } else {
-                            home
-                        }
-                    }
-                    _ => kind,
-                };
+                let to = self.merge_target(kind, entry.tag);
                 // A fresh entry: the donor's offsets mean nothing here.
                 let mut value = entry.value.clone();
-                if let crate::value::Value::Undefined(bytes) = &mut value
+                if let Value::Undefined(bytes) = &mut value
                     && let Some(layout) = entry.tag.info().and_then(crate::tag::TagInfo::layout)
                 {
                     layout.reorder(bytes, other.byte_order, self.byte_order);
                 }
                 let copy = Entry::new(entry.tag, value);
                 if self.ifd_mut(to).insert(copy).is_ok() {
-                    if pair.contains(&to) {
+                    if PRIMARY_AND_EXIF.contains(&to) {
                         for own in self
                             .ifds
                             .iter_mut()
-                            .filter(|own| own.kind != to && pair.contains(&own.kind))
+                            .filter(|own| own.kind != to && PRIMARY_AND_EXIF.contains(&own.kind))
                         {
                             own.remove(entry.tag);
                         }
@@ -509,67 +501,64 @@ impl Exif {
         copied
     }
 
-    /// The `ExifVersion` bytes, if the Exif IFD has an UNDEFINED one.
-    fn exif_version(&self) -> Option<Vec<u8>> {
-        match self.ifd(IfdKind::Exif)?.entry(Tag::EXIF_VERSION)?.value() {
-            crate::value::Value::Undefined(bytes) => Some(bytes.clone()),
-            _ => None,
+    /// Whether [`merge`](Self::merge) may copy `entry`, from the donor's IFD
+    /// `kind`, into this model: never what belongs to the file holding the
+    /// pixels, and an `ExifVersion` only when it is higher.
+    fn mergeable(&self, kind: IfdKind, entry: &Entry) -> bool {
+        use crate::tag::{Category, Role};
+
+        match entry.tag.info() {
+            Some(info) if info.role() != Role::Value => false,
+            // The higher version wins; the copied values raise it
+            // further in `merge`, as `set` would.
+            Some(_) if entry.tag == Tag::EXIF_VERSION => match self.exif_version() {
+                Some(own) => version_of(entry.value()).is_some_and(|theirs| own < theirs),
+                None => true,
+            },
+            Some(info) => match info.category() {
+                Category::Layout => false,
+                // How to show the image is the target's, if it says,
+                // in IFD0 or the Exif IFD (IFD1 is another image).
+                Category::Image => PRIMARY_AND_EXIF
+                    .iter()
+                    .all(|&k| self.ifd(k).is_none_or(|own| own.entry(entry.tag).is_none())),
+                _ => true,
+            },
+            None => kind != IfdKind::Primary,
         }
     }
 
-    /// Removes the groups of metadata `what` names, and returns how many
-    /// entries were removed, counting the thumbnail as one.
-    ///
-    /// ```
-    /// use exifkit::{Exif, Strip};
-    /// use exifkit::tag::Tag;
-    ///
-    /// let mut exif = Exif::new();
-    /// exif.set(Tag::MAKE, "Canon")?;
-    /// exif.set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")?;
-    /// exif.set(Tag::ORIENTATION, 1u16)?;
-    ///
-    /// assert_eq!(exif.strip(Strip::DEVICE | Strip::TIME), 2);
-    /// assert!(exif.entry(Tag::ORIENTATION).is_some());
-    /// # Ok::<(), exifkit::Error>(())
-    /// ```
-    pub fn strip(&mut self, what: crate::Strip) -> usize {
-        use crate::Strip;
-
-        let mut removed = 0;
-        if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
-            removed += 1;
+    /// The IFD [`merge`](Self::merge) puts a copy of `tag`, from the donor's
+    /// IFD `kind`, in. IFD0 and the Exif IFD take the same tags. A known tag
+    /// goes where the target has it, preferring the IFD the spec places it
+    /// in, and there if the target has it in neither: lookups see the copy,
+    /// and `ExifVersion` stays where the version guard reads it.
+    fn merge_target(&self, kind: IfdKind, tag: Tag) -> IfdKind {
+        match tag.info() {
+            Some(info)
+                if PRIMARY_AND_EXIF.contains(&kind) && PRIMARY_AND_EXIF.contains(&info.ifd()) =>
+            {
+                let home = info.ifd();
+                let away = if home == IfdKind::Primary {
+                    IfdKind::Exif
+                } else {
+                    IfdKind::Primary
+                };
+                let holds = |k| self.ifd(k).is_some_and(|own| own.entry(tag).is_some());
+                if !holds(home) && holds(away) {
+                    away
+                } else {
+                    home
+                }
+            }
+            _ => kind,
         }
-        // The whole GPS IFD: every tag in it is a location, known or not.
-        if what.contains(Strip::LOCATION)
-            && let Some(gps) = self.remove_ifd(IfdKind::Gps)
-        {
-            removed += gps.entries.len() + gps.duplicates.len();
-        }
-        removed + self.retain(|_, entry| !what.removes(entry.tag))
     }
 
-    /// Removes the thumbnail, held or still referenced from IFD1, and
-    /// returns whether there was one. A thumbnail the reader did not extract
-    /// is referenced by IFD1's `JPEGInterchangeFormat`; every copy of the
-    /// reference goes, and the writer frees the bytes they no longer
-    /// reference. In a TIFF page (IFD1 with strips or tiles of its own),
-    /// `JPEGInterchangeFormat` can be the image itself, and stays.
-    fn remove_thumbnail(&mut self) -> bool {
-        let held = self.thumbnail.take().is_some();
-        let Some(ifd1) = self
-            .ifds
-            .iter_mut()
-            .find(|ifd| ifd.kind == IfdKind::Thumbnail)
-        else {
-            return held;
-        };
-        if ifd1.entry(Tag::STRIP_OFFSETS).is_some() || ifd1.entry(Tag::TILE_OFFSETS).is_some() {
-            return held;
-        }
-        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT).is_some();
-        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some();
-        held || offset || length
+    /// The version `ExifVersion` declares, wherever [`entry`](Self::entry)
+    /// finds it, or `None` if it is absent or not four ASCII digits.
+    pub(crate) fn exif_version(&self) -> Option<Version> {
+        version_of(self.entry(Tag::EXIF_VERSION)?.value())
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if
@@ -583,11 +572,23 @@ impl Exif {
     }
 }
 
+impl Value {
+    /// Whether the model has to declare `ExifVersion` 3.0 for this value
+    /// of `tag`: UTF-8 text, and tags introduced in 3.0 or later.
+    fn needs_v3(&self, tag: Tag) -> bool {
+        matches!(self, Self::Utf8(_))
+            || tag
+                .info()
+                .and_then(|info| info.since())
+                .is_some_and(|since| since >= Version::new(3, 0))
+    }
+}
+
 /// Builds models directly, for unit tests of the typed helpers.
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::Exif;
-    use crate::ifd::{Entry, Ifd};
+    use crate::ifd::{Entry, IfdKind};
     use crate::tag::Tag;
     use crate::value::Value;
 
@@ -595,15 +596,8 @@ pub(crate) mod tests_support {
     pub(crate) fn exif_with(values: &[(Tag, Value)]) -> Exif {
         let mut exif = Exif::new();
         for (tag, value) in values {
-            let kind = tag.info().map_or(crate::ifd::IfdKind::Primary, |i| i.ifd());
-            let index = match exif.ifds.binary_search_by_key(&kind, Ifd::kind) {
-                Ok(i) => i,
-                Err(i) => {
-                    exif.ifds.insert(i, Ifd::new(kind));
-                    i
-                }
-            };
-            let ifd = &mut exif.ifds[index];
+            let kind = tag.info().map_or(IfdKind::Primary, |i| i.ifd());
+            let ifd = exif.ifd_mut(kind);
             ifd.entries.push(Entry::new(*tag, value.clone()));
             ifd.normalize();
         }
@@ -619,7 +613,7 @@ mod tests {
 
     use super::Exif;
     use crate::ifd::{Entry, IfdKind};
-    use crate::tag::{Namespace, Tag};
+    use crate::tag::{Namespace, Tag, Version};
     use crate::value::Value;
 
     fn short(tag: Tag, v: u16) -> Entry {
@@ -819,7 +813,7 @@ mod tests {
             .unwrap();
         assert_eq!(exif.merge(&from(IfdKind::Exif, b"0230"), |_, _| true), 1);
         assert_eq!(exif.merge(&from(IfdKind::Exif, b"0220"), |_, _| true), 0);
-        assert_eq!(exif.exif_version().as_deref(), Some(&b"0230"[..]));
+        assert_eq!(exif.exif_version(), Some(Version::new(2, 30)));
         assert!(
             exif.ifd(IfdKind::Primary)
                 .unwrap()
@@ -830,7 +824,7 @@ mod tests {
         // Misplaced in the donor, it lands in the target's Exif IFD.
         let mut exif = Exif::new();
         assert_eq!(exif.merge(&from(IfdKind::Primary, b"0232"), |_, _| true), 1);
-        assert_eq!(exif.exif_version().as_deref(), Some(&b"0232"[..]));
+        assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
         assert!(
             exif.ifd(IfdKind::Primary)
                 .is_none_or(|ifd| ifd.entry(Tag::EXIF_VERSION).is_none())
@@ -872,13 +866,30 @@ mod tests {
     fn merge_drops_the_donors_offsets() {
         let mut other = Exif::new();
         let mut entry = Entry::new(Tag::ARTIST, Value::Ascii(b"Alice\0".to_vec()));
-        entry.source = Some(128);
         entry.at = Some(128..134);
         other.ifd_mut(IfdKind::Primary).insert(entry).unwrap();
         let mut exif = Exif::new();
         assert_eq!(exif.merge(&other, |_, _| true), 1);
         let copy = exif.entry(Tag::ARTIST).unwrap();
-        assert_eq!((copy.source, copy.at.clone()), (None, None));
+        assert_eq!((copy.source(), copy.at.clone()), (None, None));
+    }
+
+    #[test]
+    fn a_misplaced_exif_version_does_not_count_for_writing() {
+        // 3.0 declared in IFD0, where readers do not look for it.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(Entry::new(
+                Tag::EXIF_VERSION,
+                Value::Undefined(b"0300".to_vec()),
+            ))
+            .unwrap();
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        let declared = exif
+            .ifd(IfdKind::Exif)
+            .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
+            .map(Entry::value);
+        assert_eq!(declared, Some(&Value::Undefined(b"0300".to_vec())));
     }
 
     #[test]
@@ -887,7 +898,7 @@ mod tests {
         // The target has UTF-8 text, so it declares 3.0.
         let mut exif = Exif::new();
         exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
-        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+        assert_eq!(version(&exif), Some(Version::new(3, 0)));
         let mut other = Exif::new();
         other
             .ifd_mut(IfdKind::Exif)
@@ -897,7 +908,7 @@ mod tests {
             ))
             .unwrap();
         exif.merge(&other, |_, _| true);
-        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+        assert_eq!(version(&exif), Some(Version::new(3, 0)));
 
         // A copied UTF-8 value raises it, as `set` would.
         let mut other = Exif::new();
@@ -910,7 +921,7 @@ mod tests {
             .unwrap();
         let mut exif = Exif::new();
         exif.merge(&other, |_, _| true);
-        assert_eq!(version(&exif).as_deref(), Some(&b"0300"[..]));
+        assert_eq!(version(&exif), Some(Version::new(3, 0)));
 
         // A higher source version is taken.
         let mut other = Exif::new();
@@ -922,7 +933,7 @@ mod tests {
             ))
             .unwrap();
         exif.merge(&other, |_, _| true);
-        assert_eq!(version(&exif).as_deref(), Some(&b"0310"[..]));
+        assert_eq!(version(&exif), Some(Version::new(3, 10)));
     }
 }
 

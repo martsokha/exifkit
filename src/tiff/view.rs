@@ -76,7 +76,7 @@ impl<'a> View<'a> {
         match self.data {
             Data::Slice(data) => data.len(),
             #[cfg(any(feature = "std", feature = "tiff"))]
-            Data::Paged(paged) => usize::try_from(paged.len).unwrap_or(usize::MAX),
+            Data::Paged(paged) => usize::try_from(paged.len()).unwrap_or(usize::MAX),
         }
     }
 
@@ -98,8 +98,17 @@ impl<'a> View<'a> {
     /// Returns `N` bytes at `offset` as an array.
     #[must_use]
     pub(crate) fn array<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
-        let len = u32::try_from(N).ok()?;
-        (*self.bytes(offset, len)?).try_into().ok()
+        match self.data {
+            Data::Slice(data) => {
+                let start = usize::try_from(offset).ok()?;
+                data.get(start..start.checked_add(N)?)?.try_into().ok()
+            }
+            #[cfg(any(feature = "std", feature = "tiff"))]
+            Data::Paged(paged) => {
+                let mut out = [0u8; N];
+                paged.read_into(u64::from(offset), &mut out).then_some(out)
+            }
+        }
     }
 
     /// Reads a `u16` at `offset`.
@@ -131,21 +140,30 @@ const MAX_PAGES: usize = 256;
 /// and the failed read reports out of bounds, so parsing stops cleanly.
 #[cfg(any(feature = "std", feature = "tiff"))]
 pub(crate) struct Paged<'a> {
-    input: RefCell<&'a mut dyn Input>,
     len: u64,
-    pages: RefCell<BTreeMap<u64, Vec<u8>>>,
-    error: RefCell<Option<Error>>,
+    state: RefCell<State<'a>>,
+}
+
+/// The mutable part of a [`Paged`]: the input, the page cache and the first
+/// error.
+#[cfg(any(feature = "std", feature = "tiff"))]
+struct State<'a> {
+    input: &'a mut dyn Input,
+    pages: BTreeMap<u64, Vec<u8>>,
+    error: Option<Error>,
 }
 
 #[cfg(any(feature = "std", feature = "tiff"))]
 impl<'a> Paged<'a> {
     /// Wraps the first `len` bytes of `input`.
-    pub(crate) fn new(input: &'a mut dyn Input, len: u64) -> Self {
+    fn new(input: &'a mut dyn Input, len: u64) -> Self {
         Self {
-            input: RefCell::new(input),
             len,
-            pages: RefCell::new(BTreeMap::new()),
-            error: RefCell::new(None),
+            state: RefCell::new(State {
+                input,
+                pages: BTreeMap::new(),
+                error: None,
+            }),
         }
     }
 
@@ -155,49 +173,111 @@ impl<'a> Paged<'a> {
     }
 
     /// Returns the first I/O error a read hit, if any.
-    pub(crate) fn take_error(&self) -> Option<Error> {
-        self.error.borrow_mut().take()
+    fn take_error(&self) -> Option<Error> {
+        self.state.borrow_mut().error.take()
     }
 
     /// Reads `len` bytes at `offset`, or `None` if out of bounds or failed.
     pub(crate) fn get(&self, offset: u64, len: u64) -> Option<Vec<u8>> {
-        let end = offset.checked_add(len)?;
-        if end > self.len {
+        if offset.checked_add(len)? > self.len {
             return None;
         }
-        let size = usize::try_from(len).ok()?;
-        if len > PAGE {
-            let mut out = alloc::vec![0u8; size];
-            return self.read(offset, &mut out).then_some(out);
+        let mut out = alloc::vec![0u8; usize::try_from(len).ok()?];
+        self.read_into(offset, &mut out).then_some(out)
+    }
+
+    /// Fills `out` with the bytes at `offset`; `false` if they are out of
+    /// bounds or the read failed. Does not allocate unless a page is loaded.
+    pub(crate) fn read_into(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some(len) = u64::try_from(out.len()).ok() else {
+            return false;
+        };
+        match offset.checked_add(len) {
+            Some(end) if end <= self.len => {}
+            _ => return false,
         }
-        let mut out = Vec::with_capacity(size);
+        let mut state = self.state.borrow_mut();
+        if len > PAGE {
+            return state.read(offset, out);
+        }
+        self.read_cached(&mut state, offset, out).is_some()
+    }
+
+    /// Fills `out` from the page cache, loading pages as needed. The caller
+    /// has checked the bounds.
+    fn read_cached(&self, state: &mut State<'_>, offset: u64, out: &mut [u8]) -> Option<()> {
         let mut at = offset;
-        while at < end {
+        let mut rest = out;
+        while !rest.is_empty() {
             let page = at / PAGE;
-            let start = usize::try_from(at - page * PAGE).ok()?;
-            let take = usize::try_from(end.min((page + 1) * PAGE) - at).ok()?;
-            let mut pages = self.pages.borrow_mut();
-            if !pages.contains_key(&page) {
-                if pages.len() >= MAX_PAGES {
-                    pages.clear();
+            let page_start = page * PAGE;
+            if !state.pages.contains_key(&page) {
+                if state.pages.len() >= MAX_PAGES {
+                    state.pages.clear();
                 }
-                let page_start = page * PAGE;
                 let page_len =
                     usize::try_from(self.len.min(page_start + PAGE) - page_start).ok()?;
                 let mut bytes = alloc::vec![0u8; page_len];
-                if !self.read(page_start, &mut bytes) {
+                if !state.read(page_start, &mut bytes) {
                     return None;
                 }
-                pages.insert(page, bytes);
+                state.pages.insert(page, bytes);
             }
-            out.extend_from_slice(pages.get(&page)?.get(start..start.checked_add(take)?)?);
+            let cached = state.pages.get(&page)?;
+            let start = usize::try_from(at - page_start).ok()?;
+            let take = rest.len().min(cached.len().checked_sub(start)?);
+            if take == 0 {
+                return None;
+            }
+            let (head, tail) = rest.split_at_mut(take);
+            head.copy_from_slice(cached.get(start..start.checked_add(take)?)?);
+            rest = tail;
             at = at.checked_add(u64::try_from(take).ok()?)?;
         }
-        Some(out)
+        Some(())
     }
 
-    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
-        match self.input.borrow_mut().read_at(offset, buf) {
+    /// Reads the TIFF header at the start of the block.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error, if reading failed; [`Error::InvalidHeader`] if the
+    /// block is shorter than a header.
+    pub(crate) fn header(&self) -> Result<[u8; 8]> {
+        let mut header = [0u8; 8];
+        if self.read_into(0, &mut header) {
+            Ok(header)
+        } else {
+            Err(self.take_error().unwrap_or(Error::InvalidHeader))
+        }
+    }
+}
+
+#[cfg(any(feature = "std", feature = "tiff"))]
+impl Paged<'_> {
+    /// Runs `f` over the first `len` bytes of `input`, read on demand. An
+    /// I/O error a read hit wins over `f`'s result, whatever it is: a read
+    /// that failed reports out of bounds, which `f` may have taken for a
+    /// malformed file.
+    pub(crate) fn with<T>(
+        input: &mut dyn Input,
+        len: u64,
+        f: impl for<'p> FnOnce(&'p Paged<'p>) -> Result<T>,
+    ) -> Result<T> {
+        let paged = Paged::new(input, len);
+        let result = f(&paged);
+        match paged.take_error() {
+            Some(err) => Err(err),
+            None => result,
+        }
+    }
+}
+
+#[cfg(any(feature = "std", feature = "tiff"))]
+impl State<'_> {
+    /// Reads `buf` at `offset` from the input, keeping the first error.
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+        match self.input.read_at(offset, buf) {
             Ok(true) => true,
             Ok(false) => {
                 self.keep(Error::Malformed {
@@ -213,23 +293,9 @@ impl<'a> Paged<'a> {
         }
     }
 
-    fn keep(&self, err: Error) {
-        let mut error = self.error.borrow_mut();
-        if error.is_none() {
-            *error = Some(err);
-        }
-    }
-
-    /// Reads the TIFF header at the start of the block.
-    ///
-    /// # Errors
-    ///
-    /// The I/O error, if reading failed; [`Error::InvalidHeader`] if the
-    /// block is shorter than a header.
-    pub(crate) fn header(&self) -> Result<[u8; 8]> {
-        match self.get(0, 8) {
-            Some(bytes) => bytes.try_into().map_err(|_| Error::InvalidHeader),
-            None => Err(self.take_error().unwrap_or(Error::InvalidHeader)),
+    fn keep(&mut self, err: Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
         }
     }
 }

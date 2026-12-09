@@ -176,7 +176,7 @@ fn moved_maker_note_records_offset_schema() {
 #[test]
 fn an_offset_schema_that_overflows_fails_encoded_len_too() {
     let (mut exif, _) = with_maker_note();
-    exif.offset_schema = Some(i32::MAX);
+    exif.layout.as_mut().unwrap().offset_schema = Some(i32::MAX);
     // New data before the MakerNote moves it forward, past what the schema
     // can record.
     exif.insert(Entry::new(
@@ -195,7 +195,9 @@ fn an_offset_schema_that_overflows_fails_encoded_len_too() {
 #[test]
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
-    exif.maker_note_offset = Some(4); // inside the header: cannot anchor there
+    // Inside the header: cannot anchor there.
+    let (_, range) = exif.layout.as_mut().unwrap().maker_note.as_mut().unwrap();
+    range.start = 4;
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
@@ -339,7 +341,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 #[test]
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
-    exif.offset_schema = Some(-12);
+    exif.layout.as_mut().unwrap().offset_schema = Some(-12);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
@@ -370,7 +372,7 @@ fn written_camera() -> (Vec<u8>, Exif) {
 fn unchanged_values_keep_their_offsets() {
     let (source, mut exif) = written_camera();
     let before: Vec<(Tag, Option<u32>)> =
-        exif.entries().map(|(_, e)| (e.tag(), e.source)).collect();
+        exif.entries().map(|(_, e)| (e.tag(), e.source())).collect();
     // Change one out-of-line value and add another, forcing new allocations.
     exif.insert(Entry::new(
         Tag::MAKE,
@@ -385,7 +387,7 @@ fn unchanged_values_keep_their_offsets() {
         if tag == Tag::MAKE || offset.is_none() {
             continue;
         }
-        let moved = after.entry(tag).and_then(|e| e.source);
+        let moved = after.entry(tag).and_then(|e| e.source());
         assert_eq!(moved, offset, "{tag} moved");
     }
     assert_eq!(after, exif);
@@ -634,6 +636,21 @@ fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
     exif.strip(Strip::THUMBNAIL);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
     assert!(!has(&out, THUMB), "a removed thumbnail stayed");
+}
+
+#[test]
+fn a_clean_write_copies_a_thumbnail_overlapping_the_header_past_it() {
+    // IFD1 references from inside the header to the end; the header is
+    // written anew, and the rest stays where it was.
+    let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
+    let source = block_with_ifd1(&[(0x0201, 4), (0x0202, len)], THUMB);
+    let (exif, _) = ExifReader::new()
+        .load_thumbnail(false)
+        .read(&source)
+        .unwrap();
+    let clean = ExifWriter::new().preserve_unreferenced(false);
+    let out = clean.source(&source).encode(&exif).unwrap();
+    assert_eq!(out.get(8..source.len()), source.get(8..));
 }
 
 #[test]

@@ -11,7 +11,9 @@ mod edit;
 mod error;
 mod exif;
 mod limits;
+mod ranges;
 mod read;
+mod references;
 mod strip;
 mod write;
 

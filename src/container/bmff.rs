@@ -1,5 +1,6 @@
-//! ISOBMFF boxes (ISO/IEC 14496-12), as JPEG XL and HEIF use them. Only box
-//! headers are read here; each format decides what to do with the payloads.
+//! ISOBMFF boxes (ISO/IEC 14496-12), as the JPEG XL container uses them.
+//! Only box headers are read here; the format decides what to do with the
+//! payloads.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -15,16 +16,16 @@ const MAX_BOXES: usize = 1 << 16;
 /// A box as byte offsets: `start..end` covers the header and payload,
 /// `data` the payload alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BmffBox {
-    pub(crate) kind: [u8; 4],
-    pub(crate) start: u64,
-    pub(crate) data: Range<u64>,
-    pub(crate) end: u64,
+pub(super) struct BmffBox {
+    pub(super) kind: [u8; 4],
+    pub(super) start: u64,
+    pub(super) data: Range<u64>,
+    pub(super) end: u64,
 }
 
 impl BmffBox {
     /// The payload length.
-    pub(crate) const fn len(&self) -> u64 {
+    pub(super) const fn len(&self) -> u64 {
         self.data.end.saturating_sub(self.data.start)
     }
 }
@@ -35,7 +36,7 @@ impl BmffBox {
 /// Size 1 means a 64-bit size follows the type; size 0 means the box runs to
 /// the end of `range`. A `uuid` box's 16-byte extended type is part of its
 /// header.
-pub(crate) fn boxes(
+pub(super) fn boxes(
     input: &mut impl Input,
     range: Range<u64>,
 ) -> Result<(Vec<BmffBox>, Option<u64>)> {
@@ -80,7 +81,7 @@ pub(crate) fn boxes(
 
 /// Encodes a box header for a payload of `len` bytes, with a 64-bit size
 /// when it does not fit 32 bits.
-pub(crate) fn header(kind: [u8; 4], len: u64) -> Vec<u8> {
+pub(super) fn header(kind: [u8; 4], len: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     match u32::try_from(len.saturating_add(8)) {
         Ok(size) if size > 1 => {
@@ -100,7 +101,7 @@ pub(crate) fn header(kind: [u8; 4], len: u64) -> Vec<u8> {
 /// then that many bytes to skip (usually nothing, sometimes `Exif\0\0`),
 /// then the TIFF header. Returns the TIFF block's range, or `None` if the
 /// offset points past the payload.
-pub(crate) fn exif_tiff(input: &mut impl Input, payload: Range<u64>) -> Result<Option<Range<u64>>> {
+pub(super) fn exif_tiff(input: &mut impl Input, payload: Range<u64>) -> Result<Option<Range<u64>>> {
     let Some(offset) = input.array::<4>(payload.start)? else {
         return Ok(None);
     };

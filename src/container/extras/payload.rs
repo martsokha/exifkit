@@ -7,8 +7,8 @@ use core::ops::Range;
 
 use crate::Limits;
 use crate::container::{Input, InputExt, Slice};
-use crate::diagnostic::Limit;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::limits::check_metadata_len;
 
 /// Most bytes a payload may decode to: [`Limits::max_metadata`](field@Limits::max_metadata)'s default.
 const LIMIT: usize = Limits::DEFAULT.max_metadata;
@@ -72,7 +72,7 @@ impl Payload {
                 let total = ranges.iter().fold(0u64, |sum, r| {
                     sum.saturating_add(r.end.saturating_sub(r.start))
                 });
-                check(total, LIMIT)?;
+                check_metadata_len(total, LIMIT)?;
                 let mut out = Vec::new();
                 for range in ranges {
                     out.extend(input.read_range(range)?);
@@ -90,7 +90,7 @@ impl Payload {
                 #[cfg(not(feature = "inflate"))]
                 {
                     let _ = range;
-                    Err(Error::Unsupported { what })
+                    Err(crate::error::Error::Unsupported { what })
                 }
             }
             // Decompressed as it is read, output capped at LIMIT.
@@ -109,14 +109,6 @@ impl Payload {
 
 #[cfg(any(feature = "inflate", feature = "png-legacy"))]
 fn read(input: &mut impl Input, range: Range<u64>, max: usize) -> Result<Cow<'_, [u8]>> {
-    check(range.end.saturating_sub(range.start), max)?;
+    check_metadata_len(range.end.saturating_sub(range.start), max)?;
     input.bytes(range)
-}
-
-/// Refuses a payload over `max` bytes.
-fn check(len: u64, max: usize) -> Result<()> {
-    if usize::try_from(len).map_or(true, |len| len > max) {
-        return Err(Error::LimitExceeded(Limit::Metadata));
-    }
-    Ok(())
 }

@@ -8,9 +8,10 @@
 
 use core::fmt;
 
+use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::tag::Tag;
-use crate::value::{FromValue, Value, ValueError};
+use crate::value::{FromValue, IntoValue, Value, ValueError};
 
 /// A UTC offset, as recorded by the `OffsetTime*` tags (`"+09:00"`).
 ///
@@ -261,15 +262,7 @@ impl DateTime {
         let hour = digits2(h1, h2).ok_or(ValueError::Invalid)?;
         let minute = digits2(n1, n2).ok_or(ValueError::Invalid)?;
         let second = digits2(s1, s2).ok_or(ValueError::Invalid)?;
-        let valid = (1..=12).contains(&month)
-            && (1..=31).contains(&day)
-            && hour <= 23
-            && minute <= 59
-            && second <= 60;
-        if !valid {
-            return Err(ValueError::Invalid);
-        }
-        Ok(Some(Self {
+        let parsed = Self {
             year,
             month,
             day,
@@ -278,7 +271,23 @@ impl DateTime {
             second,
             subsec: None,
             offset: None,
-        }))
+        };
+        if !parsed.is_valid() {
+            return Err(ValueError::Invalid);
+        }
+        Ok(Some(parsed))
+    }
+
+    /// Whether the date and time are in range: month 1–12, day 1–31, hour
+    /// 0–23, minute 0–59, second 0–60 (a leap second), and a year of at
+    /// most four digits.
+    pub(crate) fn is_valid(&self) -> bool {
+        (1..=12).contains(&self.month)
+            && (1..=31).contains(&self.day)
+            && self.hour <= 23
+            && self.minute <= 59
+            && self.second <= 60
+            && self.year <= 9999
     }
 }
 
@@ -304,8 +313,41 @@ impl FromValue for DateTime {
     /// Converts a `DateTime*` value alone. Use [`Exif::date_time_original`]
     /// and friends to merge the sub-second and offset tags.
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        let text = value.text().ok_or(ValueError::InvalidText)?;
-        Self::parse(text)?.ok_or(ValueError::Invalid)
+        Self::parse(value.expect_text()?)?.ok_or(ValueError::Invalid)
+    }
+}
+
+/// `"YYYY:MM:DD HH:MM:SS"`. The sub-second and offset parts go in their own
+/// tags: use [`Exif::set_date_time_original`] and friends to write all three.
+impl IntoValue for DateTime {
+    fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
+        if !self.is_valid() {
+            return Err(ValueError::Invalid);
+        }
+        let text = alloc::format!(
+            "{:04}:{:02}:{:02} {:02}:{:02}:{:02}",
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second
+        );
+        text.as_str().into_value(tag)
+    }
+}
+
+/// `"+HH:MM"`, for the `OffsetTime*` tags.
+impl IntoValue for Offset {
+    fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
+        alloc::format!("{self}").as_str().into_value(tag)
+    }
+}
+
+/// The digits as recorded, for the `SubSecTime*` tags.
+impl IntoValue for SubSec {
+    fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
+        alloc::format!("{self}").as_str().into_value(tag)
     }
 }
 
@@ -335,8 +377,7 @@ impl Exif {
         let Some(entry) = self.entry(date_time) else {
             return Ok(None);
         };
-        let text = entry.value().text().ok_or(ValueError::InvalidText)?;
-        let Some(mut parsed) = DateTime::parse(text)? else {
+        let Some(mut parsed) = DateTime::parse(entry.value().expect_text()?)? else {
             return Ok(None);
         };
         if let Some(text) = self.entry(subsec).and_then(|e| e.value().text()) {
@@ -384,6 +425,77 @@ impl Exif {
     /// Fails if any of the three tags is malformed.
     pub fn date_time(&self) -> Result<Option<DateTime>, ValueError> {
         self.merged_date_time(Tag::DATE_TIME, Tag::SUB_SEC_TIME, Tag::OFFSET_TIME)
+    }
+
+    fn set_date_time_parts(
+        &mut self,
+        value: DateTime,
+        date_time: Tag,
+        subsec: Tag,
+        offset: Tag,
+    ) -> Result<()> {
+        // Convert everything first, so a failure changes nothing.
+        let invalid = |tag| move |error| Error::InvalidValue { tag, error };
+        let main = value.into_value(date_time).map_err(invalid(date_time))?;
+        let subsec_value = value
+            .subsec
+            .map(|s| s.into_value(subsec).map_err(invalid(subsec)))
+            .transpose()?;
+        let offset_value = value
+            .offset
+            .map(|o| o.into_value(offset).map_err(invalid(offset)))
+            .transpose()?;
+        self.set(date_time, main)?;
+        match subsec_value {
+            Some(v) => drop(self.set(subsec, v)?),
+            None => drop(self.remove(subsec)),
+        }
+        match offset_value {
+            Some(v) => drop(self.set(offset, v)?),
+            None => drop(self.remove(offset)),
+        }
+        Ok(())
+    }
+
+    /// Sets `DateTimeOriginal`, `SubSecTimeOriginal` and `OffsetTimeOriginal`
+    /// together; a part that is `None` removes its tag, so the three agree.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] if a field is out of range (month 13, say);
+    /// nothing is changed then.
+    pub fn set_date_time_original(&mut self, value: DateTime) -> Result<()> {
+        self.set_date_time_parts(
+            value,
+            Tag::DATE_TIME_ORIGINAL,
+            Tag::SUB_SEC_TIME_ORIGINAL,
+            Tag::OFFSET_TIME_ORIGINAL,
+        )
+    }
+
+    /// Sets `DateTimeDigitized`, `SubSecTimeDigitized` and
+    /// `OffsetTimeDigitized` together, as [`Exif::set_date_time_original`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_date_time_original`].
+    pub fn set_date_time_digitized(&mut self, value: DateTime) -> Result<()> {
+        self.set_date_time_parts(
+            value,
+            Tag::DATE_TIME_DIGITIZED,
+            Tag::SUB_SEC_TIME_DIGITIZED,
+            Tag::OFFSET_TIME_DIGITIZED,
+        )
+    }
+
+    /// Sets `DateTime`, `SubSecTime` and `OffsetTime` together, as
+    /// [`Exif::set_date_time_original`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_date_time_original`].
+    pub fn set_date_time(&mut self, value: DateTime) -> Result<()> {
+        self.set_date_time_parts(value, Tag::DATE_TIME, Tag::SUB_SEC_TIME, Tag::OFFSET_TIME)
     }
 }
 
@@ -455,6 +567,26 @@ mod tests {
                 .offset,
             None
         );
+    }
+
+    #[test]
+    fn values_that_are_not_text_are_the_wrong_type() {
+        use alloc::vec;
+
+        use crate::exif::tests_support::exif_with;
+        use crate::tiff::Type;
+        let long = Value::Long(vec![1]);
+        let wrong = ValueError::WrongType {
+            found: Some(Type::Long),
+        };
+        assert_eq!(DateTime::from_value(&long), Err(wrong));
+        let exif = exif_with(&[(Tag::DATE_TIME_ORIGINAL, long)]);
+        assert_eq!(exif.date_time_original(), Err(wrong));
+        // Text that is not UTF-8 is still invalid text.
+        let bad = Value::Ascii(b"\xFF\0".to_vec());
+        assert_eq!(DateTime::from_value(&bad), Err(ValueError::InvalidText));
+        let exif = exif_with(&[(Tag::DATE_TIME_ORIGINAL, bad)]);
+        assert_eq!(exif.date_time_original(), Err(ValueError::InvalidText));
     }
 
     #[test]

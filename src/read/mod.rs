@@ -227,10 +227,7 @@ impl ExifReader {
     /// one: without it, it cannot be told from a TIFF file, which is walked
     /// in place and exempt.
     fn check_block_len(&self, len: u64) -> Result<()> {
-        if usize::try_from(len).map_or(true, |len| len > self.limits.max_metadata) {
-            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata));
-        }
-        Ok(())
+        crate::limits::check_metadata_len(len, self.limits.max_metadata)
     }
 
     /// Decodes a TIFF structure held in memory.
@@ -245,13 +242,11 @@ impl ExifReader {
     #[cfg(feature = "std")]
     fn read_block(&self, input: &mut impl container::Input) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
-        let paged = crate::tiff::Paged::new(input, len);
-        let header = Header::parse(&paged.header()?)?;
-        let view = View::paged(&paged, header.byte_order);
-        let (exif, diagnostics) = self.walk(view, header.ifd0_offset);
-        if let Some(err) = paged.take_error() {
-            return Err(err);
-        }
+        let (exif, diagnostics) = crate::tiff::Paged::with(input, len, |paged| {
+            let header = Header::parse(&paged.header()?)?;
+            let view = View::paged(paged, header.byte_order);
+            Ok(self.walk(view, header.ifd0_offset))
+        })?;
         self.check_strict(&diagnostics)?;
         Ok((exif, diagnostics))
     }

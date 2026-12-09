@@ -5,8 +5,9 @@
 //! in memory or between streams.
 
 mod file;
-mod plan;
 #[cfg(feature = "container")]
+mod own_block;
+mod plan;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -81,11 +82,11 @@ pub enum MakerNotePolicy {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExifWriter<'a> {
-    pub(crate) byte_order: Option<ByteOrder>,
-    pub(crate) maker_note: MakerNotePolicy,
+    byte_order: Option<ByteOrder>,
+    maker_note: MakerNotePolicy,
     pub(crate) source: Option<&'a [u8]>,
     pub(crate) limits: crate::Limits,
-    pub(crate) preserve_unreferenced: bool,
+    preserve_unreferenced: bool,
 }
 
 impl<'a> ExifWriter<'a> {

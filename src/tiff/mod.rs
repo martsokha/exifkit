@@ -186,6 +186,23 @@ impl Type {
     }
 }
 
+/// Looks a field-type id up, as [`Type::from_u16`] does; the error is the
+/// unknown id.
+impl TryFrom<u16> for Type {
+    type Error = u16;
+
+    fn try_from(id: u16) -> core::result::Result<Self, Self::Error> {
+        Self::from_u16(id).ok_or(id)
+    }
+}
+
+/// The field-type id, as [`Type::to_u16`] returns it.
+impl From<Type> for u16 {
+    fn from(ty: Type) -> Self {
+        ty.to_u16()
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -361,5 +378,12 @@ mod tests {
                 assert_eq!(ty.to_u16(), id);
             }
         }
+    }
+
+    #[test]
+    fn types_convert_to_and_from_ids() {
+        assert_eq!(Type::try_from(129), Ok(Type::Utf8));
+        assert_eq!(Type::try_from(14), Err(14));
+        assert_eq!(u16::from(Type::Rational), 5);
     }
 }

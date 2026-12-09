@@ -165,7 +165,7 @@ mod blocks {
     fn too_many_ifds_is_an_error_not_a_shorter_list() {
         // 1,025 empty IFDs in a chain, the last holding XMP.
         let mut data = b"II*\0\x08\0\0\0".to_vec();
-        for n in 0..crate::container::tiff::MAX_IFDS {
+        for n in 0..crate::container::tiff::blocks::MAX_IFDS {
             let next = 8 + 6 * (n as u32 + 1);
             data.extend_from_slice(&0u16.to_le_bytes());
             data.extend_from_slice(&next.to_le_bytes());

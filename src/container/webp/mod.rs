@@ -5,18 +5,17 @@ use core::ops::Range;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::pieces::Pieces;
-use super::{Format, Input, Located};
+use super::pieces::{Pieces, Splice};
+use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
 
-/// Finds the payload of the first `EXIF` chunk.
-pub(super) fn locate(
-    input: &mut impl Input,
-    diagnostics: &mut Diagnostics,
-) -> Result<Option<Range<u64>>> {
+/// Where the RIFF payload ends: 8 bytes (`RIFF` and the size) plus the
+/// size the header declares, which may be past the end of the file. `None`
+/// if the file does not start with a WebP RIFF header.
+fn riff_end(input: &mut impl Input) -> Result<Option<u64>> {
     let Some(
         [
             b'R',
@@ -36,8 +35,29 @@ pub(super) fn locate(
     else {
         return Ok(None);
     };
+    Ok(Some(
+        u64::from(u32::from_le_bytes([s0, s1, s2, s3])).saturating_add(8),
+    ))
+}
+
+/// The header of the chunk at `at`: its FourCC and its data length
+/// (without the padding byte). `None` if the file ends first.
+fn chunk_header(input: &mut impl Input, at: u64) -> Result<Option<([u8; 4], u64)>> {
+    let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        [f0, f1, f2, f3],
+        u64::from(u32::from_le_bytes([l0, l1, l2, l3])),
+    )))
+}
+
+/// Finds the payload of the first `EXIF` chunk.
+pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
+    let Some(mut end) = riff_end(input)? else {
+        return Ok(Located::new(Format::WebP, None, Encoding::Raw));
+    };
     // The RIFF size counts from offset 8. Trust the smaller of it and the file.
-    let mut end = 8u64.saturating_add(u64::from(u32::from_le_bytes([s0, s1, s2, s3])));
     if let Some(len) = input.len()?
         && len < end
     {
@@ -47,14 +67,13 @@ pub(super) fn locate(
     let mut at: u64 = 12;
     let mut found: Option<Range<u64>> = None;
     while at < end {
-        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
+        let Some((fourcc, len)) = chunk_header(input, at)? else {
             diagnostics.truncated(at);
             break;
         };
-        let len = u64::from(u32::from_le_bytes([l0, l1, l2, l3]));
         let data = at.saturating_add(8);
         let data_end = data.saturating_add(len);
-        if &[f0, f1, f2, f3] == b"EXIF" {
+        if &fourcc == b"EXIF" {
             let range = data..data_end.min(end);
             if data_end > end {
                 diagnostics.truncated(at);
@@ -68,7 +87,7 @@ pub(super) fn locate(
         // Chunks are padded to an even length.
         at = data_end.saturating_add(len & 1);
     }
-    Ok(found)
+    Ok(Located::new(Format::WebP, found, Encoding::Raw))
 }
 
 /// `VP8X` flag bits.
@@ -122,36 +141,18 @@ impl Span {
 /// Splits a WebP into its chunks, reading only chunk headers. Returns them
 /// and where the bytes after the RIFF payload (copied verbatim) start.
 fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
-    let Some(
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            s0,
-            s1,
-            s2,
-            s3,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-        ],
-    ) = input.array::<12>(0)?
-    else {
+    let Some(riff_end) = riff_end(input)? else {
         return Err(Error::malformed(0, "not a WebP"));
     };
-    let riff_end = u64::from(u32::from_le_bytes([s0, s1, s2, s3])).saturating_add(8);
     if riff_end > len {
         return Err(Error::malformed(4, "truncated WebP"));
     }
     let mut spans = Vec::new();
     let mut at = 12u64;
     while at < riff_end {
-        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
+        let Some((fourcc, length)) = chunk_header(input, at)? else {
             return Err(Error::malformed(at, "truncated WebP chunk"));
         };
-        let length = u64::from(u32::from_le_bytes([l0, l1, l2, l3]));
         let data_start = at.saturating_add(8);
         let data_end = data_start.saturating_add(length);
         let end = data_end.saturating_add(length & 1).min(riff_end);
@@ -159,7 +160,7 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
             return Err(Error::malformed(at, "truncated WebP chunk"));
         }
         spans.push(Span {
-            fourcc: [f0, f1, f2, f3],
+            fourcc,
             start: at,
             data: data_start..data_end,
             end,
@@ -197,114 +198,6 @@ pub(super) fn chunk_range(
         .map(|s| s.data.clone()))
 }
 
-/// Appends a chunk at an even offset. Only the file's last chunk can lack
-/// its padding byte (some writers drop it), so pad before writing after it.
-fn push_chunk(body: &mut Pieces, chunk: &[u8]) {
-    if body.len() % 2 == 1 {
-        body.bytes([0]);
-    }
-    body.bytes(chunk);
-}
-
-/// Plans replacing the `EXIF` chunk with one holding `tiff`, or removing it
-/// when `tiff` is `None`, keeping the `VP8X` EXIF flag in step. A
-/// simple-format file (a bare `VP8 ` or `VP8L` chunk) gains a `VP8X`
-/// header with the canvas size read from the bitstream, since only the
-/// extended format can carry Exif. A new `EXIF` chunk goes before `XMP `,
-/// or last. Everything else is copied verbatim. Only chunk headers, the
-/// `VP8X` flags and the first bytes of the bitstream are read.
-pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Result<Pieces> {
-    let (spans, rest) = spans(input, len)?;
-    let new_chunk = tiff.map(|t| chunk(b"EXIF", t)).transpose()?;
-    let target = spans.iter().position(|s| &s.fourcc == b"EXIF");
-    let has_vp8x = spans.iter().any(|s| &s.fourcc == b"VP8X");
-
-    // A simple file has to become extended to carry Exif.
-    let new_vp8x = match (&new_chunk, has_vp8x) {
-        (Some(_), false) => {
-            // A simple file starts with its bitstream chunk. Anything else
-            // without VP8X is not a layout we can extend safely.
-            let first = match spans.first() {
-                Some(span) => span.canvas(input)?,
-                None => None,
-            };
-            let (width, height, alpha) = first.ok_or(Error::Unsupported {
-                what: "WebP without VP8X whose first chunk is not an image bitstream with a canvas size",
-            })?;
-            let flags = FLAG_EXIF | if alpha { FLAG_ALPHA } else { 0 };
-            let w = width.saturating_sub(1).to_le_bytes();
-            let h = height.saturating_sub(1).to_le_bytes();
-            Some(chunk(
-                b"VP8X",
-                &[flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]],
-            )?)
-        }
-        _ => None,
-    };
-    let insert_at = match (target, &new_chunk) {
-        (None, Some(_)) => Some(
-            spans
-                .iter()
-                .position(|s| &s.fourcc == b"XMP ")
-                .unwrap_or(spans.len()),
-        ),
-        _ => None,
-    };
-
-    let mut body = Pieces::default();
-    if let Some(vp8x) = new_vp8x {
-        body.bytes(vp8x);
-    }
-    for (index, span) in spans.iter().enumerate() {
-        if Some(index) == insert_at
-            && let Some(new) = &new_chunk
-        {
-            push_chunk(&mut body, new);
-        }
-        if Some(index) == target {
-            if let Some(new) = &new_chunk {
-                push_chunk(&mut body, new);
-            }
-            continue;
-        }
-        if &span.fourcc == b"EXIF" {
-            continue;
-        }
-        let flags_at = span.start.saturating_add(8);
-        match input.array::<1>(flags_at)? {
-            Some([flags]) if &span.fourcc == b"VP8X" && flags_at < span.end => {
-                let flags = if new_chunk.is_some() {
-                    flags | FLAG_EXIF
-                } else {
-                    flags & !FLAG_EXIF
-                };
-                body.copy(span.start..flags_at);
-                body.bytes([flags]);
-                body.copy(flags_at.saturating_add(1)..span.end);
-            }
-            _ => body.copy(span.start..span.end),
-        }
-    }
-    if insert_at == Some(spans.len())
-        && let Some(new) = &new_chunk
-    {
-        push_chunk(&mut body, new);
-    }
-
-    let riff_size = u32::try_from(body.len().saturating_add(4)).map_err(|_| Error::TooLarge {
-        size: usize::try_from(body.len()).unwrap_or(usize::MAX),
-        max: u32::MAX as usize,
-    })?;
-    let mut out = Pieces::default();
-    let mut header = b"RIFF".to_vec();
-    header.extend_from_slice(&riff_size.to_le_bytes());
-    header.extend_from_slice(b"WEBP");
-    out.bytes(header);
-    out.extend(body);
-    out.copy(rest..len);
-    Ok(out)
-}
-
 /// WebP: Exif in an `EXIF` chunk.
 pub(crate) struct WebP;
 
@@ -314,12 +207,97 @@ impl Container for WebP {
         diagnostics: &mut Diagnostics,
         _: ImageDataScan,
     ) -> Result<Located> {
-        locate(input, diagnostics).map(|exif| Located::raw(Format::WebP, exif))
+        locate(input, diagnostics)
     }
 
+    /// Plans replacing the `EXIF` chunk with one holding `tiff`, or removing it
+    /// when `tiff` is `None`, keeping the `VP8X` EXIF flag in step. A
+    /// simple-format file (a bare `VP8 ` or `VP8L` chunk) gains a `VP8X`
+    /// header with the canvas size read from the bitstream, since only the
+    /// extended format can carry Exif. A new `EXIF` chunk goes before `XMP `,
+    /// or last. Everything else is copied verbatim. Only chunk headers, the
+    /// `VP8X` flags and the first bytes of the bitstream are read.
     fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
         let len = input.known_len()?;
-        plan(input, len, tiff)
+        let (spans, rest) = spans(input, len)?;
+        let new_chunk = tiff.map(|t| chunk(b"EXIF", t)).transpose()?;
+        let target = spans.iter().position(|s| &s.fourcc == b"EXIF");
+        let has_vp8x = spans.iter().any(|s| &s.fourcc == b"VP8X");
+
+        // A simple file has to become extended to carry Exif.
+        let new_vp8x = match (&new_chunk, has_vp8x) {
+            (Some(_), false) => {
+                // A simple file starts with its bitstream chunk. Anything else
+                // without VP8X is not a layout we can extend safely.
+                let first = match spans.first() {
+                    Some(span) => span.canvas(input)?,
+                    None => None,
+                };
+                let (width, height, alpha) = first.ok_or(Error::Unsupported {
+                    what: "WebP without VP8X whose first chunk is not an image bitstream with a canvas size",
+                })?;
+                let flags = FLAG_EXIF | if alpha { FLAG_ALPHA } else { 0 };
+                let w = width.saturating_sub(1).to_le_bytes();
+                let h = height.saturating_sub(1).to_le_bytes();
+                Some(chunk(
+                    b"VP8X",
+                    &[flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]],
+                )?)
+            }
+            _ => None,
+        };
+        let insert_at = match (target, &new_chunk) {
+            (None, Some(_)) => Some(
+                spans
+                    .iter()
+                    .position(|s| &s.fourcc == b"XMP ")
+                    .unwrap_or(spans.len()),
+            ),
+            _ => None,
+        };
+
+        let writing = new_chunk.is_some();
+        let mut splice = Splice::new(target.or(insert_at), new_chunk).padded();
+        let mut body = Pieces::default();
+        if let Some(vp8x) = new_vp8x {
+            body.bytes(vp8x);
+        }
+        for (index, span) in spans.iter().enumerate() {
+            splice.at(index, &mut body);
+            // The target is an `EXIF` chunk too.
+            if &span.fourcc == b"EXIF" {
+                continue;
+            }
+            let flags_at = span.start.saturating_add(8);
+            match input.array::<1>(flags_at)? {
+                Some([flags]) if &span.fourcc == b"VP8X" && flags_at < span.end => {
+                    let flags = if writing {
+                        flags | FLAG_EXIF
+                    } else {
+                        flags & !FLAG_EXIF
+                    };
+                    body.copy(span.start..flags_at);
+                    body.bytes([flags]);
+                    body.copy(flags_at.saturating_add(1)..span.end);
+                }
+                _ => body.copy(span.start..span.end),
+            }
+        }
+        splice.rest(&mut body);
+
+        let riff_size =
+            u32::try_from(body.len().saturating_add(4)).map_err(|_| Error::TooLarge {
+                size: usize::try_from(body.len()).unwrap_or(usize::MAX),
+                max: u32::MAX as usize,
+            })?;
+        let mut out = Pieces::default();
+        let mut header = b"RIFF".to_vec();
+        header.extend_from_slice(&riff_size.to_le_bytes());
+        header.extend_from_slice(b"WEBP");
+        out.bytes(header);
+        out.extend(body);
+        out.copy(rest..len);
+        Ok(out)
     }
 
     fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {

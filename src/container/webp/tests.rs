@@ -25,7 +25,7 @@ mod locate {
 
     fn find(data: &[u8]) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let found = locate(&mut Slice(data), &mut diagnostics).unwrap();
+        let found = locate(&mut Slice(data), &mut diagnostics).unwrap().exif;
         (found, diagnostics)
     }
 
@@ -187,6 +187,7 @@ mod splice {
         let mut diagnostics = Diagnostics::default();
         let range = locate(&mut crate::container::Slice(&out), &mut diagnostics)
             .unwrap()
+            .exif
             .unwrap();
         assert_eq!(&out[range.start as usize..range.end as usize], TIFF);
         assert_eq!(out.len() % 2, 0);

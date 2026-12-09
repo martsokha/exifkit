@@ -5,7 +5,7 @@
 //! surface it is measured from.
 
 use crate::exif::Exif;
-use crate::tag::Tag;
+use crate::tag::{Tag, Version};
 use crate::value::{Rational, Value, ValueError};
 
 /// Which surface an altitude is measured from: sea level or the ellipsoid.
@@ -53,7 +53,7 @@ impl Gps<'_> {
     ///
     /// Fails if the value is not three rationals with non-zero denominators,
     /// or the reference is not `N` or `S`.
-    pub fn latitude(&self) -> Result<Option<f64>, ValueError> {
+    pub fn latitude(self) -> Result<Option<f64>, ValueError> {
         self.coordinate(Tag::GPS_LATITUDE, Tag::GPS_LATITUDE_REF, b'N', b'S')
     }
 
@@ -64,7 +64,7 @@ impl Gps<'_> {
     /// # Errors
     ///
     /// Fails like [`Gps::latitude`], with `E` and `W` as references.
-    pub fn longitude(&self) -> Result<Option<f64>, ValueError> {
+    pub fn longitude(self) -> Result<Option<f64>, ValueError> {
         self.coordinate(Tag::GPS_LONGITUDE, Tag::GPS_LONGITUDE_REF, b'E', b'W')
     }
 
@@ -73,7 +73,7 @@ impl Gps<'_> {
     /// # Errors
     ///
     /// As [`Gps::latitude`] and [`Gps::longitude`].
-    pub fn coordinates(&self) -> Result<Option<(f64, f64)>, ValueError> {
+    pub fn coordinates(self) -> Result<Option<(f64, f64)>, ValueError> {
         Ok(self.latitude()?.zip(self.longitude()?))
     }
 
@@ -87,7 +87,7 @@ impl Gps<'_> {
     ///
     /// Fails if `GPSAltitude` is not one rational with a non-zero denominator,
     /// or `GPSAltitudeRef` is not 0–3.
-    pub fn altitude(&self) -> Result<Option<Altitude>, ValueError> {
+    pub fn altitude(self) -> Result<Option<Altitude>, ValueError> {
         let Some(meters) = self.exif.get::<Rational>(Tag::GPS_ALTITUDE)? else {
             return Ok(None);
         };
@@ -106,7 +106,10 @@ impl Gps<'_> {
             },
             Some(value) => return Err(ValueError::WrongType { found: value.ty() }),
         };
-        let modern = self.exif_version().is_some_and(|v| v >= *b"0300");
+        let modern = self
+            .exif
+            .exif_version()
+            .is_some_and(|v| v >= Version::new(3, 0));
         let (datum, below) = match (reference, modern) {
             (0 | 1, true) => (AltitudeDatum::Ellipsoid, reference == 1),
             (0 | 1, false) => (AltitudeDatum::SeaLevel, reference == 1),
@@ -117,15 +120,8 @@ impl Gps<'_> {
         Ok(Some(Altitude { meters, datum }))
     }
 
-    fn exif_version(&self) -> Option<[u8; 4]> {
-        match self.exif.entry(Tag::EXIF_VERSION)?.value() {
-            Value::Undefined(v) | Value::Ascii(v) | Value::Byte(v) => v.get(..4)?.try_into().ok(),
-            _ => None,
-        }
-    }
-
     fn coordinate(
-        &self,
+        self,
         tag: Tag,
         reference: Tag,
         positive: u8,

@@ -49,6 +49,20 @@ impl DevelopmentType {
     }
 }
 
+/// Splits a stored value, as [`DevelopmentType::from_u16`] does.
+impl From<u16> for DevelopmentType {
+    fn from(value: u16) -> Self {
+        Self::from_u16(value)
+    }
+}
+
+/// The stored value, as [`DevelopmentType::to_u16`] returns it.
+impl From<DevelopmentType> for u16 {
+    fn from(value: DevelopmentType) -> Self {
+        value.to_u16()
+    }
+}
+
 /// Converts a single SHORT (or any unsigned integer that fits one).
 impl FromValue for DevelopmentType {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
@@ -111,5 +125,12 @@ mod tests {
             value.to_string(),
             "Faithful reproduction of the captured scene; Not different from the factory default"
         );
+    }
+
+    #[test]
+    fn converts_to_and_from_u16() {
+        let value = DevelopmentType::from(0x0402);
+        assert_eq!(value, DevelopmentType::from_u16(0x0402));
+        assert_eq!(u16::from(value), 0x0402);
     }
 }

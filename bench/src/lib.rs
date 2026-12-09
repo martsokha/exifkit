@@ -125,7 +125,7 @@ pub fn compare<T, E: Debug>(
     run: impl Fn(&Sample) -> Result<T, E>,
 ) {
     if let Err(err) = run(sample) {
-        eprintln!("{library} skips {}: {err:?}", sample.name);
+        skip(library, sample, &err);
         return;
     }
     let id = BenchmarkId::new(library, &sample.name);
@@ -136,6 +136,11 @@ pub fn compare<T, E: Debug>(
 /// read in advance): `None`, with a note on stderr as [`compare`] gives,
 /// if it could not be made.
 pub fn prepare<T, E: Debug>(library: &str, sample: &Sample, made: Result<T, E>) -> Option<T> {
-    made.map_err(|err| eprintln!("{library} skips {}: {err:?}", sample.name))
-        .ok()
+    made.map_err(|err| skip(library, sample, &err)).ok()
+}
+
+/// Notes on stderr that `library` is left out of `sample`'s comparison,
+/// and why.
+fn skip(library: &str, sample: &Sample, err: &impl Debug) {
+    eprintln!("{library} skips {}: {err:?}", sample.name);
 }

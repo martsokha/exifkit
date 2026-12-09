@@ -119,6 +119,22 @@ impl Limits {
     }
 }
 
+/// Refuses a metadata block or payload of `len` bytes over `max`: one
+/// that would not even fit in memory, or that is longer than allowed.
+///
+/// # Errors
+///
+/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) with
+/// [`Limit::Metadata`](crate::diagnostic::Limit::Metadata) if it is over.
+pub(crate) fn check_metadata_len(len: u64, max: usize) -> crate::error::Result<()> {
+    if usize::try_from(len).ok().is_none_or(|len| len > max) {
+        return Err(crate::error::Error::LimitExceeded(
+            crate::diagnostic::Limit::Metadata,
+        ));
+    }
+    Ok(())
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self::DEFAULT

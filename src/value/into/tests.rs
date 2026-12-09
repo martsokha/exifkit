@@ -1,9 +1,12 @@
 use alloc::string::ToString;
 use alloc::vec;
+use alloc::vec::Vec;
 
-use super::*;
-use crate::tag::{FileSource, Orientation};
-use crate::value::{Offset, SubSec};
+use crate::error::{Error, Result};
+use crate::exif::Exif;
+use crate::ifd::{Entry, IfdKind};
+use crate::tag::{FileSource, Orientation, Tag};
+use crate::value::{Copyright, DateTime, EncodedText, Offset, Rational, SubSec, Value, ValueError};
 use crate::{ExifReader, ExifWriter};
 
 fn exif_version(exif: &Exif) -> Option<Vec<u8>> {

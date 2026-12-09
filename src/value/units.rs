@@ -18,30 +18,33 @@ impl Unit {
         value: &Value,
         f: &mut fmt::Formatter<'_>,
     ) -> Option<fmt::Result> {
-        if self == Self::Lens {
-            return lens(value, f);
-        }
+        // How each unit shows a number; `LensSpecification` is four of them.
+        let show: fn(f64, &mut fmt::Formatter<'_>) -> fmt::Result = match self {
+            Self::Lens => return lens(value, f),
+            Self::Seconds => seconds,
+            Self::FNumber => |x, f| write!(f, "f/{}", Decimal(x, 1)),
+            Self::ApexShutterSpeed => |x, f| seconds(apex::exposure_time(x), f),
+            Self::ApexAperture => |x, f| write!(f, "f/{}", Decimal(apex::f_number(x), 1)),
+            Self::Millimeters => |x, f| write!(f, "{} mm", Decimal(x, 1)),
+            Self::Meters => |x, f| write!(f, "{} m", Decimal(x, 2)),
+            Self::Ev => |x, f| {
+                if x > 0.0 {
+                    write!(f, "+{} EV", Decimal(x, 2))
+                } else {
+                    write!(f, "{} EV", Decimal(x, 2))
+                }
+            },
+            Self::Degrees => |x, f| write!(f, "{}°", Decimal(x, 2)),
+            Self::Celsius => |x, f| write!(f, "{} °C", Decimal(x, 1)),
+            Self::Percent => |x, f| write!(f, "{} %", Decimal(x, 1)),
+            Self::Hectopascals => |x, f| write!(f, "{} hPa", Decimal(x, 1)),
+            Self::Milligals => |x, f| write!(f, "{} mGal", Decimal(x, 1)),
+        };
         if let Some(sentinel) = sentinel(tag, value) {
             return Some(f.write_str(sentinel));
         }
         let x = number(value)?;
-        Some(match self {
-            Self::Seconds => seconds(x, f),
-            Self::FNumber => write!(f, "f/{}", Decimal(x, 1)),
-            Self::ApexShutterSpeed => seconds(apex::exposure_time(x), f),
-            Self::ApexAperture => write!(f, "f/{}", Decimal(apex::f_number(x), 1)),
-            Self::Millimeters => write!(f, "{} mm", Decimal(x, 1)),
-            Self::Meters => write!(f, "{} m", Decimal(x, 2)),
-            Self::Ev if x > 0.0 => write!(f, "+{} EV", Decimal(x, 2)),
-            Self::Ev => write!(f, "{} EV", Decimal(x, 2)),
-            Self::Degrees => write!(f, "{}°", Decimal(x, 2)),
-            Self::Celsius => write!(f, "{} °C", Decimal(x, 1)),
-            Self::Percent => write!(f, "{} %", Decimal(x, 1)),
-            Self::Hectopascals => write!(f, "{} hPa", Decimal(x, 1)),
-            Self::Milligals => write!(f, "{} mGal", Decimal(x, 1)),
-            // Handled above; a unit added later shows plainly until it is.
-            Self::Lens => return None,
-        })
+        Some(show(x, f))
     }
 }
 
@@ -134,13 +137,61 @@ struct Decimal(f64, usize);
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(x, places) = *self;
-        let text = format!("{x:.places$}");
-        let text = if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.')
-        } else {
-            &text
-        };
-        f.write_str(if text == "-0" { "0" } else { text })
+        let mut buf = Buffer::default();
+        if fmt::write(&mut buf, format_args!("{x:.places$}")).is_ok() {
+            return f.write_str(trim(buf.as_str()));
+        }
+        // Too long for the buffer (a huge number or many places).
+        f.write_str(trim(&format!("{x:.places$}")))
+    }
+}
+
+/// Drops trailing zeros after the decimal point, and the point if nothing
+/// is left after it; `-0` becomes `0`.
+fn trim(text: &str) -> &str {
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    };
+    if text == "-0" { "0" } else { text }
+}
+
+/// A fixed buffer for formatting a number without allocating; writing past
+/// its end fails.
+struct Buffer {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+impl Buffer {
+    fn as_str(&self) -> &str {
+        // Only whole `str`s are written, so the bytes are UTF-8.
+        self.bytes
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl fmt::Write for Buffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -285,5 +336,15 @@ mod tests {
         ] {
             assert_eq!(shown(tag, value), expected);
         }
+    }
+
+    #[test]
+    fn long_numbers_still_display() {
+        // Past the stack buffer: formatted through the allocating path.
+        let shown = super::Decimal(1e100, 2).to_string();
+        assert_eq!(shown.len(), 101);
+        assert!(shown.starts_with("1000000000000000015902891"));
+        assert_eq!(super::Decimal(-0.001, 2).to_string(), "0");
+        assert_eq!(super::Decimal(2.50, 2).to_string(), "2.5");
     }
 }

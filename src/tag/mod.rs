@@ -7,6 +7,9 @@
 //! The table lives in `data/tags.toml`. `cargo xtask codegen` turns it into
 //! `generated.rs` and `enums.rs`, which are committed and must not be edited.
 
+#[macro_use]
+mod macros;
+
 mod enums;
 mod generated;
 
@@ -16,6 +19,7 @@ pub use self::enums::*;
 use self::generated::{NAMES, TAGS};
 use crate::ifd::IfdKind;
 use crate::tiff::Type;
+use crate::value::{Value, ValueError};
 
 /// A tag id space: the main IFDs, the GPS IFD or the Interoperability IFD.
 ///
@@ -125,6 +129,29 @@ impl fmt::Display for Tag {
         fmt::Debug::fmt(self, f)
     }
 }
+
+/// Parses a tag by its spec name or its ExifTool alias, as
+/// [`Tag::from_name`] does.
+impl core::str::FromStr for Tag {
+    type Err = UnknownTag;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::from_name(name).ok_or(UnknownTag)
+    }
+}
+
+/// The error of parsing a [`Tag`] from a name the tag table does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnknownTag;
+
+impl fmt::Display for UnknownTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown tag name")
+    }
+}
+
+impl core::error::Error for UnknownTag {}
 
 /// How many values a tag holds: any number, a fixed number, or one of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,19 +364,53 @@ pub enum Unit {
 }
 
 /// An Exif version, such as 2.32 or 3.0, as the tag table records it.
+///
+/// The minor version is in hundredths, as `ExifVersion`'s last two digits
+/// write it: 2.32 is `{ major: 2, minor: 32 }`, 2.3 is `{ major: 2, minor:
+/// 30 }` and 3.1 is `{ major: 3, minor: 10 }`, so versions order as
+/// decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     /// Major version.
     pub major: u8,
-    /// Minor version, as written: 2.32 is `{ major: 2, minor: 32 }`.
+    /// Minor version, in hundredths from 0 to 99: 2.3 has 30.
     pub minor: u8,
 }
 
 impl Version {
-    /// Creates a version.
+    /// Creates a version; `minor` is in hundredths, from 0 to 99
+    /// (`Version::new(2, 30)` is 2.3).
     #[must_use]
     pub const fn new(major: u8, minor: u8) -> Self {
         Self { major, minor }
+    }
+
+    /// Parses `ExifVersion`'s four ASCII digits: `"0232"` is 2.32, `"0300"`
+    /// is 3.0 and `"0310"` is 3.1. Bytes past the fourth are ignored.
+    pub(crate) fn from_digits(bytes: &[u8]) -> Option<Self> {
+        let &[a, b, c, d, ..] = bytes else {
+            return None;
+        };
+        let digit = |x: u8| x.is_ascii_digit().then(|| x - b'0');
+        Some(Self::new(
+            digit(a)? * 10 + digit(b)?,
+            digit(c)? * 10 + digit(d)?,
+        ))
+    }
+}
+
+/// The version as a decimal: `2.3`, `2.32`, `3.0`, `3.1`. A minor of 100
+/// or more, which is out of range, is written as it is after the point.
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { major, minor } = *self;
+        if minor >= 100 {
+            write!(f, "{major}.{minor}")
+        } else if minor % 10 == 0 {
+            write!(f, "{major}.{}", minor / 10)
+        } else {
+            write!(f, "{major}.{minor:02}")
+        }
     }
 }
 
@@ -501,11 +562,59 @@ impl TagInfo {
             .find(|&&(v, _)| v == value)
             .map(|&(_, desc)| desc)
     }
+
+    /// Checks a value against this row of the tag table: an allowed type,
+    /// an allowed count and, for enumerations, a defined value.
+    pub(crate) fn check(&self, value: &Value) -> Result<(), ValueError> {
+        let ty = value.ty();
+        if !ty.is_some_and(|ty| self.types().contains(&ty)) {
+            return Err(ValueError::WrongType { found: ty });
+        }
+        let count = u32::try_from(value.count()).unwrap_or(u32::MAX);
+        if !self.count().allows(count) {
+            return Err(ValueError::CountNotAllowed {
+                found: value.count(),
+            });
+        }
+        if self.values().next().is_some() {
+            let raw = match value {
+                Value::Short(v) => v.first().copied(),
+                Value::Byte(v) | Value::Undefined(v) => v.first().copied().map(u16::from),
+                _ => None,
+            };
+            if raw.is_some_and(|raw| self.describe(raw).is_none()) {
+                return Err(ValueError::OutOfRange);
+            }
+        }
+        if let Value::Utf8(_) = value
+            && value.text().is_none()
+        {
+            return Err(ValueError::InvalidText);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
+
+    #[test]
+    fn versions_parse_and_compare_as_decimals() {
+        let parse = |s: &str| Version::from_digits(s.as_bytes());
+        assert_eq!(parse("0232"), Some(Version::new(2, 32)));
+        assert_eq!(parse("0230"), Some(Version::new(2, 30)));
+        assert_eq!(parse("0300"), Some(Version::new(3, 0)));
+        assert_eq!(parse("0310"), Some(Version::new(3, 10)));
+        assert_eq!(parse("0310\0"), Some(Version::new(3, 10)));
+        assert_eq!(parse("030"), None);
+        assert_eq!(parse("03a0"), None);
+        assert!(parse("0221") < parse("0230"));
+        assert!(parse("0230") < parse("0231"));
+        assert!(parse("0232") < parse("0300"));
+    }
 
     #[test]
     fn table_is_sorted_and_unique() {
@@ -642,5 +751,28 @@ mod tests {
             Tag::GPS_ALTITUDE_REF.info().and_then(|i| i.describe(1)),
             Some("Negative ellipsoidal height (below the ellipsoidal surface)")
         );
+    }
+
+    #[test]
+    fn tags_parse_from_names() {
+        assert_eq!("Orientation".parse::<Tag>(), Ok(Tag::ORIENTATION));
+        assert_eq!("NoSuchTag".parse::<Tag>(), Err(UnknownTag));
+        assert_eq!(UnknownTag.to_string(), "unknown tag name");
+    }
+
+    #[test]
+    fn versions_display_as_decimals() {
+        for (version, shown) in [
+            (Version::new(2, 30), "2.3"),
+            (Version::new(2, 32), "2.32"),
+            (Version::new(3, 0), "3.0"),
+            (Version::new(3, 10), "3.1"),
+            (Version::new(2, 1), "2.01"),
+            // Out of range: the raw minor, not a misleading decimal.
+            (Version::new(2, 100), "2.100"),
+            (Version::new(2, 255), "2.255"),
+        ] {
+            assert_eq!(version.to_string(), shown);
+        }
     }
 }

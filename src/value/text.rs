@@ -5,13 +5,14 @@
 //! [`Copyright`] splits the `Copyright` tag into its photographer and editor
 //! parts.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exif::Exif;
 use crate::tag::Tag;
-use crate::tiff::ByteOrder;
-use crate::value::{Value, ValueError};
+use crate::tiff::{ByteOrder, Type};
+use crate::value::{IntoValue, Value, ValueError};
 
 /// The character code named by the 8-byte prefix of an encoded text value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +71,21 @@ impl TryFrom<EncodedTextRepr> for EncodedText {
 }
 
 impl EncodedText {
+    /// Encodes text for `UserComment` and the GPS text tags: with the ASCII
+    /// prefix when it is ASCII, else as UTF-16 (`UNICODE`) in `order`, which
+    /// should be the [`Exif::byte_order`] it is stored in.
+    #[must_use]
+    pub fn new(text: &str, order: ByteOrder) -> Self {
+        if text.is_ascii() {
+            return Self::from_parts(TextEncoding::Ascii, text.as_bytes().to_vec(), order);
+        }
+        let mut data = Vec::with_capacity(text.len().saturating_mul(2));
+        for unit in text.encode_utf16() {
+            order.put_u16(&mut data, unit);
+        }
+        Self::from_parts(TextEncoding::Unicode, data, order)
+    }
+
     /// Parses an UNDEFINED value. `order` is the TIFF block's byte order,
     /// used for UTF-16 when the text itself gives no hint.
     ///
@@ -153,7 +169,7 @@ impl EncodedText {
     /// conversion tables this crate does not carry.
     #[must_use]
     pub fn text(&self) -> Option<String> {
-        let text = match self.encoding {
+        let mut text = match self.encoding {
             TextEncoding::Jis => return None,
             TextEncoding::Unicode => decode_utf16(&self.data, self.order),
             TextEncoding::Ascii | TextEncoding::Undefined | TextEncoding::Invalid => {
@@ -162,10 +178,14 @@ impl EncodedText {
                     .iter()
                     .position(|&b| b == 0)
                     .unwrap_or(self.data.len());
-                String::from_utf8_lossy(self.data.get(..end).unwrap_or_default()).into_owned()
+                match String::from_utf8_lossy(self.data.get(..end).unwrap_or_default()) {
+                    Cow::Borrowed(text) => String::from(text),
+                    Cow::Owned(text) => text,
+                }
             }
         };
-        Some(String::from(text.trim_end_matches(' ')))
+        text.truncate(text.trim_end_matches(' ').len());
+        Some(text)
     }
 }
 
@@ -198,6 +218,13 @@ fn decode_utf16(data: &[u8], order: ByteOrder) -> String {
         .collect()
 }
 
+/// The 8-byte character-code prefix, then the text.
+impl IntoValue for EncodedText {
+    fn into_value(self, _: Tag) -> Result<Value, ValueError> {
+        Ok(Value::Undefined(self.to_bytes()))
+    }
+}
+
 /// The `Copyright` tag: photographer and editor copyright, NUL separated.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -224,6 +251,64 @@ impl Copyright {
             photographer: part(),
             editor: part(),
         }
+    }
+
+    /// Returns the bytes the tag stores: `"photographer\0editor\0"`, with
+    /// a single space for an absent photographer when there is an editor,
+    /// as the spec writes it.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueError::Invalid`] if a part contains NUL, which would split it.
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, ValueError> {
+        let photographer = self.photographer.as_deref().unwrap_or("");
+        let editor = self.editor.as_deref();
+        if photographer.contains('\0') || editor.is_some_and(|e| e.contains('\0')) {
+            return Err(ValueError::Invalid);
+        }
+        let mut bytes = Vec::new();
+        match editor {
+            Some(editor) => {
+                bytes.extend_from_slice(
+                    if photographer.is_empty() {
+                        " "
+                    } else {
+                        photographer
+                    }
+                    .as_bytes(),
+                );
+                bytes.push(0);
+                bytes.extend_from_slice(editor.as_bytes());
+            }
+            None => bytes.extend_from_slice(photographer.as_bytes()),
+        }
+        bytes.push(0);
+        Ok(bytes)
+    }
+}
+
+/// `"photographer\0editor\0"`; an absent photographer is a single space
+/// when there is an editor, as the spec writes it. ASCII text is stored as
+/// ASCII, other text (such as "©") as UTF-8.
+impl IntoValue for Copyright {
+    fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
+        let bytes = self.to_bytes()?;
+        let ascii = bytes.is_ascii();
+        // Exif 3.0 allows UTF-8 here, so "©" works; `set` then raises
+        // `ExifVersion`. A tag that is ASCII-only still refuses it.
+        let utf8_allowed = tag
+            .info()
+            .is_none_or(|info| info.types().contains(&Type::Utf8));
+        if !ascii && !utf8_allowed {
+            return Err(ValueError::WrongType {
+                found: Some(Type::Utf8),
+            });
+        }
+        Ok(if ascii {
+            Value::Ascii(bytes)
+        } else {
+            Value::Utf8(bytes)
+        })
     }
 }
 

@@ -526,7 +526,7 @@ fn diagnostics_display() {
     let text: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
     assert_eq!(
         text,
-        vec!["value out of bounds, tag Make, in Primary, at offset 10000"]
+        vec!["value out of bounds, tag Make, in IFD0, at offset 10000"]
     );
 }
 

@@ -1,6 +1,7 @@
 mod locate {
     use alloc::vec::Vec;
 
+    use super::super::walk::*;
     use super::super::*;
     use crate::container::Slice;
 
@@ -26,7 +27,9 @@ mod locate {
 
     fn find_with(data: &[u8], scan: ImageDataScan) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let found = locate(&mut Slice(data), &mut diagnostics, scan).unwrap();
+        let found = locate(&mut Slice(data), &mut diagnostics, scan)
+            .unwrap()
+            .exif;
         (found, diagnostics)
     }
 
@@ -146,7 +149,7 @@ mod locate {
                 read: 0,
             };
             let found = locate(&mut input, &mut Diagnostics::default(), scan).unwrap();
-            assert!(found.is_some());
+            assert!(found.exif.is_some());
             input.read
         };
         assert!(read(ImageDataScan::WhenMissing) < 1024);
@@ -203,6 +206,7 @@ mod locate {
         assert!(
             locate(&mut input, &mut diagnostics, ImageDataScan::Always)
                 .unwrap()
+                .exif
                 .is_some()
         );
         // The scan blocks cover the file about once; marker and length
@@ -275,6 +279,8 @@ mod splice {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use super::super::walk::*;
+    use super::super::write::MAX_TIFF;
     use super::super::*;
     use crate::container::Slice;
 
@@ -900,16 +906,16 @@ mod blocks {
         data.extend_from_slice(&[0xE2, 0, 2]);
         let range = 0..data.len() as u64;
         assert_eq!(
-            super::super::marker_in(&mut Slice(&data), &range).unwrap(),
+            super::super::mpf::marker_in(&mut Slice(&data), &range).unwrap(),
             Some(999)
         );
         // Nothing but fill, or no 0xFF before the marker byte: none.
         assert_eq!(
-            super::super::marker_in(&mut Slice(&[0xFF; 8]), &(0..8)).unwrap(),
+            super::super::mpf::marker_in(&mut Slice(&[0xFF; 8]), &(0..8)).unwrap(),
             None
         );
         assert_eq!(
-            super::super::marker_in(&mut Slice(&[0xE2, 0]), &(0..2)).unwrap(),
+            super::super::mpf::marker_in(&mut Slice(&[0xE2, 0]), &(0..2)).unwrap(),
             None
         );
         // A strip patches an MPF segment behind such a run.

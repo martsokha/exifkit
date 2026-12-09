@@ -56,6 +56,14 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   rights, description, embedded, vendor, structure), and
   `TagInfo::is_personal` marks the tags that can identify a person. `TagInfo`
   is read through methods, so its representation can change. (#14)
+- Standard traits: `Tag` parses from its name (`FromStr`, `UnknownTag`);
+  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`;
+  `3.1`), and diagnostics name IFDs that way; `Type` converts from and to
+  its `u16` id, and `DevelopmentType` from and to its SHORT. `Version`'s
+  minor is in hundredths, as `ExifVersion` writes it (2.3 is
+  `Version::new(2, 30)`), so versions order as decimals.
+  `container::Format::detect` tells a file's format from its first bytes.
+  (#16)
 - Typed access: `Exif::get` through `FromValue`, and `Exif::set` through
   `IntoValue`, which picks the field type from the tag table and checks the
   value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`. A

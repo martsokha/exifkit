@@ -5,6 +5,7 @@
 //! `golden` records what ExifTool reads from each one in `tests/golden/`,
 //! which is committed. `tests/goldens.rs` compares exifkit against the goldens.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -127,7 +128,7 @@ pub fn fetch(root: &Path) -> Result<(), String> {
 
 pub fn golden(root: &Path) -> Result<(), String> {
     let list = load(root)?;
-    let version = exiftool(&["-ver"])?;
+    let version = exiftool(["-ver"])?;
     let version = version.trim();
     let external = root.join("tests/fixtures/external");
     let out_dir = root.join("tests/golden");
@@ -141,8 +142,8 @@ pub fn golden(root: &Path) -> Result<(), String> {
             ));
         }
         let mut args: Vec<String> = ["-j", "-D", "-n", "-a", "-u", "-G1:3:4"]
-            .iter()
-            .map(|s| (*s).to_owned())
+            .into_iter()
+            .map(String::from)
             .collect();
         for group in GROUPS {
             args.push(format!("-{group}:all"));
@@ -152,7 +153,6 @@ pub fn golden(root: &Path) -> Result<(), String> {
         }
         args.push("-Warning".into());
         args.push(file.to_string_lossy().into_owned());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = exiftool(&args)?;
         let parsed: Value =
             serde_json::from_str(&output).map_err(|e| format!("{}: {e}", fixture.path))?;
@@ -176,6 +176,22 @@ pub fn golden(root: &Path) -> Result<(), String> {
     }
     println!("golden: wrote {written} files with ExifTool {version}");
     Ok(())
+}
+
+/// One tag in ExifTool's output, as [`normalize`] keeps it.
+struct Entry<'a> {
+    /// The group's position in [`GROUPS`].
+    rank: usize,
+    /// The family 1 group: `IFD0`, `SubIFD2`.
+    group: &'a str,
+    /// ExifTool's copy number, counted across all groups.
+    copy: u32,
+    /// The numeric tag id.
+    id: u64,
+    /// ExifTool's tag name.
+    name: &'a str,
+    /// The value, if ExifTool gave one.
+    value: Option<&'a Value>,
 }
 
 /// Keeps the compared groups, numeric tag ids only, ordered by group, copy
@@ -221,40 +237,36 @@ fn normalize(object: &Map<String, Value>, version: &str) -> Value {
         if !known {
             continue;
         }
-        entries.push((
-            GROUPS
+        entries.push(Entry {
+            rank: GROUPS
                 .iter()
                 .position(|g| *g == base_group)
                 .unwrap_or(GROUPS.len()),
-            group.to_owned(),
+            group,
             copy,
             id,
-            json!({
-                "group": group,
-                "copy": copy,
-                "id": id,
-                "name": name,
-                "value": item.get("val").cloned().unwrap_or(Value::Null),
-            }),
-        ));
+            name,
+            value: item.get("val"),
+        });
     }
-    entries.sort_by(|a, b| (a.0, &a.1, a.3, a.2).cmp(&(b.0, &b.1, b.3, b.2)));
+    entries.sort_by_key(|e| (e.rank, e.group, e.id, e.copy));
     // ExifTool numbers copies across all groups; renumber them per group and
     // tag, so `copy` is the occurrence index within one IFD.
-    let mut previous: Option<(String, u64)> = None;
+    let mut previous: Option<(&str, u64)> = None;
     let mut index = 0u64;
     let entries: Vec<Value> = entries
         .into_iter()
-        .map(|(_, group, _, id, mut entry)| {
-            let key = (group, id);
-            index = if previous.as_ref() == Some(&key) {
-                index + 1
-            } else {
-                0
-            };
+        .map(|entry| {
+            let key = (entry.group, entry.id);
+            index = if previous == Some(key) { index + 1 } else { 0 };
             previous = Some(key);
-            entry["copy"] = json!(index);
-            entry
+            json!({
+                "group": entry.group,
+                "copy": index,
+                "id": entry.id,
+                "name": entry.name,
+                "value": entry.value.cloned().unwrap_or(Value::Null),
+            })
         })
         .collect();
     warnings.sort();
@@ -265,7 +277,7 @@ fn normalize(object: &Map<String, Value>, version: &str) -> Value {
     })
 }
 
-fn exiftool(args: &[&str]) -> Result<String, String> {
+fn exiftool(args: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<String, String> {
     let output = Command::new("exiftool")
         .args(args)
         .output()
