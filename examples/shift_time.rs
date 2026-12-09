@@ -5,6 +5,9 @@
 //! cargo run --features jiff --example shift_time -- photo.jpg -3
 //! ```
 
+use std::fs::File;
+use std::io::Write;
+
 use anyhow::{Context, Result};
 use exifkit::value::DateTime;
 use exifkit::{ExifReader, ExifWriter};
@@ -37,6 +40,18 @@ fn main() -> Result<()> {
         exif.set_date_time_digitized(moved(time)?)?;
     }
     let out = ExifWriter::new().write(&exif, &data)?;
-    std::fs::write(&path, out).with_context(|| format!("writing {path}"))?;
-    Ok(())
+    replace(&path, &out)
+}
+
+/// Replaces the file at `path` with `bytes`, through a new temporary file
+/// next to it: a failed write leaves the original as it was, and nothing
+/// already at the temporary path is overwritten.
+fn replace(path: &str, bytes: &[u8]) -> Result<()> {
+    let temp = format!("{path}.tmp");
+    let mut file = File::create_new(&temp).with_context(|| format!("creating {temp}"))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(anyhow::Error::new(err).context(format!("writing {temp}")));
+    }
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {path}"))
 }

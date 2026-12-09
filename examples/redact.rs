@@ -1,11 +1,14 @@
-//! Removes location, personal details and the thumbnail before sharing a
-//! photo, and zeroes every byte of the old Exif block nothing references.
+//! Cleans a photo for sharing: removes location, personal details and the
+//! thumbnail from its Exif, zeroes every byte of the old Exif block nothing
+//! references, and drops every other metadata block (XMP, IPTC, comments,
+//! a second Exif segment), keeping only what the image needs to render.
 //!
 //! ```bash
 //! cargo run --example redact -- photo.jpg shared.jpg
 //! ```
 
 use anyhow::{Context, Result};
+use exifkit::container::{self, BlockKind};
 use exifkit::{ExifReader, ExifWriter, MakerNotePolicy, Strip};
 
 fn main() -> Result<()> {
@@ -24,8 +27,23 @@ fn main() -> Result<()> {
     let writer = ExifWriter::new()
         .preserve_unreferenced(false)
         .maker_note(MakerNotePolicy::Drop);
-    let out = writer.write(&exif, &data)?;
+    let written = writer.write(&exif, &data)?;
+    // The writer replaced the first Exif block; any other metadata, XMP
+    // with its own GPS fields or a second Exif segment among it, is still
+    // the original's. Keep the clean Exif (orientation and color live
+    // there) and what the image needs to render; drop the rest.
+    let mut first_exif = true;
+    let (out, dropped) = container::retain_blocks(&written, |block| {
+        if block.kind == BlockKind::Exif {
+            return std::mem::take(&mut first_exif);
+        }
+        block.kind.is_rendering()
+    })
+    .with_context(|| format!("removing other metadata from {input}"))?;
     std::fs::write(&output, out).with_context(|| format!("writing {output}"))?;
-    println!("{output}: {removed} entries removed");
+    println!(
+        "{output}: {removed} Exif entries and {} other metadata blocks removed",
+        dropped.len()
+    );
     Ok(())
 }

@@ -5,14 +5,14 @@
 use std::fmt::Write as _;
 use std::io::Cursor;
 
-use bench::{compare, samples};
+use bench::{compare, prepare, samples};
 use criterion::{Criterion, criterion_group, criterion_main};
 use exifkit::ExifReader;
 
 fn display(c: &mut Criterion) {
     let mut group = c.benchmark_group("display");
     for sample in &samples() {
-        if let Ok((exif, _)) = ExifReader::new().read(&sample.data) {
+        if let Some((exif, _)) = prepare("exifkit", sample, ExifReader::new().read(&sample.data)) {
             compare(&mut group, "exifkit", sample, |_| {
                 let mut out = String::new();
                 for (_, entry) in exif.entries() {
@@ -21,7 +21,8 @@ fn display(c: &mut Criterion) {
                 Ok::<_, std::fmt::Error>(out)
             });
         }
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut Cursor::new(&sample.data)) {
+        let read = exif::Reader::new().read_from_container(&mut Cursor::new(&sample.data));
+        if let Some(exif) = prepare("kamadak-exif", sample, read) {
             compare(&mut group, "kamadak-exif", sample, |_| {
                 let mut out = String::new();
                 for field in exif.fields() {

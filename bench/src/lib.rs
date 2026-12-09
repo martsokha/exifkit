@@ -131,3 +131,11 @@ pub fn compare<T, E: Debug>(
     let id = BenchmarkId::new(library, &sample.name);
     group.bench_with_input(id, sample, |b, sample| b.iter(|| run(black_box(sample))));
 }
+
+/// What a benchmark needs before it runs `library` on `sample` (a model
+/// read in advance): `None`, with a note on stderr as [`compare`] gives,
+/// if it could not be made.
+pub fn prepare<T, E: Debug>(library: &str, sample: &Sample, made: Result<T, E>) -> Option<T> {
+    made.map_err(|err| eprintln!("{library} skips {}: {err:?}", sample.name))
+        .ok()
+}

@@ -52,6 +52,13 @@ pub struct LearningPolicy {
 /// One `(usage, intention)` set, as stored.
 type Set = (LearningUsage, LearningIntention);
 
+/// The catch-all usage's code.
+const ALL: u16 = 0;
+
+/// The most specific sets a policy holds: with the catch-all, as many as
+/// the tag's SHORT count can say.
+const MAX_USAGES: usize = u16::MAX as usize - 1;
+
 impl LearningPolicy {
     /// A policy with `intention` for every usage.
     #[must_use]
@@ -62,22 +69,29 @@ impl LearningPolicy {
         }
     }
 
-    /// Adds `intention` for one specific usage.
+    /// Adds `intention` for one specific usage. Usages compare by their
+    /// code: `LearningUsage::Other(1)` is
+    /// [`NonGenerativeTraining`](LearningUsage::NonGenerativeTraining).
     ///
     /// # Errors
     ///
-    /// [`ValueError::Invalid`] for [`LearningUsage::All`], or a usage the
-    /// policy already lists: the spec allows each usage once, and the
-    /// catch-all only first.
+    /// [`ValueError::Invalid`] for [`LearningUsage::All`], a usage the
+    /// policy already lists (the spec allows each usage once, and the
+    /// catch-all only first), or one set more than the tag's SHORT count
+    /// can hold.
     pub fn with(
         mut self,
         usage: LearningUsage,
         intention: LearningIntention,
     ) -> Result<Self, ValueError> {
-        if usage == LearningUsage::All || self.usages.iter().any(|&(u, _)| u == usage) {
+        let code = usage.to_u16();
+        if code == ALL
+            || self.usages.len() >= MAX_USAGES
+            || self.usages.iter().any(|&(u, _)| u.to_u16() == code)
+        {
             return Err(ValueError::Invalid);
         }
-        self.usages.push((usage, intention));
+        self.usages.push((LearningUsage::from_u16(code), intention));
         Ok(self)
     }
 
@@ -96,9 +110,10 @@ impl LearningPolicy {
     /// The intention for `usage`: its own set's, else the catch-all's.
     #[must_use]
     pub fn intention(&self, usage: LearningUsage) -> LearningIntention {
+        let code = usage.to_u16();
         self.usages
             .iter()
-            .find(|&&(u, _)| u == usage)
+            .find(|&&(u, _)| u.to_u16() == code)
             .map_or(self.all, |&(_, intention)| intention)
     }
 
@@ -107,15 +122,22 @@ impl LearningPolicy {
     /// Sorting finds a repeat, so a long list costs `n log n`, not `n²`.
     fn from_sets(sets: impl IntoIterator<Item = Set>) -> Result<Self, ValueError> {
         let mut sets = sets.into_iter();
-        let Some((LearningUsage::All, all)) = sets.next() else {
+        let Some((first, all)) = sets.next() else {
             return Err(ValueError::Invalid);
         };
-        let usages: Vec<Set> = sets.collect();
+        // Canonical, so a usage given as `Other(n)` compares as its code.
+        let usages: Vec<Set> = sets
+            .map(|(u, i)| (LearningUsage::from_u16(u.to_u16()), i))
+            .collect();
         let mut seen: Vec<u16> = usages.iter().map(|&(u, _)| u.to_u16()).collect();
         seen.sort_unstable();
         let listed = seen.len();
         seen.dedup();
-        if seen.len() != listed || seen.first() == Some(&LearningUsage::All.to_u16()) {
+        if first.to_u16() != ALL
+            || listed > MAX_USAGES
+            || seen.len() != listed
+            || seen.first() == Some(&ALL)
+        {
             return Err(ValueError::Invalid);
         }
         Ok(Self { all, usages })
@@ -146,7 +168,7 @@ impl LearningPolicy {
     /// The tag's bytes, in `order`.
     pub(crate) fn encode(&self, order: ByteOrder) -> Vec<u8> {
         let mut out = Vec::with_capacity(6 + 4 * self.usages.len());
-        // Each usage once: far fewer sets than `u16::MAX`.
+        // At most `MAX_USAGES` specific sets: the count fits.
         let count = u16::try_from(1 + self.usages.len()).unwrap_or(u16::MAX);
         order.put_u16(&mut out, count);
         let all = (LearningUsage::All, self.all);
@@ -307,6 +329,59 @@ mod tests {
         bytes[last..last + 2].copy_from_slice(&7u16.to_be_bytes());
         assert_eq!(
             LearningPolicy::decode(&bytes, ByteOrder::BigEndian),
+            Err(ValueError::Invalid)
+        );
+    }
+
+    #[test]
+    fn usages_compare_by_their_code() {
+        let policy = LearningPolicy::new(I::OptOut)
+            .with(U::Other(1), I::OptIn)
+            .unwrap();
+        assert_eq!(policy.usages(), [(U::NonGenerativeTraining, I::OptIn)]);
+        assert_eq!(policy.intention(U::NonGenerativeTraining), I::OptIn);
+        assert_eq!(policy.intention(U::Other(1)), I::OptIn);
+        assert!(
+            policy
+                .clone()
+                .with(U::NonGenerativeTraining, I::OptOut)
+                .is_err()
+        );
+        // `Other(0)` is the catch-all's code.
+        assert!(policy.with(U::Other(0), I::OptIn).is_err());
+        let sets = alloc::vec![
+            (U::Other(0), I::OptIn),
+            (U::Other(2), I::OptOut),
+            (U::GenerativeTraining, I::OptIn)
+        ];
+        assert_eq!(LearningPolicy::try_from(sets), Err(ValueError::Invalid));
+        let canonical = LearningPolicy::try_from(alloc::vec![
+            (U::Other(0), I::OptIn),
+            (U::Other(3), I::OptOut)
+        ])
+        .unwrap();
+        assert_eq!(canonical.usages(), [(U::DataMining, I::OptOut)]);
+    }
+
+    #[test]
+    fn a_policy_holds_no_more_sets_than_its_count_can_say() {
+        // Every code: 65 536 sets, one more than a SHORT count holds.
+        let every: alloc::vec::Vec<_> =
+            (0..=u16::MAX).map(|u| (U::from_u16(u), I::OptIn)).collect();
+        assert_eq!(
+            LearningPolicy::try_from(every.clone()),
+            Err(ValueError::Invalid)
+        );
+        // One fewer is the most there can be, and it round-trips.
+        let most = LearningPolicy::try_from(every[..every.len() - 1].to_vec()).unwrap();
+        let bytes = most.encode(ByteOrder::LittleEndian);
+        assert_eq!(bytes[..2], u16::MAX.to_le_bytes());
+        assert_eq!(
+            LearningPolicy::decode(&bytes, ByteOrder::LittleEndian),
+            Ok(most.clone())
+        );
+        assert_eq!(
+            most.with(U::Other(u16::MAX), I::OptIn),
             Err(ValueError::Invalid)
         );
     }

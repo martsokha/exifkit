@@ -31,15 +31,22 @@ fn main() -> Result<()> {
     exif.prepare_for_metadata_edit(now, Some("exifkit edit example"))?;
 
     // Write next to the original, then replace it: a failed write leaves
-    // the original as it was.
+    // the original as it was. The temporary file must be new, so nothing
+    // already there is overwritten.
     let temp = format!("{path}.tmp");
-    let src = BufReader::new(File::open(&path)?);
-    let mut dst = BufWriter::new(File::create(&temp)?);
-    ExifWriter::new()
-        .write_stream(&exif, src, &mut dst)
-        .with_context(|| format!("writing {temp}"))?;
-    dst.flush()?;
-    drop(dst);
+    let created = File::create_new(&temp).with_context(|| format!("creating {temp}"))?;
+    let written = (|| -> Result<()> {
+        let src = BufReader::new(File::open(&path)?);
+        let mut dst = BufWriter::new(created);
+        ExifWriter::new().write_stream(&exif, src, &mut dst)?;
+        dst.flush()?;
+        dst.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.context(format!("writing {temp}")));
+    }
     std::fs::rename(&temp, &path).with_context(|| format!("replacing {path}"))?;
     Ok(())
 }
