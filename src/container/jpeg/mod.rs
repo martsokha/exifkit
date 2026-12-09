@@ -73,6 +73,10 @@ pub(super) fn locate(
             at,
             truncated: true,
             ..
+        }
+        | End::Scan {
+            at,
+            truncated: true,
         },
     ) = walk.end()
     {

@@ -256,9 +256,15 @@ impl Strip<'_> {
             .layout
             .as_ref()
             .map_or(u32::MAX, |layout| layout.len);
+        // Sorted and merged: the first range ending past a block's start is
+        // the only one that can overlap it. An empty block shares nothing.
         let data = self.exif.referenced(len);
         let shared = self.removed.iter().any(|block| {
-            data.iter().any(|range| {
+            if block.range.is_empty() {
+                return false;
+            }
+            let first = data.partition_point(|range| u64::from(range.end) <= block.range.start);
+            data.get(first).is_some_and(|range| {
                 overlaps(
                     &block.range,
                     &(u64::from(range.start)..u64::from(range.end)),

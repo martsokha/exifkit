@@ -202,13 +202,23 @@ impl ExifReader {
     fn read_file(&self, input: &mut impl container::Input) -> Result<(Exif, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
         let located = container::locate_in(input, &mut diagnostics, self.scan_image_data)?;
-        let file_len = input.len()?.and_then(|len| usize::try_from(len).ok());
+        if located.exif.is_none() {
+            return Err(Error::NoExif);
+        }
+        let len = input.len()?;
+        let file_len = len.and_then(|len| usize::try_from(len).ok());
         let limit = self.limits.metadata_budget(file_len.unwrap_or(usize::MAX));
         // A payload stored in more bytes than a block of `max_metadata` takes
         // is refused before it is read, whether the file is in memory or
         // streamed, so both agree.
         let block = located
-            .read_tiff(input, limit, self.limits.max_metadata, &mut diagnostics)?
+            .read_tiff(
+                input,
+                len,
+                limit,
+                self.limits.max_metadata,
+                &mut diagnostics,
+            )?
             .ok_or(Error::NoExif)?;
         let (exif, mut more) = self.decode_lenient(&block.bytes)?;
         // IFD offsets are relative to the TIFF block; report them relative to

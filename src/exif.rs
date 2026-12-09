@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::tag::{Namespace, Tag, Version};
 use crate::tiff::ByteOrder;
-use crate::value::{FromValue, IntoValue, Value, ValueError};
+use crate::value::{FromValue, IntoValue, UnicodeForm, Value, ValueError};
 
 /// Exif metadata: a tree of IFDs and their entries, with typed access.
 ///
@@ -162,6 +162,19 @@ fn version_of(value: &Value) -> Option<Version> {
     }
 }
 
+/// The IFD [`Exif::insert`] puts `tag` in: the one the spec places it in,
+/// else its namespace's (IFD0 for the main namespace).
+fn home(tag: Tag) -> IfdKind {
+    tag.info().map_or(
+        match tag.namespace() {
+            Namespace::Gps => IfdKind::Gps,
+            Namespace::Interop => IfdKind::Interop,
+            _ => IfdKind::Primary,
+        },
+        |info| info.ifd(),
+    )
+}
+
 /// Whether `version` is Exif 3.0 or later.
 fn is_v3(version: Option<Version>) -> bool {
     version.is_some_and(|v| v >= Version::new(3, 0))
@@ -234,6 +247,33 @@ impl Exif {
             .find_map(|ifd| ifd.entry(tag))
     }
 
+    /// Returns the main image's entry for `tag`, from IFD0 or the Exif IFD
+    /// (which take the same tags), the one the spec places it in first.
+    /// Unlike [`Exif::entry`], other images (IFD1, SubIFDs, later pages)
+    /// are not looked in.
+    pub(crate) fn main_entry(&self, tag: Tag) -> Option<&Entry> {
+        let home = tag.info().map(|info| info.ifd());
+        let [first, second] = if home == Some(IfdKind::Exif) {
+            [IfdKind::Exif, IfdKind::Primary]
+        } else {
+            PRIMARY_AND_EXIF
+        };
+        [first, second]
+            .into_iter()
+            .find_map(|kind| self.ifd(kind)?.entry(tag))
+    }
+
+    /// Removes `tag` from the main image: IFD0 and the Exif IFD.
+    pub(crate) fn remove_from_main(&mut self, tag: Tag) {
+        for ifd in self
+            .ifds
+            .iter_mut()
+            .filter(|ifd| PRIMARY_AND_EXIF.contains(&ifd.kind))
+        {
+            ifd.remove(tag);
+        }
+    }
+
     /// Returns the value of `tag` converted to `T`, or `None` if absent.
     ///
     /// # Errors
@@ -298,16 +338,7 @@ impl Exif {
     ///
     /// As [`Ifd::insert`].
     pub fn insert(&mut self, entry: Entry) -> Result<Option<Entry>> {
-        let tag = entry.tag;
-        let kind = tag.info().map_or(
-            match tag.namespace() {
-                Namespace::Gps => IfdKind::Gps,
-                Namespace::Interop => IfdKind::Interop,
-                _ => IfdKind::Primary,
-            },
-            |info| info.ifd(),
-        );
-        self.ifd_mut(kind).insert(entry)
+        self.ifd_mut(home(entry.tag)).insert(entry)
     }
 
     /// Removes `tag` from every IFD of its namespace, returning the first
@@ -330,12 +361,16 @@ impl Exif {
     ///
     /// The value is converted with [`IntoValue`] and checked against the
     /// tag table: allowed type, count, and for enumerations a defined
-    /// value. Text needing UTF-8 and tags introduced in Exif 3.0 raise
-    /// `ExifVersion` to `"0300"` (adding it if missing), since older
-    /// readers do not expect them. Raising it across 3.0 rewrites a
-    /// `GPSAltitudeRef` of 0 or 1 (sea level before 3.0) as 2 or 3, which
-    /// mean sea level since. Unknown tags are stored unchecked. To
-    /// store a non-conforming value on purpose, use [`Exif::insert`].
+    /// value. Text needing UTF-8 (a UTF-8 string, or encoded text with
+    /// the `UNICODE` prefix and UTF-8 text, as Exif 3.0 defines it) and
+    /// tags introduced in Exif 3.0 raise `ExifVersion` to `"0300"` (adding
+    /// it if missing), since older readers do not expect them. Raising it
+    /// across 3.0 rewrites a `GPSAltitudeRef` of 0 or 1 (sea level before
+    /// 3.0) as 2 or 3, which mean sea level since, and the main image's
+    /// other encoded text with the `UNICODE` code from UTF-16 to UTF-8
+    /// (text that does not decode whole stays as it is). Unknown tags are
+    /// stored unchecked. To store a non-conforming value on purpose, use
+    /// [`Exif::insert`].
     ///
     /// ```
     /// use exifkit::Exif;
@@ -356,13 +391,18 @@ impl Exif {
     ///   data offsets and lengths).
     pub fn set<T: IntoValue>(&mut self, tag: Tag, value: T) -> Result<Option<Value>> {
         let value = Self::checked(tag, value)?;
-        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag);
+        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag, UnicodeForm::Utf8);
         let previous = self.insert(Entry::new(tag, value))?;
         if v3 {
             let before = self.exif_version();
             self.require_version_3();
             if !is_v3(before) {
                 self.remap_altitude_ref();
+                // All but the value just set, which is the caller's.
+                let set = (home(tag), tag);
+                self.transcode_legacy_text(|kind, text, duplicate| {
+                    duplicate || (kind, text) != set
+                });
             }
         }
         Ok(previous.map(Entry::into_value))
@@ -454,6 +494,39 @@ impl Exif {
         }
     }
 
+    /// Rewrites the main image's encoded text (`UserComment` and the GPS
+    /// text tags, in IFD0, the Exif IFD and the GPS IFD, duplicates
+    /// included) that has the `UNICODE` code and was written before Exif
+    /// 3.0, from UTF-16 to UTF-8, as 3.0 defines it. Called when the
+    /// model's version is raised across 3.0. `legacy` says, for an entry's
+    /// IFD and tag and whether it is a duplicate, whether it was written
+    /// before 3.0. Text that does not decode whole stays as it is.
+    fn transcode_legacy_text(&mut self, mut legacy: impl FnMut(IfdKind, Tag, bool) -> bool) {
+        let order = self.byte_order;
+        for ifd in self
+            .ifds
+            .iter_mut()
+            .filter(|ifd| matches!(ifd.kind, IfdKind::Primary | IfdKind::Exif | IfdKind::Gps))
+        {
+            let kind = ifd.kind;
+            let entries = ifd.entries.iter_mut().map(|entry| (entry, false));
+            let duplicates = ifd.duplicates.iter_mut().map(|entry| (entry, true));
+            for (entry, duplicate) in entries.chain(duplicates) {
+                if entry.tag.info().and_then(crate::tag::TagInfo::layout)
+                    != Some(crate::tag::Layout::Text)
+                    || !legacy(kind, entry.tag, duplicate)
+                {
+                    continue;
+                }
+                if let Value::Undefined(bytes) = &mut entry.value
+                    && let Some(utf8) = crate::value::utf16_text_as_utf8(bytes, order)
+                {
+                    *bytes = utf8;
+                }
+            }
+        }
+    }
+
     /// Keeps only the entries for which `keep` returns `true`, in every IFD,
     /// and returns how many were removed. `keep` gets the IFD each entry is
     /// in.
@@ -526,7 +599,15 @@ impl Exif {
     /// the target's or a copied one, becomes 2 or 3 if the result declares
     /// 3.0 or higher: 3.0 redefined 0 and 1 as ellipsoidal height. A
     /// copied `GPSAltitude` whose donor has no reference gets the donor's
-    /// default written out, so its datum stays the donor's.
+    /// default written out, so its datum stays the donor's. A copied value
+    /// only Exif 3.0 can hold raises the result to 3.0, as
+    /// [`set`](Self::set) does: UTF-8 text, a 3.0 tag, and a 3.0 donor's
+    /// ellipsoidal altitude (reference 0 or 1, or none). Encoded text with
+    /// the `UNICODE` prefix is UTF-8 from a donor at 3.0 or higher and
+    /// UTF-16 from one below ([`UnicodeForm`]); in a result at 3.0 or
+    /// higher, UTF-16 text, the target's from before 3.0 or a copied one
+    /// from a donor below 3.0, is rewritten as UTF-8, as
+    /// [`set`](Self::set) does when it raises the version.
     ///
     /// ```no_run
     /// # fn main() -> exifkit::Result<()> {
@@ -549,6 +630,10 @@ impl Exif {
         let mut altitude_from_donor = false;
         let mut copied = usize::from(self.merge_version(other, &mut keep));
         let mut version_3 = false;
+        // The encoded text copied from the donor, and where it went.
+        let mut text_from_donor: Vec<(IfdKind, Tag)> = Vec::new();
+        // The donor's `UNICODE` text is UTF-8 or UTF-16 by its version.
+        let donor_unicode = UnicodeForm::of_version(other.exif_version());
         for ifd in &other.ifds {
             let kind = ifd.kind;
             if !matches!(
@@ -569,12 +654,17 @@ impl Exif {
                 if let Value::Undefined(bytes) = &mut value
                     && let Some(layout) = entry.tag.info().and_then(crate::tag::TagInfo::layout)
                 {
-                    layout.reorder(bytes, other.byte_order, self.byte_order);
+                    layout.reorder(bytes, other.byte_order, self.byte_order, donor_unicode);
                 }
                 let to = self.merge_target(kind, entry.tag);
                 if self.merge_insert(to, Entry::new(entry.tag, value)) {
                     copied += 1;
-                    version_3 |= entry.value.needs_v3(entry.tag);
+                    version_3 |= entry.value.needs_v3(entry.tag, donor_unicode);
+                    if entry.tag.info().and_then(crate::tag::TagInfo::layout)
+                        == Some(crate::tag::Layout::Text)
+                    {
+                        text_from_donor.push((to, entry.tag));
+                    }
                     altitude_ref_from_donor |=
                         to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE_REF;
                     altitude_from_donor |= to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE;
@@ -591,6 +681,14 @@ impl Exif {
             let implicit = Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(alloc::vec![0]));
             altitude_ref_from_donor = self.merge_insert(IfdKind::Gps, implicit);
         }
+        // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
+        // only 3.0 can say: the result declares it, as for copied UTF-8.
+        if altitude_ref_from_donor
+            && is_v3(other.exif_version())
+            && matches!(other.gps().altitude_ref(), Ok(0 | 1))
+        {
+            version_3 = true;
+        }
         if version_3 {
             self.require_version_3();
         }
@@ -601,6 +699,19 @@ impl Exif {
         };
         if is_v3(self.exif_version()) && !is_v3(written_under) {
             self.remap_altitude_ref();
+        }
+        // Text written before 3.0, the target's or a copied one, becomes
+        // UTF-8 in a 3.0 result. A copy replaced the target's duplicates.
+        if is_v3(self.exif_version()) {
+            let donor_legacy = !is_v3(other.exif_version());
+            let target_legacy = !is_v3(before);
+            self.transcode_legacy_text(|kind, tag, duplicate| {
+                if !duplicate && text_from_donor.contains(&(kind, tag)) {
+                    donor_legacy
+                } else {
+                    target_legacy
+                }
+            });
         }
         copied
     }
@@ -637,14 +748,16 @@ impl Exif {
     }
 
     /// Inserts a copy [`merge`](Self::merge) made into the IFD `to`, and
-    /// removes the target's own value from the other of IFD0 and the Exif
-    /// IFD, which take the same tags, so lookups see the copy. Returns
-    /// whether it was inserted.
+    /// removes the target's own value: its duplicates of the tag in `to`,
+    /// and the tag in the other of IFD0 and the Exif IFD, which take the
+    /// same tags, so lookups see the copy. Returns whether it was inserted.
     fn merge_insert(&mut self, to: IfdKind, copy: Entry) -> bool {
         let tag = copy.tag;
-        if self.ifd_mut(to).insert(copy).is_err() {
+        let ifd = self.ifd_mut(to);
+        if ifd.insert(copy).is_err() {
             return false;
         }
+        ifd.duplicates.retain(|entry| entry.tag != tag);
         if PRIMARY_AND_EXIF.contains(&to) {
             for own in self
                 .ifds
@@ -729,9 +842,12 @@ impl Exif {
 
 impl Value {
     /// Whether the model has to declare `ExifVersion` 3.0 for this value
-    /// of `tag`: UTF-8 text, and tags introduced in 3.0 or later.
-    fn needs_v3(&self, tag: Tag) -> bool {
+    /// of `tag`: UTF-8 text, encoded text with the `UNICODE` prefix whose
+    /// text is UTF-8 (only from Exif 3.0, in a model whose `UNICODE` text
+    /// is `unicode`), and tags introduced in 3.0 or later.
+    fn needs_v3(&self, tag: Tag, unicode: UnicodeForm) -> bool {
         matches!(self, Self::Utf8(_))
+            || (unicode == UnicodeForm::Utf8 && self.is_utf8_unicode_text(tag))
             || tag
                 .info()
                 .and_then(|info| info.since())
@@ -1163,6 +1279,174 @@ mod tests {
         exif.merge(&other, |_, _| true);
         assert_eq!(datum(&exif), AltitudeDatum::Ellipsoid);
         assert_eq!(exif.gps().altitude().unwrap().unwrap().meters, 100.0);
+    }
+
+    #[test]
+    fn a_copied_ellipsoidal_altitude_raises_the_version() {
+        // A 3.0 donor's altitude without a reference is ellipsoidal; the
+        // donor's version is not taken, so the altitude raises it.
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(version(b"0300"))
+            .unwrap();
+        other
+            .ifd_mut(IfdKind::Gps)
+            .insert(Entry::new(
+                Tag::GPS_ALTITUDE,
+                Value::Rational(vec![crate::value::Rational::new(100, 1)]),
+            ))
+            .unwrap();
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(version(b"0232"))
+            .unwrap();
+        exif.merge(&other, |_, e| e.tag() != Tag::EXIF_VERSION);
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        let altitude = exif.gps().altitude().unwrap().unwrap();
+        assert_eq!(
+            (altitude.meters, altitude.datum),
+            (100.0, AltitudeDatum::Ellipsoid)
+        );
+    }
+
+    #[test]
+    fn a_replaced_tag_takes_its_duplicates_with_it() {
+        let mut exif = with_altitude(b"0300", 1);
+        exif.ifd_mut(IfdKind::Gps)
+            .duplicates
+            .push(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(vec![1])));
+        exif.merge(&with_altitude(b"0232", 0), |_, _| true);
+        let gps = exif.ifd(IfdKind::Gps).unwrap();
+        assert!(gps.duplicates().is_empty(), "{:?}", gps.duplicates());
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![2])));
+    }
+
+    #[test]
+    fn copied_unicode_text_follows_the_donors_version() {
+        let with_comment = |v: &[u8], comment: &[u8]| {
+            let mut exif = Exif::new();
+            exif.ifd_mut(IfdKind::Exif).insert(version(v)).unwrap();
+            exif.ifd_mut(IfdKind::Exif)
+                .insert(Entry::new(
+                    Tag::USER_COMMENT,
+                    Value::Undefined(comment.to_vec()),
+                ))
+                .unwrap();
+            exif
+        };
+        let not_version = |_: IfdKind, e: &Entry| e.tag() != Tag::EXIF_VERSION;
+        // A 3.0 donor's UTF-8 "é" raises a 2.32 target.
+        let mut exif = with_altitude(b"0232", 0);
+        exif.merge(&with_comment(b"0300", b"UNICODE\0\xC3\xA9"), not_version);
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        let comment = exif.user_comment().unwrap().unwrap();
+        assert_eq!(comment.text().as_deref(), Some("é"));
+        // A 2.32 donor's UTF-16 "中" (bytes that are also UTF-8 "-N")
+        // does not.
+        let mut exif = with_altitude(b"0232", 0);
+        exif.merge(&with_comment(b"0232", b"UNICODE\0\x2D\x4E"), not_version);
+        assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
+        let comment = exif.user_comment().unwrap().unwrap();
+        assert_eq!(comment.text().as_deref(), Some("中"));
+    }
+
+    /// A model declaring `v`, with `UserComment` `comment`, as UNDEFINED.
+    fn with_comment(v: &[u8], comment: &[u8]) -> Exif {
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Exif).insert(version(v)).unwrap();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(
+                Tag::USER_COMMENT,
+                Value::Undefined(comment.to_vec()),
+            ))
+            .unwrap();
+        exif
+    }
+
+    /// UTF-16 LE "中", whose bytes are also UTF-8 "-N", and it in UTF-8.
+    const LEGACY_ZHONG: &[u8] = b"UNICODE\0\x2D\x4E";
+    const UTF8_ZHONG: &[u8] = b"UNICODE\0\xE4\xB8\xAD";
+
+    fn comment(exif: &Exif) -> (&Value, Option<String>) {
+        (
+            exif.entry(Tag::USER_COMMENT).unwrap().value(),
+            exif.user_comment().unwrap().unwrap().text(),
+        )
+    }
+
+    #[test]
+    fn raising_the_version_across_3_0_makes_unicode_text_utf8() {
+        let mut exif = with_comment(b"0232", LEGACY_ZHONG);
+        exif.ifd_mut(IfdKind::Exif).duplicates.push(Entry::new(
+            Tag::USER_COMMENT,
+            Value::Undefined(b"UNICODE\0H\0i\0".to_vec()),
+        ));
+        exif.ifd_mut(IfdKind::Gps)
+            .insert(Entry::new(
+                Tag::GPS_AREA_INFORMATION,
+                Value::Undefined(b"UNICODE\0\xFE\xFF\0O\0K".to_vec()),
+            ))
+            .unwrap();
+        assert_eq!(comment(&exif).1.as_deref(), Some("中"));
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        let utf8 = Value::Undefined(UTF8_ZHONG.to_vec());
+        assert_eq!(comment(&exif), (&utf8, Some("中".into())));
+        let duplicate = &exif.ifd(IfdKind::Exif).unwrap().duplicates()[0];
+        assert_eq!(
+            duplicate.value(),
+            &Value::Undefined(b"UNICODE\0Hi".to_vec())
+        );
+        assert_eq!(
+            exif.entry(Tag::GPS_AREA_INFORMATION).unwrap().value(),
+            &Value::Undefined(b"UNICODE\0OK".to_vec())
+        );
+        // The value set is the caller's: bytes that are UTF-8 raise the
+        // version and stay as they are.
+        let mut exif = with_comment(b"0232", b"ASCII\0\0\0x");
+        exif.set(Tag::USER_COMMENT, Value::Undefined(LEGACY_ZHONG.to_vec()))
+            .unwrap();
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        assert_eq!(
+            exif.entry(Tag::USER_COMMENT).unwrap().value(),
+            &Value::Undefined(LEGACY_ZHONG.to_vec())
+        );
+        // Text that does not decode whole stays.
+        let mut cut = with_comment(b"0232", b"UNICODE\0H\0\0\0i\0");
+        cut.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(
+            cut.entry(Tag::USER_COMMENT).unwrap().value(),
+            &Value::Undefined(b"UNICODE\0H\0\0\0i\0".to_vec())
+        );
+    }
+
+    #[test]
+    fn merge_makes_legacy_unicode_text_utf8_in_a_3_0_result() {
+        let utf8 = Value::Undefined(UTF8_ZHONG.to_vec());
+        let all = |_: IfdKind, _: &Entry| true;
+        // The target's own, retained into a 3.0 result.
+        let mut exif = with_comment(b"0232", LEGACY_ZHONG);
+        let mut donor = Exif::new();
+        donor.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        exif.merge(&donor, all);
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        assert_eq!(comment(&exif), (&utf8, Some("中".into())));
+        // A legacy donor's, copied into a 3.0 target.
+        let mut exif = with_comment(b"0300", b"ASCII\0\0\0old");
+        exif.merge(&with_comment(b"0232", LEGACY_ZHONG), all);
+        assert_eq!(comment(&exif), (&utf8, Some("中".into())));
+        // A 3.0 donor's UTF-8, into a 3.0 target, as it is: "-N".
+        let mut exif = with_comment(b"0300", b"ASCII\0\0\0old");
+        exif.merge(&with_comment(b"0310", LEGACY_ZHONG), all);
+        assert_eq!(
+            comment(&exif),
+            (&Value::Undefined(LEGACY_ZHONG.to_vec()), Some("-N".into()))
+        );
+        // A 3.0 donor's UTF-8 over a legacy target's: the target's goes.
+        let mut exif = with_comment(b"0232", LEGACY_ZHONG);
+        exif.merge(&with_comment(b"0300", b"UNICODE\0-N"), all);
+        assert_eq!(comment(&exif).1.as_deref(), Some("-N"));
     }
 
     #[test]
@@ -1769,16 +2053,25 @@ mod serde_tests {
         use crate::value::EncodedText;
 
         let text = |json: &str| serde_json::from_str::<EncodedText>(json);
-        let good =
-            EncodedText::parse(b"ASCII\0\0\0hello", crate::tiff::ByteOrder::LittleEndian).unwrap();
+        let good = EncodedText::parse(
+            b"ASCII\0\0\0hello",
+            crate::tiff::ByteOrder::LittleEndian,
+            crate::value::UnicodeForm::Utf8,
+        )
+        .unwrap();
         let json = serde_json::to_string(&good).unwrap();
         assert_eq!(text(&json).unwrap(), good);
         // Shorter than a prefix.
-        assert!(text(r#"{"encoding":"Invalid","data":[104,105],"order":"LittleEndian"}"#).is_err());
+        assert!(
+            text(
+                r#"{"encoding":"Invalid","data":[104,105],"order":"LittleEndian","unicode":"Utf8"}"#
+            )
+            .is_err()
+        );
         // Bytes that start with a valid prefix are not `Invalid`.
         assert!(
             text(
-                r#"{"encoding":"Invalid","data":[65,83,67,73,73,0,0,0,104],"order":"LittleEndian"}"#
+                r#"{"encoding":"Invalid","data":[65,83,67,73,73,0,0,0,104],"order":"LittleEndian","unicode":"Utf8"}"#
             )
             .is_err()
         );

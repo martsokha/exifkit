@@ -72,6 +72,12 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude;
   `EncodedText` for `UserComment` and the GPS text tags; `Copyright`.
+  `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher (as
+  Exif 3.0 defines it; UTF-16 written by older tools is still read) and
+  UTF-16 below (`UnicodeForm`). `EncodedText::new`, and non-ASCII text set
+  on an encoded-text tag, write UTF-8 and raise the model to 3.0, which
+  rewrites the model's UTF-16 `UNICODE` text as UTF-8 (as `merge` does in
+  a 3.0 result); text a NUL would cut short is refused.
 - Exif 3.1's typed values: `LearningPolicy` for `LearningOptOutIn`
   (`LearningUsage`, `LearningIntention`), through
   `Exif::learning_policy` and `set_learning_policy` since its SHORTs are

@@ -23,7 +23,7 @@ fn main() -> Result<()> {
     // `ExposureTime` and `FNumber`, or converted from their APEX forms.
     let mut exposure = Vec::new();
     if let Ok(Some(seconds)) = exif.exposure_time() {
-        exposure.push(if seconds < 0.25 {
+        exposure.push(if seconds > 0.0 && seconds < 0.25 {
             format!("1/{:.0} s", 1.0 / seconds)
         } else {
             format!("{seconds} s")

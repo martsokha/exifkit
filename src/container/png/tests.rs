@@ -161,6 +161,44 @@ pub(crate) mod locate {
         assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
     }
 
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_exif_profile_with_a_malformed_header_does_not_hide_an_app1_one() {
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n49492a0008000000\n",
+        );
+        let bad = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   eight\n49492a0008000000\n",
+        );
+        let data = png(&[app1, bad.clone()]);
+        let (located, _) = find(&data);
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
+        // Alone, it is still what the file has, and its error stands.
+        assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_app1_profile_past_the_probe_cap_is_taken() {
+        // Whitespace before the hex runs past the cap telling the kind
+        // reads: not known to be Exif, it is still the candidate, as a
+        // reader allowing more metadata could read it.
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 200, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        let data = png(&[chunk(b"tEXt", &text)]);
+        let mut diagnostics = Diagnostics::default();
+        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 100).unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        // Within the cap, it is known.
+        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 1000).unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+    }
+
     #[test]
     fn exif_chunk_wins_over_raw_profile() {
         let text = chunk(

@@ -294,10 +294,13 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag], part_of: Option<(&Tag, 
     match users {
         [] => {
             let (tag, field) = part_of.expect("validated: an unused enum is a field's");
-            let _ = writeln!(
+            doc(
                 w,
-                "    /// Values of the {field} in a `{}` value, undefined ones included.",
-                tag.name
+                "    ",
+                &format!(
+                    " Values of the {field} in a `{}` value, undefined ones included.",
+                    tag.name
+                ),
             );
             line(w, "    ///");
             let _ = writeln!(
@@ -352,6 +355,17 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag], part_of: Option<(&Tag, 
 fn line(w: &mut String, s: &str) {
     w.push_str(s);
     w.push('\n');
+}
+
+/// Writes one doc comment line of `text`, indented by `indent`: as `///`,
+/// or as an escaped `#[doc = "..."]` if `text` has a line break, which
+/// would end a `///` comment and leave the rest as code.
+fn doc(w: &mut String, indent: &str, text: &str) {
+    if text.contains(['\n', '\r']) {
+        let _ = writeln!(w, "{indent}#[doc = {text:?}]");
+    } else {
+        let _ = writeln!(w, "{indent}///{text}");
+    }
 }
 
 impl Namespace {
@@ -410,5 +424,53 @@ impl Type {
             Self::Ifd => "Ifd",
             Self::Utf8 => "Utf8",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_enums;
+    use crate::table::Table;
+
+    /// The enums rendered for a table whose enum is the `field` of a tag.
+    fn rendered(field: &str) -> String {
+        let table = Table::parse(&format!(
+            r#"
+            [[enum]]
+            name = "Half"
+            part_of = {{ tag = "Pair", field = {field:?}, bits = 8 }}
+            values = [{{ value = 1, variant = "A", desc = "A" }}]
+
+            [[tag]]
+            name = "Pair"
+            id = 0x9999
+            ifd = "exif"
+            types = ["short"]
+            count = 1
+            category = "description"
+            "#
+        ))
+        .unwrap();
+        render_enums(&table)
+    }
+
+    #[test]
+    fn a_field_with_a_line_break_stays_in_the_docs() {
+        let out = rendered("low\nbyte \"half\"");
+        assert!(
+            out.contains(
+                r#"    #[doc = " Values of the low\nbyte \"half\" in a `Pair` value, undefined ones included."]"#
+            ),
+            "{out}"
+        );
+        assert!(!out.lines().any(|l| l.starts_with("byte")), "{out}");
+        // A field on one line is a plain doc comment.
+        let out = rendered("low byte");
+        assert!(
+            out.contains(
+                "    /// Values of the low byte in a `Pair` value, undefined ones included.\n"
+            ),
+            "{out}"
+        );
     }
 }

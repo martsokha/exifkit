@@ -6,8 +6,9 @@ use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::{Entry, IfdKind};
 use crate::tag::{FileSource, Orientation, Tag};
-use crate::tiff::ByteOrder;
-use crate::value::{Copyright, DateTime, EncodedText, Offset, Rational, SubSec, Value, ValueError};
+use crate::value::{
+    Copyright, DateTime, EncodedText, Offset, Rational, SubSec, UnicodeForm, Value, ValueError,
+};
 use crate::{ExifReader, ExifWriter};
 
 fn exif_version(exif: &Exif) -> Option<Vec<u8>> {
@@ -255,18 +256,71 @@ fn date_times_write_all_three_tags() {
 }
 
 #[test]
+fn date_times_are_the_main_images() {
+    let page_tags = [
+        (Tag::SUB_SEC_TIME, Value::ascii("25")),
+        (Tag::OFFSET_TIME, Value::ascii("+02:00")),
+    ];
+    for page in [IfdKind::Chain(2), IfdKind::SubIfd(0)] {
+        let mut exif = Exif::new();
+        let ifd = exif.ifd_mut(page);
+        ifd.insert(Entry::new(
+            Tag::DATE_TIME,
+            Value::ascii("2020:01:01 00:00:00"),
+        ))
+        .unwrap();
+        for (tag, value) in page_tags.clone() {
+            ifd.insert(Entry::new(tag, value)).unwrap();
+        }
+        // Another page's companions are not the main image's.
+        let plain = DateTime::parse("2026:01:30 12:34:56").unwrap().unwrap();
+        exif.set(Tag::DATE_TIME, plain).unwrap();
+        assert_eq!(exif.date_time().unwrap(), Some(plain), "{page}");
+        // Setting the main image's time leaves the page's alone.
+        exif.set_date_time(plain).unwrap();
+        assert_eq!(exif.date_time().unwrap(), Some(plain), "{page}");
+        let ifd = exif.ifd(page).unwrap();
+        for (tag, value) in &page_tags {
+            assert_eq!(
+                ifd.entry(*tag).map(Entry::value),
+                Some(value),
+                "{page} {tag}"
+            );
+        }
+        // The main image's own companions go.
+        exif.set(Tag::SUB_SEC_TIME, "5").unwrap();
+        exif.set_date_time(plain).unwrap();
+        assert!(
+            exif.ifd(IfdKind::Exif)
+                .unwrap()
+                .entry(Tag::SUB_SEC_TIME)
+                .is_none()
+        );
+        assert!(exif.ifd(page).unwrap().entry(Tag::SUB_SEC_TIME).is_some());
+    }
+    // Without a main image's date, another page's is not taken.
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(Entry::new(
+            Tag::DATE_TIME,
+            Value::ascii("2020:01:01 00:00:00"),
+        ))
+        .unwrap();
+    assert_eq!(exif.date_time().unwrap(), None);
+}
+
+#[test]
 fn encoded_text_and_copyright_round_trip() {
-    // A model read from a big-endian block keeps that order, which UTF-16
-    // text without a byte-order mark falls back to.
+    // A model read from a big-endian block keeps that order, which UTF-8
+    // text does not depend on.
     let big_endian = ExifReader::new()
         .read(b"MM\0*\0\0\0\x08\0\0\0\0\0\0")
         .unwrap()
         .0;
     for mut model in [Exif::new(), big_endian] {
-        let order = model.byte_order();
         for text in ["hello", "привіт 👋"] {
             model
-                .set(Tag::USER_COMMENT, EncodedText::new(text, order))
+                .set(Tag::USER_COMMENT, EncodedText::new(text))
                 .unwrap();
             let back = model.user_comment().unwrap().unwrap();
             assert_eq!(back.text().as_deref(), Some(text));
@@ -279,10 +333,7 @@ fn encoded_text_and_copyright_round_trip() {
         exif.user_comment().unwrap().unwrap().text().as_deref(),
         Some("hi")
     );
-    assert!(matches!(
-        invalid(exif.set(Tag::USER_COMMENT, "привіт")),
-        Some(ValueError::WrongType { .. })
-    ));
+    assert_eq!(exif_version(&exif), None);
     // ExifVersion still takes the bytes as they are.
     exif.set(Tag::EXIF_VERSION, "0300").unwrap();
     let copyright = Copyright {
@@ -310,16 +361,61 @@ fn encoded_text_and_copyright_round_trip() {
 }
 
 #[test]
-fn unicode_user_comments_read_back() {
-    for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
-        for text in ["Ā", "中"] {
-            let mut exif = Exif::new();
-            exif.set(Tag::USER_COMMENT, EncodedText::new(text, order))
-                .unwrap();
+fn unicode_user_comments_are_utf8_and_raise_the_version() {
+    for text in ["é…", "Ā", "中"] {
+        let mut set_typed = Exif::new();
+        set_typed
+            .set(Tag::USER_COMMENT, EncodedText::new(text))
+            .unwrap();
+        let mut set_str = Exif::new();
+        set_str.set(Tag::USER_COMMENT, text).unwrap();
+        for exif in [set_typed, set_str] {
+            let mut expected = b"UNICODE\0".to_vec();
+            expected.extend_from_slice(text.as_bytes());
+            assert_eq!(
+                exif.entry(Tag::USER_COMMENT).unwrap().value(),
+                &Value::Undefined(expected)
+            );
+            assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
             let back = exif.user_comment().unwrap().unwrap();
-            assert_eq!(back.text().as_deref(), Some(text), "{order:?}");
+            assert_eq!(back.text().as_deref(), Some(text));
         }
     }
+    // UTF-16 given as bytes is not UTF-8 text: the version stays.
+    let mut exif = Exif::new();
+    exif.set(
+        Tag::USER_COMMENT,
+        Value::Undefined(b"UNICODE\0H\0i\0".to_vec()),
+    )
+    .unwrap();
+    assert_eq!(exif_version(&exif), None);
+    assert_eq!(
+        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        Some("Hi")
+    );
+}
+
+#[test]
+fn encoded_text_cut_by_nul_is_refused() {
+    let mut exif = Exif::new();
+    let order = exif.byte_order();
+    assert_eq!(
+        invalid(exif.set(Tag::USER_COMMENT, EncodedText::new("a\0b"))),
+        Some(ValueError::Invalid)
+    );
+    assert!(exif.entry(Tag::USER_COMMENT).is_none());
+    // A parsed value with trailing padding round-trips.
+    let padded = b"ASCII\0\0\0hi\0\0\0".to_vec();
+    let parsed = EncodedText::parse(&padded, order, UnicodeForm::Utf16).unwrap();
+    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &Value::Undefined(padded)
+    );
+    assert_eq!(
+        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        Some("hi")
+    );
 }
 
 #[test]

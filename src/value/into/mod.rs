@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::tag::{Layout, StringKind, Tag, TagInfo};
-use crate::tiff::{ByteOrder, Type};
+use crate::tiff::Type;
 use crate::value::{EncodedText, Rational, SRational, Value, ValueError};
 
 /// Converts a Rust value into the [`Value`] a tag expects, picking its type.
@@ -195,28 +195,18 @@ direct_impls!(Rational => Rational, SRational => SRational, f32 => Float, f64 =>
 /// Text: ASCII when it is ASCII and the tag allows ASCII, else UTF-8. An
 /// UNDEFINED-only tag (such as `ExifVersion`) gets the bytes as they are,
 /// except the encoded-text tags (`UserComment`, `GPSProcessingMethod`,
-/// `GPSAreaInformation`): ASCII text gets the `ASCII` prefix, and other
-/// text is an error, since UTF-16 needs [`EncodedText::new`] with the
-/// file's byte order.
+/// `GPSAreaInformation`), which get [`EncodedText::new`]: the `ASCII`
+/// prefix for ASCII text, else the `UNICODE` prefix and UTF-8, as Exif 3.0
+/// defines it ([`Exif::set`](crate::Exif::set) then raises the model to
+/// 3.0).
 impl IntoValue for &str {
     fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
         let info = tag.info();
         let kind = info.and_then(TagInfo::string_kind);
         if kind.is_none() && info.is_some_and(|i| i.types().contains(&Type::Undefined)) {
-            // These need the 8-byte character-code prefix. ASCII text gets the
-            // ASCII one; other text needs a byte order for UTF-16, so it has
-            // to come through `EncodedText::new`.
+            // These need the 8-byte character-code prefix.
             if info.and_then(TagInfo::layout) == Some(Layout::Text) {
-                // Text cannot contain NUL, here as in an ASCII value.
-                if self.contains('\0') {
-                    return Err(ValueError::Invalid);
-                }
-                if !self.is_ascii() {
-                    return Err(ValueError::WrongType {
-                        found: Some(Type::Utf8),
-                    });
-                }
-                return EncodedText::new(self, ByteOrder::LittleEndian).into_value(tag);
+                return EncodedText::new(self).into_value(tag);
             }
             return Ok(Value::Undefined(self.as_bytes().to_vec()));
         }

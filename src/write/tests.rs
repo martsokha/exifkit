@@ -999,3 +999,71 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     target.merge(&back, |_, _| true);
     assert_eq!(target.learning_policy(), Ok(Some(policy)));
 }
+
+#[test]
+fn unicode_text_is_converted_only_when_it_is_utf16() {
+    use crate::tiff::ByteOrder;
+
+    let le_order = ByteOrder::LittleEndian;
+    let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
+    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    // Exif 3.0's UTF-8 "é" has no byte order; Exif 2.32's UTF-16 has.
+    let utf8 = Value::Undefined(b"UNICODE\0\xC3\xA9".to_vec());
+    let utf16 = |order: ByteOrder| {
+        let mut bytes = b"UNICODE\0".to_vec();
+        order.put_u16(&mut bytes, 0xE9);
+        Value::Undefined(bytes)
+    };
+    for (version, stored, swapped) in [
+        (&b"0300"[..], utf8.clone(), utf8),
+        (b"0232", utf16(le_order), utf16(le_order.opposite())),
+    ] {
+        let exif = exif_with(&[
+            (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
+            (Tag::USER_COMMENT, stored.clone()),
+        ]);
+        assert_eq!(exif.byte_order(), le_order);
+        assert_eq!(text(&exif), "é");
+        // Written in the other byte order.
+        let out = ExifWriter::new()
+            .byte_order(le_order.opposite())
+            .encode(&exif)
+            .unwrap();
+        let back = read(&out);
+        assert_eq!(comment(&back), swapped, "{version:?}");
+        assert_eq!(text(&back), "é", "{version:?}");
+        // Merged into a model of the other byte order.
+        let mut target = Exif::new();
+        assert_eq!(target.byte_order(), le_order);
+        target.merge(&back, |_, _| true);
+        assert_eq!(comment(&target), stored, "{version:?}");
+        assert_eq!(text(&target), "é", "{version:?}");
+    }
+}
+
+#[test]
+fn a_dropped_thumbnail_keeps_the_bytes_a_strip_shares() {
+    // An old-style TIFF page: IFD1's strip and its JPEG are the same bytes.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap();
+    let ifd1 = [(0x0111, at), (0x0117, len), (0x0201, at), (0x0202, len)];
+    let source = block_with_ifd1(&ifd1, THUMB);
+    let drops: [fn(&mut Exif); 2] = [
+        |exif| {
+            exif.strip(Strip::THUMBNAIL);
+        },
+        |exif| exif.set_thumbnail(None),
+    ];
+    for (i, drop) in drops.into_iter().enumerate() {
+        let (mut exif, _) = ExifReader::new().read(&source).unwrap();
+        assert_eq!(exif.thumbnail(), Some(THUMB), "{i}");
+        drop(&mut exif);
+        assert!(exif.thumbnail().is_none(), "{i}");
+        let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+        let back = read(&out);
+        let ifd1 = back.ifd(IfdKind::Thumbnail).unwrap();
+        let offsets = ifd1.entry(Tag::STRIP_OFFSETS).unwrap().value();
+        let start = usize::try_from(offsets.u32s().next().unwrap()).unwrap();
+        assert_eq!(out.get(start..start + THUMB.len()), Some(THUMB), "{i}");
+    }
+}

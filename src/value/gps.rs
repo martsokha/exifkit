@@ -92,23 +92,7 @@ impl Gps<'_> {
             return Ok(None);
         };
         let meters = meters.to_f64().ok_or(ValueError::Invalid)?;
-        let reference = match self.exif.entry(Tag::GPS_ALTITUDE_REF).map(|e| e.value()) {
-            None => 0,
-            Some(Value::Byte(v) | Value::Undefined(v)) => match v.as_slice() {
-                [r] => *r,
-                _ => return Err(ValueError::Invalid),
-            },
-            // **quirk:** some writers store the reference as ASCII "0" / "1";
-            // raising the version to 3.0 remaps those to "2" / "3".
-            Some(value @ Value::Ascii(_)) => match value.text() {
-                Some("0") => 0,
-                Some("1") => 1,
-                Some("2") => 2,
-                Some("3") => 3,
-                _ => return Err(ValueError::Invalid),
-            },
-            Some(value) => return Err(ValueError::WrongType { found: value.ty() }),
-        };
+        let reference = self.altitude_ref()?;
         let modern = self
             .exif
             .exif_version()
@@ -121,6 +105,34 @@ impl Gps<'_> {
         };
         let meters = if below { -meters } else { meters };
         Ok(Some(Altitude { meters, datum }))
+    }
+
+    /// The `GPSAltitudeRef` number, 0 if there is none (the spec's
+    /// default).
+    ///
+    /// # Errors
+    ///
+    /// Fails if it is not one BYTE, or ASCII `"0"` to `"3"`.
+    pub(crate) fn altitude_ref(self) -> Result<u8, ValueError> {
+        Ok(
+            match self.exif.entry(Tag::GPS_ALTITUDE_REF).map(|e| e.value()) {
+                None => 0,
+                Some(Value::Byte(v) | Value::Undefined(v)) => match v.as_slice() {
+                    [r] => *r,
+                    _ => return Err(ValueError::Invalid),
+                },
+                // **quirk:** some writers store the reference as ASCII "0" / "1";
+                // raising the version to 3.0 remaps those to "2" / "3".
+                Some(value @ Value::Ascii(_)) => match value.text() {
+                    Some("0") => 0,
+                    Some("1") => 1,
+                    Some("2") => 2,
+                    Some("3") => 3,
+                    _ => return Err(ValueError::Invalid),
+                },
+                Some(value) => return Err(ValueError::WrongType { found: value.ty() }),
+            },
+        )
     }
 
     fn coordinate(

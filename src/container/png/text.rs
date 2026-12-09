@@ -16,6 +16,11 @@ const EXIF_KEYWORD: &[u8] = b"Raw profile type exif";
 /// or XMP.
 const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
 
+/// The most text telling a raw profile's kind reads: what the default
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows a
+/// profile's text.
+pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
+
 /// Text-chunk keywords that carry Exif as a hex "raw profile".
 const RAW_PROFILE_KEYWORDS: &[&[u8]] = &[EXIF_KEYWORD, APP1_KEYWORD];
 
@@ -38,17 +43,66 @@ impl Chunk {
         self.raw_profile_with(input, &[APP1_KEYWORD])
     }
 
-    /// Whether an APP1 raw profile's payload is Exif. Without `png-legacy`
-    /// it cannot be decoded, and counts as Exif, as it always has.
+    /// Whether an APP1 raw profile's payload is Exif, reading at most `cap`
+    /// bytes of its text ([`PROBE_CAP`] but in tests). Without
+    /// `png-legacy` it cannot be decoded, and counts as Exif, as it always
+    /// has.
     ///
     /// # Errors
     ///
     /// As [`Chunk::is_exif_payload`]: a limit or I/O error while decoding
     /// the payload's first bytes.
-    pub(super) fn app1_is_exif(&self, input: &mut impl Input, encoding: Encoding) -> Result<bool> {
+    pub(super) fn app1_is_exif(
+        &self,
+        input: &mut impl Input,
+        encoding: Encoding,
+        cap: usize,
+    ) -> Result<bool> {
         Ok(self
-            .is_exif_payload(input, encoding)?
+            .is_exif_payload(input, encoding, cap)?
             .unwrap_or(!cfg!(feature = "png-legacy")))
+    }
+
+    /// Whether a raw profile's header (its name, then its length) is
+    /// malformed, reading at most `cap` bytes of its text and nothing past
+    /// the length line. A header that runs past `cap` is not known to be
+    /// malformed. Without `png-legacy` the header cannot be read, and is
+    /// never malformed.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error while reading the header.
+    #[cfg(feature = "png-legacy")]
+    pub(super) fn profile_header_is_malformed(
+        &self,
+        input: &mut impl Input,
+        encoding: Encoding,
+        cap: usize,
+    ) -> Result<bool> {
+        let Encoding::PngRawProfile {
+            compressed,
+            text_offset,
+        } = encoding
+        else {
+            return Ok(false);
+        };
+        let start = self.data.start.saturating_add(u64::from(text_offset));
+        match super::profile::Profile::open(input, start..self.data.end, compressed, cap) {
+            Ok(_) | Err(Error::LimitExceeded(_)) => Ok(false),
+            Err(Error::Malformed { .. }) => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(not(feature = "png-legacy"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(super) fn profile_header_is_malformed(
+        &self,
+        _: &mut impl Input,
+        _: Encoding,
+        _: usize,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// If a text chunk is a raw profile under one of `keywords`, returns how to
@@ -103,9 +157,10 @@ impl Chunk {
     /// `Some(false)` once its first bytes are decoded, `None` if they
     /// cannot be (it is malformed). Its text is read only as far as those
     /// bytes need, so telling a chunk's kind costs little in any usual
-    /// profile however large, and never more than the default
+    /// profile however large, and never more than `cap` bytes:
+    /// [`PROBE_CAP`], what the default
     /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows its
-    /// text.
+    /// text, but in tests.
     ///
     /// # Errors
     ///
@@ -113,7 +168,12 @@ impl Chunk {
     /// that (whitespace before the hex, say): it is never taken for text,
     /// or for Exif, unread.
     #[cfg(feature = "png-legacy")]
-    fn is_exif_payload(&self, input: &mut impl Input, encoding: Encoding) -> Result<Option<bool>> {
+    fn is_exif_payload(
+        &self,
+        input: &mut impl Input,
+        encoding: Encoding,
+        cap: usize,
+    ) -> Result<Option<bool>> {
         /// Enough of the payload for `Exif\0\0` and a TIFF header.
         const HEAD: usize = 10;
         let Encoding::PngRawProfile {
@@ -124,7 +184,6 @@ impl Chunk {
             return Ok(None);
         };
         let start = self.data.start.saturating_add(u64::from(text_offset));
-        let cap = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
         // A malformed profile is just text; a limit or I/O error stands.
         let malformed = |err: Error| match err {
             Error::Malformed { .. } => Ok(None),
@@ -150,7 +209,7 @@ impl Chunk {
     }
 
     #[cfg(not(feature = "png-legacy"))]
-    fn is_exif_payload(&self, _: &mut impl Input, _: Encoding) -> Result<Option<bool>> {
+    fn is_exif_payload(&self, _: &mut impl Input, _: Encoding, _: usize) -> Result<Option<bool>> {
         Ok(None)
     }
 
@@ -169,7 +228,7 @@ impl Chunk {
         if input.array::<22>(self.data.start)?.as_ref() == Some(EXIF) {
             return Ok(true);
         }
-        Ok(self.is_exif_payload(input, encoding)? == Some(true))
+        Ok(self.is_exif_payload(input, encoding, PROBE_CAP)? == Some(true))
     }
 }
 
@@ -180,7 +239,7 @@ impl Span {
         // `Raw profile type APP1` holds Exif or XMP, which only decoding
         // tells apart. One this build cannot decode is just text.
         if let Some(encoding) = chunk.raw_profile_with(input, &[APP1_KEYWORD])? {
-            return Ok(match chunk.is_exif_payload(input, encoding)? {
+            return Ok(match chunk.is_exif_payload(input, encoding, PROBE_CAP)? {
                 Some(true) => BlockKind::Exif,
                 Some(false) => BlockKind::Xmp,
                 None => BlockKind::Text,

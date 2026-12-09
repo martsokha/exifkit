@@ -59,11 +59,23 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
     let mut input = Stream(reader);
     let mut diagnostics = Diagnostics::default();
     let located = locate_in(&mut input, &mut diagnostics, ImageDataScan::WhenMissing)?;
+    if located.exif.is_none() {
+        return Ok(None);
+    }
     let limits = crate::Limits::DEFAULT;
     // Budget from the file's length, as `exif` does, so both agree.
-    let len = input.len()?.and_then(|len| usize::try_from(len).ok());
-    let limit = limits.metadata_budget(len.unwrap_or(usize::MAX));
-    let read = located.read_tiff(&mut input, limit, limits.max_metadata, &mut diagnostics)?;
+    let len = input.len()?;
+    let limit = limits.metadata_budget(
+        len.and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(usize::MAX),
+    );
+    let read = located.read_tiff(
+        &mut input,
+        len,
+        limit,
+        limits.max_metadata,
+        &mut diagnostics,
+    )?;
     Ok(read.map(|block| block.bytes.into_owned()))
 }
 
@@ -83,8 +95,10 @@ pub(crate) struct TiffBlock<'a> {
 }
 
 impl Located {
-    /// Reads this Exif payload of `input` and turns it into a TIFF block. A
-    /// payload cut short by the end of the file is read as far as it goes.
+    /// Reads this Exif payload of `input`, whose length is `len` (if
+    /// known), and turns it into a TIFF block. A payload cut short by the
+    /// end of the file is read as far as it goes. Without a payload,
+    /// nothing is read.
     ///
     /// Memory stays bounded by the metadata: a payload this build cannot decode
     /// fails before it is read, a compressed one is decompressed as it is read,
@@ -93,11 +107,11 @@ impl Located {
     pub(crate) fn read_tiff<'a>(
         &self,
         input: &'a mut impl Input,
+        len: Option<u64>,
         limit: usize,
         max: usize,
         diagnostics: &mut Diagnostics,
     ) -> Result<Option<TiffBlock<'a>>> {
-        let len = input.len()?;
         let Some((range, encoding)) = self.payload(len, max, diagnostics)? else {
             return Ok(None);
         };

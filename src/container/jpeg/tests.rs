@@ -315,6 +315,49 @@ mod locate {
     }
 
     #[test]
+    fn a_cut_scan_header_is_truncation_however_far_the_walk_goes() {
+        let exif = segment(APP1, b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0");
+        let with = |tail: &[u8]| {
+            let mut data = SOI.to_vec();
+            data.extend(&exif);
+            data.extend_from_slice(tail);
+            data
+        };
+        let scans = [
+            ImageDataScan::Always,
+            ImageDataScan::WhenMissing,
+            ImageDataScan::Never,
+        ];
+        // No length, half of one, one too short, one past the end.
+        for tail in [
+            &[0xFF, SOS][..],
+            &[0xFF, SOS, 0],
+            &[0xFF, SOS, 0, 1],
+            &[0xFF, SOS, 0, 12, 1, 2],
+        ] {
+            let data = with(tail);
+            for scan in scans {
+                let (found, diagnostics) = find_with(&data, scan);
+                assert!(found.is_some(), "{tail:?} {scan:?}");
+                assert!(
+                    diagnostics.contains(DiagnosticKind::TruncatedContainer),
+                    "{tail:?} {scan:?}"
+                );
+            }
+            // The default reader reports it, and a strict one fails.
+            let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+            assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+            assert!(crate::ExifReader::new().strict(true).read(&data).is_err());
+        }
+        // A whole header is not, whether the scan after it is read or not.
+        let data = with(&[0xFF, SOS, 0, 3, 1, 0xAB]);
+        for scan in scans {
+            let (_, diagnostics) = find_with(&data, scan);
+            assert!(diagnostics.is_empty(), "{scan:?}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
     fn garbage_never_loops() {
         assert_eq!(find(&[0xFF, 0xD8, 0xFF, 0xE1, 0, 0]).0, None);
         assert_eq!(find(&[0xFF, 0xD8, 0x00, 0x00]).0, None);

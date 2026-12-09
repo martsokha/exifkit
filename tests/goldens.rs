@@ -22,7 +22,7 @@ use common::{fixture, goldens, root, stored_exif};
 use exifkit::ifd::{Entry, IfdKind};
 use exifkit::tag::{Namespace, Tag};
 use exifkit::tiff::ByteOrder;
-use exifkit::value::{EncodedText, Rational, SRational, Value};
+use exifkit::value::{EncodedText, Rational, SRational, UnicodeForm, Value};
 use exifkit::{Exif, ExifReader};
 use serde_json::Value as Json;
 
@@ -198,7 +198,7 @@ fn compare_plain(tag: Tag, ours: &Value, theirs: &Json) -> bool {
             Json::String(s) => s.clone(),
             other => other.to_string(),
         };
-        return match EncodedText::parse(bytes, ByteOrder::LittleEndian) {
+        return match EncodedText::parse(bytes, ByteOrder::LittleEndian, UnicodeForm::Utf16) {
             Ok(text) => text.text().is_some_and(|t| t == expected),
             // Shorter than the prefix: ExifTool shows the raw bytes.
             Err(_) => text_of(ours).is_some_and(|t| t == expected),

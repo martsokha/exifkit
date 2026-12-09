@@ -1,5 +1,5 @@
 //! Byte order inside UNDEFINED data: some tags store SHORTs, rationals or
-//! UCS-2 text in raw bytes, in the TIFF block's byte order. The model keeps
+//! UTF-16 text in raw bytes, in the TIFF block's byte order. The model keeps
 //! the bytes as stored, so writing in the other byte order, or copying a
 //! value into a model of the other byte order, converts them here.
 
@@ -8,19 +8,28 @@ use core::ops::Range;
 
 use crate::tag::Layout;
 use crate::tiff::ByteOrder;
-use crate::value::TextEncoding;
+use crate::value::{TextEncoding, UnicodeForm};
 
 impl Layout {
     /// Converts UNDEFINED bytes with this layout, stored in `from`, to
-    /// `to`. Bytes that do not follow the layout (so which of them are
-    /// numbers is unknown) are left as they are.
-    pub(crate) fn reorder(self, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
+    /// `to`. `unicode` is the form `UNICODE` text is in, which follows the
+    /// version of the model the bytes come from: only UTF-16 text is
+    /// converted, UTF-8 has no byte order. Bytes that do not follow the
+    /// layout (so which of them are numbers is unknown) are left as they
+    /// are.
+    pub(crate) fn reorder(
+        self,
+        bytes: &mut [u8],
+        from: ByteOrder,
+        to: ByteOrder,
+        unicode: UnicodeForm,
+    ) {
         if from == to {
             return;
         }
         // Every field is found before any is swapped: a layout that does
         // not parse to the end changes nothing.
-        if let Some(fields) = self.fields(bytes, from) {
+        if let Some(fields) = self.fields(bytes, from, unicode) {
             for (range, width) in fields {
                 if let Some(run) = bytes.get_mut(range) {
                     for field in run.chunks_exact_mut(width) {
@@ -33,7 +42,12 @@ impl Layout {
 
     /// The runs of numbers in `bytes`, each with its field width, read with
     /// counts in `order`; `None` if the bytes do not follow the layout.
-    fn fields(self, bytes: &[u8], order: ByteOrder) -> Option<Vec<(Range<usize>, usize)>> {
+    fn fields(
+        self,
+        bytes: &[u8],
+        order: ByteOrder,
+        unicode: UnicodeForm,
+    ) -> Option<Vec<(Range<usize>, usize)>> {
         let mut parser = Parser {
             bytes,
             order,
@@ -68,9 +82,10 @@ impl Layout {
             }
             Self::Text => {
                 let code: &[u8; 8] = parser.take(8)?.try_into().ok()?;
-                if TextEncoding::of_prefix(code) == TextEncoding::Unicode {
-                    let rest = bytes.len() - 8;
-                    parser.run(rest / 2, 2)?;
+                let text = bytes.get(8..).unwrap_or_default();
+                if TextEncoding::of_prefix(code) == TextEncoding::Unicode && unicode.is_utf16(text)
+                {
+                    parser.run(text.len() / 2, 2)?;
                 } else {
                     parser.at = bytes.len();
                 }
@@ -136,10 +151,11 @@ mod tests {
     use super::*;
     use crate::tag::{Tag, TagInfo};
 
-    /// What the writer and `merge` do: convert by the tag's layout, if any.
+    /// What the writer and `merge` do: convert by the tag's layout, if any,
+    /// here for a model before Exif 3.0.
     fn reorder(tag: Tag, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
         if let Some(layout) = tag.info().and_then(TagInfo::layout) {
-            layout.reorder(bytes, from, to);
+            layout.reorder(bytes, from, to, UnicodeForm::Utf16);
         }
     }
 
@@ -202,6 +218,25 @@ mod tests {
             reorder(tag, &mut back, BE, LE);
             assert_eq!(back, little, "{tag} back");
         }
+    }
+
+    #[test]
+    fn unicode_text_is_converted_only_as_utf16() {
+        let convert = |bytes: &[u8], unicode| {
+            let mut bytes = bytes.to_vec();
+            Layout::Text.reorder(&mut bytes, LE, BE, unicode);
+            bytes
+        };
+        // UTF-8 "é" in an Exif 3.0 model has no byte order.
+        let utf8 = b"UNICODE\0\xC3\xA9";
+        assert_eq!(convert(utf8, UnicodeForm::Utf8), utf8);
+        assert_eq!(convert(utf8, UnicodeForm::Utf16), b"UNICODE\0\xA9\xC3");
+        // UTF-16 an older writer left in a 3.0 model is converted, as it
+        // is read.
+        assert_eq!(
+            convert(b"UNICODE\0h\0i\0", UnicodeForm::Utf8),
+            b"UNICODE\0\0h\0i"
+        );
     }
 
     #[test]

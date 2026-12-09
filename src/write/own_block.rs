@@ -46,17 +46,17 @@ impl ExifWriter<'_> {
     /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past the cap, or
     /// the decoding error.
     fn own_source(&self, input: &mut impl Input, located: &Located) -> Result<Option<Vec<u8>>> {
-        if self.source.is_some() {
+        if self.source.is_some() || located.exif.is_none() {
             return Ok(None);
         }
         let limits = &self.limits;
-        let file_len = input
-            .len()?
+        let len = input.len()?;
+        let file_len = len
             .and_then(|len| usize::try_from(len).ok())
             .unwrap_or(usize::MAX);
         let budget = limits.metadata_budget(file_len);
         let mut diagnostics = Diagnostics::default();
-        let block = located.read_tiff(input, budget, limits.max_metadata, &mut diagnostics)?;
+        let block = located.read_tiff(input, len, budget, limits.max_metadata, &mut diagnostics)?;
         Ok(block.map(|block| block.bytes.into_owned()))
     }
 }

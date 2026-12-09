@@ -85,9 +85,26 @@ impl Chunk {
 /// first whose payload is Exif is taken only if nothing else is found, and
 /// its decoding errors stand then; otherwise APP1 profiles are checked only
 /// to report duplicates, and one that cannot be decoded is not reported.
+/// A limit reached telling an APP1 profile's kind leaves it unknown: it is
+/// taken, and the reader's own budget decides.
+///
+/// A `Raw profile type exif` whose header (name and length) is malformed
+/// is taken only if nothing else is found, so its error stands then.
 pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
+    locate_with_cap(input, diagnostics, text::PROBE_CAP)
+}
+
+/// [`locate`], reading at most `cap` bytes of a raw profile's text to tell
+/// what it is.
+fn locate_with_cap(
+    input: &mut impl Input,
+    diagnostics: &mut Diagnostics,
+    cap: usize,
+) -> Result<Located> {
     let mut found: Option<(Range<u64>, Encoding)> = None;
     let mut named: Option<(Range<u64>, Encoding)> = None;
+    // The first `Raw profile type exif` whose header is malformed.
+    let mut malformed: Option<(Range<u64>, Encoding)> = None;
     // The APP1 raw profiles, with their stored CRCs, in file order.
     let mut app1: Vec<(Chunk, Option<u32>, Encoding)> = Vec::new();
     let mut seen_idat = false;
@@ -123,6 +140,10 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
                         continue;
                     }
                     chunk.check_crc(crc, input, diagnostics)?;
+                    if chunk.profile_header_is_malformed(input, encoding, cap)? {
+                        malformed = malformed.or(Some((chunk.data, encoding)));
+                        continue;
+                    }
                     named = Some((chunk.data, encoding));
                 } else if let Some(encoding) = chunk.app1_profile(input)? {
                     app1.push((chunk, crc, encoding));
@@ -134,14 +155,19 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
     let mut legacy = named;
     for (chunk, crc, encoding) in app1 {
         if found.is_none() && legacy.is_none() {
-            if chunk.app1_is_exif(input, encoding)? {
+            let exif = match chunk.app1_is_exif(input, encoding, cap) {
+                Err(Error::LimitExceeded(_)) => true,
+                exif => exif?,
+            };
+            if exif {
                 chunk.check_crc(crc, input, diagnostics)?;
                 legacy = Some((chunk.data, encoding));
             }
-        } else if chunk.app1_is_exif(input, encoding).unwrap_or(false) {
+        } else if chunk.app1_is_exif(input, encoding, cap).unwrap_or(false) {
             diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
         }
     }
+    let legacy = legacy.or(malformed);
     if found.is_some() && legacy.is_some() {
         diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif));
     }

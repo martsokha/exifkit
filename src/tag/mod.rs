@@ -294,7 +294,9 @@ pub(crate) enum Layout {
     /// `SourceExposureTimesOfCompositeImage`.
     ExposureTimes,
     /// An 8-byte character code, then the text: UCS-2 units if the code is
-    /// `UNICODE` (with a NUL or, as some writers do, a space after it).
+    /// `UNICODE` (with a NUL or, as some writers do, a space after it) in a
+    /// model before Exif 3.0, which made it UTF-8 (see
+    /// [`UnicodeForm`](crate::value::UnicodeForm)).
     Text,
 }
 

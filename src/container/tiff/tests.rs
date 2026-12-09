@@ -773,6 +773,37 @@ mod blocks {
     }
 
     #[test]
+    fn a_removed_block_apart_from_the_strips_goes() {
+        // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
+        // and the strip 6 bytes each at 50 and 56, in either order: they
+        // share no bytes, so the XMP goes and the strip stays.
+        for (xmp_at, strip_at) in [(50u32, 56u32), (56, 50)] {
+            let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+            data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0]);
+            data.extend_from_slice(&xmp_at.to_le_bytes());
+            data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0]);
+            data.extend_from_slice(&strip_at.to_le_bytes());
+            data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+            data.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(data.len(), 50);
+            let (first, second): (&[u8], &[u8]) = if xmp_at < strip_at {
+                (b"<x:x/>", b"PIXELS")
+            } else {
+                (b"PIXELS", b"<x:x/>")
+            };
+            data.extend_from_slice(first);
+            data.extend_from_slice(second);
+            let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+            assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+            let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+            assert!(exif.entry(Tag::XML_PACKET).is_none());
+            let offsets = exif.entry(Tag::STRIP_OFFSETS).unwrap().value();
+            let at = usize::try_from(offsets.u32s().next().unwrap()).unwrap();
+            assert_eq!(out.get(at..at + 6), Some(&b"PIXELS"[..]), "{xmp_at}");
+        }
+    }
+
+    #[test]
     fn two_different_thumbnail_offsets_refuse_the_strip() {
         // The second offset points elsewhere: the rewrite would lose it.
         let data = with_thumbnail_offsets([74, 70]);

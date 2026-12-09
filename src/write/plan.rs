@@ -20,6 +20,7 @@ use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::{merge_ranges, overlaps, subtract};
 use crate::tag::{Role, Tag, TagInfo};
 use crate::tiff::{ByteOrder, Header, Type};
+use crate::value::UnicodeForm;
 
 /// Where an entry's value comes from.
 #[derive(Clone)]
@@ -237,12 +238,16 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
         // Data a removed reference pointed at is freed too, however the
         // reference was removed. Without the references read, what was
         // removed is unknown: only what the model references is kept.
+        // Nothing the model still references is freed, even what the
+        // layout freed (an extracted thumbnail whose bytes a strip shares).
         (Some(_), Some(layout))
             if let Some(referenced) = &layout.referenced
                 && cx.options.preserve_unreferenced =>
         {
+            let still = exif.referenced(layout.len);
             let mut free = layout.free.clone();
-            free.extend(subtract(referenced, &exif.referenced(layout.len)));
+            free.extend(subtract(referenced, &still));
+            let free = subtract(&merge_ranges(free), &still);
             kept_ranges(
                 &free,
                 layout.maker_note.as_ref().map(|(_, range)| range),
@@ -532,7 +537,8 @@ fn written_value(
     if ty == Type::Undefined
         && let Some(layout) = tag.info().and_then(TagInfo::layout)
     {
-        layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order);
+        let unicode = UnicodeForm::of_version(cx.exif.exif_version());
+        layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
     }
     // An unchanged value keeps its source offset, so anything
     // that points into it (an embedded MakerNote, vendor data)

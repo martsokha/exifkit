@@ -368,29 +368,32 @@ fn digits4(a: u8, b: u8, c: u8, d: u8) -> Option<u16> {
 }
 
 impl Exif {
+    /// The main image's `date_time` with its companions merged in: all
+    /// three from IFD0 or the Exif IFD, never another image's.
     fn merged_date_time(
         &self,
         date_time: Tag,
         subsec: Tag,
         offset: Tag,
     ) -> Result<Option<DateTime>, ValueError> {
-        let Some(entry) = self.entry(date_time) else {
+        let Some(entry) = self.main_entry(date_time) else {
             return Ok(None);
         };
         let Some(mut parsed) = DateTime::parse(entry.value().expect_text()?)? else {
             return Ok(None);
         };
-        if let Some(text) = self.entry(subsec).and_then(|e| e.value().text()) {
+        if let Some(text) = self.main_entry(subsec).and_then(|e| e.value().text()) {
             parsed.subsec = SubSec::parse(text)?;
         }
-        if let Some(text) = self.entry(offset).and_then(|e| e.value().text()) {
+        if let Some(text) = self.main_entry(offset).and_then(|e| e.value().text()) {
             parsed.offset = Offset::parse(text)?;
         }
         Ok(Some(parsed))
     }
 
     /// When the image was captured: `DateTimeOriginal`, with
-    /// `SubSecTimeOriginal` and `OffsetTimeOriginal` merged in.
+    /// `SubSecTimeOriginal` and `OffsetTimeOriginal` merged in, all three
+    /// the main image's (from IFD0 or the Exif IFD).
     ///
     /// # Errors
     ///
@@ -404,7 +407,8 @@ impl Exif {
     }
 
     /// When the image was stored as digital data: `DateTimeDigitized`, with
-    /// `SubSecTimeDigitized` and `OffsetTimeDigitized` merged in.
+    /// `SubSecTimeDigitized` and `OffsetTimeDigitized` merged in, all
+    /// three the main image's.
     ///
     /// # Errors
     ///
@@ -418,7 +422,7 @@ impl Exif {
     }
 
     /// When the file was last changed: `DateTime`, with `SubSecTime` and
-    /// `OffsetTime` merged in.
+    /// `OffsetTime` merged in, all three the main image's.
     ///
     /// # Errors
     ///
@@ -448,17 +452,19 @@ impl Exif {
         self.set(date_time, main)?;
         match subsec_value {
             Some(v) => drop(self.set(subsec, v)?),
-            None => drop(self.remove(subsec)),
+            None => self.remove_from_main(subsec),
         }
         match offset_value {
             Some(v) => drop(self.set(offset, v)?),
-            None => drop(self.remove(offset)),
+            None => self.remove_from_main(offset),
         }
         Ok(())
     }
 
     /// Sets `DateTimeOriginal`, `SubSecTimeOriginal` and `OffsetTimeOriginal`
-    /// together; a part that is `None` removes its tag, so the three agree.
+    /// together; a part that is `None` removes its tag from the main image
+    /// (IFD0 and the Exif IFD), so the three agree. Other images keep
+    /// theirs.
     ///
     /// # Errors
     ///

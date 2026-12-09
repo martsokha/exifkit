@@ -132,8 +132,9 @@ pub(super) enum End {
     /// At EOI; `end` is where the image ends, after the marker. What
     /// follows (secondary MPF images, say) is not this image's.
     Eoi { end: u64 },
-    /// At the first SOS, as asked.
-    Scan,
+    /// At the first SOS (at `at`), as asked; `truncated` if its header
+    /// has no valid length or runs past the end of the file.
+    Scan { at: u64, truncated: bool },
     /// The file ends where a marker could start: a truncated file before
     /// the scan, a scan running to the end of the file after it.
     Eof { at: u64, after_scan: bool },
@@ -152,7 +153,7 @@ pub(super) enum End {
 /// headers, and the Exif header of each APP1. With `scan_image_data`, the
 /// walk goes on past SOS through the entropy-coded data, and the segments
 /// between the scans of a progressive JPEG, up to EOI. Otherwise it stops at
-/// the first SOS.
+/// the first SOS, after checking its header.
 ///
 /// Before the scan a broken structure ends the walk ([`End::Broken`]).
 /// After it the walk is lenient, as decoders are: bytes that are not a
@@ -205,6 +206,22 @@ impl<'a, I: Input> Walk<'a, I> {
     /// The byte at `at`, or `None` past the end of the input.
     fn byte(&mut self, at: u64) -> Result<Option<u8>> {
         Ok(self.input.array::<1>(at)?.map(|[b]| b))
+    }
+
+    /// Whether the SOS segment whose marker is at `marker_at` has no valid
+    /// length field, or one that runs past the end of the file: what the
+    /// walk past the scan reports as truncated. Only the header is read,
+    /// not the image data.
+    fn scan_header_truncated(&mut self, marker_at: u64) -> Result<bool> {
+        Ok(match self.input.array::<2>(marker_at.saturating_add(2))? {
+            Some(length) if u16::from_be_bytes(length) >= 2 => {
+                let end = marker_at
+                    .saturating_add(4)
+                    .saturating_add(u64::from(u16::from_be_bytes(length) - 2));
+                self.len.is_some_and(|len| end > len)
+            }
+            _ => true,
+        })
     }
 
     /// The next segment, or why the walk ends.
@@ -266,7 +283,12 @@ impl<'a, I: Input> Walk<'a, I> {
                         end: marker_at.saturating_add(2),
                     }));
                 }
-                SOS if !self.scan_image_data => return Ok(Err(End::Scan)),
+                SOS if !self.scan_image_data => {
+                    return Ok(Err(End::Scan {
+                        at: start,
+                        truncated: self.scan_header_truncated(marker_at)?,
+                    }));
+                }
                 _ => {}
             }
             let payload = marker_at.saturating_add(4);
@@ -286,6 +308,10 @@ impl<'a, I: Input> Walk<'a, I> {
                     Some(_) => return Ok(broken(start, "invalid JPEG segment length", true)),
                 }
             };
+            // The first scan's header runs past the end of the file.
+            if marker == SOS && !after_scan && self.len.is_some_and(|len| end > len) {
+                return Ok(broken(start, "truncated JPEG segment", true));
+            }
             let exif = match marker {
                 APP1 => ExifHeader::parse(self.input, payload, end.saturating_sub(payload))?,
                 _ => None,

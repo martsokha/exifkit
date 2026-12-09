@@ -25,7 +25,8 @@
 #             n pairs of SHORTs) | table (OECF, SFR: two SHORTs, column
 #             names, rationals) | cfa (two SHORTs, bytes) | exposure-times
 #             (seven rationals, SHORT-counted runs of rationals) | text (an
-#             8-byte character code, then UCS-2 if it is UNICODE)
+#             8-byte character code, then UCS-2 if it is UNICODE before
+#             Exif 3.0, UTF-8 since)
 #   role      value | pointer | data-offset | data-length | maker-note | computed  [value]
 #   target    For role = "pointer": exif | gps | interop | sub-ifd
 #   origin    tiff | tiff-ep | exif | dng | adobe | microsoft | other  [exif]
