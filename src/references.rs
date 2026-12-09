@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::merge_ranges;
@@ -105,11 +106,13 @@ impl Exif {
         })
     }
 
-    /// The ranges of `source` the model's offset/length pairs reference,
-    /// cut to start past the TIFF header. A range running past `source_len`
-    /// is left out. So is the pair of an extracted thumbnail: the writer
-    /// writes the thumbnail itself.
-    pub(crate) fn data_ranges(&self, source_len: u64) -> Vec<Range<u64>> {
+    /// The ranges of `source` the model's offset/length pairs reference. A
+    /// range running past `source_len` is left out. So is the pair of an
+    /// extracted thumbnail: the writer writes the thumbnail itself.
+    ///
+    /// Fails if a range starts inside the TIFF header: the header is written
+    /// anew, and the entry would point into it.
+    pub(crate) fn data_ranges(&self, source_len: u64) -> Result<Vec<Range<u64>>> {
         let extracted = self.thumbnail().is_some();
         let mut ranges = Vec::new();
         for (kind, offsets_tag, offsets, lengths) in self.data_pairs(Copies::First) {
@@ -126,20 +129,21 @@ impl Exif {
                 continue;
             };
             for (offset, length) in offsets.into_iter().zip(lengths) {
-                let end = u64::from(offset).saturating_add(u64::from(length));
-                if end > source_len {
+                let range = u64::from(offset)..u64::from(offset).saturating_add(u64::from(length));
+                if range.is_empty() || range.end > source_len {
                     // Dangling in the source too: keep the entry, nothing to copy.
                     continue;
                 }
-                // The header is written anew: only the part past it is
-                // copied, as `referenced` cuts it.
-                let range = u64::from(offset).max(Header::LEN as u64)..end;
-                if !range.is_empty() {
-                    ranges.push(range);
+                if range.start < Header::LEN as u64 {
+                    return Err(Error::Malformed {
+                        offset: range.start,
+                        reason: "image data overlaps the TIFF header",
+                    });
                 }
+                ranges.push(range);
             }
         }
-        ranges
+        Ok(ranges)
     }
 
     /// The source ranges the model's offset/length pairs reference,

@@ -98,10 +98,13 @@ impl Gps<'_> {
                 [r] => *r,
                 _ => return Err(ValueError::Invalid),
             },
-            // **quirk:** some writers store the reference as ASCII "0" / "1".
+            // **quirk:** some writers store the reference as ASCII "0" / "1";
+            // raising the version to 3.0 remaps those to "2" / "3".
             Some(value @ Value::Ascii(_)) => match value.text() {
                 Some("0") => 0,
                 Some("1") => 1,
+                Some("2") => 2,
+                Some("3") => 3,
                 _ => return Err(ValueError::Invalid),
             },
             Some(value) => return Err(ValueError::WrongType { found: value.ty() }),

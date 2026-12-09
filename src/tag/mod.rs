@@ -280,6 +280,9 @@ pub enum Category {
 pub(crate) enum Layout {
     /// Every two bytes are one SHORT or UCS-2 unit.
     Shorts,
+    /// A SHORT count n, then exactly n pairs of SHORTs:
+    /// `LearningOptOutIn`.
+    CountedPairs,
     /// Two SHORTs (columns, rows), the column names (NUL-terminated
     /// ASCII), then columns × rows rationals: `OECF`,
     /// `SpatialFrequencyResponse`.
@@ -291,7 +294,7 @@ pub(crate) enum Layout {
     /// `SourceExposureTimesOfCompositeImage`.
     ExposureTimes,
     /// An 8-byte character code, then the text: UCS-2 units if the code is
-    /// `UNICODE`.
+    /// `UNICODE` (with a NUL or, as some writers do, a space after it).
     Text,
 }
 
@@ -396,6 +399,20 @@ impl Version {
             digit(a)? * 10 + digit(b)?,
             digit(c)? * 10 + digit(d)?,
         ))
+    }
+
+    /// `ExifVersion`'s four ASCII digits for this version: 3.1 is `"0310"`.
+    /// `None` if the major or minor version is over 99.
+    pub(crate) const fn digits(self) -> Option<[u8; 4]> {
+        if self.major > 99 || self.minor > 99 {
+            return None;
+        }
+        Some([
+            b'0' + self.major / 10,
+            b'0' + self.major % 10,
+            b'0' + self.minor / 10,
+            b'0' + self.minor % 10,
+        ])
     }
 }
 

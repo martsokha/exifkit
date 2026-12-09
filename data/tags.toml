@@ -21,7 +21,8 @@
 #   count     An integer, "any", or a list of allowed counts. Strings count the NUL.
 #   layout    For UNDEFINED data holding numbers in the block's byte order, its
 #             structure, so a change of byte order converts them:
-#             shorts (every 2 bytes) | table (OECF, SFR: two SHORTs, column
+#             shorts (every 2 bytes) | counted-pairs (a SHORT count n, then
+#             n pairs of SHORTs) | table (OECF, SFR: two SHORTs, column
 #             names, rationals) | cfa (two SHORTs, bytes) | exposure-times
 #             (seven rationals, SHORT-counted runs of rationals) | text (an
 #             8-byte character code, then UCS-2 if it is UNICODE)
@@ -1397,7 +1398,7 @@ name = "LearningOptOutIn"
 id = 0x9287
 ifd = "exif"
 types = ["undefined"]
-layout = "shorts"
+layout = "counted-pairs"
 count = "any"
 since = "3.1"
 category = "rights"

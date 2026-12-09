@@ -295,8 +295,13 @@ impl Container for Png {
     /// before the first IDAT if there is none), or removing it when `tiff` is
     /// `None`. PNG allows one `eXIf`, so extra ones are removed, and legacy
     /// raw-profile Exif text chunks are removed too: left in place they would
-    /// contradict the new data. Everything else is copied verbatim. Only chunk
-    /// headers and text-chunk keywords are read.
+    /// contradict the new data. Everything else is copied verbatim. Chunk
+    /// headers and text-chunk keywords are read; with `png-legacy`, so is
+    /// the start of a `Raw profile type APP1` payload, decoded to tell Exif
+    /// from other data, which fails with [`Error::LimitExceeded`] if that
+    /// start lies past the default
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s cap on
+    /// a profile's text. Without it, such a chunk is kept.
     fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
         let len = input.known_len()?;
         let (spans, rest) = spans(input, len)?;

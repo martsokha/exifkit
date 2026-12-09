@@ -198,6 +198,7 @@ pub enum Origin {
 #[serde(rename_all = "kebab-case")]
 pub enum Layout {
     Shorts,
+    CountedPairs,
     Table,
     Cfa,
     ExposureTimes,
@@ -297,7 +298,7 @@ impl Table {
     }
 
     /// Checks that enum names are unique, and each enum's variants and
-    /// values.
+    /// values: an 8-bit field's values must fit in a byte.
     fn validate_enums(&self, errors: &mut Vec<String>) {
         let mut enum_names = BTreeSet::new();
         for e in &self.enums {
@@ -318,6 +319,13 @@ impl Table {
                 }
                 if !values.insert(v.value) {
                     errors.push(format!("enum {}: duplicate value {}", e.name, v.value));
+                }
+                // An 8-bit field's enum is generated over `u8`.
+                if e.part_of.as_ref().is_some_and(|p| p.bits == Some(8)) && v.value > 0xFF {
+                    errors.push(format!(
+                        "enum {}: value {} of {} does not fit the 8-bit field",
+                        e.name, v.value, v.variant
+                    ));
                 }
             }
         }
@@ -467,7 +475,41 @@ fn is_ident(s: &str) -> bool {
 mod tests {
     use heck::ToShoutySnakeCase;
 
-    use super::Version;
+    use super::{Table, Version};
+
+    /// A table with one tag and an enum for an 8-bit field of it.
+    fn with_field_value(value: u16) -> Result<Table, String> {
+        Table::parse(&format!(
+            r#"
+            [[enum]]
+            name = "Half"
+            part_of = {{ tag = "Pair", field = "low", bits = 8 }}
+            values = [{{ value = {value}, variant = "A", desc = "A" }}]
+
+            [[tag]]
+            name = "Pair"
+            id = 0x9999
+            ifd = "exif"
+            types = ["short"]
+            count = 1
+            category = "description"
+            "#
+        ))
+    }
+
+    #[test]
+    fn an_8_bit_fields_values_fit_in_a_byte() {
+        assert!(
+            with_field_value(255).is_ok(),
+            "{:?}",
+            with_field_value(255).err()
+        );
+        let err = with_field_value(256).unwrap_err();
+        assert!(
+            err.contains("enum Half: value 256 of A does not fit the 8-bit field"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn versions() {

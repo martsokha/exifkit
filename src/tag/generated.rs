@@ -2201,7 +2201,7 @@ pub(super) static TAGS: &[TagInfo] = &[
         personal: false,
         rank: Some(Rank::Update1),
         unit: None,
-        layout: Some(Layout::Shorts),
+        layout: Some(Layout::CountedPairs),
         values: &[],
     },
     TagInfo {

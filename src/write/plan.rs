@@ -249,7 +249,7 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
                 layout.len,
             )
         }
-        (Some(source), _) => exif.data_ranges(source.len()),
+        (Some(source), _) => exif.data_ranges(source.len())?,
         (None, _) if references_data(exif) => {
             return Err(Error::Unsupported {
                 what: "image data referenced by offset (strips, tiles or an unextracted \

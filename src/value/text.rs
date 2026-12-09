@@ -31,6 +31,26 @@ pub enum TextEncoding {
     Invalid,
 }
 
+impl TextEncoding {
+    /// The character code an 8-byte prefix names. [`EncodedText::parse`]
+    /// and the byte-order conversion of encoded text both read it here.
+    ///
+    /// **quirk** (as ExifTool): spaces instead of NULs are accepted, and
+    /// only the upper-case `UNICODE` means UTF-16.
+    pub(crate) fn of_prefix(prefix: &[u8; 8]) -> Self {
+        let blank = |rest: &[u8]| rest.iter().all(|&b| b == 0 || b == b' ');
+        match prefix {
+            [0, ..] => Self::Undefined,
+            p if blank(p) => Self::Undefined,
+            [b'A', b'S', b'C', b'I', b'I', 0, ..] => Self::Ascii,
+            [b'A', b'S', b'C', b'I', b'I', rest @ ..] if blank(rest) => Self::Ascii,
+            [b'U', b'N', b'I', b'C', b'O', b'D', b'E', 0 | b' '] => Self::Unicode,
+            [b'J', b'I', b'S', rest @ ..] if blank(rest) => Self::Jis,
+            _ => Self::Invalid,
+        }
+    }
+}
+
 /// An encoded text value: an 8-byte character-code prefix, then the text.
 ///
 /// With `serde`, a value read back must be one [`parse`](Self::parse)
@@ -99,16 +119,7 @@ impl EncodedText {
         let Some((prefix, data)) = bytes.split_first_chunk::<8>() else {
             return Err(ValueError::Invalid);
         };
-        let blank = |rest: &[u8]| rest.iter().all(|&b| b == 0 || b == b' ');
-        let encoding = match prefix {
-            [0, ..] => TextEncoding::Undefined,
-            p if blank(p) => TextEncoding::Undefined,
-            [b'A', b'S', b'C', b'I', b'I', 0, ..] => TextEncoding::Ascii,
-            [b'A', b'S', b'C', b'I', b'I', rest @ ..] if blank(rest) => TextEncoding::Ascii,
-            [b'U', b'N', b'I', b'C', b'O', b'D', b'E', 0 | b' '] => TextEncoding::Unicode,
-            [b'J', b'I', b'S', rest @ ..] if blank(rest) => TextEncoding::Jis,
-            _ => TextEncoding::Invalid,
-        };
+        let encoding = TextEncoding::of_prefix(prefix);
         let data = if encoding == TextEncoding::Invalid {
             bytes.to_vec()
         } else {

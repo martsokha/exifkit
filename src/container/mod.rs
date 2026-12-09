@@ -1,9 +1,10 @@
 //! Image containers: where the Exif and other metadata sit in each format.
 //!
 //! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
-//! [`xmp`] and [`icc_profile`] the other metadata as stored, and
-//! [`blocks()`] and [`retain_blocks`] list and remove every metadata block.
-//! [`remove_exif`] removes only the Exif data.
+//! [`xmp`] and [`icc_profile`] the other metadata as stored.
+//! [`blocks()`] and [`retain_blocks`] list and remove every metadata block
+//! of a JPEG, PNG or TIFF file; for WebP and JPEG XL they return
+//! [`Error::Unsupported`]. [`remove_exif`] removes only the Exif data.
 //!
 //! Each format implements one internal trait, so every function treats every
 //! format alike, and each format's walk works over an internal `Input`

@@ -61,9 +61,20 @@ const UNKNOWN_BY_DENOMINATOR: [Tag; 6] = [
 
 /// What a value the spec gives a special meaning stands for, rather than a
 /// number: `SubjectDistance` 0xFFFFFFFF is infinity and 0 unknown (section
-/// 4.6.6.7.19), and the conditions of the shot have an unknown denominator.
+/// 4.6.6.7.19), a `BrightnessValue` numerator of 0xFFFFFFFF and a
+/// `FocalLengthIn35mmFilm` of 0 are unknown, and the conditions of the shot
+/// have an unknown denominator.
 fn sentinel(tag: Tag, value: &Value) -> Option<&'static str> {
     match value {
+        Value::SRational(v) if tag == Tag::BRIGHTNESS_VALUE => {
+            matches!(v.as_slice(), [r] if r.num == -1).then_some("unknown")
+        }
+        Value::Rational(v) if tag == Tag::BRIGHTNESS_VALUE => {
+            matches!(v.as_slice(), [r] if r.num == u32::MAX).then_some("unknown")
+        }
+        _ if tag == Tag::FOCAL_LENGTH_IN_35MM_FILM => {
+            (u32::from_value(value) == Ok(0)).then_some("unknown")
+        }
         Value::Rational(v) if tag == Tag::SUBJECT_DISTANCE => match v.as_slice() {
             [Rational { num: u32::MAX, .. }] => Some("infinity"),
             [Rational { num: 0, .. }] => Some("unknown"),
@@ -267,6 +278,18 @@ mod tests {
                 Tag::CAMERA_ELEVATION_ANGLE,
                 s(5, -1),
                 "CameraElevationAngle: unknown",
+            ),
+            (Tag::BRIGHTNESS_VALUE, s(-1, 1), "BrightnessValue: unknown"),
+            (
+                Tag::BRIGHTNESS_VALUE,
+                s(-1, 100),
+                "BrightnessValue: unknown",
+            ),
+            (Tag::BRIGHTNESS_VALUE, s(-2, 1), "BrightnessValue: -2 EV"),
+            (
+                Tag::FOCAL_LENGTH_IN_35MM_FILM,
+                Value::Short(vec![0]),
+                "FocalLengthIn35mmFilm: unknown",
             ),
             // A measurement that happens to be negative is still one.
             (Tag::TEMPERATURE, s(-3, 1), "Temperature: -3 °C"),

@@ -8,6 +8,7 @@ use core::ops::Range;
 
 use crate::tag::Layout;
 use crate::tiff::ByteOrder;
+use crate::value::TextEncoding;
 
 impl Layout {
     /// Converts UNDEFINED bytes with this layout, stored in `from`, to
@@ -61,9 +62,13 @@ impl Layout {
                     parser.rationals(usize::from(count))?;
                 }
             }
+            Self::CountedPairs => {
+                let count = parser.short()?;
+                parser.run(usize::from(count).checked_mul(2)?, 2)?;
+            }
             Self::Text => {
-                let code = parser.take(8)?;
-                if code == b"UNICODE\0" {
+                let code: &[u8; 8] = parser.take(8)?.try_into().ok()?;
+                if TextEncoding::of_prefix(code) == TextEncoding::Unicode {
                     let rest = bytes.len() - 8;
                     parser.run(rest / 2, 2)?;
                 } else {
@@ -171,6 +176,18 @@ mod tests {
                 b"UNICODE\0h\0i\0".to_vec(),
                 b"UNICODE\0\0h\0i".to_vec(),
             ),
+            // **quirk:** a space after UNICODE, as `EncodedText` accepts.
+            (
+                Tag::USER_COMMENT,
+                b"UNICODE h\0i\0".to_vec(),
+                b"UNICODE \0h\0i".to_vec(),
+            ),
+            // One set: its usage and intention.
+            (
+                Tag::LEARNING_OPT_OUT_IN,
+                vec![1, 0, 2, 0, 1, 0],
+                vec![0, 1, 0, 2, 0, 1],
+            ),
             // ASCII text has no numbers.
             (
                 Tag::USER_COMMENT,
@@ -215,6 +232,8 @@ mod tests {
             // More filters than the repeat.
             (Tag::CFA_PATTERN, vec![1, 0, 1, 0, 0, 1]),
             (Tag::LEARNING_OPT_OUT_IN, vec![1, 0, 0]),
+            // Two sets declared, one present.
+            (Tag::LEARNING_OPT_OUT_IN, vec![2, 0, 0, 0, 1, 0]),
             (Tag::USER_COMMENT, b"UNICODE\0h\0i".to_vec()),
             (Tag::SOURCE_EXPOSURE_TIMES_OF_COMPOSITE_IMAGE, vec![0; 55]),
         ] {

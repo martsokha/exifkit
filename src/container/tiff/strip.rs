@@ -2,7 +2,7 @@
 //! loses the entries behind the removed blocks and is written back, once
 //! checked to lose nothing else.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use super::{PHOTOSHOP, is_exif_or_gps_pointer};
 use crate::ExifReader;
@@ -202,40 +202,45 @@ impl Strip<'_> {
         Ok(())
     }
 
-    /// Removes the entries behind the removed blocks, and only those:
-    /// another page's copy of the same tag stays. Each block must match an
-    /// entry the model holds, or its bytes would be left behind (the writer
-    /// keeps data it does not account for) while reported as removed.
+    /// Removes the entries behind the removed blocks, and only those, in
+    /// one pass over the model: an entry goes if its tag and the range its
+    /// value sat in, as the walker recorded it, are a removed block's. Every
+    /// entry with that range goes, since the block is their shared bytes;
+    /// one that only starts there, or another page's copy of the same tag,
+    /// stays. Each block must match an entry the model holds, or its bytes
+    /// would be left behind (the writer keeps data it does not account for)
+    /// while reported as removed.
     fn remove_blocks(&mut self) -> Result<()> {
-        for block in self.removed {
-            let Some(tag) = block.kind.tiff_tag() else {
-                continue;
-            };
-            if !self.remove_entries(tag, &block.range) {
-                return Err(Error::Unsupported {
-                    what: "stripping a TIFF file whose model does not hold every block it lists",
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes the entries for `tag` whose value sat exactly in `range` of
-    /// the file, as the walker recorded it: every entry with that range
-    /// goes, since the block is their shared bytes; one that only starts
-    /// there stays. Returns whether any was found.
-    fn remove_entries(&mut self, tag: Tag, range: &core::ops::Range<u64>) -> bool {
-        let mut found = false;
+        // Each removed block's tag and range, and whether an entry matched.
+        let mut matched: BTreeMap<(Tag, u64, u64), bool> = self
+            .removed
+            .iter()
+            .filter_map(|block| {
+                let tag = block.kind.tiff_tag()?;
+                Some(((tag, block.range.start, block.range.end), false))
+            })
+            .collect();
         for ifd in &mut self.exif.ifds {
             for list in [&mut ifd.entries, &mut ifd.duplicates] {
                 list.retain(|e| {
-                    let matches = e.tag() == tag && e.at.as_ref() == Some(range);
-                    found |= matches;
-                    !matches
+                    let key = e.at.as_ref().map(|at| (e.tag(), at.start, at.end));
+                    match key.and_then(|key| matched.get_mut(&key)) {
+                        Some(found) => {
+                            *found = true;
+                            false
+                        }
+                        None => true,
+                    }
                 });
             }
         }
-        found
+        if matched.values().all(|&found| found) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported {
+                what: "stripping a TIFF file whose model does not hold every block it lists",
+            })
+        }
     }
 
     /// Makes sure every copy the strip keeps survives the rewrite. A TIFF

@@ -156,6 +156,53 @@ mod locate {
         assert!(read(ImageDataScan::Always) > 1 << 20);
     }
 
+    #[test]
+    #[cfg(feature = "std")]
+    fn the_default_reader_does_not_read_the_image_data_of_a_file_with_exif() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+
+        use crate::{ExifReader, ImageDataScan};
+
+        /// A stream that counts the bytes read from it.
+        struct Counting {
+            inner: Cursor<Vec<u8>>,
+            read: usize,
+        }
+
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for Counting {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // Valid Exif (an empty IFD0) before 1 MiB of scan data.
+        let mut data = SOI.to_vec();
+        data.extend(segment(APP1, &[EXIF, &[0, 0, 0, 0, 0, 0]].concat()));
+        data.extend_from_slice(&[0xFF, SOS, 0, 2]);
+        data.resize(data.len() + (1 << 20), 0x11);
+        data.extend_from_slice(&[0xFF, EOI]);
+        let read = |reader: ExifReader| {
+            let mut input = Counting {
+                inner: Cursor::new(data.clone()),
+                read: 0,
+            };
+            reader.read_from(&mut input).unwrap();
+            input.read
+        };
+        let default = read(ExifReader::new());
+        assert!(default < 1024, "{default} bytes read");
+        let always = read(ExifReader::new().scan_image_data(ImageDataScan::Always));
+        assert!(always > 1 << 20, "{always} bytes read");
+    }
+
     /// [`next_marker`] over `data` from `from`, with a fresh block.
     fn search(data: &[u8], from: usize) -> Option<u64> {
         next_marker(

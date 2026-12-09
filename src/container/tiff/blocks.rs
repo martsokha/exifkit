@@ -29,7 +29,13 @@ const EXIF_IFD_POINTER: u16 = Tag::EXIF_IFD_POINTER.id();
 /// of every IFD that can hold them (the IFD0 chain, so every page, the Exif
 /// IFD and SubIFDs), and the Exif and GPS IFDs.
 pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
-    Paged::with(input, len, |paged| blocks_in(paged, len))
+    let mut blocks = Paged::with(input, len, |paged| blocks_in(paged, len))?;
+    // In file order, each block once: the same block may be listed from
+    // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
+    // so blocks are sorted by kind too, which makes repeats adjacent.
+    blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
+    blocks.dedup();
+    Ok(blocks)
 }
 
 /// The IFDs [`blocks_in`] has still to visit. Offsets are recorded when
@@ -132,8 +138,8 @@ impl IfdQueue {
     }
 }
 
-/// [`blocks`], over the file read on demand. A read that fails ends the
-/// walk; [`Paged::with`] then returns its error.
+/// [`blocks`], over the file read on demand, in the order found. A read
+/// that fails ends the walk; [`Paged::with`] then returns its error.
 fn blocks_in<'a>(paged: &'a Paged<'a>, len: u64) -> Result<Vec<Block>> {
     let header = Header::parse(&paged.header()?)?;
     let reader = View::paged(paged, header.byte_order);
@@ -199,10 +205,5 @@ fn blocks_in<'a>(paged: &'a Paged<'a>, len: u64) -> Result<Vec<Block>> {
             });
         }
     }
-    // In file order, each block once: the same block may be listed from
-    // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
-    // so blocks are sorted by kind too, which makes repeats adjacent.
-    blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
-    blocks.dedup();
     Ok(blocks)
 }

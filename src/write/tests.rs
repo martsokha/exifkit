@@ -430,19 +430,29 @@ fn dangling_data_references_are_dropped_with_the_source() {
 /// An Exif block: IFD0 with one inline Orientation, then IFD1 with
 /// `ifd1`'s LONG entries, then `tail`, which starts at [`tail_at`].
 fn block_with_ifd1(ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
-    let mut data = b"II*\0\x08\0\0\0".to_vec();
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&0x0112u16.to_le_bytes());
-    data.extend_from_slice(&3u16.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    data.extend_from_slice(&[1, 0, 0, 0]);
-    data.extend_from_slice(&26u32.to_le_bytes());
-    data.extend_from_slice(&u16::try_from(ifd1.len()).unwrap().to_le_bytes());
+    block_with_ifd1_in(ByteOrder::LittleEndian, ifd1, tail)
+}
+
+/// [`block_with_ifd1`] in `order`.
+fn block_with_ifd1_in(order: ByteOrder, ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
+    let mut data = match order {
+        ByteOrder::LittleEndian => b"II*\0".to_vec(),
+        ByteOrder::BigEndian => b"MM\0*".to_vec(),
+    };
+    order.put_u32(&mut data, 8);
+    order.put_u16(&mut data, 1);
+    order.put_u16(&mut data, 0x0112);
+    order.put_u16(&mut data, 3);
+    order.put_u32(&mut data, 1);
+    order.put_u16(&mut data, 1);
+    data.extend_from_slice(&[0, 0]);
+    order.put_u32(&mut data, 26);
+    order.put_u16(&mut data, u16::try_from(ifd1.len()).unwrap());
     for &(tag, value) in ifd1 {
-        data.extend_from_slice(&tag.to_le_bytes());
-        data.extend_from_slice(&4u16.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&value.to_le_bytes());
+        order.put_u16(&mut data, tag);
+        order.put_u16(&mut data, 4);
+        order.put_u32(&mut data, 1);
+        order.put_u32(&mut data, value);
     }
     data.extend_from_slice(&[0; 4]);
     assert_eq!(data.len(), tail_at(ifd1.len()));
@@ -639,18 +649,25 @@ fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
 }
 
 #[test]
-fn a_clean_write_copies_a_thumbnail_overlapping_the_header_past_it() {
-    // IFD1 references from inside the header to the end; the header is
-    // written anew, and the rest stays where it was.
+fn a_clean_write_refuses_a_thumbnail_overlapping_the_header() {
+    // IFD1 references from inside the header to the end. The header is
+    // written anew, so the entry would point into it.
     let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
-    let source = block_with_ifd1(&[(0x0201, 4), (0x0202, len)], THUMB);
-    let (exif, _) = ExifReader::new()
-        .load_thumbnail(false)
-        .read(&source)
-        .unwrap();
-    let clean = ExifWriter::new().preserve_unreferenced(false);
-    let out = clean.source(&source).encode(&exif).unwrap();
-    assert_eq!(out.get(8..source.len()), source.get(8..));
+    for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+        let source = block_with_ifd1_in(order, &[(0x0201, 4), (0x0202, len)], THUMB);
+        let (exif, _) = ExifReader::new()
+            .load_thumbnail(false)
+            .read(&source)
+            .unwrap();
+        let clean = ExifWriter::new().preserve_unreferenced(false);
+        assert!(
+            matches!(
+                clean.source(&source).encode(&exif),
+                Err(Error::Malformed { offset: 4, .. })
+            ),
+            "{order:?}"
+        );
+    }
 }
 
 #[test]

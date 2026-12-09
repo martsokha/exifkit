@@ -162,6 +162,11 @@ fn version_of(value: &Value) -> Option<Version> {
     }
 }
 
+/// Whether `version` is Exif 3.0 or later.
+fn is_v3(version: Option<Version>) -> bool {
+    version.is_some_and(|v| v >= Version::new(3, 0))
+}
+
 impl PartialEq for Exif {
     fn eq(&self, other: &Self) -> bool {
         self.byte_order == other.byte_order
@@ -327,7 +332,9 @@ impl Exif {
     /// tag table: allowed type, count, and for enumerations a defined
     /// value. Text needing UTF-8 and tags introduced in Exif 3.0 raise
     /// `ExifVersion` to `"0300"` (adding it if missing), since older
-    /// readers do not expect them. Unknown tags are stored unchecked. To
+    /// readers do not expect them. Raising it across 3.0 rewrites a
+    /// `GPSAltitudeRef` of 0 or 1 (sea level before 3.0) as 2 or 3, which
+    /// mean sea level since. Unknown tags are stored unchecked. To
     /// store a non-conforming value on purpose, use [`Exif::insert`].
     ///
     /// ```
@@ -356,24 +363,71 @@ impl Exif {
         let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag);
         let previous = self.insert(Entry::new(tag, value))?;
         if v3 {
+            let before = self.exif_version();
             self.require_version_3();
+            if !is_v3(before) {
+                self.remap_altitude_ref();
+            }
         }
         Ok(previous.map(Entry::into_value))
     }
 
-    /// Raises `ExifVersion` to `"0300"` if it is lower or missing. Only the
-    /// Exif IFD's counts: that is where readers look for it, so one
-    /// misplaced elsewhere does not spare the model its own.
+    /// Makes the Exif IFD declare `ExifVersion` 3.0 or higher, as UNDEFINED
+    /// four ASCII digits. Only the Exif IFD's counts: that is where readers
+    /// look for it, so one misplaced elsewhere does not spare the model its
+    /// own. A lower or missing version becomes `"0300"`; 3.0 or higher in
+    /// another type is rewritten with the same digits.
     fn require_version_3(&mut self) {
         let declared = self
             .ifd(IfdKind::Exif)
             .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
-            .and_then(|entry| version_of(entry.value()));
-        if declared.is_none_or(|v| v < Version::new(3, 0)) {
-            let _ = self.insert(Entry::new(
-                Tag::EXIF_VERSION,
-                Value::Undefined(b"0300".to_vec()),
-            ));
+            .map(Entry::value);
+        let digits = match declared {
+            Some(value @ Value::Undefined(bytes))
+                if bytes.len() == 4 && is_v3(version_of(value)) =>
+            {
+                return;
+            }
+            Some(value) => version_of(value)
+                .filter(|&v| is_v3(Some(v)))
+                .and_then(Version::digits)
+                .unwrap_or(*b"0300"),
+            None => *b"0300",
+        };
+        let _ = self.insert(Entry::new(
+            Tag::EXIF_VERSION,
+            Value::Undefined(digits.to_vec()),
+        ));
+    }
+
+    /// Rewrites the GPS IFD's `GPSAltitudeRef` from its meaning before Exif
+    /// 3.0 to its meaning since: 0 (above sea level) becomes 2 and 1 (below)
+    /// becomes 3, in the same type. Called when the model's version is
+    /// raised across 3.0, which redefined 0 and 1 as ellipsoidal height.
+    /// Other values are left alone.
+    fn remap_altitude_ref(&mut self) {
+        let Some(gps) = self.ifds.iter_mut().find(|ifd| ifd.kind == IfdKind::Gps) else {
+            return;
+        };
+        for entry in gps
+            .entries
+            .iter_mut()
+            .chain(gps.duplicates.iter_mut())
+            .filter(|entry| entry.tag == Tag::GPS_ALTITUDE_REF)
+        {
+            let reference = match &mut entry.value {
+                Value::Byte(bytes) | Value::Undefined(bytes) => match bytes.as_mut_slice() {
+                    [r @ (0 | 1)] => r,
+                    _ => continue,
+                },
+                // **quirk:** ASCII "0" or "1", as `Gps::altitude` reads it.
+                Value::Ascii(bytes) => match bytes.as_mut_slice() {
+                    [r @ (b'0' | b'1')] | [r @ (b'0' | b'1'), 0] => r,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            *reference += 2;
         }
     }
 
@@ -443,6 +497,11 @@ impl Exif {
     ///
     /// The thumbnail is not copied either.
     ///
+    /// A higher `ExifVersion` is copied, as UNDEFINED four digits; a lower
+    /// one is not. A `GPSAltitudeRef` of 0 or 1 written before Exif 3.0,
+    /// the target's or a copied one, becomes 2 or 3 if the result declares
+    /// 3.0 or higher: 3.0 redefined 0 and 1 as ellipsoidal height.
+    ///
     /// ```no_run
     /// # fn main() -> exifkit::Result<()> {
     /// use exifkit::{ExifReader, ExifWriter};
@@ -457,6 +516,10 @@ impl Exif {
     /// # }
     /// ```
     pub fn merge(&mut self, other: &Self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
+        // Whose `GPSAltitudeRef` the result holds, and under which version
+        // it was written: Exif 3.0 changed what 0 and 1 mean.
+        let before = self.exif_version();
+        let mut altitude_ref_from_donor = false;
         let mut copied = 0;
         let mut version_3 = false;
         for ifd in &other.ifds {
@@ -473,7 +536,15 @@ impl Exif {
                 }
                 let to = self.merge_target(kind, entry.tag);
                 // A fresh entry: the donor's offsets mean nothing here.
-                let mut value = entry.value.clone();
+                let mut value = if entry.tag == Tag::EXIF_VERSION
+                    && let Some(digits) = version_of(&entry.value).and_then(Version::digits)
+                {
+                    // `mergeable` let only a higher version through: it
+                    // goes in as the spec writes it.
+                    Value::Undefined(digits.to_vec())
+                } else {
+                    entry.value.clone()
+                };
                 if let Value::Undefined(bytes) = &mut value
                     && let Some(layout) = entry.tag.info().and_then(crate::tag::TagInfo::layout)
                 {
@@ -492,11 +563,21 @@ impl Exif {
                     }
                     copied += 1;
                     version_3 |= entry.value.needs_v3(entry.tag);
+                    altitude_ref_from_donor |=
+                        to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE_REF;
                 }
             }
         }
         if version_3 {
             self.require_version_3();
+        }
+        let written_under = if altitude_ref_from_donor {
+            other.exif_version()
+        } else {
+            before
+        };
+        if is_v3(self.exif_version()) && !is_v3(written_under) {
+            self.remap_altitude_ref();
         }
         copied
     }
@@ -511,10 +592,8 @@ impl Exif {
             Some(info) if info.role() != Role::Value => false,
             // The higher version wins; the copied values raise it
             // further in `merge`, as `set` would.
-            Some(_) if entry.tag == Tag::EXIF_VERSION => match self.exif_version() {
-                Some(own) => version_of(entry.value()).is_some_and(|theirs| own < theirs),
-                None => true,
-            },
+            Some(_) if entry.tag == Tag::EXIF_VERSION => version_of(entry.value())
+                .is_some_and(|theirs| self.exif_version().is_none_or(|own| own < theirs)),
             Some(info) => match info.category() {
                 Category::Layout => false,
                 // How to show the image is the target's, if it says,
@@ -555,10 +634,14 @@ impl Exif {
         }
     }
 
-    /// The version `ExifVersion` declares, wherever [`entry`](Self::entry)
-    /// finds it, or `None` if it is absent or not four ASCII digits.
+    /// The version the main image declares: the Exif IFD's `ExifVersion`,
+    /// else IFD0's (not IFD1's, a SubIFD's or a later page's). `None` if
+    /// neither has one, or it is not four ASCII digits.
     pub(crate) fn exif_version(&self) -> Option<Version> {
-        version_of(self.entry(Tag::EXIF_VERSION)?.value())
+        let entry = [IfdKind::Exif, IfdKind::Primary]
+            .into_iter()
+            .find_map(|kind| self.ifd(kind)?.entry(Tag::EXIF_VERSION))?;
+        version_of(entry.value())
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if
@@ -614,7 +697,7 @@ mod tests {
     use super::Exif;
     use crate::ifd::{Entry, IfdKind};
     use crate::tag::{Namespace, Tag, Version};
-    use crate::value::Value;
+    use crate::value::{AltitudeDatum, Value};
 
     fn short(tag: Tag, v: u16) -> Entry {
         Entry::new(tag, Value::Short(vec![v]))
@@ -934,6 +1017,193 @@ mod tests {
             .unwrap();
         exif.merge(&other, |_, _| true);
         assert_eq!(version(&exif), Some(Version::new(3, 10)));
+    }
+
+    fn version(v: &[u8]) -> Entry {
+        Entry::new(Tag::EXIF_VERSION, Value::Undefined(v.to_vec()))
+    }
+
+    /// The Exif IFD's declared `ExifVersion` value.
+    fn declared(exif: &Exif) -> Option<&Value> {
+        exif.ifd(IfdKind::Exif)?
+            .entry(Tag::EXIF_VERSION)
+            .map(Entry::value)
+    }
+
+    #[test]
+    fn exif_version_is_the_main_images() {
+        // Only IFD1 or a SubIFD declares one: the main image does not.
+        for kind in [IfdKind::Thumbnail, IfdKind::SubIfd(0), IfdKind::Chain(2)] {
+            let mut exif = Exif::new();
+            exif.ifd_mut(kind).insert(version(b"0300")).unwrap();
+            assert_eq!(exif.exif_version(), None, "{kind}");
+        }
+        // IFD0's counts without the Exif IFD's, and the Exif IFD's first.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(version(b"0300"))
+            .unwrap();
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(version(b"0232"))
+            .unwrap();
+        assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
+    }
+
+    #[test]
+    fn merge_ignores_a_version_another_image_declares() {
+        // The target's 3.0 is IFD1's: the donor's 2.32 is still higher than
+        // the main image's none.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Thumbnail)
+            .insert(version(b"0300"))
+            .unwrap();
+        let mut other = Exif::new();
+        other
+            .ifd_mut(IfdKind::Exif)
+            .insert(version(b"0232"))
+            .unwrap();
+        assert_eq!(exif.merge(&other, |_, _| true), 1);
+        assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
+    }
+
+    #[test]
+    fn merge_writes_a_winning_version_as_undefined_digits() {
+        for donor in [
+            Value::Ascii(b"0310\0".to_vec()),
+            Value::Byte(b"0310".to_vec()),
+        ] {
+            let mut other = Exif::new();
+            other
+                .ifd_mut(IfdKind::Exif)
+                .insert(Entry::new(Tag::EXIF_VERSION, donor))
+                .unwrap();
+            let mut exif = Exif::new();
+            assert_eq!(exif.merge(&other, |_, _| true), 1);
+            assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
+        }
+    }
+
+    #[test]
+    fn requiring_3_0_rewrites_a_nonconforming_declaration() {
+        // ASCII 3.1 becomes UNDEFINED 3.1, not 3.0.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(
+                Tag::EXIF_VERSION,
+                Value::Ascii(b"0310\0".to_vec()),
+            ))
+            .unwrap();
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
+
+        // A conforming one stays.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(version(b"0310"))
+            .unwrap();
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
+    }
+
+    /// A model declaring `v`, with `GPSAltitudeRef` `reference` and an
+    /// altitude of 10 m.
+    fn with_altitude(v: &[u8], reference: u8) -> Exif {
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Exif).insert(version(v)).unwrap();
+        let gps = exif.ifd_mut(IfdKind::Gps);
+        gps.insert(Entry::new(
+            Tag::GPS_ALTITUDE_REF,
+            Value::Byte(vec![reference]),
+        ))
+        .unwrap();
+        gps.insert(Entry::new(
+            Tag::GPS_ALTITUDE,
+            Value::Rational(vec![crate::value::Rational::new(10, 1)]),
+        ))
+        .unwrap();
+        exif
+    }
+
+    fn altitude_ref(exif: &Exif) -> Option<&Value> {
+        exif.entry(Tag::GPS_ALTITUDE_REF).map(Entry::value)
+    }
+
+    fn sea_level(exif: &Exif) -> (f64, AltitudeDatum) {
+        let altitude = exif.gps().altitude().unwrap().unwrap();
+        (altitude.meters, altitude.datum)
+    }
+
+    #[test]
+    fn raising_the_version_across_3_0_remaps_the_altitude_ref() {
+        let mut exif = with_altitude(b"0232", 1);
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![3])));
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
+
+        // **quirk:** an ASCII reference stays ASCII.
+        let mut exif = with_altitude(b"0232", 0);
+        exif.ifd_mut(IfdKind::Gps)
+            .insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::ascii("1")))
+            .unwrap();
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(altitude_ref(&exif), Some(&Value::ascii("3")));
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
+
+        // Already 3.0: 1 is below the ellipsoid, and stays.
+        let mut exif = with_altitude(b"0300", 1);
+        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![1])));
+    }
+
+    #[test]
+    fn merge_remaps_an_altitude_ref_written_before_3_0() {
+        let title = || {
+            let mut exif = Exif::new();
+            exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+            exif
+        };
+        let all = |_: IfdKind, _: &Entry| true;
+
+        // The target's legacy reference, raised by a donor at 3.0.
+        let mut exif = with_altitude(b"0232", 0);
+        exif.merge(&title(), all);
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![2])));
+        assert_eq!(sea_level(&exif), (10.0, AltitudeDatum::SeaLevel));
+
+        // The donor's legacy reference, into a target at 3.0.
+        let mut exif = title();
+        exif.merge(&with_altitude(b"0232", 1), all);
+        assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![3])));
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
+
+        // Both at 3.0: the donor's 1 means the ellipsoid already.
+        let mut exif = with_altitude(b"0300", 0);
+        exif.merge(&with_altitude(b"0310", 1), all);
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![1])));
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::Ellipsoid));
+
+        // The target's own reference under 3.0 stays when the donor's is
+        // not taken.
+        let mut exif = with_altitude(b"0300", 1);
+        exif.merge(&with_altitude(b"0232", 0), |_, e| {
+            e.tag() != Tag::GPS_ALTITUDE_REF
+        });
+        assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![1])));
+    }
+
+    #[test]
+    fn the_altitude_ref_follows_the_main_images_version() {
+        // IFD1's 3.0 does not make the main image's reference modern.
+        let mut exif = with_altitude(b"0232", 1);
+        exif.ifd_mut(IfdKind::Exif).remove(Tag::EXIF_VERSION);
+        exif.ifd_mut(IfdKind::Thumbnail)
+            .insert(version(b"0300"))
+            .unwrap();
+        assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
     }
 }
 

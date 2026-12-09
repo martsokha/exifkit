@@ -90,9 +90,10 @@ required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
 [dev-dependencies]
 # Error handling in the examples.
 anyhow = "1.0"
-# The system time zone, for the `edit` example's time of the edit; the
+# The system time zone, for the `edit` example's time of the edit, with a
+# bundled time-zone database where the platform has none (Windows); the
 # library itself never reads it.
-jiff = { version = "1.1", default-features = false, features = ["alloc", "std", "tz-system"] }
+jiff = { version = "1.1", default-features = false, features = ["alloc", "std", "tz-system", "tzdb-bundle-platform"] }
 serde_json = { version = "1.0" }
 # A binary serde format that cannot describe itself, for the `serde` tests.
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
