@@ -8,23 +8,32 @@ use core::ops::Range;
 
 use crate::tag::Layout;
 use crate::tiff::ByteOrder;
-use crate::value::{TextEncoding, UnicodeForm};
+use crate::value::{TextEncoding, UnicodeForm, utf16_fallback_as_utf8};
 
 impl Layout {
     /// Converts UNDEFINED bytes with this layout, stored in `from`, to
     /// `to`. `unicode` is the form `UNICODE` text is in, which follows the
-    /// version of the model the bytes come from: only UTF-16 text is
-    /// converted, UTF-8 has no byte order. Bytes that do not follow the
-    /// layout (so which of them are numbers is unknown) are left as they
-    /// are.
+    /// version of the model the bytes come from. UTF-8 text has no byte
+    /// order, and UTF-16 text has its code units swapped, but in the UTF-8
+    /// form (Exif 3.0 and later): there, text that is not UTF-8 is read as
+    /// UTF-16, and swapped it could read as other, UTF-8, text, so it is
+    /// rewritten as UTF-8 instead, as it reads. Bytes that do not follow
+    /// the layout (so which of them are numbers is unknown) are left as
+    /// they are.
     pub(crate) fn reorder(
         self,
-        bytes: &mut [u8],
+        bytes: &mut Vec<u8>,
         from: ByteOrder,
         to: ByteOrder,
         unicode: UnicodeForm,
     ) {
         if from == to {
+            return;
+        }
+        if self == Self::Text && unicode == UnicodeForm::Utf8 {
+            if let Some(utf8) = utf16_fallback_as_utf8(bytes, from) {
+                *bytes = utf8;
+            }
             return;
         }
         // Every field is found before any is swapped: a layout that does
@@ -153,7 +162,7 @@ mod tests {
 
     /// What the writer and `merge` do: convert by the tag's layout, if any,
     /// here for a model before Exif 3.0.
-    fn reorder(tag: Tag, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
+    fn reorder(tag: Tag, bytes: &mut Vec<u8>, from: ByteOrder, to: ByteOrder) {
         if let Some(layout) = tag.info().and_then(TagInfo::layout) {
             layout.reorder(bytes, from, to, UnicodeForm::Utf16);
         }
@@ -231,11 +240,16 @@ mod tests {
         let utf8 = b"UNICODE\0\xC3\xA9";
         assert_eq!(convert(utf8, UnicodeForm::Utf8), utf8);
         assert_eq!(convert(utf8, UnicodeForm::Utf16), b"UNICODE\0\xA9\xC3");
-        // UTF-16 an older writer left in a 3.0 model is converted, as it
-        // is read.
+        // UTF-16 an older writer left in a 3.0 model is rewritten as the
+        // text it reads as, ASCII with its own code: swapped, U+C3A9 would
+        // read as UTF-8 "é".
         assert_eq!(
             convert(b"UNICODE\0h\0i\0", UnicodeForm::Utf8),
-            b"UNICODE\0\0h\0i"
+            b"ASCII\0\0\0hi"
+        );
+        assert_eq!(
+            convert(b"UNICODE\0\xA9\xC3", UnicodeForm::Utf8),
+            "UNICODE\0\u{C3A9}".as_bytes()
         );
     }
 

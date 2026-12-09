@@ -77,36 +77,46 @@ impl Chunk {
 }
 
 /// Finds the Exif payload. `eXIf` wins over a legacy raw profile, and a
-/// `Raw profile type exif` over a `Raw profile type APP1` one; any further
-/// Exif source is reported as [`DiagnosticKind::DuplicateExif`].
+/// `Raw profile type exif` over a `Raw profile type APP1` one. Further
+/// sources known to be Exif without decoding them, `eXIf` chunks and
+/// `Raw profile type exif` ones, are reported as
+/// [`DiagnosticKind::DuplicateExif`].
 ///
-/// An APP1 profile may hold XMP, which only decoding its first bytes tells
-/// apart, and decoding can fail. So the walk only notes APP1 profiles: the
-/// first whose payload is Exif is taken only if nothing else is found, and
-/// its decoding errors stand then; otherwise APP1 profiles are checked only
-/// to report duplicates, and one that cannot be decoded is not reported.
-/// A limit reached telling an APP1 profile's kind leaves it unknown: it is
-/// taken, and the reader's own budget decides.
+/// The walk only notes raw profiles; they are decoded only if there is no
+/// `eXIf` chunk, and only until one is chosen, never to report a
+/// duplicate. All of them share one budget of text read, [`PROBE_CAP`],
+/// so however many a file has, choosing costs at most one profile's worth.
 ///
 /// A `Raw profile type exif` whose header (name and length) is malformed
-/// is taken only if nothing else is found, so its error stands then.
+/// is taken only if nothing else is found, so its error stands then; one
+/// not proven malformed within the budget is taken.
+///
+/// An APP1 profile may hold XMP, which only decoding its first bytes tells
+/// apart, and decoding can fail. So the first whose payload is Exif is
+/// taken only if no `Raw profile type exif` is, and its decoding errors
+/// stand then. A limit reached telling an APP1 profile's kind leaves it
+/// unknown: it is taken, and the reader's own budget decides.
+///
+/// [`PROBE_CAP`]: text::PROBE_CAP
 pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
     locate_with_cap(input, diagnostics, text::PROBE_CAP)
 }
 
-/// [`locate`], reading at most `cap` bytes of a raw profile's text to tell
-/// what it is.
+/// A raw profile noted by [`locate`]'s walk: the chunk, its stored CRC, and
+/// how to decode it.
+type Noted = (Chunk, Option<u32>, Encoding);
+
+/// [`locate`], reading at most `cap` bytes of raw profile text in all to
+/// choose among them.
 fn locate_with_cap(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
     cap: usize,
 ) -> Result<Located> {
-    let mut found: Option<(Range<u64>, Encoding)> = None;
-    let mut named: Option<(Range<u64>, Encoding)> = None;
-    // The first `Raw profile type exif` whose header is malformed.
-    let mut malformed: Option<(Range<u64>, Encoding)> = None;
-    // The APP1 raw profiles, with their stored CRCs, in file order.
-    let mut app1: Vec<(Chunk, Option<u32>, Encoding)> = Vec::new();
+    let mut found: Option<Range<u64>> = None;
+    // The raw profiles, in file order.
+    let mut named: Vec<Noted> = Vec::new();
+    let mut app1: Vec<Noted> = Vec::new();
     let mut seen_idat = false;
     let mut at: u64 = 8;
     if input.array::<8>(0)? != Some(SIGNATURE) {
@@ -129,22 +139,11 @@ fn locate_with_cap(
                         Diagnostic::new(DiagnosticKind::ExifAfterImageData).at(chunk.data.start),
                     );
                 }
-                found = Some((chunk.data, Encoding::Raw));
+                found = Some(chunk.data);
             }
             b"tEXt" | b"zTXt" | b"iTXt" => {
                 if let Some(encoding) = chunk.exif_profile(input)? {
-                    if named.is_some() {
-                        diagnostics.push(
-                            Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start),
-                        );
-                        continue;
-                    }
-                    chunk.check_crc(crc, input, diagnostics)?;
-                    if chunk.profile_header_is_malformed(input, encoding, cap)? {
-                        malformed = malformed.or(Some((chunk.data, encoding)));
-                        continue;
-                    }
-                    named = Some((chunk.data, encoding));
+                    named.push((chunk, crc, encoding));
                 } else if let Some(encoding) = chunk.app1_profile(input)? {
                     app1.push((chunk, crc, encoding));
                 }
@@ -152,29 +151,65 @@ fn locate_with_cap(
             _ => {}
         }
     }
-    let mut legacy = named;
-    for (chunk, crc, encoding) in app1 {
-        if found.is_none() && legacy.is_none() {
-            let exif = match chunk.app1_is_exif(input, encoding, cap) {
+    if let Some(range) = found {
+        for (chunk, ..) in &named {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
+        }
+        return Ok(Located::new(Format::Png, Some(range), Encoding::Raw));
+    }
+    Ok(
+        match choose_profile(input, diagnostics, named, app1, cap)? {
+            Some((range, encoding)) => Located::new(Format::Png, Some(range), encoding),
+            None => Located::new(Format::Png, None, Encoding::Raw),
+        },
+    )
+}
+
+/// Chooses among the raw profiles of a PNG with no `eXIf` chunk, decoding
+/// them in order, `named` (`Raw profile type exif`) first, until one is
+/// chosen, all within one budget of `cap` bytes of text. Returns its
+/// payload's range and encoding, having checked its CRC.
+fn choose_profile(
+    input: &mut impl Input,
+    diagnostics: &mut Diagnostics,
+    named: Vec<Noted>,
+    app1: Vec<Noted>,
+    cap: usize,
+) -> Result<Option<(Range<u64>, Encoding)>> {
+    let mut budget = cap;
+    let mut named = named.into_iter();
+    // The first `Raw profile type exif` whose header is malformed.
+    let mut malformed: Option<Noted> = None;
+    let mut chosen: Option<Noted> = None;
+    for (chunk, crc, encoding) in named.by_ref() {
+        if chunk.profile_header_is_malformed(input, encoding, &mut budget)? {
+            malformed = malformed.or(Some((chunk, crc, encoding)));
+            continue;
+        }
+        chosen = Some((chunk, crc, encoding));
+        break;
+    }
+    if chosen.is_some() {
+        for (chunk, ..) in named {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
+        }
+    } else {
+        for (chunk, crc, encoding) in app1 {
+            let exif = match chunk.app1_is_exif(input, encoding, &mut budget) {
                 Err(Error::LimitExceeded(_)) => true,
                 exif => exif?,
             };
             if exif {
-                chunk.check_crc(crc, input, diagnostics)?;
-                legacy = Some((chunk.data, encoding));
+                chosen = Some((chunk, crc, encoding));
+                break;
             }
-        } else if chunk.app1_is_exif(input, encoding, cap).unwrap_or(false) {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
         }
     }
-    let legacy = legacy.or(malformed);
-    if found.is_some() && legacy.is_some() {
-        diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif));
-    }
-    Ok(match found.or(legacy) {
-        Some((range, encoding)) => Located::new(Format::Png, Some(range), encoding),
-        None => Located::new(Format::Png, None, Encoding::Raw),
-    })
+    let Some((chunk, crc, encoding)) = chosen.or(malformed) else {
+        return Ok(None);
+    };
+    chunk.check_crc(crc, input, diagnostics)?;
+    Ok(Some((chunk.data, encoding)))
 }
 
 /// The header of the chunk at `at`: its type and its data length. `None`
@@ -294,8 +329,9 @@ fn spans(input: &mut impl Input, len: u64) -> Result<(Vec<Span>, u64)> {
 
 impl Span {
     /// What metadata this chunk holds, or `None` for a critical chunk (the
-    /// image itself). Reads a text chunk's keyword.
-    fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
+    /// image itself). Reads a text chunk's keyword, and telling a raw
+    /// profile apart takes the text it reads from `budget`.
+    fn kind(&self, input: &mut impl Input, budget: &mut usize) -> Result<Option<BlockKind>> {
         // Critical chunks have an upper-case first letter.
         if self.kind.first().is_some_and(u8::is_ascii_uppercase) {
             return Ok(None);
@@ -304,7 +340,7 @@ impl Span {
             b"eXIf" => BlockKind::Exif,
             b"iCCP" => BlockKind::Icc,
             b"tIME" => BlockKind::Time,
-            b"tEXt" | b"zTXt" | b"iTXt" => self.text_kind(input)?,
+            b"tEXt" | b"zTXt" | b"iTXt" => self.text_kind(input, budget)?,
             kind => BlockKind::PngChunk(*kind),
         }))
     }
@@ -327,6 +363,63 @@ fn exif_chunk(tiff: &[u8]) -> Result<Vec<u8>> {
     Ok(chunk)
 }
 
+/// [`Png::plan`](Container::plan), reading at most `cap` bytes of raw
+/// profile text in all to tell the profiles apart.
+fn plan_with_cap(input: &mut impl Input, tiff: Option<&[u8]>, cap: usize) -> Result<Pieces> {
+    let len = input.known_len()?;
+    let (spans, rest) = spans(input, len)?;
+    let new_chunk = tiff.map(exif_chunk).transpose()?;
+    let target = spans.iter().position(|s| &s.kind == b"eXIf");
+    let insert_at = match (target, &new_chunk) {
+        (None, Some(_)) => Some(
+            spans
+                .iter()
+                .position(|s| &s.kind == b"IDAT" || &s.kind == b"IEND")
+                .unwrap_or(spans.len()),
+        ),
+        _ => None,
+    };
+    let mut splice = Splice::new(target.or(insert_at), new_chunk);
+    let mut out = Pieces::default();
+    let mut budget = cap;
+    out.bytes(SIGNATURE);
+    for (index, span) in spans.iter().enumerate() {
+        splice.at(index, &mut out);
+        // The target is an `eXIf` chunk too.
+        if &span.kind == b"eXIf" || span.chunk().is_raw_profile(input, &mut budget)? {
+            continue;
+        }
+        out.copy(span.start..span.end);
+    }
+    splice.rest(&mut out);
+    out.copy(rest..len);
+    Ok(out)
+}
+
+/// [`Png::blocks`](Container::blocks), reading at most `cap` bytes of raw
+/// profile text in all to tell the profiles apart.
+fn blocks_with_cap(input: &mut impl Input, cap: usize) -> Result<Vec<Block>> {
+    let len = input.known_len()?;
+    let (spans, rest) = spans(input, len)?;
+    let mut blocks = Vec::new();
+    let mut budget = cap;
+    for span in &spans {
+        if let Some(kind) = span.kind(input, &mut budget)? {
+            blocks.push(Block {
+                kind,
+                range: span.start..span.end,
+            });
+        }
+    }
+    if rest < len {
+        blocks.push(Block {
+            kind: BlockKind::Trailer,
+            range: rest..len,
+        });
+    }
+    Ok(blocks)
+}
+
 /// PNG: Exif in an `eXIf` chunk, or a legacy raw-profile text chunk.
 pub(crate) struct Png;
 
@@ -346,61 +439,21 @@ impl Container for Png {
     /// contradict the new data. Everything else is copied verbatim. Chunk
     /// headers and text-chunk keywords are read; with `png-legacy`, so is
     /// the start of a `Raw profile type APP1` payload, decoded to tell Exif
-    /// from other data, which fails with [`Error::LimitExceeded`] if that
-    /// start lies past the default
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s cap on
-    /// a profile's text. Without it, such a chunk is kept.
+    /// from other data. All such profiles share one budget of text read,
+    /// [`PROBE_CAP`](text::PROBE_CAP); spending it before a profile is told
+    /// apart fails with [`Error::LimitExceeded`], so Exif is never left
+    /// behind unknown. Without `png-legacy` such chunks are kept.
     fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
-        let len = input.known_len()?;
-        let (spans, rest) = spans(input, len)?;
-        let new_chunk = tiff.map(exif_chunk).transpose()?;
-        let target = spans.iter().position(|s| &s.kind == b"eXIf");
-        let insert_at = match (target, &new_chunk) {
-            (None, Some(_)) => Some(
-                spans
-                    .iter()
-                    .position(|s| &s.kind == b"IDAT" || &s.kind == b"IEND")
-                    .unwrap_or(spans.len()),
-            ),
-            _ => None,
-        };
-        let mut splice = Splice::new(target.or(insert_at), new_chunk);
-        let mut out = Pieces::default();
-        out.bytes(SIGNATURE);
-        for (index, span) in spans.iter().enumerate() {
-            splice.at(index, &mut out);
-            // The target is an `eXIf` chunk too.
-            if &span.kind == b"eXIf" || span.chunk().is_raw_profile(input)? {
-                continue;
-            }
-            out.copy(span.start..span.end);
-        }
-        splice.rest(&mut out);
-        out.copy(rest..len);
-        Ok(out)
+        plan_with_cap(input, tiff, text::PROBE_CAP)
     }
 
     /// The metadata blocks of a PNG: its ancillary chunks through IEND,
-    /// then the bytes after IEND.
+    /// then the bytes after IEND. With `png-legacy`, a `Raw profile type
+    /// APP1` chunk is Exif or XMP by the start of its payload, all of them
+    /// within one budget of text read, [`PROBE_CAP`](text::PROBE_CAP); one
+    /// that cannot be told within what is left of it is text.
     fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
-        let len = input.known_len()?;
-        let (spans, rest) = spans(input, len)?;
-        let mut blocks = Vec::new();
-        for span in &spans {
-            if let Some(kind) = span.kind(input)? {
-                blocks.push(Block {
-                    kind,
-                    range: span.start..span.end,
-                });
-            }
-        }
-        if rest < len {
-            blocks.push(Block {
-                kind: BlockKind::Trailer,
-                range: rest..len,
-            });
-        }
-        Ok(blocks)
+        blocks_with_cap(input, text::PROBE_CAP)
     }
 
     /// Where the XMP packet is: the `iTXt` chunk with keyword

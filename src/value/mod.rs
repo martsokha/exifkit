@@ -34,8 +34,8 @@ pub use self::development::DevelopmentType;
 pub use self::gps::{Altitude, AltitudeDatum, Gps};
 pub use self::into::IntoValue;
 pub use self::learning::LearningPolicy;
-pub(crate) use self::text::utf16_text_as_utf8;
 pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};
+pub(crate) use self::text::{utf16_fallback_as_utf8, utf16_text_as_utf8};
 
 /// A rational of numerator and denominator type `$int`: the struct, `new`,
 /// `to_f64` and `Display` as `num/den`.

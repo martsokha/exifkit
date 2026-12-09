@@ -989,9 +989,11 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     let back = read(&out);
     assert_eq!(back.byte_order(), swapped);
     assert_eq!(back.learning_policy(), Ok(Some(policy.clone())));
+    // The policy is Exif 3.1, where UTF-16 text left over is rewritten,
+    // here as ASCII, rather than swapped.
     assert_eq!(
         back.entry(Tag::USER_COMMENT).unwrap().value(),
-        &ucs2(swapped)
+        &Value::Undefined(b"ASCII\0\0\0hi".to_vec())
     );
     // Merged into a model of the other byte order, too.
     let mut target = Exif::new();
@@ -1042,8 +1044,40 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
 }
 
 #[test]
-fn a_dropped_thumbnail_keeps_the_bytes_a_strip_shares() {
-    // An old-style TIFF page: IFD1's strip and its JPEG are the same bytes.
+fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
+    use crate::tiff::ByteOrder;
+
+    // U+C3A9 as UTF-16 LE, left in a 3.0 model: swapped, its bytes would
+    // be UTF-8 "é".
+    let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".to_vec());
+    let exif = exif_with(&[
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::USER_COMMENT, stored.clone()),
+    ]);
+    assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
+    let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
+    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    assert_eq!(text(&exif), "\u{C3A9}");
+    // In the same order, it is written as it is.
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert_eq!(comment(&back), stored);
+    // In the other, as the UTF-8 it reads as.
+    let out = ExifWriter::new()
+        .byte_order(ByteOrder::BigEndian)
+        .encode(&exif)
+        .unwrap();
+    let back = read(&out);
+    assert_eq!(
+        comment(&back),
+        Value::Undefined("UNICODE\0\u{C3A9}".as_bytes().to_vec())
+    );
+    assert_eq!(text(&back), "\u{C3A9}");
+}
+
+#[test]
+fn an_old_style_jpeg_page_keeps_its_jpeg() {
+    // An old-style TIFF page: IFD1's strip and its JPEG are the same bytes,
+    // the page's image data. The reader does not take it for a thumbnail.
     let at = u32::try_from(tail_at(4)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
     let ifd1 = [(0x0111, at), (0x0117, len), (0x0201, at), (0x0202, len)];
@@ -1055,15 +1089,35 @@ fn a_dropped_thumbnail_keeps_the_bytes_a_strip_shares() {
         |exif| exif.set_thumbnail(None),
     ];
     for (i, drop) in drops.into_iter().enumerate() {
-        let (mut exif, _) = ExifReader::new().read(&source).unwrap();
-        assert_eq!(exif.thumbnail(), Some(THUMB), "{i}");
+        let (mut exif, diagnostics) = ExifReader::new().read(&source).unwrap();
+        assert!(diagnostics.is_empty(), "{i}: {diagnostics:?}");
+        assert_eq!(exif.thumbnail(), None, "{i}");
+        let has_jpeg = |exif: &Exif| {
+            let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+            ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some()
+                && ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some()
+        };
+        assert!(has_jpeg(&exif), "{i}");
+        // Dropping the thumbnail keeps the page's data and what points at it.
         drop(&mut exif);
-        assert!(exif.thumbnail().is_none(), "{i}");
+        assert!(has_jpeg(&exif), "{i}");
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         let back = read(&out);
         let ifd1 = back.ifd(IfdKind::Thumbnail).unwrap();
-        let offsets = ifd1.entry(Tag::STRIP_OFFSETS).unwrap().value();
-        let start = usize::try_from(offsets.u32s().next().unwrap()).unwrap();
+        let first = |tag| ifd1.entry(tag).unwrap().value().u32s().next().unwrap();
+        let start = first(Tag::STRIP_OFFSETS);
+        assert_eq!(first(Tag::JPEG_INTERCHANGE_FORMAT), start, "{i}");
+        let start = usize::try_from(start).unwrap();
         assert_eq!(out.get(start..start + THUMB.len()), Some(THUMB), "{i}");
     }
+    // A JPEG apart from the strip is a thumbnail, still extracted.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let strip = at + len;
+    let ifd1 = [(0x0111, strip), (0x0117, 4), (0x0201, at), (0x0202, len)];
+    let mut tail = THUMB.to_vec();
+    tail.extend_from_slice(b"PAGE");
+    let (exif, _) = ExifReader::new()
+        .read(&block_with_ifd1(&ifd1, &tail))
+        .unwrap();
+    assert_eq!(exif.thumbnail(), Some(THUMB));
 }

@@ -727,10 +727,16 @@ impl<'a, 'o> Walker<'a, 'o> {
     }
 
     /// Extracts the IFD1 JPEG thumbnail. If it cannot be extracted, the
-    /// reference tags are kept as ordinary entries so nothing is lost.
+    /// reference tags are kept as ordinary entries so nothing is lost. A
+    /// JPEG whose bytes overlap the IFD's own strips or tiles is the page's
+    /// image data (an old-style JPEG page), not a thumbnail: it is not
+    /// extracted, as with
+    /// [`load_thumbnail(false)`](crate::ExifReader::load_thumbnail), and
+    /// nothing is reported, charged or accounted for.
     fn thumbnail(&mut self, ifd: &mut Ifd, refs: ThumbnailRefs) {
         let ThumbnailRefs { offset, length } = refs;
         if let (Some((Some(at), _)), Some((Some(len), _))) = (&offset, &length)
+            && !ifd.image_data_overlaps(*at, *len)
             && self.extract_thumbnail(ifd.kind, *at, *len)
         {
             return;

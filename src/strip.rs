@@ -263,35 +263,45 @@ impl Exif {
 }
 
 /// Whether IFD1's `JPEGInterchangeFormat` overlaps the bytes of the
-/// page's own strips or tiles, so the page uses them. Without a length, the
-/// JPEG is its first byte; strips or tiles without lengths could be
-/// anywhere, so they count as overlapping.
+/// page's own strips or tiles, so the page uses them
+/// ([`Ifd::image_data_overlaps`]). Without a length, the JPEG is its first
+/// byte.
 fn jpeg_is_page_data(ifd1: &Ifd) -> bool {
     let first = |tag| ifd1.entry(tag).and_then(|e| e.value().u32s().next());
     let Some(at) = first(Tag::JPEG_INTERCHANGE_FORMAT) else {
         return false;
     };
-    let len = first(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).map_or(1, |len| len.max(1));
-    let jpeg = u64::from(at)..u64::from(at) + u64::from(len);
-    [
-        (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
-        (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
-    ]
-    .into_iter()
-    .filter_map(|(offsets, lengths)| Some((ifd1.entry(offsets)?, ifd1.entry(lengths))))
-    .any(|(offsets, lengths)| {
-        let Some(lengths) = lengths else {
-            return true;
-        };
-        offsets
-            .value()
-            .u32s()
-            .zip(lengths.value().u32s())
-            .any(|(start, len)| {
-                let start = u64::from(start);
-                start < jpeg.end && jpeg.start < start + u64::from(len)
-            })
-    })
+    let len = first(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).unwrap_or(0);
+    ifd1.image_data_overlaps(at, len)
+}
+
+impl Ifd {
+    /// Whether the `len` bytes at `at` (its first byte if `len` is 0)
+    /// overlap the bytes of this IFD's own strips or tiles. Strips or tiles
+    /// without lengths could be anywhere, so they count as overlapping; an
+    /// empty strip or tile overlaps nothing.
+    pub(crate) fn image_data_overlaps(&self, at: u32, len: u32) -> bool {
+        let range = u64::from(at)..u64::from(at) + u64::from(len.max(1));
+        [
+            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
+            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
+        ]
+        .into_iter()
+        .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
+        .any(|(offsets, lengths)| {
+            let Some(lengths) = lengths else {
+                return true;
+            };
+            offsets
+                .value()
+                .u32s()
+                .zip(lengths.value().u32s())
+                .any(|(start, len)| {
+                    let start = u64::from(start);
+                    len > 0 && start < range.end && range.start < start + u64::from(len)
+                })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +487,27 @@ mod tests {
         // Touching it is apart.
         let mut exif = page(150);
         assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
+    }
+
+    #[test]
+    fn an_empty_strip_is_no_pages_data() {
+        // A JPEG at 140..160, and an empty strip at 145: it overlaps no
+        // byte of the JPEG, which goes.
+        let mut exif = Exif::new();
+        let ifd1 = exif.ifd_mut(IfdKind::Thumbnail);
+        for (tag, value) in [
+            (Tag::STRIP_OFFSETS, 145),
+            (Tag::STRIP_BYTE_COUNTS, 0),
+            (Tag::JPEG_INTERCHANGE_FORMAT, 140),
+            (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
+        ] {
+            ifd1.entries
+                .push(Entry::new(tag, Value::Long(alloc::vec![value])));
+        }
+        ifd1.normalize();
+        assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
+        let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+        assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_none());
+        assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_some());
     }
 }

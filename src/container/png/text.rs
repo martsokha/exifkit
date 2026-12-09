@@ -43,10 +43,9 @@ impl Chunk {
         self.raw_profile_with(input, &[APP1_KEYWORD])
     }
 
-    /// Whether an APP1 raw profile's payload is Exif, reading at most `cap`
-    /// bytes of its text ([`PROBE_CAP`] but in tests). Without
-    /// `png-legacy` it cannot be decoded, and counts as Exif, as it always
-    /// has.
+    /// Whether an APP1 raw profile's payload is Exif, taking the text it
+    /// reads from `budget`. Without `png-legacy` it cannot be decoded, and
+    /// counts as Exif, as it always has.
     ///
     /// # Errors
     ///
@@ -56,18 +55,18 @@ impl Chunk {
         &self,
         input: &mut impl Input,
         encoding: Encoding,
-        cap: usize,
+        budget: &mut usize,
     ) -> Result<bool> {
         Ok(self
-            .is_exif_payload(input, encoding, cap)?
+            .is_exif_payload(input, encoding, budget)?
             .unwrap_or(!cfg!(feature = "png-legacy")))
     }
 
     /// Whether a raw profile's header (its name, then its length) is
-    /// malformed, reading at most `cap` bytes of its text and nothing past
-    /// the length line. A header that runs past `cap` is not known to be
-    /// malformed. Without `png-legacy` the header cannot be read, and is
-    /// never malformed.
+    /// malformed, taking the text it reads from `budget` and reading
+    /// nothing past the length line. A header that runs past the budget is
+    /// not known to be malformed. Without `png-legacy` the header cannot be
+    /// read, and is never malformed.
     ///
     /// # Errors
     ///
@@ -77,7 +76,7 @@ impl Chunk {
         &self,
         input: &mut impl Input,
         encoding: Encoding,
-        cap: usize,
+        budget: &mut usize,
     ) -> Result<bool> {
         let Encoding::PngRawProfile {
             compressed,
@@ -87,7 +86,7 @@ impl Chunk {
             return Ok(false);
         };
         let start = self.data.start.saturating_add(u64::from(text_offset));
-        match super::profile::Profile::open(input, start..self.data.end, compressed, cap) {
+        match super::profile::Profile::open(input, start..self.data.end, compressed, budget) {
             Ok(_) | Err(Error::LimitExceeded(_)) => Ok(false),
             Err(Error::Malformed { .. }) => Ok(true),
             Err(err) => Err(err),
@@ -100,7 +99,7 @@ impl Chunk {
         &self,
         _: &mut impl Input,
         _: Encoding,
-        _: usize,
+        _: &mut usize,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -157,22 +156,22 @@ impl Chunk {
     /// `Some(false)` once its first bytes are decoded, `None` if they
     /// cannot be (it is malformed). Its text is read only as far as those
     /// bytes need, so telling a chunk's kind costs little in any usual
-    /// profile however large, and never more than `cap` bytes:
-    /// [`PROBE_CAP`], what the default
+    /// profile however large, and every byte read is taken from `budget`:
+    /// [`PROBE_CAP`] for one profile, what the default
     /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows its
-    /// text, but in tests.
+    /// text, or what is left of it for several.
     ///
     /// # Errors
     ///
     /// [`Error::LimitExceeded`] for a profile whose first bytes lie past
-    /// that (whitespace before the hex, say): it is never taken for text,
-    /// or for Exif, unread.
+    /// the budget (whitespace before the hex, say): it is never taken for
+    /// text, or for Exif, unread.
     #[cfg(feature = "png-legacy")]
     fn is_exif_payload(
         &self,
         input: &mut impl Input,
         encoding: Encoding,
-        cap: usize,
+        budget: &mut usize,
     ) -> Result<Option<bool>> {
         /// Enough of the payload for `Exif\0\0` and a TIFF header.
         const HEAD: usize = 10;
@@ -190,7 +189,7 @@ impl Chunk {
             err => Err(err),
         };
         let mut profile =
-            match super::profile::Profile::open(input, start..self.data.end, compressed, cap) {
+            match super::profile::Profile::open(input, start..self.data.end, compressed, budget) {
                 Ok(profile) => profile,
                 Err(err) => return malformed(err),
             };
@@ -209,15 +208,46 @@ impl Chunk {
     }
 
     #[cfg(not(feature = "png-legacy"))]
-    fn is_exif_payload(&self, _: &mut impl Input, _: Encoding, _: usize) -> Result<Option<bool>> {
+    fn is_exif_payload(
+        &self,
+        _: &mut impl Input,
+        _: Encoding,
+        _: &mut usize,
+    ) -> Result<Option<bool>> {
         Ok(None)
+    }
+
+    /// [`Chunk::is_exif_payload`], but a profile whose first bytes lie past
+    /// what is left of `budget` is undecided (`None`), as a malformed one
+    /// is, rather than an error.
+    fn exif_payload_within(
+        &self,
+        input: &mut impl Input,
+        encoding: Encoding,
+        budget: &mut usize,
+    ) -> Result<Option<bool>> {
+        match self.is_exif_payload(input, encoding, budget) {
+            Err(crate::error::Error::LimitExceeded(_)) => Ok(None),
+            decided => decided,
+        }
     }
 
     /// Whether a text chunk carries an Exif raw profile. `Raw profile type exif`
     /// always does. `Raw profile type APP1` is a generic APP1 container that
-    /// can hold XMP too, so it counts only if its payload decodes to Exif;
-    /// without `png-legacy` it cannot be decoded and is kept.
-    pub(super) fn is_raw_profile(&self, input: &mut impl Input) -> Result<bool> {
+    /// can hold XMP too, so it counts only if its payload decodes to Exif
+    /// within what is left of `budget`, which the text read is taken from;
+    /// one that cannot be decoded (malformed, or without `png-legacy`) is
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LimitExceeded`] once the
+    /// budget is spent before a profile is told apart.
+    pub(super) fn is_raw_profile(
+        &self,
+        input: &mut impl Input,
+        budget: &mut usize,
+    ) -> Result<bool> {
         const EXIF: &[u8; 22] = b"Raw profile type exif\0";
         if !matches!(&self.kind, b"tEXt" | b"zTXt" | b"iTXt") {
             return Ok(false);
@@ -228,24 +258,32 @@ impl Chunk {
         if input.array::<22>(self.data.start)?.as_ref() == Some(EXIF) {
             return Ok(true);
         }
-        Ok(self.is_exif_payload(input, encoding, PROBE_CAP)? == Some(true))
+        // Past the budget the planner fails rather than keep a chunk that
+        // may be Exif: removing Exif must not leave it behind silently.
+        Ok(self.is_exif_payload(input, encoding, budget)? == Some(true))
     }
 }
 
 impl Span {
-    /// What a text chunk holds, by its keyword.
-    pub(super) fn text_kind(&self, input: &mut impl Input) -> Result<BlockKind> {
+    /// What a text chunk holds, by its keyword. Telling a
+    /// `Raw profile type APP1` apart takes the text it reads from `budget`.
+    pub(super) fn text_kind(
+        &self,
+        input: &mut impl Input,
+        budget: &mut usize,
+    ) -> Result<BlockKind> {
         let chunk = self.chunk();
         // `Raw profile type APP1` holds Exif or XMP, which only decoding
-        // tells apart. One this build cannot decode is just text.
+        // tells apart. One that cannot be decoded, by this build or within
+        // the budget, is just text.
         if let Some(encoding) = chunk.raw_profile_with(input, &[APP1_KEYWORD])? {
-            return Ok(match chunk.is_exif_payload(input, encoding, PROBE_CAP)? {
+            return Ok(match chunk.exif_payload_within(input, encoding, budget)? {
                 Some(true) => BlockKind::Exif,
                 Some(false) => BlockKind::Xmp,
                 None => BlockKind::Text,
             });
         }
-        if chunk.is_raw_profile(input)? {
+        if chunk.is_raw_profile(input, budget)? {
             return Ok(BlockKind::Exif);
         }
         // Keywords are 1 to 79 bytes, then NUL. The read runs to the end of

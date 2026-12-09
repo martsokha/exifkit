@@ -145,8 +145,8 @@ pub(crate) mod locate {
     #[cfg(feature = "png-legacy")]
     #[test]
     fn an_exif_profile_takes_the_place_of_an_exif_app1_one() {
-        // Two Exif candidates: the one named Exif is read, the APP1 one is
-        // the duplicate.
+        // Two Exif candidates: the one named Exif is read. The APP1 one is
+        // not decoded to tell whether it is a duplicate, so none is reported.
         let app1 = chunk(
             b"tEXt",
             b"Raw profile type APP1\0\nAPP1\n   8\n49492a0008000000\n",
@@ -158,7 +158,7 @@ pub(crate) mod locate {
         let (located, diagnostics) = find(&png(&[app1.clone(), exif]));
         let start = (8 + app1.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(start));
-        assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
     }
 
     #[cfg(feature = "png-legacy")]
@@ -197,6 +197,126 @@ pub(crate) mod locate {
         // Within the cap, it is known.
         let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 1000).unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+    }
+
+    /// An input that counts the bytes read from it.
+    #[cfg(feature = "png-legacy")]
+    struct Counted<'a> {
+        data: &'a [u8],
+        read: usize,
+    }
+
+    #[cfg(feature = "png-legacy")]
+    impl crate::container::Input for Counted<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
+            self.read += buf.len();
+            Slice(self.data).read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> crate::error::Result<Option<u64>> {
+            Ok(Some(self.data.len() as u64))
+        }
+    }
+
+    /// A `Raw profile type exif` text chunk whose length line holds
+    /// `space` spaces, then `rest`.
+    #[cfg(feature = "png-legacy")]
+    fn spaced_profile(space: usize, rest: &[u8]) -> Vec<u8> {
+        let mut text = b"Raw profile type exif\0\nexif\n".to_vec();
+        text.resize(text.len() + space, b' ');
+        text.extend_from_slice(rest);
+        chunk(b"tEXt", &text)
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn raw_profiles_beside_an_exif_chunk_are_not_decoded() {
+        // Fifty profiles whose headers go bad only after 10,000 spaces: with
+        // an `eXIf` chunk, none is decoded, and each is a duplicate.
+        let mut chunks = alloc::vec![chunk(b"eXIf", TIFF)];
+        chunks.extend((0..50).map(|_| spaced_profile(10_000, b"x\n")));
+        let data = png(&chunks);
+        let mut input = Counted {
+            data: &data,
+            read: 0,
+        };
+        let mut diagnostics = Diagnostics::default();
+        let located = locate(&mut input, &mut diagnostics).unwrap();
+        assert_eq!(located.encoding, Encoding::Raw);
+        assert!(input.read < 16 * 1024, "read {} bytes", input.read);
+        let duplicates = diagnostics
+            .iter()
+            .filter(|d| d.kind == DiagnosticKind::DuplicateExif)
+            .count();
+        assert_eq!(duplicates, 50);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn raw_profiles_share_one_budget() {
+        // Three profiles found malformed after 400 spaces each, then a good
+        // one: with 1,000 bytes for all, the third runs out of the budget
+        // before it is found malformed, so it is taken, and the rest is not
+        // decoded.
+        let bad = spaced_profile(400, b"x\n");
+        let good = spaced_profile(3, b"8\n49492a0008000000\n");
+        let data = png(&[bad.clone(), bad.clone(), bad.clone(), good]);
+        let mut diagnostics = Diagnostics::default();
+        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 1000).unwrap();
+        let third = (8 + 2 * bad.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(third));
+        // With a budget for all, the good one is.
+        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 2000).unwrap();
+        let fourth = (8 + 3 * bad.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(fourth));
+    }
+
+    /// A PNG of ten `Raw profile type APP1` chunks holding Exif, each with
+    /// 300 spaces before its hex: some 330 bytes of text to tell each.
+    #[cfg(feature = "png-legacy")]
+    fn spaced_app1_profiles() -> Vec<u8> {
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 300, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        png(&alloc::vec![chunk(b"tEXt", &text); 10])
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn listing_blocks_shares_one_budget() {
+        // 1,000 bytes tell three; the rest, past the budget, are text.
+        let data = spaced_app1_profiles();
+        let kinds: Vec<_> = blocks_with_cap(&mut Slice(&data), 1000)
+            .unwrap()
+            .iter()
+            .map(|b| b.kind)
+            .collect();
+        let mut expected = alloc::vec![BlockKind::Exif; 3];
+        expected.extend([BlockKind::Text; 7]);
+        assert_eq!(kinds, expected);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn planning_shares_one_budget() {
+        // 1,000 bytes tell three; the fourth spends the budget, and the plan
+        // fails rather than keep a profile that may be Exif.
+        let data = spaced_app1_profiles();
+        assert!(matches!(
+            plan_with_cap(&mut Slice(&data), None, 1000),
+            Err(crate::Error::LimitExceeded(_))
+        ));
+        // A budget that tells all ten removes all ten.
+        let mut input = Slice(&data);
+        let out = plan_with_cap(&mut input, None, 100_000)
+            .unwrap()
+            .to_vec(&mut input)
+            .unwrap();
+        let left = out
+            .windows(b"Raw profile type APP1".len())
+            .filter(|w| w == b"Raw profile type APP1")
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]
@@ -643,8 +763,9 @@ mod peek {
         let first = |stored: &[u8], compressed: bool| {
             let mut input = crate::container::Slice(stored);
             let len = stored.len() as u64;
+            let mut budget = 1 << 20;
             let mut profile =
-                super::super::profile::Profile::open(&mut input, 0..len, compressed, 1 << 20)
+                super::super::profile::Profile::open(&mut input, 0..len, compressed, &mut budget)
                     .unwrap();
             (0..10)
                 .map(|_| profile.next().unwrap().unwrap())

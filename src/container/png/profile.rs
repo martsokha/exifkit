@@ -21,7 +21,7 @@ const STEP: usize = 4096;
 
 /// The text of a raw profile stored in `range` of an input, given a byte at
 /// a time: read in steps, inflated as it comes if compressed, and refused
-/// past `cap` bytes.
+/// once its budget is spent.
 struct Text<'a, I> {
     input: &'a mut I,
     /// What is left of the stored range.
@@ -33,9 +33,9 @@ struct Text<'a, I> {
     /// Text ready to be given, and how much of it was.
     ready: Vec<u8>,
     given: usize,
-    /// How much text was given in all, and the most there may be.
-    total: usize,
-    cap: usize,
+    /// How much more text may be given: counted down as it is, and shared
+    /// by every read given the same budget.
+    budget: &'a mut usize,
     ended: bool,
     /// Whether a compressed text reached its stream's end, where zlib
     /// checks its checksum.
@@ -43,7 +43,7 @@ struct Text<'a, I> {
 }
 
 impl<'a, I: Input> Text<'a, I> {
-    fn new(input: &'a mut I, stored: Range<u64>, compressed: bool, cap: usize) -> Self {
+    fn new(input: &'a mut I, stored: Range<u64>, compressed: bool, budget: &'a mut usize) -> Self {
         Self {
             input,
             stored,
@@ -51,8 +51,7 @@ impl<'a, I: Input> Text<'a, I> {
             pending: Vec::new(),
             ready: Vec::new(),
             given: 0,
-            total: 0,
-            cap,
+            budget,
             ended: false,
             complete: false,
         }
@@ -62,7 +61,7 @@ impl<'a, I: Input> Text<'a, I> {
     ///
     /// # Errors
     ///
-    /// [`Error::LimitExceeded`] past the cap, [`Error::Malformed`] for zlib
+    /// [`Error::LimitExceeded`] past the budget, [`Error::Malformed`] for zlib
     /// data that does not inflate, or the input's error.
     fn next(&mut self) -> Result<Option<u8>> {
         while self.given == self.ready.len() {
@@ -71,12 +70,12 @@ impl<'a, I: Input> Text<'a, I> {
             }
             self.refill()?;
         }
-        if self.total >= self.cap {
+        if *self.budget == 0 {
             return Err(Error::LimitExceeded(Limit::Metadata));
         }
         let byte = self.ready.get(self.given).copied();
         self.given = self.given.saturating_add(1);
-        self.total = self.total.saturating_add(1);
+        *self.budget = self.budget.saturating_sub(1);
         Ok(byte)
     }
 
@@ -193,8 +192,8 @@ pub(super) struct Profile<'a, I> {
 
 impl<'a, I: Input> Profile<'a, I> {
     /// Opens the raw profile stored in `range` of `input`, reading its
-    /// header: `"\n<name>\n"` and its length. At most `cap` bytes of text
-    /// are read in all.
+    /// header: `"\n<name>\n"` and its length. Every byte of text read, here
+    /// and later, is taken from `budget`, and none is read once it is spent.
     ///
     /// # Errors
     ///
@@ -204,9 +203,9 @@ impl<'a, I: Input> Profile<'a, I> {
         input: &'a mut I,
         range: Range<u64>,
         compressed: bool,
-        cap: usize,
+        budget: &'a mut usize,
     ) -> Result<Self> {
-        let mut text = Text::new(input, range, compressed, cap);
+        let mut text = Text::new(input, range, compressed, budget);
         // The empty line before the name, and the name.
         for _ in 0..2 {
             if text.line(|_| ())?.is_none() {
@@ -286,7 +285,8 @@ const fn malformed(reason: &'static str) -> Error {
 pub(in crate::container) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
     let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let mut input = crate::container::Slice(text);
-    let mut profile = Profile::open(&mut input, 0..len, compressed, raw_profile_text_cap(limit))?;
+    let mut budget = raw_profile_text_cap(limit);
+    let mut profile = Profile::open(&mut input, 0..len, compressed, &mut budget)?;
     if profile.declared() > limit {
         return Err(Error::LimitExceeded(Limit::Metadata));
     }

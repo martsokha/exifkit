@@ -107,11 +107,14 @@ fn encoded_text_cannot_contain_nul() {
         Tag::GPS_PROCESSING_METHOD,
         Tag::GPS_AREA_INFORMATION,
     ] {
-        assert_eq!(
-            invalid(exif.set(tag, "a\0b")),
-            Some(ValueError::Invalid),
-            "{tag}"
-        );
+        // A trailing NUL, too, ASCII or not: a string is not padded.
+        for text in ["a\0b", "hi\0", "é\0"] {
+            assert_eq!(
+                invalid(exif.set(tag, text)),
+                Some(ValueError::Invalid),
+                "{tag} {text:?}"
+            );
+        }
         assert!(exif.entry(tag).is_none(), "{tag}");
     }
     // Bytes given as they are stay unchecked.
@@ -389,6 +392,57 @@ fn unicode_user_comments_are_utf8_and_raise_the_version() {
     )
     .unwrap();
     assert_eq!(exif_version(&exif), None);
+    assert_eq!(
+        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        Some("Hi")
+    );
+}
+
+#[test]
+fn parsed_utf16_text_is_set_as_utf8() {
+    // UTF-16 LE "中", whose bytes alone are UTF-8 "-N", parsed from a model
+    // before 3.0, set on another: it is stored as UTF-8, which raises the
+    // model, and reads back the same.
+    let parsed = EncodedText::parse(
+        b"UNICODE\0\x2D\x4E",
+        crate::tiff::ByteOrder::LittleEndian,
+        UnicodeForm::Utf16,
+    )
+    .unwrap();
+    let mut exif = Exif::new();
+    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+        .unwrap();
+    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &Value::Undefined("UNICODE\0中".as_bytes().to_vec())
+    );
+    assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
+    assert_eq!(
+        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        Some("中")
+    );
+}
+
+#[test]
+fn parsed_utf16_ascii_text_is_set_as_ascii() {
+    // UTF-16 LE "Hi" parsed from a model before 3.0, set on another: ASCII
+    // text gets the ASCII code, which needs no version raise.
+    let parsed = EncodedText::parse(
+        b"UNICODE\0H\0i\0",
+        crate::tiff::ByteOrder::LittleEndian,
+        UnicodeForm::Utf16,
+    )
+    .unwrap();
+    let mut exif = Exif::new();
+    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+        .unwrap();
+    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &Value::Undefined(b"ASCII\0\0\0Hi".to_vec())
+    );
+    assert_eq!(exif_version(&exif).as_deref(), Some(&b"0232"[..]));
     assert_eq!(
         exif.user_comment().unwrap().unwrap().text().as_deref(),
         Some("Hi")

@@ -162,10 +162,12 @@ impl BlockKind {
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, JPEG XL,
 /// HEIF and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
 /// the container cannot be walked (a TIFF file whose SubIFD tables overlap
-/// included). With `png-legacy`, [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a PNG
-/// `Raw profile type APP1` chunk whose payload cannot be told Exif or not
-/// within the default [`Limits::max_metadata`](field@crate::Limits::max_metadata) (whitespace
-/// before its hex, say): it is never taken for text, or for Exif, unread.
+/// included). With `png-legacy`, a PNG `Raw profile type APP1` chunk is
+/// Exif or XMP by the start of its payload, read for all such chunks within
+/// one budget of what the default
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows one
+/// profile's text: one that cannot be told within it (whitespace before its
+/// hex, say) is listed as text.
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
     blocks_in(&mut Slice(data))
 }

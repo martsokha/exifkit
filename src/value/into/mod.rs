@@ -198,14 +198,20 @@ direct_impls!(Rational => Rational, SRational => SRational, f32 => Float, f64 =>
 /// `GPSAreaInformation`), which get [`EncodedText::new`]: the `ASCII`
 /// prefix for ASCII text, else the `UNICODE` prefix and UTF-8, as Exif 3.0
 /// defines it ([`Exif::set`](crate::Exif::set) then raises the model to
-/// 3.0).
+/// 3.0). Text holding a NUL, trailing ones included, is refused with
+/// [`ValueError::Invalid`], but for an UNDEFINED-only tag that is not
+/// encoded text, whose bytes are taken as they are.
 impl IntoValue for &str {
     fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
         let info = tag.info();
         let kind = info.and_then(TagInfo::string_kind);
         if kind.is_none() && info.is_some_and(|i| i.types().contains(&Type::Undefined)) {
-            // These need the 8-byte character-code prefix.
+            // These need the 8-byte character-code prefix. A NUL ends
+            // the text, so a string cannot hold one, padding included.
             if info.and_then(TagInfo::layout) == Some(Layout::Text) {
+                if self.contains('\0') {
+                    return Err(ValueError::Invalid);
+                }
                 return EncodedText::new(self).into_value(tag);
             }
             return Ok(Value::Undefined(self.as_bytes().to_vec()));

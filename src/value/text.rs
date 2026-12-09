@@ -107,7 +107,7 @@ pub(crate) fn utf8_text(data: &[u8]) -> Option<&str> {
 ///
 /// With `serde`, a value read back must be one [`parse`](Self::parse)
 /// gives for the bytes it stores: an encoding that matches its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "EncodedTextRepr"))]
 pub struct EncodedText {
@@ -115,7 +115,23 @@ pub struct EncodedText {
     data: Vec<u8>,
     order: ByteOrder,
     unicode: UnicodeForm,
+    /// Whether the text was given as a string ([`EncodedText::new`]), so
+    /// its bytes are UTF-8 whatever they look like. Only the check for a
+    /// NUL inside the text reads it; equality and `serde` leave it out.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    from_str: bool,
 }
+
+impl PartialEq for EncodedText {
+    fn eq(&self, other: &Self) -> bool {
+        self.encoding == other.encoding
+            && self.data == other.data
+            && self.order == other.order
+            && self.unicode == other.unicode
+    }
+}
+
+impl Eq for EncodedText {}
 
 /// An [`EncodedText`] as serialized, checked before it becomes one.
 #[cfg(feature = "serde")]
@@ -141,6 +157,7 @@ impl TryFrom<EncodedTextRepr> for EncodedText {
             data: repr.data,
             order: repr.order,
             unicode: repr.unicode,
+            from_str: false,
         };
         match Self::parse(&text.to_bytes(), text.order, text.unicode) {
             Ok(parsed) if parsed == text => Ok(text),
@@ -166,6 +183,7 @@ impl EncodedText {
             data: text.as_bytes().to_vec(),
             order: ByteOrder::LittleEndian,
             unicode: UnicodeForm::Utf8,
+            from_str: true,
         }
     }
 
@@ -195,6 +213,7 @@ impl EncodedText {
             data,
             order,
             unicode,
+            from_str: false,
         })
     }
 
@@ -301,8 +320,9 @@ fn decode_utf16(data: &[u8], order: ByteOrder) -> String {
 }
 
 /// `UNICODE` text written before Exif 3.0 (UTF-16, decoded as
-/// [`UnicodeForm::Utf16`] decodes it) re-encoded as Exif 3.0 writes it:
-/// the `UNICODE` prefix and UTF-8, as [`EncodedText::new`] makes. `None`
+/// [`UnicodeForm::Utf16`] decodes it) re-encoded as [`EncodedText::new`]
+/// encodes text: with the `ASCII` code if it is ASCII, else with the
+/// `UNICODE` code as UTF-8, as Exif 3.0 defines it. `None`
 /// for a value that is not `UNICODE` text, or whose text does not decode
 /// whole (an unpaired surrogate, an odd byte left over, or a NUL before
 /// the end; trailing NULs are padding, and dropped), or that is empty.
@@ -324,9 +344,23 @@ pub(crate) fn utf16_text_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u
     let text: String = char::decode_utf16(units.iter().copied())
         .collect::<Result<_, _>>()
         .ok()?;
-    let mut out = b"UNICODE\0".to_vec();
-    out.extend_from_slice(text.as_bytes());
-    Some(out)
+    Some(EncodedText::new(&text).to_bytes())
+}
+
+/// `UNICODE` text in a model at Exif 3.0 or later that is not UTF-8 text,
+/// as an older writer left it, and so is read as UTF-16
+/// ([`UnicodeForm::Utf8`]), rewritten as UTF-8: the text as
+/// [`EncodedText::text`] reads it, trailing blanks kept, encoded as
+/// [`EncodedText::new`] encodes it (with the `ASCII` code if it is ASCII). Its
+/// UTF-16 code units are read in `order` unless the text says otherwise.
+/// `None` for a value that is not `UNICODE` text, or whose text is UTF-8.
+pub(crate) fn utf16_fallback_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u8>> {
+    let (prefix, data) = bytes.split_first_chunk::<8>()?;
+    if TextEncoding::of_prefix(prefix) != TextEncoding::Unicode || !UnicodeForm::Utf8.is_utf16(data)
+    {
+        return None;
+    }
+    Some(EncodedText::new(&decode_utf16(data, order)).to_bytes())
 }
 
 /// The 8-byte character-code prefix, then the text, as the value holds
@@ -334,10 +368,21 @@ pub(crate) fn utf16_text_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u
 /// first) is refused with [`ValueError::Invalid`]; trailing NULs, as some
 /// writers pad with, are kept. JIS and [`TextEncoding::Invalid`] values are
 /// not checked.
+///
+/// `UNICODE` text in the UTF-16 form ([`UnicodeForm::Utf16`], as parsed
+/// from a model before Exif 3.0) is stored as [`EncodedText::new`] encodes
+/// the text [`EncodedText::text`] reads, trailing blanks kept: its bytes
+/// alone could read as other, UTF-8, text. ASCII text gets the `ASCII`
+/// code; other text the `UNICODE` code as UTF-8, for which [`Exif::set`]
+/// raises the model to 3.0.
 impl IntoValue for EncodedText {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
         if self.cut_by_nul() {
             return Err(ValueError::Invalid);
+        }
+        if self.encoding == TextEncoding::Unicode && self.unicode == UnicodeForm::Utf16 {
+            let text = decode_utf16(&self.data, self.order);
+            return Ok(Value::Undefined(Self::new(&text).to_bytes()));
         }
         Ok(Value::Undefined(self.to_bytes()))
     }
@@ -345,21 +390,17 @@ impl IntoValue for EncodedText {
 
 impl EncodedText {
     /// Whether a NUL ends the text before more of it: in code units for
-    /// UTF-16, else in bytes. `UNICODE` text in the UTF-8 form that is
-    /// UTF-8 beyond ASCII (as [`EncodedText::new`] makes) counts as UTF-8
-    /// even with a NUL inside, which UTF-16 in the ASCII range always has.
+    /// UTF-16, else in bytes. `UNICODE` text is UTF-16 when
+    /// [`EncodedText::text`] reads it so, but for text given as a string
+    /// ([`EncodedText::new`]), which is UTF-8 even with a NUL inside.
     fn cut_by_nul(&self) -> bool {
         fn cut<T: PartialEq + Default>(mut units: impl Iterator<Item = T>) -> bool {
             units.by_ref().any(|unit| unit == T::default());
             units.any(|unit| unit != T::default())
         }
-        let utf8 = || core::str::from_utf8(&self.data).is_ok_and(|text| !text.is_ascii());
         match self.encoding {
             TextEncoding::Jis | TextEncoding::Invalid => false,
-            TextEncoding::Unicode
-                if self.unicode.is_utf16(&self.data)
-                    && !(self.unicode == UnicodeForm::Utf8 && utf8()) =>
-            {
+            TextEncoding::Unicode if !self.from_str && self.unicode.is_utf16(&self.data) => {
                 cut(self.data.as_chunks::<2>().0.iter().copied())
             }
             TextEncoding::Unicode | TextEncoding::Ascii | TextEncoding::Undefined => {
@@ -622,11 +663,11 @@ mod tests {
             EncodedText::new("é\0b").into_value(tag),
             Err(ValueError::Invalid)
         );
-        // Trailing padding stays, so a parsed value round-trips.
+        // Trailing padding stays, so a parsed value round-trips, but for
+        // UTF-16 in its own form, which is stored as UTF-8 (below).
         for (bytes, form) in [
             (&b"ASCII\0\0\0hi\0\0"[..], UnicodeForm::Utf16),
             (b"UNICODE\0\xC3\xA9\0", UnicodeForm::Utf8),
-            (b"UNICODE\0H\0i\0\0\0", UnicodeForm::Utf16),
             (b"UNICODE\0H\0i\0\0\0", UnicodeForm::Utf8),
         ] {
             let parsed = EncodedText::parse(bytes, ByteOrder::LittleEndian, form).unwrap();
@@ -642,6 +683,44 @@ mod tests {
             UnicodeForm::Utf16,
         );
         assert_eq!(cut.unwrap().into_value(tag), Err(ValueError::Invalid));
+    }
+
+    #[test]
+    fn parsed_text_is_checked_for_nul_as_it_is_read() {
+        let tag = Tag::USER_COMMENT;
+        // Not UTF-8 text (a NUL inside), so read as two UTF-16 units,
+        // U+C3A9 and "A" (big-endian, by where the zero byte is), neither
+        // a NUL: nothing is cut.
+        let bytes = b"UNICODE\0\xC3\xA9\0A";
+        let parsed = EncodedText::parse(bytes, ByteOrder::LittleEndian, UnicodeForm::Utf8).unwrap();
+        assert_eq!(parsed.text().as_deref(), Some("\u{C3A9}A"));
+        assert_eq!(parsed.into_value(tag), Ok(Value::Undefined(bytes.to_vec())));
+        // The same bytes given as a string are UTF-8, cut by the NUL.
+        assert_eq!(
+            EncodedText::new("é\0A").into_value(tag),
+            Err(ValueError::Invalid)
+        );
+    }
+
+    #[test]
+    fn utf16_text_is_stored_as_utf8() {
+        // "中" as UTF-16: its bytes alone are UTF-8 "-N".
+        let parsed = EncodedText::parse(
+            b"UNICODE\0\x2D\x4E\0\0",
+            ByteOrder::LittleEndian,
+            UnicodeForm::Utf16,
+        )
+        .unwrap();
+        assert_eq!(parsed.text().as_deref(), Some("中"));
+        let value = parsed.into_value(Tag::USER_COMMENT).unwrap();
+        assert_eq!(value, Value::Undefined("UNICODE\0中".as_bytes().to_vec()));
+        // UTF-8 in its own form keeps its bytes.
+        let bytes = "UNICODE\0中".as_bytes();
+        let parsed = EncodedText::parse(bytes, ByteOrder::BigEndian, UnicodeForm::Utf8).unwrap();
+        assert_eq!(
+            parsed.into_value(Tag::USER_COMMENT),
+            Ok(Value::Undefined(bytes.to_vec()))
+        );
     }
 
     #[test]

@@ -533,12 +533,14 @@ fn written_value(
         return None;
     }
     // Unknown types cannot be written: their size is unknown.
-    let (ty, count, mut bytes) = entry.value().encode(cx.order)?;
+    let (ty, mut count, mut bytes) = entry.value().encode(cx.order)?;
     if ty == Type::Undefined
         && let Some(layout) = tag.info().and_then(TagInfo::layout)
     {
         let unicode = UnicodeForm::of_version(cx.exif.exif_version());
         layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
+        // Text rewritten as UTF-8 may have changed length.
+        count = u32::try_from(bytes.len()).ok()?;
     }
     // An unchanged value keeps its source offset, so anything
     // that points into it (an embedded MakerNote, vendor data)
