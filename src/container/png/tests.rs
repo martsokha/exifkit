@@ -185,6 +185,153 @@ pub(crate) mod locate {
 
     #[cfg(feature = "png-legacy")]
     #[test]
+    fn an_app1_profile_is_read_when_the_chosen_exif_one_is_malformed() {
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n4d4d002a00000008\n",
+        );
+        // A good header, but its hex is not.
+        let bad = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\nzz492a0008000000\n",
+        );
+        let data = png(&[app1.clone(), bad.clone()]);
+        // `Raw profile type exif` comes first, its header alone checked.
+        let (located, _) = find(&data);
+        let bad_at = (8 + app1.len() + 8) as u64;
+        assert_eq!(located.exif.as_ref().map(|range| range.start), Some(bad_at));
+        let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::DuplicateExif && d.offset == Some(bad_at))
+        );
+        // A good one keeps its place before the APP1 one.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let (exif, _) = crate::ExifReader::new().read(&png(&[app1, good])).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
+        // Alone, its error stands.
+        assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
+    }
+
+    /// A `Raw profile type APP1` chunk holding `payload`, after `space`
+    /// spaces.
+    #[cfg(feature = "png-legacy")]
+    fn app1_profile(payload: &[u8], space: usize) -> Vec<u8> {
+        let mut text =
+            alloc::format!("Raw profile type APP1\0\nAPP1\n{}\n", payload.len()).into_bytes();
+        text.resize(text.len() + space, b' ');
+        for b in payload {
+            text.extend_from_slice(alloc::format!("{b:02x}").as_bytes());
+        }
+        text.push(b'\n');
+        chunk(b"tEXt", &text)
+    }
+
+    /// A `Raw profile type exif` chunk with a good header and bad hex.
+    #[cfg(feature = "png-legacy")]
+    fn bad_exif_profile() -> Vec<u8> {
+        chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\nzz492a0008000000\n",
+        )
+    }
+
+    const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn the_fallback_is_the_first_app1_profile_told_exif() {
+        // XMP first, then Exif: the Exif one stands in.
+        let data = png(&[
+            app1_profile(XMP, 0),
+            app1_profile(b"Exif\0\0MM\0*\0\0\0\x08", 0),
+            bad_exif_profile(),
+        ]);
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        // XMP alone: the named profile's error stands.
+        let data = png(&[app1_profile(XMP, 0), bad_exif_profile()]);
+        assert!(matches!(
+            crate::ExifReader::new().read(&data),
+            Err(crate::Error::Malformed { .. })
+        ));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallback_not_told_apart_stands_in_only_as_tiff() {
+        // Past a small budget, the APP1 profile is not told apart: it is
+        // the fallback, but its XMP is not TIFF, so the first error stands.
+        let data = png(&[app1_profile(XMP, 200), bad_exif_profile()]);
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 100)
+            .unwrap();
+        assert!(located.fallback.is_some());
+        let mut input = Slice(&data);
+        let read = located.read_tiff(
+            &mut input,
+            Some(data.len() as u64),
+            1 << 20,
+            1 << 20,
+            &mut diagnostics,
+        );
+        assert!(matches!(read, Err(crate::Error::Malformed { .. })));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallbacks_crc_is_checked_when_it_is_read() {
+        let mut app1 = app1_profile(b"MM\0*\0\0\0\x08", 0);
+        let end = app1.len();
+        app1[end - 1] ^= 0xFF;
+        let data = png(&[app1, bad_exif_profile()]);
+        let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::CrcMismatch && d.offset == Some(8 + 8))
+        );
+        // Not read, it is not checked.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let mut app1 = app1_profile(b"MM\0*\0\0\0\x08", 0);
+        let end = app1.len();
+        app1[end - 1] ^= 0xFF;
+        let (_, diagnostics) = crate::ExifReader::new().read(&png(&[app1, good])).unwrap();
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::CrcMismatch)
+        );
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_spent_budget_reads_no_more_text() {
+        // Ten APP1 profiles of 3,000 bytes of text each: once the first has
+        // spent a budget of 1,000, the others' text is not read.
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 3000, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        let data = png(&alloc::vec![chunk(b"tEXt", &text); 10]);
+        let mut input = Counted {
+            data: &data,
+            read: 0,
+        };
+        let _ = Png::open(&mut input).blocks_with_cap(1000).unwrap();
+        assert!(input.read < 8 * 1024, "read {} bytes", input.read);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
     fn an_app1_profile_past_the_probe_cap_is_taken() {
         // Whitespace before the hex runs past the cap telling the kind
         // reads: not known to be Exif, it is still the candidate, as a

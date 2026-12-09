@@ -378,7 +378,8 @@ pub(crate) fn utf16_fallback_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<V
 /// code; other text the `UNICODE` code as UTF-8, for which [`Exif::set`]
 /// raises the model to 3.0. UTF-16 that does not decode whole (an odd byte
 /// left over, an unpaired surrogate) is refused rather than stored with
-/// what does not decode lost; empty text keeps its bytes.
+/// what does not decode lost; empty text (nothing, NULs, or only a
+/// byte-order mark) keeps its bytes.
 impl IntoValue for EncodedText {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
         if self.cut_by_nul() {
@@ -386,7 +387,7 @@ impl IntoValue for EncodedText {
         }
         if self.encoding == TextEncoding::Unicode
             && self.unicode == UnicodeForm::Utf16
-            && self.data.iter().any(|&b| b != 0)
+            && !self.is_empty_utf16()
         {
             return utf16_text_as_utf8(&self.to_bytes(), self.order)
                 .map(Value::Undefined)
@@ -397,6 +398,17 @@ impl IntoValue for EncodedText {
 }
 
 impl EncodedText {
+    /// Whether the text is empty UTF-16: whole code units, all of them NUL
+    /// after a byte-order mark, if there is one. An odd byte left over is
+    /// not empty text.
+    fn is_empty_utf16(&self) -> bool {
+        self.data.len().is_multiple_of(2)
+            && utf16_units(&self.data, self.order)
+                .0
+                .iter()
+                .all(|&unit| unit == [0, 0])
+    }
+
     /// Whether a NUL ends the text before more of it: in code units for
     /// UTF-16, else in bytes. `UNICODE` text is UTF-16 when
     /// [`EncodedText::text`] reads it so, but for text given as a string
@@ -749,12 +761,27 @@ mod tests {
             utf16_fallback_as_utf8(b"UNICODE\0\xFF\xFEA\0\xA9\xC3", ByteOrder::LittleEndian),
             Some("UNICODE\0A\u{C3A9}".as_bytes().to_vec())
         );
-        let empty =
-            EncodedText::parse(b"UNICODE\0", ByteOrder::LittleEndian, UnicodeForm::Utf16).unwrap();
-        assert_eq!(
-            empty.into_value(Tag::USER_COMMENT),
-            Ok(Value::Undefined(b"UNICODE\0".to_vec()))
-        );
+        for empty in [
+            &b"UNICODE\0"[..],
+            b"UNICODE\0\0\0",
+            b"UNICODE\0\xFF\xFE",
+            b"UNICODE\0\xFE\xFF\0\0",
+        ] {
+            let parsed =
+                EncodedText::parse(empty, ByteOrder::LittleEndian, UnicodeForm::Utf16).unwrap();
+            assert_eq!(
+                parsed.into_value(Tag::USER_COMMENT),
+                Ok(Value::Undefined(empty.to_vec()))
+            );
+        }
+        // A byte-order mark and an odd byte is not empty text.
+        let odd = EncodedText::parse(
+            b"UNICODE\0\xFF\xFE\x41",
+            ByteOrder::LittleEndian,
+            UnicodeForm::Utf16,
+        )
+        .unwrap();
+        assert_eq!(odd.into_value(Tag::USER_COMMENT), Err(ValueError::Invalid));
     }
 
     #[test]

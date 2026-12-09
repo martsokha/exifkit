@@ -70,6 +70,10 @@ impl<'a, I: Input> Text<'a, I> {
             if self.ended {
                 return Ok(None);
             }
+            // No text is read once the budget is spent.
+            if *self.budget == 0 {
+                return Err(Error::LimitExceeded(Limit::Metadata));
+            }
             self.refill()?;
         }
         if *self.budget == 0 {
@@ -207,6 +211,10 @@ impl<I: Input> Probe<'_, I> {
         range: Range<u64>,
         compressed: bool,
     ) -> Result<Profile<'_, I>> {
+        // Nothing is read, or inflated, once the budget is spent.
+        if self.budget == 0 {
+            return Err(Error::LimitExceeded(Limit::Metadata));
+        }
         let mut text = Text::new(self, range, compressed);
         // The empty line before the name, and the name.
         for _ in 0..2 {

@@ -7,7 +7,7 @@ use core::ops::Range;
 use super::Stream;
 use super::{Encoding, Input, Located, Slice, locate_in};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
 
 /// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
@@ -94,6 +94,16 @@ pub(crate) struct TiffBlock<'a> {
     pub(crate) start: Option<u64>,
 }
 
+impl TiffBlock<'_> {
+    /// The block, owning its bytes.
+    fn into_owned(self) -> TiffBlock<'static> {
+        TiffBlock {
+            bytes: alloc::borrow::Cow::Owned(self.bytes.into_owned()),
+            start: self.start,
+        }
+    }
+}
+
 impl Located {
     /// Reads this Exif payload of `input`, whose length is `len` (if
     /// known), and turns it into a TIFF block. A payload cut short by the
@@ -104,7 +114,75 @@ impl Located {
     /// fails before it is read, a compressed one is decompressed as it is read,
     /// its output capped by `limit`, and any other is refused if it is stored
     /// in more bytes than a block of `max` takes (see [`Encoding::fits`]).
+    ///
+    /// A payload that turns out malformed gives way to its
+    /// [`fallback`](Located::fallback), if it has one and that reads, within
+    /// the same limits; the first error stands otherwise.
     pub(crate) fn read_tiff<'a>(
+        &self,
+        input: &'a mut impl Input,
+        len: Option<u64>,
+        limit: usize,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<TiffBlock<'a>>> {
+        #[cfg(feature = "png")]
+        if let Some(fallback) = self.fallback.as_deref() {
+            return self.read_or_fallback(fallback, input, len, limit, max, diagnostics);
+        }
+        self.read_one(input, len, limit, max, diagnostics)
+    }
+
+    /// [`Located::read_tiff`] for a payload with a `fallback`: read if this
+    /// one is malformed and the fallback reads as a TIFF block, its CRC
+    /// then checked; the first error stands otherwise.
+    #[cfg(feature = "png")]
+    fn read_or_fallback<'a>(
+        &self,
+        fallback: &super::png::Fallback,
+        input: &'a mut impl Input,
+        len: Option<u64>,
+        limit: usize,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<TiffBlock<'a>>> {
+        // A raw profile is decoded, so owned: the block borrows nothing,
+        // and the input is free for the fallback.
+        let mut first = Diagnostics::default();
+        let error = match self
+            .read_one(&mut *input, len, limit, max, &mut first)
+            .map(|block| block.map(TiffBlock::into_owned))
+        {
+            Err(error @ Error::Malformed { .. }) => error,
+            read => {
+                diagnostics.extend(first);
+                return read;
+            }
+        };
+        let mut second = Diagnostics::default();
+        let block = match fallback
+            .located
+            .read_one(&mut *input, len, limit, max, &mut second)
+            .map(|block| block.map(TiffBlock::into_owned))
+        {
+            // Only a TIFF block stands in: anything else, such as XMP a
+            // profile not told apart holds, leaves the first error.
+            Ok(Some(block)) if crate::tiff::Header::parse(&block.bytes).is_ok() => block,
+            _ => return Err(error),
+        };
+        if let Some(crc) = &fallback.crc {
+            crc.check(input, &mut second)?;
+        }
+        // Two Exif sources, the first unreadable.
+        if let Some(at) = self.exif.as_ref().map(|range| range.start) {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(at));
+        }
+        diagnostics.extend(second);
+        Ok(Some(block))
+    }
+
+    /// [`Located::read_tiff`] for this payload alone.
+    fn read_one<'a>(
         &self,
         input: &'a mut impl Input,
         len: Option<u64>,

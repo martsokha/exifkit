@@ -129,6 +129,11 @@ pub(crate) struct Located {
     pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
     pub(crate) encoding: Encoding,
+    /// Where else Exif may be, read if this payload turns out malformed: a
+    /// PNG's first Exif `Raw profile type APP1` beside the chosen
+    /// `Raw profile type exif`, whose header alone was checked.
+    #[cfg(feature = "png")]
+    pub(crate) fallback: Option<alloc::boxed::Box<png::Fallback>>,
 }
 
 /// Finds the Exif data in any [`Input`]. `scan` says whether a JPEG walk
@@ -227,6 +232,8 @@ impl Located {
             format,
             exif,
             encoding,
+            #[cfg(feature = "png")]
+            fallback: None,
         }
     }
 }

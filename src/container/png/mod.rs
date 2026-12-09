@@ -43,6 +43,17 @@ struct Chunk {
     data: Range<u64>,
 }
 
+impl Chunk {
+    /// The chunk with `stored`, its CRC as the file has it, if it has one.
+    fn crc(&self, stored: Option<u32>) -> Option<ChunkCrc> {
+        Some(ChunkCrc {
+            kind: self.kind,
+            data: self.data.clone(),
+            stored: stored?,
+        })
+    }
+}
+
 /// Telling raw profiles apart within one budget of text read, for one
 /// operation: made by [`Png::probe`], it reads the PNG's input, and every
 /// profile it decodes takes its text from the same budget, none read once
@@ -58,6 +69,57 @@ struct Probe<'a, I> {
     budget: usize,
 }
 
+/// A chunk's stored CRC, to check against its type and data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChunkCrc {
+    kind: [u8; 4],
+    data: Range<u64>,
+    stored: u32,
+}
+
+impl ChunkCrc {
+    /// Checks the chunk in `input` against its stored CRC, reporting a
+    /// mismatch as a warning. The chunk is read in fixed steps, so one of any
+    /// size is checked in bounded memory; one cut short (reported by the
+    /// walk) has no CRC to check.
+    pub(crate) fn check(
+        &self,
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<()> {
+        const STEP: u64 = 64 * 1024;
+        let mut crc = Crc32::new();
+        crc.update(&self.kind);
+        let len = self.data.end.saturating_sub(self.data.start);
+        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
+        let mut at = self.data.start;
+        while at < self.data.end {
+            let n = usize::try_from(self.data.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+            let step = buf.get_mut(..n).unwrap_or_default();
+            if !input.read_at(at, step)? {
+                return Ok(());
+            }
+            crc.update(step);
+            at = at.saturating_add(STEP);
+        }
+        if crc.finish() != self.stored {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(self.data.start));
+        }
+        Ok(())
+    }
+}
+
+/// Where else a PNG may keep Exif, read if the chosen
+/// `Raw profile type exif` turns out malformed: an Exif
+/// `Raw profile type APP1`, its CRC checked only once it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fallback {
+    /// The profile's payload.
+    pub(crate) located: Located,
+    /// Its chunk's stored CRC, if the file has one.
+    pub(crate) crc: Option<ChunkCrc>,
+}
+
 /// A raw profile noted by [`Png::locate_with_cap`]'s walk: the chunk, its
 /// stored CRC, and how to decode it.
 type Noted = (Chunk, Option<u32>, Encoding);
@@ -71,31 +133,10 @@ impl<I: Input> Png<'_, I> {
         crc: Option<u32>,
         diagnostics: &mut Diagnostics,
     ) -> Result<()> {
-        let Some(expected) = crc else {
-            return Ok(());
-        };
-        // Read in fixed steps, so a chunk of any size is checked in bounded
-        // memory, before (and whether or not) its payload is read.
-        const STEP: u64 = 64 * 1024;
-        let mut crc = Crc32::new();
-        crc.update(&chunk.kind);
-        let len = chunk.data.end.saturating_sub(chunk.data.start);
-        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
-        let mut at = chunk.data.start;
-        while at < chunk.data.end {
-            let n = usize::try_from(chunk.data.end.saturating_sub(at).min(STEP)).unwrap_or(0);
-            let step = buf.get_mut(..n).unwrap_or_default();
-            // A chunk cut short is reported by the walk; there is no CRC to check.
-            if !self.input.read_at(at, step)? {
-                return Ok(());
-            }
-            crc.update(step);
-            at = at.saturating_add(STEP);
+        match chunk.crc(crc) {
+            Some(crc) => crc.check(self.input, diagnostics),
+            None => Ok(()),
         }
-        if crc.finish() != expected {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(chunk.data.start));
-        }
-        Ok(())
     }
 
     /// Finds the Exif payload. `eXIf` wins over a legacy raw profile, and a
@@ -169,12 +210,10 @@ impl<I: Input> Png<'_, I> {
             }
             return Ok(Located::new(Format::Png, Some(range), Encoding::Raw));
         }
-        Ok(
-            match self.probe(cap).choose_profile(diagnostics, named, app1)? {
-                Some((range, encoding)) => Located::new(Format::Png, Some(range), encoding),
-                None => Located::new(Format::Png, None, Encoding::Raw),
-            },
-        )
+        Ok(self
+            .probe(cap)
+            .choose_profile(diagnostics, named, app1)?
+            .unwrap_or(Located::new(Format::Png, None, Encoding::Raw)))
     }
 
     /// The header of the chunk at `at`: its type and its data length. `None`
@@ -226,14 +265,18 @@ impl<I: Input> Png<'_, I> {
 impl<I: Input> Probe<'_, I> {
     /// Chooses among the raw profiles of a PNG with no `eXIf` chunk,
     /// decoding them in order, `named` (`Raw profile type exif`) first,
-    /// until one is chosen. Returns its payload's range and encoding, having
-    /// checked its CRC.
+    /// until one is chosen. Returns where its payload is, having checked its
+    /// CRC, with, for a `Raw profile type exif` (whose header alone was
+    /// checked), the first `Raw profile type APP1` told Exif within the same
+    /// budget (or not told apart by its end) as the
+    /// [`fallback`](Located::fallback), to read should the chosen one turn
+    /// out malformed.
     fn choose_profile(
         &mut self,
         diagnostics: &mut Diagnostics,
         named: Vec<Noted>,
         app1: Vec<Noted>,
-    ) -> Result<Option<(Range<u64>, Encoding)>> {
+    ) -> Result<Option<Located>> {
         let mut named = named.into_iter();
         // The first `Raw profile type exif` whose header is malformed.
         let mut malformed: Option<Noted> = None;
@@ -251,23 +294,37 @@ impl<I: Input> Probe<'_, I> {
                 diagnostics
                     .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
             }
-        } else {
-            for (chunk, crc, encoding) in app1 {
-                let exif = match self.app1_is_exif(&chunk, encoding) {
-                    Err(Error::LimitExceeded(_)) => true,
-                    exif => exif?,
-                };
-                if exif {
-                    chosen = Some((chunk, crc, encoding));
-                    break;
-                }
+        }
+        // The first APP1 profile told Exif: the choice without a named one,
+        // else the fallback should the named one turn out malformed.
+        let mut exif_app1 = None;
+        for (chunk, crc, encoding) in app1 {
+            let exif = match self.app1_is_exif(&chunk, encoding) {
+                Err(Error::LimitExceeded(_)) => true,
+                exif => exif?,
+            };
+            if exif {
+                exif_app1 = Some((chunk, crc, encoding));
+                break;
             }
         }
+        let fallback = if chosen.is_some() {
+            exif_app1.map(|(chunk, crc, encoding)| Fallback {
+                crc: chunk.crc(crc),
+                located: Located::new(Format::Png, Some(chunk.data), encoding),
+            })
+        } else {
+            chosen = exif_app1;
+            None
+        };
         let Some((chunk, crc, encoding)) = chosen.or(malformed) else {
             return Ok(None);
         };
         self.png.check_crc(&chunk, crc, diagnostics)?;
-        Ok(Some((chunk.data, encoding)))
+        Ok(Some(Located {
+            fallback: fallback.map(alloc::boxed::Box::new),
+            ..Located::new(Format::Png, Some(chunk.data), encoding)
+        }))
     }
 }
 
