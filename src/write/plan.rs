@@ -18,7 +18,7 @@ use crate::exif::Exif;
 use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type};
-use crate::value::{FromValue, Value};
+use crate::value::{FromValue, Value, reorder_undefined};
 
 /// Where an entry's value comes from.
 enum Data {
@@ -589,9 +589,12 @@ impl<'a> Plan<'a> {
                         continue;
                     }
                     // Unknown types cannot be written: their size is unknown.
-                    let Some((ty, count, bytes)) = entry.value().encode(order) else {
+                    let Some((ty, count, mut bytes)) = entry.value().encode(order) else {
                         continue;
                     };
+                    if ty == Type::Undefined {
+                        reorder_undefined(tag, &mut bytes, exif.byte_order(), order);
+                    }
                     // An unchanged value keeps its source offset, so anything
                     // that points into it (an embedded MakerNote, vendor data)
                     // stays valid.

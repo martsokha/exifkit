@@ -370,7 +370,7 @@ mod blocks {
 
     use crate::container::blocks::tests::*;
     use crate::container::png::crc32;
-    use crate::container::{BlockKind, blocks, strip};
+    use crate::container::{BlockKind, blocks, retain_blocks};
 
     fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
@@ -427,14 +427,14 @@ mod blocks {
                 Trailer
             ]
         );
-        let (out, removed) = strip(&data, rendering).unwrap();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
         assert_eq!(
             kinds(&removed),
             [Exif, Xmp, Text, app1, Time, PngChunk(*b"vpAg"), Trailer]
         );
         assert_clean(&out, rendering);
         assert!(out.ends_with(&chunk(b"IEND", &[])));
-        let (out, _) = strip(&data, with_exif).unwrap();
+        let (out, _) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&blocks(&out).unwrap()), [PngChunk(*b"gAMA"), Exif]);
     }
 }

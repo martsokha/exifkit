@@ -22,6 +22,33 @@ mod walk;
 ))]
 mod tests;
 
+/// When [`ExifReader`] reads a JPEG's image data, looking for an Exif
+/// segment after it.
+///
+/// Metadata usually comes before the scan, but an Exif APP1 segment may
+/// also follow it (or sit between the scans of a progressive JPEG), and
+/// other readers find it there. Such a segment is reported as
+/// [`DiagnosticKind::ExifAfterImageData`], and read if the file has no Exif
+/// before the scan. Looking for it means reading the whole file, which
+/// costs time in proportion to its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ImageDataScan {
+    /// Never: read only the marker headers before the scan. Fast on any
+    /// file, but misses an Exif segment after it.
+    Never,
+    /// Only when there is no Exif before the scan: a file with Exif in the
+    /// usual place is read as fast as with [`Never`](Self::Never), and one
+    /// with it only after the image data is still read. A second, later
+    /// segment in a file that has one before the scan goes unreported.
+    #[default]
+    WhenMissing,
+    /// Always, to report every Exif segment after the scan
+    /// ([`DiagnosticKind::ExifAfterImageData`],
+    /// [`DiagnosticKind::DuplicateExif`]) even when one comes before it.
+    Always,
+}
+
 /// Reads Exif data from image files, or from bare Exif blocks.
 ///
 /// It reads JPEG, TIFF, PNG, WebP and JPEG XL files, detecting the format,
@@ -46,7 +73,7 @@ pub struct ExifReader {
     pub(crate) strict: bool,
     pub(crate) limits: Limits,
     pub(crate) load_thumbnail: bool,
-    pub(crate) scan_image_data: bool,
+    pub(crate) scan_image_data: ImageDataScan,
 }
 
 impl ExifReader {
@@ -58,7 +85,7 @@ impl ExifReader {
             strict: false,
             limits: Limits::DEFAULT,
             load_thumbnail: true,
-            scan_image_data: true,
+            scan_image_data: ImageDataScan::WhenMissing,
         }
     }
 
@@ -85,21 +112,11 @@ impl ExifReader {
         self
     }
 
-    /// Look for a JPEG's Exif segment past the start of the image data, up
-    /// to EOI. Default: `true`.
-    ///
-    /// Metadata usually comes before the scan, but an Exif APP1 segment may
-    /// also follow it (or sit between the scans of a progressive JPEG), and
-    /// other readers find it there. Such a segment is reported as
-    /// [`DiagnosticKind::ExifAfterImageData`],
-    /// and read if the file has no Exif before the scan.
-    ///
-    /// Finding it means reading the whole file. Set this to `false` to read
-    /// only the marker headers before the scan, which keeps
-    /// [`ExifReader::read_from`] fast on large files but misses such a
-    /// segment. Other formats ignore it.
+    /// When to look for a JPEG's Exif segment past the start of the image
+    /// data, up to EOI. Default: [`ImageDataScan::WhenMissing`]. Other
+    /// formats ignore it.
     #[must_use]
-    pub const fn scan_image_data(mut self, scan: bool) -> Self {
+    pub const fn scan_image_data(mut self, scan: ImageDataScan) -> Self {
         self.scan_image_data = scan;
         self
     }

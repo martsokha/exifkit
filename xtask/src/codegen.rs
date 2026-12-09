@@ -105,7 +105,7 @@ fn render_table(table: &Table) -> String {
     line(w, "use crate::ifd::IfdKind;");
     line(
         w,
-        "use crate::tag::{Category, Count, Namespace, Origin, Role, Tag, TagInfo, Version};",
+        "use crate::tag::{Category, Count, Layout, Namespace, Origin, Rank, Role, Tag, TagInfo, Unit, Version};",
     );
     line(w, "use crate::tiff::Type;");
     line(w, "");
@@ -192,6 +192,15 @@ fn render_info(w: &mut String, tag: &Tag) {
         Ok(Some((major, minor))) => format!("Some(Version::new({major}, {minor}))"),
         _ => "None".to_owned(),
     };
+    let layout = tag
+        .layout
+        .map_or("None".to_owned(), |l| format!("Some(Layout::{l:?})"));
+    let rank = tag
+        .rank
+        .map_or("None".to_owned(), |r| format!("Some(Rank::{r:?})"));
+    let unit = tag
+        .unit
+        .map_or("None".to_owned(), |u| format!("Some(Unit::{u:?})"));
     let values = tag
         .enum_name
         .as_ref()
@@ -201,7 +210,7 @@ fn render_info(w: &mut String, tag: &Tag) {
         w,
         "TagInfo {{ tag: Tag::{}, name: {:?}, alias: {alias}, ifd: {}, types: &[{}], \
          count: {count}, role: {role}, origin: Origin::{:?}, since: {since}, \
-         category: Category::{:?}, personal: {}, values: {values} }},",
+         category: Category::{:?}, personal: {}, rank: {rank}, unit: {unit}, layout: {layout}, values: {values} }},",
         tag.const_name(),
         tag.name,
         ifd_kind(tag.ifd()),
@@ -230,20 +239,48 @@ fn render_enums(table: &Table) -> String {
             .iter()
             .filter(|t| t.enum_name.as_deref() == Some(e.name.as_str()))
             .collect();
-        render_enum(w, e, &users);
+        let part_of = e.part_of.as_ref().map(|part| {
+            let tag = table
+                .tags
+                .iter()
+                .find(|t| t.name == part.tag)
+                .expect("validated");
+            (tag, part.field.as_str())
+        });
+        render_enum(w, e, &users, part_of);
     }
     out
 }
 
-fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
+fn render_enum(w: &mut String, e: &Enum, users: &[&Tag], part_of: Option<(&Tag, &str)>) {
     let links: Vec<String> = users
         .iter()
         .map(|t| format!("[`Tag::{0}`](crate::tag::Tag::{0})", t.const_name()))
         .collect();
     let name = &e.name;
+    // A field may be a byte; a tag's values are SHORTs.
+    let int = if e.part_of.as_ref().is_some_and(|p| p.bits == Some(8)) {
+        "u8"
+    } else {
+        "u16"
+    };
     line(w, "");
     // One rendered line in the module index; the tags follow below.
     match users {
+        [] => {
+            let (tag, field) = part_of.expect("validated: an unused enum is a field's");
+            let _ = writeln!(
+                w,
+                "/// Values of the {field} in a `{}` value, undefined ones included.",
+                tag.name
+            );
+            line(w, "///");
+            let _ = writeln!(
+                w,
+                "/// Part of [`Tag::{0}`](crate::tag::Tag::{0}).",
+                tag.const_name()
+            );
+        }
         [tag] => {
             let _ = writeln!(
                 w,
@@ -288,7 +325,7 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
     // As the number the tag holds: stable when a variant is renamed.
     line(
         w,
-        "#[cfg_attr(feature = \"serde\", serde(from = \"u16\", into = \"u16\"))]",
+        &format!("#[cfg_attr(feature = \"serde\", serde(from = \"{int}\", into = \"{int}\"))]"),
     );
     line(w, "#[non_exhaustive]");
     let _ = writeln!(w, "pub enum {name} {{");
@@ -300,15 +337,15 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
     line(w, "///");
     line(
         w,
-        "/// Build it with [`Self::from_u16`] so defined values stay canonical.",
+        &format!("/// Build it with [`Self::from_{int}`] so defined values stay canonical."),
     );
-    line(w, "Other(u16),");
+    let _ = writeln!(w, "Other({int}),");
     line(w, "}");
     line(w, "");
 
     let _ = writeln!(w, "impl {name} {{");
     line(w, "/// Defined values with their descriptions.");
-    line(w, "pub const VALUES: &'static [(u16, &'static str)] = &[");
+    let _ = writeln!(w, "pub const VALUES: &'static [({int}, &'static str)] = &[");
     for v in &e.values {
         let _ = writeln!(w, "({}, {:?}),", v.value, v.desc);
     }
@@ -319,7 +356,7 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
         "/// Converts a raw value. Undefined values become [`Self::Other`].",
     );
     line(w, "#[must_use]");
-    line(w, "pub const fn from_u16(value: u16) -> Self {");
+    let _ = writeln!(w, "pub const fn from_{int}(value: {int}) -> Self {{");
     line(w, "match value {");
     for v in &e.values {
         let _ = writeln!(w, "{} => Self::{},", v.value, v.variant);
@@ -330,7 +367,7 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
     line(w, "");
     line(w, "/// Returns the raw value.");
     line(w, "#[must_use]");
-    line(w, "pub const fn to_u16(self) -> u16 {");
+    let _ = writeln!(w, "pub const fn to_{int}(self) -> {int} {{");
     line(w, "match self {");
     for v in &e.values {
         let _ = writeln!(w, "Self::{} => {},", v.variant, v.value);
@@ -360,36 +397,39 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
 
     let _ = writeln!(
         w,
-        "impl From<u16> for {name} {{ fn from(value: u16) -> Self {{ Self::from_u16(value) }} }}"
+        "impl From<{int}> for {name} {{ fn from(value: {int}) -> Self {{ Self::from_{int}(value) }} }}"
     );
     line(w, "");
     let _ = writeln!(
         w,
-        "impl From<{name}> for u16 {{ fn from(value: {name}) -> Self {{ value.to_u16() }} }}"
+        "impl From<{name}> for {int} {{ fn from(value: {name}) -> Self {{ value.to_{int}() }} }}"
     );
     line(w, "");
-    line(
-        w,
-        "/// Converts a single BYTE, SHORT, LONG or UNDEFINED value.",
-    );
-    let _ = writeln!(w, "impl FromValue for {name} {{");
-    line(
-        w,
-        "fn from_value(value: &Value) -> Result<Self, ValueError> { u16::from_value(value).map(Self::from_u16) }",
-    );
-    line(w, "}");
-    line(w, "");
-    line(
-        w,
-        "/// Converts to the tag's integer type; [`Exif::set`](crate::Exif::set) checks the value is defined.",
-    );
-    let _ = writeln!(w, "impl IntoValue for {name} {{");
-    line(
-        w,
-        "fn into_value(self, tag: Tag) -> Result<Value, ValueError> { self.to_u16().into_value(tag) }",
-    );
-    line(w, "}");
-    line(w, "");
+    // A field's values are not a tag's: no conversions from or to one.
+    if part_of.is_none() {
+        line(
+            w,
+            "/// Converts a single BYTE, SHORT, LONG or UNDEFINED value.",
+        );
+        let _ = writeln!(w, "impl FromValue for {name} {{");
+        line(
+            w,
+            "fn from_value(value: &Value) -> Result<Self, ValueError> { u16::from_value(value).map(Self::from_u16) }",
+        );
+        line(w, "}");
+        line(w, "");
+        line(
+            w,
+            "/// Converts to the tag's integer type; [`Exif::set`](crate::Exif::set) checks the value is defined.",
+        );
+        let _ = writeln!(w, "impl IntoValue for {name} {{");
+        line(
+            w,
+            "fn into_value(self, tag: Tag) -> Result<Value, ValueError> { self.to_u16().into_value(tag) }",
+        );
+        line(w, "}");
+        line(w, "");
+    }
     let _ = writeln!(w, "impl fmt::Display for {name} {{");
     line(
         w,
@@ -397,7 +437,7 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag]) {
     );
     line(w, "match self.description() {");
     line(w, "Some(desc) => f.write_str(desc),");
-    line(w, "None => write!(f, \"Unknown ({})\", self.to_u16()),");
+    let _ = writeln!(w, "None => write!(f, \"Unknown ({{}})\", self.to_{int}()),");
     line(w, "}");
     line(w, "}");
     line(w, "}");

@@ -11,6 +11,7 @@ use super::{Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
 
 const SOI: [u8; 2] = [0xFF, 0xD8];
@@ -32,18 +33,19 @@ const SCAN_BLOCK: usize = 64 * 1024;
 
 /// Finds the TIFF block in the first Exif APP1 segment.
 ///
-/// With `scan_image_data` the walk goes on past the scan (see [`Walk`]): an
-/// Exif APP1 there is reported as [`DiagnosticKind::ExifAfterImageData`]
-/// and used only if there is no Exif before the scan. Every Exif APP1 after
-/// the first is reported as [`DiagnosticKind::DuplicateExif`].
+/// As `scan` says (see [`ImageDataScan`]), the walk goes on past the scan
+/// (see [`Walk`]): an Exif APP1 there is reported as
+/// [`DiagnosticKind::ExifAfterImageData`] and used only if there is no Exif
+/// before the scan. Every Exif APP1 after the first is reported as
+/// [`DiagnosticKind::DuplicateExif`].
 pub(super) fn locate(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
-    scan_image_data: bool,
+    scan: ImageDataScan,
 ) -> Result<Option<Range<u64>>> {
     let file_len = input.len()?;
     let mut found: Option<Range<u64>> = None;
-    let mut walk = Walk::new(input, scan_image_data);
+    let mut walk = Walk::new(input, scan != ImageDataScan::Never);
     while let Some(segment) = walk.next().transpose()? {
         let Some(exif) = segment.exif else {
             continue;
@@ -64,6 +66,10 @@ pub(super) fn locate(
             range.end = file_len.max(range.start);
         }
         if found.is_none() {
+            // Found before the scan: the image data need not be read.
+            if scan == ImageDataScan::WhenMissing && !segment.after_scan {
+                walk.scan_image_data = false;
+            }
             found = Some(range);
         } else {
             diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(segment.start));
@@ -900,9 +906,9 @@ impl Container for Jpeg {
     fn locate(
         input: &mut impl Input,
         diagnostics: &mut Diagnostics,
-        scan_image_data: bool,
+        scan: ImageDataScan,
     ) -> Result<Located> {
-        locate(input, diagnostics, scan_image_data).map(|exif| Located::raw(Format::Jpeg, exif))
+        locate(input, diagnostics, scan).map(|exif| Located::raw(Format::Jpeg, exif))
     }
 
     fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
@@ -933,7 +939,11 @@ impl Container for Jpeg {
     /// patched for what the cut moves, as a write patches them. They are
     /// found among the listed blocks, so only they are read; the file is
     /// not walked again.
-    fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+    fn remove_blocks(
+        input: &mut impl Input,
+        listed: &[Block],
+        removed: &[Block],
+    ) -> Result<Pieces> {
         let len = input.known_len()?;
         // Where the cut shrinks the file before EOI: each removed block, but
         // one inside a block already counted, or the trailer after EOI.

@@ -15,20 +15,29 @@ use core::fmt;
 
 use crate::tiff::{ByteOrder, Type};
 
+pub mod apex;
 mod datetime;
+mod development;
 #[cfg(feature = "serde")]
 mod floats;
 mod gps;
 #[cfg(feature = "jiff")]
 mod jiff;
+mod learning;
+mod reorder;
 mod set;
 mod text;
+mod units;
 
 pub use self::datetime::{DateTime, Offset, SubSec};
+pub use self::development::DevelopmentType;
 pub use self::gps::{Altitude, AltitudeDatum, Gps};
+pub use self::learning::LearningPolicy;
+pub(crate) use self::reorder::reorder as reorder_undefined;
 pub use self::set::IntoValue;
 pub(crate) use self::set::needs_v3;
 pub use self::text::{Copyright, EncodedText, TextEncoding};
+pub(crate) use self::units::write as write_in_unit;
 
 /// An unsigned rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -455,6 +464,18 @@ fn single<T: Copy>(values: &[T]) -> Result<T, ValueError> {
 }
 
 impl Value {
+    /// A single rational or signed rational as `f64`.
+    ///
+    /// Fails with [`ValueError::Invalid`] for a zero denominator.
+    pub(crate) fn real(&self) -> Result<f64, ValueError> {
+        match self {
+            Self::Rational(_) => Rational::from_value(self)?.to_f64(),
+            Self::SRational(_) => SRational::from_value(self)?.to_f64(),
+            _ => return Err(self.wrong_type()),
+        }
+        .ok_or(ValueError::Invalid)
+    }
+
     /// The error for a value of a type a conversion does not take.
     fn wrong_type(&self) -> ValueError {
         ValueError::WrongType { found: self.ty() }

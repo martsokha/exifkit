@@ -7,6 +7,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod edit;
 mod error;
 mod exif;
 mod limits;
@@ -21,9 +22,10 @@ pub mod tag;
 pub mod tiff;
 pub mod value;
 
+pub use crate::edit::ImageEdit;
 pub use crate::error::{Error, Result};
 pub use crate::exif::Exif;
 pub use crate::limits::Limits;
-pub use crate::read::ExifReader;
+pub use crate::read::{ExifReader, ImageDataScan};
 pub use crate::strip::Strip;
 pub use crate::write::{ExifWriter, MakerNotePolicy};

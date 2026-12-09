@@ -114,11 +114,11 @@ const PNG_RENDERING: &[&[u8; 4]] = &[
 impl BlockKind {
     /// Whether the image needs this block to render as intended.
     ///
-    /// These are the blocks [`strip`] keeps: the ICC profile, JPEG JFIF
+    /// These are the blocks [`retain_blocks`] keeps: the ICC profile, JPEG JFIF
     /// (without its thumbnail) and Adobe segments, and the PNG chunks for
     /// transparency, color, pixel size and animation (`tRNS gAMA cHRM sRGB
     /// sBIT bKGD pHYs cICP mDCv cLLi acTL fcTL fdAT`). Exif is not among
-    /// them, though it holds the orientation; see [`strip`].
+    /// them, though it holds the orientation; see [`retain_blocks`].
     #[must_use]
     pub fn is_rendering(&self) -> bool {
         match self {
@@ -141,7 +141,7 @@ impl BlockKind {
 /// - **TIFF:** the XMP, IPTC, Photoshop and ICC tags of every page, the
 ///   Exif IFD and the SubIFDs, and the Exif and GPS IFDs.
 ///
-/// Everything [`strip`] can remove is listed, so checking that a file has
+/// Everything [`retain_blocks`] can remove is listed, so checking that a file has
 /// nothing left but rendering blocks (and Exif, if kept) is a check of this
 /// list:
 ///
@@ -206,12 +206,12 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// ```no_run
 /// # fn main() -> exifkit::Result<()> {
 /// # let data = std::fs::read("photo.jpg")?;
-/// use exifkit::container::{BlockKind, strip};
+/// use exifkit::container::{BlockKind, retain_blocks};
 ///
 /// // Everything but what the image needs to render.
-/// let (clean, removed) = strip(&data, |block| block.kind.is_rendering())?;
+/// let (clean, removed) = retain_blocks(&data, |block| block.kind.is_rendering())?;
 /// // The same, keeping Exif.
-/// let (clean, removed) = strip(&data, |block| {
+/// let (clean, removed) = retain_blocks(&data, |block| {
 ///     block.kind.is_rendering() || block.kind == BlockKind::Exif
 /// })?;
 /// # Ok(())
@@ -257,7 +257,10 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// As [`blocks`], plus [`Error::Unsupported`](crate::Error::Unsupported) for a TIFF file whose Exif
 /// or GPS IFD `keep` would remove, or that the rewrite cannot keep whole,
 /// and the errors of reading and writing a TIFF file's metadata.
-pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, Vec<Block>)> {
+pub fn retain_blocks(
+    data: &[u8],
+    keep: impl FnMut(&Block) -> bool,
+) -> Result<(Vec<u8>, Vec<Block>)> {
     let mut input = Slice(data);
     let (removed, pieces) = plan_strip(&mut input, keep)?;
     Ok((pieces.to_vec(&mut input)?, removed))
@@ -266,7 +269,7 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 /// Removes every metadata block that `keep` rejects, between two streams.
 ///
 /// The file read from `src` is written to `dst` without those blocks, as
-/// [`strip`] would, and the removed blocks are returned.
+/// [`retain_blocks`] would, and the removed blocks are returned.
 ///
 /// Only what planning the cut needs is read: what [`blocks_from`] reads,
 /// and the fill bytes before a JPEG's MPF markers. The rest is copied
@@ -277,10 +280,10 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 ///
 /// # Errors
 ///
-/// As [`strip`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error, `dst`
+/// As [`retain_blocks`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error, `dst`
 /// may hold a partial file.
 #[cfg(feature = "std")]
-pub fn strip_stream<R, W>(
+pub fn retain_blocks_stream<R, W>(
     src: R,
     mut dst: W,
     keep: impl FnMut(&Block) -> bool,
@@ -336,7 +339,7 @@ fn plan_strip(
         pieces.copy(0..len);
         return Ok((removed, pieces));
     }
-    let pieces = dispatch!(format, C => C::strip(input, &listed, &removed))?;
+    let pieces = dispatch!(format, C => C::remove_blocks(input, &listed, &removed))?;
     Ok((removed, pieces))
 }
 
@@ -392,7 +395,7 @@ pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)
 #[cfg(feature = "jpeg")]
 const JFIF_SEGMENT_LEN: u16 = 16;
 
-/// Helpers for the format modules' tests of [`blocks`] and [`strip`].
+/// Helpers for the format modules' tests of [`blocks`] and [`retain_blocks`].
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

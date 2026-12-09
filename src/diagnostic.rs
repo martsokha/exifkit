@@ -15,6 +15,7 @@ use crate::tiff::Type;
 /// How serious a [`Diagnostic`] is: whether data may be wrong or missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
@@ -58,6 +59,10 @@ pub enum DiagnosticKind {
     DuplicateTag,
     /// A UTF-8 value is not valid UTF-8.
     InvalidUtf8,
+    /// A value breaks a rule of its tag's definition (for example a
+    /// `LearningOptOutIn` whose first set is not for all usages). The value
+    /// is kept as stored.
+    InvalidValue,
     /// An IFD runs past the end of the data. The entries that fit are kept.
     Truncated,
     /// An IFD offset is out of bounds. The IFD is missing.
@@ -109,6 +114,7 @@ impl DiagnosticKind {
             | Self::UnsortedEntries
             | Self::DuplicateTag
             | Self::InvalidUtf8
+            | Self::InvalidValue
             | Self::DuplicateExif
             | Self::NonStandardExifHeader
             | Self::ExifAfterImageData
@@ -149,6 +155,7 @@ impl DiagnosticKind {
             Self::UnsortedEntries => "IFD entries not sorted",
             Self::DuplicateTag => "duplicate tag",
             Self::InvalidUtf8 => "invalid UTF-8",
+            Self::InvalidValue => "value breaks its tag's definition",
             Self::Truncated => "truncated IFD",
             Self::InvalidIfdOffset => "IFD offset out of bounds",
             Self::CorruptIfd => "corrupt IFD",

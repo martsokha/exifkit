@@ -28,6 +28,21 @@ pub enum ByteOrder {
 }
 
 impl ByteOrder {
+    /// The other byte order.
+    ///
+    /// ```
+    /// use exifkit::tiff::ByteOrder;
+    ///
+    /// assert_eq!(ByteOrder::LittleEndian.opposite(), ByteOrder::BigEndian);
+    /// ```
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::LittleEndian => Self::BigEndian,
+            Self::BigEndian => Self::LittleEndian,
+        }
+    }
+
     /// Decodes a `u16` stored in this byte order.
     #[must_use]
     pub const fn u16(self, bytes: [u8; 2]) -> u16 {

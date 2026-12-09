@@ -29,18 +29,20 @@ use crate::error::Error;
 use crate::error::Result;
 #[cfg(feature = "container")]
 use crate::exif::Exif;
+#[cfg(feature = "container")]
+use crate::read::ImageDataScan;
 
 /// What every container format does. Each reads the input's length itself
 /// ([`InputExt::known_len`]) where it needs it.
 #[cfg(feature = "container")]
 pub(crate) trait Container {
     /// Where the Exif payload is, and how it is stored. Non-fatal problems
-    /// go to `diagnostics`. `scan_image_data` lets a JPEG walk go on past
+    /// go to `diagnostics`. `scan` says whether a JPEG walk goes on past
     /// the scan; other formats ignore it.
     fn locate(
         input: &mut impl Input,
         diagnostics: &mut Diagnostics,
-        scan_image_data: bool,
+        scan: ImageDataScan,
     ) -> Result<Located>;
 
     /// Plans the file with its Exif payload replaced by the TIFF block
@@ -51,7 +53,11 @@ pub(crate) trait Container {
     /// old payload, builds the new block against it (so it is a minimal
     /// diff), and plans the splice.
     fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
-        let located = Self::locate(input, &mut Diagnostics::default(), true)?;
+        let located = Self::locate(
+            input,
+            &mut Diagnostics::default(),
+            ImageDataScan::WhenMissing,
+        )?;
         let tiff = options.block_for(exif, input, &located)?;
         Self::plan(input, Some(&tiff))
     }
@@ -71,7 +77,11 @@ pub(crate) trait Container {
 
     /// Plans the file without the `removed` blocks, out of the `listed` ones
     /// [`Self::blocks`] gave. The default cuts them out byte for byte.
-    fn strip(input: &mut impl Input, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+    fn remove_blocks(
+        input: &mut impl Input,
+        _listed: &[Block],
+        removed: &[Block],
+    ) -> Result<Pieces> {
         Ok(super::blocks::cut(removed, input.known_len()?, Vec::new()))
     }
 

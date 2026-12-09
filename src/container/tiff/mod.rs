@@ -14,6 +14,7 @@ use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
+use crate::read::ImageDataScan;
 use crate::tag::Tag;
 use crate::tiff::{Header, Paged, View};
 use crate::{ExifReader, ExifWriter};
@@ -23,7 +24,7 @@ pub(crate) struct Tiff;
 
 impl Container for Tiff {
     /// The whole file is the TIFF block.
-    fn locate(input: &mut impl Input, _: &mut Diagnostics, _: bool) -> Result<Located> {
+    fn locate(input: &mut impl Input, _: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         let len = input.len()?.ok_or(Error::Unsupported {
             what: "TIFF stream of unknown length",
         })?;
@@ -81,7 +82,11 @@ impl Container for Tiff {
     /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
     /// removed from the model, and the file is rewritten as [`Tiff::write`]
     /// does.
-    fn strip(input: &mut impl Input, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+    fn remove_blocks(
+        input: &mut impl Input,
+        listed: &[Block],
+        removed: &[Block],
+    ) -> Result<Pieces> {
         let len = input.known_len()?;
         addressable(len)?;
         let paged = Paged::new(input, len);

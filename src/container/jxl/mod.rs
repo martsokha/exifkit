@@ -12,6 +12,7 @@ use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 
 /// The 12-byte signature box that starts the container form.
 const SIGNATURE: [u8; 12] = *b"\0\0\0\x0CJXL \r\n\x87\n";
@@ -449,7 +450,11 @@ impl<I: Input> std::io::Read for RangeReader<'_, I> {
 pub(crate) struct Jxl;
 
 impl Container for Jxl {
-    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+    fn locate(
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        _: ImageDataScan,
+    ) -> Result<Located> {
         locate(input, diagnostics)
     }
 

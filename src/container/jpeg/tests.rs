@@ -21,10 +21,10 @@ mod locate {
     }
 
     fn find(data: &[u8]) -> (Option<Range<u64>>, Diagnostics) {
-        find_with(data, true)
+        find_with(data, ImageDataScan::Always)
     }
 
-    fn find_with(data: &[u8], scan: bool) -> (Option<Range<u64>>, Diagnostics) {
+    fn find_with(data: &[u8], scan: ImageDataScan) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
         let found = locate(&mut Slice(data), &mut diagnostics, scan).unwrap();
         (found, diagnostics)
@@ -107,7 +107,9 @@ mod locate {
             assert_eq!(&data[range.start as usize..range.end as usize], &EXIF[6..]);
             assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
             assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
-            let (found, diagnostics) = find_with(&data, false);
+            // With nothing before the scan, the default looks past it too.
+            assert_eq!(find_with(&data, ImageDataScan::WhenMissing).0, Some(range));
+            let (found, diagnostics) = find_with(&data, ImageDataScan::Never);
             assert_eq!(found, None);
             assert!(diagnostics.is_empty());
         }
@@ -124,6 +126,31 @@ mod locate {
         assert_eq!(found.map(|r| r.start), Some(12));
         assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
         assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+        // The default stops at the scan once it has Exif: the same block,
+        // the later one unreported.
+        let (found, diagnostics) = find_with(&data, ImageDataScan::WhenMissing);
+        assert_eq!(found.map(|r| r.start), Some(12));
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn the_default_does_not_read_the_image_data_of_a_file_with_exif() {
+        let mut data = SOI.to_vec();
+        data.extend(segment(APP1, EXIF));
+        data.extend_from_slice(&[0xFF, SOS, 0, 2]);
+        data.resize(data.len() + (1 << 20), 0x11);
+        data.extend_from_slice(&[0xFF, EOI]);
+        let read = |scan| {
+            let mut input = Counting {
+                data: Slice(&data),
+                read: 0,
+            };
+            let found = locate(&mut input, &mut Diagnostics::default(), scan).unwrap();
+            assert!(found.is_some());
+            input.read
+        };
+        assert!(read(ImageDataScan::WhenMissing) < 1024);
+        assert!(read(ImageDataScan::Always) > 1 << 20);
     }
 
     /// [`next_marker`] over `data` from `from`, with a fresh block.
@@ -174,7 +201,7 @@ mod locate {
         };
         let mut diagnostics = Diagnostics::default();
         assert!(
-            locate(&mut input, &mut diagnostics, true)
+            locate(&mut input, &mut diagnostics, ImageDataScan::Always)
                 .unwrap()
                 .is_some()
         );
@@ -567,7 +594,7 @@ mod blocks {
     use alloc::vec::Vec;
 
     use crate::container::blocks::tests::*;
-    use crate::container::{Block, BlockKind, blocks, strip};
+    use crate::container::{Block, BlockKind, blocks, retain_blocks};
 
     fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0xFF, marker];
@@ -650,7 +677,7 @@ mod blocks {
         assert!(found[0].range.start < found[1].range.start);
         assert_eq!(found[0].range.end, found[1].range.end);
 
-        let (out, removed) = strip(&data, rendering).unwrap();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
         assert_eq!(kinds(&removed), [JfifThumbnail, Jfxx]);
         let mut bare = header.to_vec();
         bare.extend_from_slice(&[0, 0]);
@@ -668,7 +695,8 @@ mod blocks {
         without.extend_from_slice(&[0xFF, 0xD9]);
         for keep_thumbnail in [true, false] {
             let (out, removed) =
-                strip(&data, |block| block.kind == JfifThumbnail && keep_thumbnail).unwrap();
+                retain_blocks(&data, |block| block.kind == JfifThumbnail && keep_thumbnail)
+                    .unwrap();
             assert_eq!(kinds(&removed), [Jfif, JfifThumbnail, Jfxx]);
             assert_eq!(out, without);
         }
@@ -678,7 +706,7 @@ mod blocks {
     fn strips_all_but_rendering_blocks() {
         let data = sample();
         for (keep, keeps_exif) in [(rendering as fn(&Block) -> bool, false), (with_exif, true)] {
-            let (out, removed) = strip(&data, keep).unwrap();
+            let (out, removed) = retain_blocks(&data, keep).unwrap();
             assert_clean(&out, keep);
             assert!(removed.iter().all(|block| !keep(block)));
             let removed_len: u64 = removed.iter().map(|b| b.range.end - b.range.start).sum();
@@ -695,8 +723,8 @@ mod blocks {
             );
         }
         // Nothing left to remove: the file comes back as it was.
-        let (out, _) = strip(&data, rendering).unwrap();
-        assert_eq!(strip(&out, rendering).unwrap(), (out, vec![]));
+        let (out, _) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(retain_blocks(&out, rendering).unwrap(), (out, vec![]));
     }
 
     #[test]
@@ -713,7 +741,7 @@ mod blocks {
         data.extend_from_slice(&[0xFF, 0xD9]);
         let mut answers = [false, true, false].into_iter();
         let mut seen = Vec::new();
-        let (_, removed) = strip(&data, |block| {
+        let (_, removed) = retain_blocks(&data, |block| {
             seen.push(block.kind);
             answers.next().unwrap()
         })
@@ -739,7 +767,7 @@ mod blocks {
         use BlockKind::*;
         let data = with_secondary(&[super::splice::mpf(1000)]);
         // Keeping MPF but not the images it indexes: MPF goes too.
-        let (out, removed) = strip(&data, |block| block.kind != Trailer).unwrap();
+        let (out, removed) = retain_blocks(&data, |block| block.kind != Trailer).unwrap();
         assert_eq!(kinds(&removed), [Mpf, Trailer]);
         assert!(blocks(&out).unwrap().is_empty());
     }
@@ -754,21 +782,21 @@ mod blocks {
         // A comment after MPF: the secondary image moves closer, and the
         // primary image shrinks.
         let data = with_secondary(&[mpf(1000), comment.clone()]);
-        let (out, removed) = strip(&data, |block| block.kind != Comment).unwrap();
+        let (out, removed) = retain_blocks(&data, |block| block.kind != Comment).unwrap();
         assert_eq!(kinds(&removed), [Comment]);
         assert_eq!(mpf_fields(&out), (PRIMARY - cut, 1000 - cut));
         assert_eq!(out.len(), data.len() - cut as usize);
         // A comment before MPF: the offset stays, the primary image shrinks.
         let data = with_secondary(&[comment.clone(), mpf(1000)]);
-        let (out, _) = strip(&data, |block| block.kind != Comment).unwrap();
+        let (out, _) = retain_blocks(&data, |block| block.kind != Comment).unwrap();
         assert_eq!(mpf_fields(&out), (PRIMARY - cut, 1000));
         // Fill bytes before the MPF marker: it is still found and patched.
         let data = with_secondary(&[[&[0xFF, 0xFF][..], &mpf(1000)].concat(), comment.clone()]);
-        let (out, _) = strip(&data, |block| block.kind != Comment).unwrap();
+        let (out, _) = retain_blocks(&data, |block| block.kind != Comment).unwrap();
         assert_eq!(mpf_fields(&out), (PRIMARY - cut, 1000 - cut));
         // Nothing cut before EOI: copied as it is.
         let data = with_secondary(&[mpf(1000)]);
-        let (out, removed) = strip(&data, |_| true).unwrap();
+        let (out, removed) = retain_blocks(&data, |_| true).unwrap();
         assert!(removed.is_empty());
         assert_eq!(out, data);
     }
@@ -811,8 +839,10 @@ mod blocks {
             read: 0,
         };
         let mut out = Vec::new();
-        crate::container::strip_stream(&mut src, &mut out, |b| b.kind != BlockKind::Comment)
-            .unwrap();
+        crate::container::retain_blocks_stream(&mut src, &mut out, |b| {
+            b.kind != BlockKind::Comment
+        })
+        .unwrap();
         assert_eq!(out.len(), data.len() - segment(0xFE, b"a comment").len());
         assert!(src.read < data.len() * 5 / 2, "read {} bytes", src.read);
     }
@@ -828,7 +858,8 @@ mod blocks {
         let data = with_secondary(&[mpf(1000), mpf(1000), comment.clone()]);
         let listed = blocks(&data).unwrap();
         let first = listed[0].range.clone();
-        let (out, removed) = strip(&data, |b| b.range != first && b.kind != Comment).unwrap();
+        let (out, removed) =
+            retain_blocks(&data, |b| b.range != first && b.kind != Comment).unwrap();
         assert_eq!(kinds(&removed), [Mpf, Comment]);
         let (first, cut) = ((first.end - first.start) as u32, comment.len() as u32);
         assert_eq!(mpf_fields(&out), (PRIMARY - first - cut, 1000 - cut));
@@ -842,7 +873,7 @@ mod blocks {
         // A comment between two MPF segments: the first's secondary image
         // moves closer, the second's does not; both see the primary shrink.
         let data = with_secondary(&[mpf(1000), comment.clone(), mpf(1000)]);
-        let (out, _) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        let (out, _) = retain_blocks(&data, |b| b.kind != BlockKind::Comment).unwrap();
         assert_eq!(
             all_mpf_fields(&out),
             [(PRIMARY - cut, 1000 - cut), (PRIMARY - cut, 1000)]
@@ -886,7 +917,7 @@ mod blocks {
         let comment = segment(0xFE, b"a comment");
         let filled = [vec![0xFF; 1000], mpf(1000)].concat();
         let data = with_secondary(&[filled, comment.clone()]);
-        let (out, _) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        let (out, _) = retain_blocks(&data, |b| b.kind != BlockKind::Comment).unwrap();
         let cut = comment.len() as u32;
         assert_eq!(mpf_fields(&out), (PRIMARY - cut, 1000 - cut));
     }
@@ -903,7 +934,7 @@ mod blocks {
             .flat_map(|_| [mpf(u32::MAX / 2), comment.clone()])
             .collect();
         let data = with_secondary(&segments);
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Comment).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Comment).unwrap();
         assert_eq!(removed.len(), COUNT as usize);
         // The secondary-image offsets: the first segment's moves by every
         // comment, the last one's by the one after it. (The builder's
@@ -941,7 +972,7 @@ mod blocks {
             .collect();
         let mut input = Slice(&data);
         let len = input.known_len().unwrap();
-        let pieces = super::super::Jpeg::strip(&mut input, &listed, &removed).unwrap();
+        let pieces = super::super::Jpeg::remove_blocks(&mut input, &listed, &removed).unwrap();
         assert_eq!(pieces.held(), 0);
         // Written out, each segment is patched.
         let out = pieces.to_vec(&mut Slice(&data)).unwrap();

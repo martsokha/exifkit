@@ -3120,3 +3120,365 @@ impl fmt::Display for CompositeImage {
         }
     }
 }
+
+/// Values of the usage in a `LearningOptOutIn` value, undefined ones included.
+///
+/// Part of [`Tag::LEARNING_OPT_OUT_IN`](crate::tag::Tag::LEARNING_OPT_OUT_IN).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
+#[non_exhaustive]
+pub enum LearningUsage {
+    /// All / individual usage not specified (0).
+    All,
+    /// Non-generative AI/ML training (1).
+    NonGenerativeTraining,
+    /// Generative AI/ML training (2).
+    GenerativeTraining,
+    /// Data mining (3).
+    DataMining,
+    /// Input to a foundation model (inference) (4).
+    FoundationModelInput,
+    /// A value the spec does not define.
+    ///
+    /// Build it with [`Self::from_u16`] so defined values stay canonical.
+    Other(u16),
+}
+
+impl LearningUsage {
+    /// Defined values with their descriptions.
+    pub const VALUES: &'static [(u16, &'static str)] = &[
+        (0, "All / individual usage not specified"),
+        (1, "Non-generative AI/ML training"),
+        (2, "Generative AI/ML training"),
+        (3, "Data mining"),
+        (4, "Input to a foundation model (inference)"),
+    ];
+
+    /// Converts a raw value. Undefined values become [`Self::Other`].
+    #[must_use]
+    pub const fn from_u16(value: u16) -> Self {
+        match value {
+            0 => Self::All,
+            1 => Self::NonGenerativeTraining,
+            2 => Self::GenerativeTraining,
+            3 => Self::DataMining,
+            4 => Self::FoundationModelInput,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the raw value.
+    #[must_use]
+    pub const fn to_u16(self) -> u16 {
+        match self {
+            Self::All => 0,
+            Self::NonGenerativeTraining => 1,
+            Self::GenerativeTraining => 2,
+            Self::DataMining => 3,
+            Self::FoundationModelInput => 4,
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Returns the description, or `None` for an undefined value.
+    #[must_use]
+    pub const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::All => Some("All / individual usage not specified"),
+            Self::NonGenerativeTraining => Some("Non-generative AI/ML training"),
+            Self::GenerativeTraining => Some("Generative AI/ML training"),
+            Self::DataMining => Some("Data mining"),
+            Self::FoundationModelInput => Some("Input to a foundation model (inference)"),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<u16> for LearningUsage {
+    fn from(value: u16) -> Self {
+        Self::from_u16(value)
+    }
+}
+
+impl From<LearningUsage> for u16 {
+    fn from(value: LearningUsage) -> Self {
+        value.to_u16()
+    }
+}
+
+impl fmt::Display for LearningUsage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.description() {
+            Some(desc) => f.write_str(desc),
+            None => write!(f, "Unknown ({})", self.to_u16()),
+        }
+    }
+}
+
+/// Values of the intention in a `LearningOptOutIn` value, undefined ones included.
+///
+/// Part of [`Tag::LEARNING_OPT_OUT_IN`](crate::tag::Tag::LEARNING_OPT_OUT_IN).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
+#[non_exhaustive]
+pub enum LearningIntention {
+    /// Opt-out (0).
+    OptOut,
+    /// Opt-in (1).
+    OptIn,
+    /// Unspecified (2).
+    Unspecified,
+    /// A value the spec does not define.
+    ///
+    /// Build it with [`Self::from_u16`] so defined values stay canonical.
+    Other(u16),
+}
+
+impl LearningIntention {
+    /// Defined values with their descriptions.
+    pub const VALUES: &'static [(u16, &'static str)] =
+        &[(0, "Opt-out"), (1, "Opt-in"), (2, "Unspecified")];
+
+    /// Converts a raw value. Undefined values become [`Self::Other`].
+    #[must_use]
+    pub const fn from_u16(value: u16) -> Self {
+        match value {
+            0 => Self::OptOut,
+            1 => Self::OptIn,
+            2 => Self::Unspecified,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the raw value.
+    #[must_use]
+    pub const fn to_u16(self) -> u16 {
+        match self {
+            Self::OptOut => 0,
+            Self::OptIn => 1,
+            Self::Unspecified => 2,
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Returns the description, or `None` for an undefined value.
+    #[must_use]
+    pub const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::OptOut => Some("Opt-out"),
+            Self::OptIn => Some("Opt-in"),
+            Self::Unspecified => Some("Unspecified"),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<u16> for LearningIntention {
+    fn from(value: u16) -> Self {
+        Self::from_u16(value)
+    }
+}
+
+impl From<LearningIntention> for u16 {
+    fn from(value: LearningIntention) -> Self {
+        value.to_u16()
+    }
+}
+
+impl fmt::Display for LearningIntention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.description() {
+            Some(desc) => f.write_str(desc),
+            None => write!(f, "Unknown ({})", self.to_u16()),
+        }
+    }
+}
+
+/// Values of the development characteristic (high byte) in a `DevelopmentType` value, undefined ones included.
+///
+/// Part of [`Tag::DEVELOPMENT_TYPE`](crate::tag::Tag::DEVELOPMENT_TYPE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u8", into = "u8"))]
+#[non_exhaustive]
+pub enum DevelopmentCharacteristic {
+    /// Faithful reproduction of the captured scene (1).
+    Faithful,
+    /// Not identical to the captured scene, but no extreme difference (2).
+    NotExtreme,
+    /// Extreme difference from the captured scene (4).
+    Extreme,
+    /// A value the spec does not define.
+    ///
+    /// Build it with [`Self::from_u8`] so defined values stay canonical.
+    Other(u8),
+}
+
+impl DevelopmentCharacteristic {
+    /// Defined values with their descriptions.
+    pub const VALUES: &'static [(u8, &'static str)] = &[
+        (1, "Faithful reproduction of the captured scene"),
+        (
+            2,
+            "Not identical to the captured scene, but no extreme difference",
+        ),
+        (4, "Extreme difference from the captured scene"),
+    ];
+
+    /// Converts a raw value. Undefined values become [`Self::Other`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Faithful,
+            2 => Self::NotExtreme,
+            4 => Self::Extreme,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the raw value.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Faithful => 1,
+            Self::NotExtreme => 2,
+            Self::Extreme => 4,
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Returns the description, or `None` for an undefined value.
+    #[must_use]
+    pub const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::Faithful => Some("Faithful reproduction of the captured scene"),
+            Self::NotExtreme => {
+                Some("Not identical to the captured scene, but no extreme difference")
+            }
+            Self::Extreme => Some("Extreme difference from the captured scene"),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<u8> for DevelopmentCharacteristic {
+    fn from(value: u8) -> Self {
+        Self::from_u8(value)
+    }
+}
+
+impl From<DevelopmentCharacteristic> for u8 {
+    fn from(value: DevelopmentCharacteristic) -> Self {
+        value.to_u8()
+    }
+}
+
+impl fmt::Display for DevelopmentCharacteristic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.description() {
+            Some(desc) => f.write_str(desc),
+            None => write!(f, "Unknown ({})", self.to_u8()),
+        }
+    }
+}
+
+/// Values of the difference from the factory default (low byte) in a `DevelopmentType` value, undefined ones included.
+///
+/// Part of [`Tag::DEVELOPMENT_TYPE`](crate::tag::Tag::DEVELOPMENT_TYPE).
+///
+/// With `serde`, a value is the number the tag holds, so a renamed variant keeps its
+/// stored form. `Other(n)` for a number with a variant of its own reads back as that
+/// variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "u8", into = "u8"))]
+#[non_exhaustive]
+pub enum DevelopmentDifference {
+    /// Not different from the factory default (1).
+    FactoryDefault,
+    /// Different from the factory default (2).
+    Different,
+    /// Unknown (4).
+    Unknown,
+    /// A value the spec does not define.
+    ///
+    /// Build it with [`Self::from_u8`] so defined values stay canonical.
+    Other(u8),
+}
+
+impl DevelopmentDifference {
+    /// Defined values with their descriptions.
+    pub const VALUES: &'static [(u8, &'static str)] = &[
+        (1, "Not different from the factory default"),
+        (2, "Different from the factory default"),
+        (4, "Unknown"),
+    ];
+
+    /// Converts a raw value. Undefined values become [`Self::Other`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::FactoryDefault,
+            2 => Self::Different,
+            4 => Self::Unknown,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the raw value.
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::FactoryDefault => 1,
+            Self::Different => 2,
+            Self::Unknown => 4,
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Returns the description, or `None` for an undefined value.
+    #[must_use]
+    pub const fn description(self) -> Option<&'static str> {
+        match self {
+            Self::FactoryDefault => Some("Not different from the factory default"),
+            Self::Different => Some("Different from the factory default"),
+            Self::Unknown => Some("Unknown"),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl From<u8> for DevelopmentDifference {
+    fn from(value: u8) -> Self {
+        Self::from_u8(value)
+    }
+}
+
+impl From<DevelopmentDifference> for u8 {
+    fn from(value: DevelopmentDifference) -> Self {
+        value.to_u8()
+    }
+}
+
+impl fmt::Display for DevelopmentDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.description() {
+            Some(desc) => f.write_str(desc),
+            None => write!(f, "Unknown ({})", self.to_u8()),
+        }
+    }
+}

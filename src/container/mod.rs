@@ -2,7 +2,7 @@
 //!
 //! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
 //! [`xmp`] and [`icc_profile`] the other metadata as stored, and
-//! [`blocks()`] and [`strip`] list and remove every metadata block.
+//! [`blocks()`] and [`retain_blocks`] list and remove every metadata block.
 //! [`remove_exif`] removes only the Exif data.
 //!
 //! Each format implements one internal trait, so every function treats every
@@ -26,9 +26,9 @@ mod remove;
 #[cfg(feature = "tiff")]
 pub(crate) mod tiff;
 
-pub use self::blocks::{Block, BlockKind, blocks, strip};
+pub use self::blocks::{Block, BlockKind, blocks, retain_blocks};
 #[cfg(feature = "std")]
-pub use self::blocks::{blocks_from, strip_stream};
+pub use self::blocks::{blocks_from, retain_blocks_stream};
 #[cfg(feature = "jxl")]
 pub(crate) use self::exif::METADATA_LIMIT;
 pub use self::exif::exif;
@@ -62,6 +62,7 @@ pub(crate) use self::input::{Input, Slice};
 pub(crate) use self::input::{Skip, Stream};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 
 /// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,17 +186,14 @@ pub(crate) struct Located {
     pub(crate) encoding: Encoding,
 }
 
-/// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
-/// walk go on past the scan (see [`ExifReader::scan_image_data`]); other
-/// formats ignore it.
-///
-/// [`ExifReader::scan_image_data`]: crate::ExifReader::scan_image_data
+/// Finds the Exif data in any [`Input`]. `scan` says whether a JPEG walk
+/// goes on past the scan (see [`ImageDataScan`]); other formats ignore it.
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
-    scan_image_data: bool,
+    scan: ImageDataScan,
 ) -> Result<Located> {
-    Format::of(input)?.locate(input, diagnostics, scan_image_data)
+    Format::of(input)?.locate(input, diagnostics, scan)
 }
 
 impl Format {
@@ -219,11 +217,11 @@ impl Format {
         self,
         input: &mut impl Input,
         diagnostics: &mut Diagnostics,
-        scan_image_data: bool,
+        scan: ImageDataScan,
     ) -> Result<Located> {
         #[cfg(not(feature = "container"))]
-        let _ = (input, diagnostics, scan_image_data);
-        dispatch!(self, C => C::locate(input, diagnostics, scan_image_data))
+        let _ = (input, diagnostics, scan);
+        dispatch!(self, C => C::locate(input, diagnostics, scan))
     }
 }
 

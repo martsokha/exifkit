@@ -10,6 +10,7 @@ use super::{Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 
 /// Finds the payload of the first `EXIF` chunk.
 pub(super) fn locate(
@@ -308,7 +309,11 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
 pub(crate) struct WebP;
 
 impl Container for WebP {
-    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+    fn locate(
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        _: ImageDataScan,
+    ) -> Result<Located> {
         locate(input, diagnostics).map(|exif| Located::raw(Format::WebP, exif))
     }
 

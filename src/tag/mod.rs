@@ -128,6 +128,7 @@ impl fmt::Display for Tag {
 
 /// How many values a tag holds: any number, a fixed number, or one of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Count {
     /// Any number of values.
     Any,
@@ -245,6 +246,96 @@ pub enum Category {
     Structure,
 }
 
+/// The structure of UNDEFINED data that holds numbers in the block's byte
+/// order, so a change of byte order can convert them. See
+/// `data/tags.toml` for what each covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Every two bytes are one SHORT or UCS-2 unit.
+    Shorts,
+    /// Two SHORTs (columns, rows), the column names (NUL-terminated
+    /// ASCII), then columns × rows rationals: `OECF`,
+    /// `SpatialFrequencyResponse`.
+    Table,
+    /// Two SHORTs (the repeat), then one byte per filter: `CFAPattern`.
+    Cfa,
+    /// Seven rationals, a SHORT count of sequences, and per sequence a
+    /// SHORT count and as many rationals:
+    /// `SourceExposureTimesOfCompositeImage`.
+    ExposureTimes,
+    /// An 8-byte character code, then the text: UCS-2 units if the code is
+    /// `UNICODE`.
+    Text,
+}
+
+/// How a tag is to be handled when software edits the image: its rank in
+/// Exif Annex H (Tables 63-67), which the spec gives as guidance.
+///
+/// [`Exif::prepare_for_metadata_edit`](crate::Exif::prepare_for_metadata_edit)
+/// and [`Exif::prepare_for_image_edit`](crate::Exif::prepare_for_image_edit)
+/// apply it.
+/// Tags Annex H does not list (TIFF tags outside Exif, DNG, vendor and
+/// unknown tags) have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Rank {
+    /// Update 0: updated when the image structure changes (size, color
+    /// space, the time of the last edit).
+    Update0,
+    /// Update 1: may be updated whether or not the image changes
+    /// (descriptions, copyright, the editor and editing software).
+    Update1,
+    /// Freeze 0: never deleted or updated (`ImageUniqueID`).
+    Freeze0,
+    /// Freeze 1: deleted only in special cases, such as protecting a
+    /// person's safety or privacy (capture settings, make and model).
+    Freeze1,
+    /// Freeze 2: corrected if wrong, added if empty, deleted in special
+    /// cases (capture time, location, lens, owner).
+    Freeze2,
+}
+
+/// What a tag's numbers are in, so they can be shown with their unit
+/// ([`Entry`](crate::ifd::Entry)'s `Display`: `ExposureTime: 1/250 s`).
+///
+/// Units a reference tag picks (`GPSSpeedRef`, `ResolutionUnit`, …) are not
+/// recorded: the value alone cannot be read without its reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Unit {
+    /// Seconds, shown as a fraction below a quarter second: `1/250 s`.
+    Seconds,
+    /// An f-number: `f/7.1`.
+    FNumber,
+    /// Millimeters: `50 mm`.
+    Millimeters,
+    /// Meters: `12.5 m`.
+    Meters,
+    /// Exposure values (APEX), signed: `+0.7 EV`.
+    Ev,
+    /// Degrees of angle: `90°`.
+    Degrees,
+    /// Degrees Celsius: `21.5 °C`.
+    Celsius,
+    /// Percent: `40 %`.
+    Percent,
+    /// Hectopascals: `1013 hPa`.
+    Hectopascals,
+    /// Milligals: `980 mGal`.
+    Milligals,
+    /// `LensSpecification`'s four rationals, focal lengths then f-numbers:
+    /// `24-70 mm f/2.8`.
+    Lens,
+    /// An APEX time value, shown as the exposure time it stands for:
+    /// `1/250 s`. See [`apex::exposure_time`](crate::value::apex::exposure_time).
+    ApexShutterSpeed,
+    /// An APEX aperture value, shown as the f-number it stands for:
+    /// `f/7.1`. See [`apex::f_number`](crate::value::apex::f_number).
+    ApexAperture,
+}
+
 /// An Exif version, such as 2.32 or 3.0, as the tag table records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
@@ -264,6 +355,7 @@ impl Version {
 
 /// Whether a string tag holds ASCII, UTF-8 or either, as the spec allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StringKind {
     /// ASCII only.
     Ascii,
@@ -288,6 +380,9 @@ pub struct TagInfo {
     since: Option<Version>,
     category: Category,
     personal: bool,
+    rank: Option<Rank>,
+    unit: Option<Unit>,
+    layout: Option<Layout>,
     values: &'static [(u16, &'static str)],
 }
 
@@ -359,6 +454,24 @@ impl TagInfo {
     #[must_use]
     pub const fn is_personal(&self) -> bool {
         self.personal
+    }
+
+    /// Returns the tag's Annex H post-processing rank, if Annex H lists it.
+    #[must_use]
+    pub const fn rank(&self) -> Option<Rank> {
+        self.rank
+    }
+
+    /// The structure of the tag's UNDEFINED data, if it holds numbers in
+    /// the block's byte order.
+    pub(crate) const fn layout(&self) -> Option<Layout> {
+        self.layout
+    }
+
+    /// Returns what the tag's numbers are in, if the table records it.
+    #[must_use]
+    pub const fn unit(&self) -> Option<Unit> {
+        self.unit
     }
 
     /// Returns the named values of a tag that holds an enumeration, with

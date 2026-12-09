@@ -17,7 +17,19 @@ pub struct Table {
 #[serde(deny_unknown_fields)]
 pub struct Enum {
     pub name: String,
+    /// For the values of one field of a tag's value (not of a whole tag):
+    /// the tag's name, and the field.
+    pub part_of: Option<PartOf>,
     pub values: Vec<EnumValue>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartOf {
+    pub tag: String,
+    pub field: String,
+    /// The field's width: 8 or 16 (the default).
+    pub bits: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +52,7 @@ pub struct Tag {
     pub ns: Namespace,
     pub ifd: Option<Ifd>,
     pub types: Vec<Type>,
+    pub layout: Option<Layout>,
     pub count: Count,
     #[serde(default)]
     pub role: Role,
@@ -52,6 +65,8 @@ pub struct Tag {
     pub category: Category,
     #[serde(default)]
     pub personal: bool,
+    pub unit: Option<Unit>,
+    pub rank: Option<Rank>,
     #[serde(default = "yes")]
     pub verified: bool,
 }
@@ -147,6 +162,48 @@ pub enum Origin {
     Adobe,
     Microsoft,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layout {
+    Shorts,
+    Table,
+    Cfa,
+    ExposureTimes,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Rank {
+    #[serde(rename = "update-0")]
+    Update0,
+    #[serde(rename = "update-1")]
+    Update1,
+    #[serde(rename = "freeze-0")]
+    Freeze0,
+    #[serde(rename = "freeze-1")]
+    Freeze1,
+    #[serde(rename = "freeze-2")]
+    Freeze2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unit {
+    Seconds,
+    FNumber,
+    Millimeters,
+    Meters,
+    Ev,
+    Degrees,
+    Celsius,
+    Percent,
+    Hectopascals,
+    Milligals,
+    Lens,
+    ApexShutterSpeed,
+    ApexAperture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -329,12 +386,51 @@ fn validate(table: &Table) -> Result<(), String> {
                 ));
             }
         }
+        if tag.layout.is_some() && tag.types != [Type::Undefined] {
+            errors.push(format!("{label}: a layout is for UNDEFINED data only"));
+        }
+        if let Some(unit) = tag.unit {
+            // A lens specification is four rationals; every other unit
+            // shows one number.
+            let (types, count): (&[Type], u32) = match unit {
+                Unit::Lens => (&[Type::Rational], 4),
+                _ => (
+                    &[
+                        Type::Byte,
+                        Type::Short,
+                        Type::Long,
+                        Type::Rational,
+                        Type::Srational,
+                    ],
+                    1,
+                ),
+            };
+            if !tag.types.iter().all(|t| types.contains(t))
+                || !matches!(tag.count, Count::Fixed(n) if n == count)
+            {
+                errors.push(format!("{label}: unit {unit:?} needs {count} of {types:?}"));
+            }
+        }
         if let Err(err) = tag.since() {
             errors.push(err);
         }
     }
-    for name in enum_names.difference(&used_enums) {
-        errors.push(format!("enum {name}: not used by any tag"));
+    for e in &table.enums {
+        let used = used_enums.contains(e.name.as_str());
+        match &e.part_of {
+            Some(_) if used => errors.push(format!(
+                "enum {}: a field's values (`part_of`) cannot be a tag's too",
+                e.name
+            )),
+            Some(part) if !matches!(part.bits, None | Some(8 | 16)) => {
+                errors.push(format!("enum {}: bits must be 8 or 16", e.name));
+            }
+            Some(part) if !table.tags.iter().any(|t| t.name == part.tag) => {
+                errors.push(format!("enum {}: unknown tag {}", e.name, part.tag));
+            }
+            None if !used => errors.push(format!("enum {}: not used by any tag", e.name)),
+            _ => {}
+        }
     }
 
     if errors.is_empty() {

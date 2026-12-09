@@ -549,6 +549,12 @@ impl<'a, 'o> Walker<'a, 'o> {
         {
             self.report(diagnostic(DiagnosticKind::InvalidUtf8));
         }
+        if tag == Tag::LEARNING_OPT_OUT_IN
+            && let Value::Undefined(bytes) = value
+            && crate::value::LearningPolicy::decode(bytes, self.reader.byte_order()).is_err()
+        {
+            self.report(diagnostic(DiagnosticKind::InvalidValue));
+        }
         let Some(info) = tag.info() else {
             return;
         };

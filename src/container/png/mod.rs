@@ -12,6 +12,7 @@ use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 
 const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 /// Largest chunk length the PNG spec allows.
@@ -695,7 +696,11 @@ pub(super) fn plan(input: &mut impl Input, len: u64, tiff: Option<&[u8]>) -> Res
 pub(crate) struct Png;
 
 impl Container for Png {
-    fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics, _: bool) -> Result<Located> {
+    fn locate(
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+        _: ImageDataScan,
+    ) -> Result<Located> {
         locate(input, diagnostics)
     }
 

@@ -84,6 +84,25 @@ impl Entry {
         &self.value
     }
 
+    /// The value for people to read: an enumerated value described
+    /// (`Rotate 90 CW`), a number in its [`Unit`](crate::tag::Unit)
+    /// (`1/250 s`, `f/7.1`, APEX values converted), anything else as
+    /// [`Value`] shows it.
+    ///
+    /// ```
+    /// use exifkit::ifd::Entry;
+    /// use exifkit::tag::Tag;
+    /// use exifkit::value::{Rational, Value};
+    ///
+    /// let entry = Entry::new(Tag::F_NUMBER, Value::Rational(vec![Rational::new(71, 10)]));
+    /// assert_eq!(entry.display_value().to_string(), "f/7.1");
+    /// assert_eq!(entry.to_string(), "FNumber: f/7.1");
+    /// ```
+    #[must_use]
+    pub const fn display_value(&self) -> DisplayValue<'_> {
+        DisplayValue(self)
+    }
+
     /// Consumes the entry, returning its value.
     #[must_use]
     pub fn into_value(self) -> Value {
@@ -92,16 +111,33 @@ impl Entry {
 }
 
 impl fmt::Display for Entry {
-    /// Formats as `Name: value`, describing enumerated values
-    /// (`Orientation: Rotate 90 CW`).
+    /// Formats as `Name: value`, the value as [`Entry::display_value`]
+    /// shows it: `Orientation: Rotate 90 CW`, `ExposureTime: 1/250 s`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(info) = self.tag.info()
-            && let Ok(raw) = u16::from_value(&self.value)
+        write!(f, "{}: {}", self.tag, self.display_value())
+    }
+}
+
+/// An entry's value for people to read; see [`Entry::display_value`].
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayValue<'a>(&'a Entry);
+
+impl fmt::Display for DisplayValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Entry { tag, value, .. } = self.0;
+        let info = tag.info();
+        if let Some(info) = info
+            && let Ok(raw) = u16::from_value(value)
             && let Some(desc) = info.describe(raw)
         {
-            return write!(f, "{}: {desc}", self.tag);
+            return f.write_str(desc);
         }
-        write!(f, "{}: {}", self.tag, self.value)
+        if let Some(unit) = info.and_then(|info| info.unit())
+            && let Some(result) = crate::value::write_in_unit(*tag, unit, value, f)
+        {
+            return result;
+        }
+        write!(f, "{value}")
     }
 }
 

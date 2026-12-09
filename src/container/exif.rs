@@ -9,6 +9,7 @@ use super::Stream;
 use super::{Encoding, Input, Located, Slice, locate_in};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::Result;
+use crate::read::ImageDataScan;
 
 /// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
 /// structure.
@@ -26,7 +27,11 @@ use crate::error::Result;
 /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
+    let located = locate_in(
+        &mut Slice(data),
+        &mut diagnostics,
+        ImageDataScan::WhenMissing,
+    )?;
     let Some(range) = located.exif else {
         return Ok(None);
     };
@@ -63,7 +68,7 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = Stream(reader);
     let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut input, &mut diagnostics, true)?;
+    let located = locate_in(&mut input, &mut diagnostics, ImageDataScan::WhenMissing)?;
     let limits = crate::Limits::DEFAULT;
     // Budget from the file's length, as `exif` does, so both agree.
     let len = input.len()?.and_then(|len| usize::try_from(len).ok());

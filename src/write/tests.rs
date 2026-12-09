@@ -785,7 +785,7 @@ mod files {
             counter.get()
         );
         counter.set(0);
-        let fast = ExifReader::new().scan_image_data(false);
+        let fast = ExifReader::new().scan_image_data(crate::ImageDataScan::Never);
         fast.read_from(stream()).unwrap();
         assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
 
@@ -926,4 +926,42 @@ mod files {
         let out = ExifWriter::new().source(&tiff).encode(&edited).unwrap();
         assert_eq!(ExifReader::new().read(&out).unwrap().0, edited);
     }
+}
+
+#[test]
+fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
+    use crate::tag::{LearningIntention, LearningUsage};
+    use crate::tiff::ByteOrder;
+    use crate::value::LearningPolicy;
+
+    let policy = LearningPolicy::new(LearningIntention::OptOut)
+        .with(LearningUsage::DataMining, LearningIntention::OptIn)
+        .unwrap();
+    let mut exif = camera();
+    exif.set_learning_policy(&policy).unwrap();
+    let ucs2 = |order: ByteOrder| {
+        let mut bytes = b"UNICODE\0".to_vec();
+        for unit in [u16::from(b'h'), u16::from(b'i')] {
+            order.put_u16(&mut bytes, unit);
+        }
+        Value::Undefined(bytes)
+    };
+    exif.set(Tag::USER_COMMENT, ucs2(exif.byte_order()))
+        .unwrap();
+    let swapped = exif.byte_order().opposite();
+    // Written in the other byte order, its SHORTs are converted (`read`
+    // also checks the reader finds the value valid).
+    let out = ExifWriter::new().byte_order(swapped).encode(&exif).unwrap();
+    let back = read(&out);
+    assert_eq!(back.byte_order(), swapped);
+    assert_eq!(back.learning_policy(), Ok(Some(policy.clone())));
+    assert_eq!(
+        back.entry(Tag::USER_COMMENT).unwrap().value(),
+        &ucs2(swapped)
+    );
+    // Merged into a model of the other byte order, too.
+    let mut target = Exif::new();
+    assert_ne!(target.byte_order(), back.byte_order());
+    target.merge(&back, |_, _| true);
+    assert_eq!(target.learning_policy(), Ok(Some(policy)));
 }

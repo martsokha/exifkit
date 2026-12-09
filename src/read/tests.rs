@@ -58,7 +58,7 @@ fn exif_after_the_scan_is_read_and_removed() {
     let (exif, diagnostics) = ExifReader::new().read(&data).unwrap();
     assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
     assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
-    let fast = ExifReader::new().scan_image_data(false);
+    let fast = ExifReader::new().scan_image_data(crate::ImageDataScan::Never);
     assert!(matches!(fast.read(&data), Err(Error::NoExif)));
     #[cfg(feature = "std")]
     {

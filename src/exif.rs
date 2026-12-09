@@ -481,7 +481,16 @@ impl Exif {
                     _ => kind,
                 };
                 // A fresh entry: the donor's offsets mean nothing here.
-                let copy = Entry::new(entry.tag, entry.value.clone());
+                let mut value = entry.value.clone();
+                if let crate::value::Value::Undefined(bytes) = &mut value {
+                    crate::value::reorder_undefined(
+                        entry.tag,
+                        bytes,
+                        other.byte_order,
+                        self.byte_order,
+                    );
+                }
+                let copy = Entry::new(entry.tag, value);
                 if self.ifd_mut(to).insert(copy).is_ok() {
                     if pair.contains(&to) {
                         for own in self
