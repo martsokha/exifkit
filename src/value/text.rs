@@ -353,14 +353,16 @@ pub(crate) fn utf16_text_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u
 /// [`EncodedText::text`] reads it, trailing blanks kept, encoded as
 /// [`EncodedText::new`] encodes it (with the `ASCII` code if it is ASCII). Its
 /// UTF-16 code units are read in `order` unless the text says otherwise.
-/// `None` for a value that is not `UNICODE` text, or whose text is UTF-8.
+/// `None` for a value that is not `UNICODE` text, whose text is UTF-8, or
+/// whose UTF-16 does not decode whole, as [`utf16_text_as_utf8`] decodes it:
+/// such bytes are left as they are rather than lose what does not decode.
 pub(crate) fn utf16_fallback_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u8>> {
     let (prefix, data) = bytes.split_first_chunk::<8>()?;
     if TextEncoding::of_prefix(prefix) != TextEncoding::Unicode || !UnicodeForm::Utf8.is_utf16(data)
     {
         return None;
     }
-    Some(EncodedText::new(&decode_utf16(data, order)).to_bytes())
+    utf16_text_as_utf8(bytes, order)
 }
 
 /// The 8-byte character-code prefix, then the text, as the value holds
@@ -374,15 +376,21 @@ pub(crate) fn utf16_fallback_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<V
 /// the text [`EncodedText::text`] reads, trailing blanks kept: its bytes
 /// alone could read as other, UTF-8, text. ASCII text gets the `ASCII`
 /// code; other text the `UNICODE` code as UTF-8, for which [`Exif::set`]
-/// raises the model to 3.0.
+/// raises the model to 3.0. UTF-16 that does not decode whole (an odd byte
+/// left over, an unpaired surrogate) is refused rather than stored with
+/// what does not decode lost; empty text keeps its bytes.
 impl IntoValue for EncodedText {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
         if self.cut_by_nul() {
             return Err(ValueError::Invalid);
         }
-        if self.encoding == TextEncoding::Unicode && self.unicode == UnicodeForm::Utf16 {
-            let text = decode_utf16(&self.data, self.order);
-            return Ok(Value::Undefined(Self::new(&text).to_bytes()));
+        if self.encoding == TextEncoding::Unicode
+            && self.unicode == UnicodeForm::Utf16
+            && self.data.iter().any(|&b| b != 0)
+        {
+            return utf16_text_as_utf8(&self.to_bytes(), self.order)
+                .map(Value::Undefined)
+                .ok_or(ValueError::Invalid);
         }
         Ok(Value::Undefined(self.to_bytes()))
     }
@@ -720,6 +728,32 @@ mod tests {
         assert_eq!(
             parsed.into_value(Tag::USER_COMMENT),
             Ok(Value::Undefined(bytes.to_vec()))
+        );
+    }
+
+    #[test]
+    fn utf16_that_does_not_decode_whole_is_not_converted() {
+        // An odd byte left over, and an unpaired surrogate: decoded, both
+        // would lose bytes.
+        for data in [&b"UNICODE\0\xFF\xFEA\0\xFF"[..], b"UNICODE\0\x00\xD8A\0"] {
+            assert_eq!(utf16_fallback_as_utf8(data, ByteOrder::LittleEndian), None);
+            let parsed =
+                EncodedText::parse(data, ByteOrder::LittleEndian, UnicodeForm::Utf16).unwrap();
+            assert_eq!(
+                parsed.into_value(Tag::USER_COMMENT),
+                Err(ValueError::Invalid)
+            );
+        }
+        // Whole UTF-16 is still converted; empty text keeps its bytes.
+        assert_eq!(
+            utf16_fallback_as_utf8(b"UNICODE\0\xFF\xFEA\0\xA9\xC3", ByteOrder::LittleEndian),
+            Some("UNICODE\0A\u{C3A9}".as_bytes().to_vec())
+        );
+        let empty =
+            EncodedText::parse(b"UNICODE\0", ByteOrder::LittleEndian, UnicodeForm::Utf16).unwrap();
+        assert_eq!(
+            empty.into_value(Tag::USER_COMMENT),
+            Ok(Value::Undefined(b"UNICODE\0".to_vec()))
         );
     }
 

@@ -1072,6 +1072,18 @@ fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
         Value::Undefined("UNICODE\0\u{C3A9}".as_bytes().to_vec())
     );
     assert_eq!(text(&back), "\u{C3A9}");
+    // UTF-16 that does not decode whole (an odd byte left over) is written
+    // as it is, rather than lose that byte.
+    let odd = Value::Undefined(b"UNICODE\0\xFF\xFEA\0\xFF".to_vec());
+    let exif = exif_with(&[
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::USER_COMMENT, odd.clone()),
+    ]);
+    let out = ExifWriter::new()
+        .byte_order(ByteOrder::BigEndian)
+        .encode(&exif)
+        .unwrap();
+    assert_eq!(comment(&read(&out)), odd);
 }
 
 #[test]
