@@ -968,7 +968,7 @@ impl Container for Jpeg {
             .map(|block| block.range.clone())
             .collect();
         let patched = patch_mpfs(input, mpfs, &resized)?;
-        Ok(super::blocks::cut(removed, len, patched))
+        Ok(Pieces::cut(removed, len, patched))
     }
 
     fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {

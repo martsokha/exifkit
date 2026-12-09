@@ -377,6 +377,10 @@ impl Tag {
     pub const S_MAX_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0155);
     /// `SMinSampleValue` (0x0154), in IFD0.
     pub const S_MIN_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0154);
+    /// `T4Options` (0x0124), in IFD0.
+    pub const T4_OPTIONS: Self = Self::new(Namespace::Main, 0x0124);
+    /// `T6Options` (0x0125), in IFD0.
+    pub const T6_OPTIONS: Self = Self::new(Namespace::Main, 0x0125);
     /// `Temperature` (0x9400), in the Exif IFD.
     pub const TEMPERATURE: Self = Self::new(Namespace::Main, 0x9400);
     /// `Threshholding` (0x0107), in IFD0.
@@ -393,10 +397,6 @@ impl Tag {
     pub const TRANSFER_FUNCTION: Self = Self::new(Namespace::Main, 0x012D);
     /// `TransferRange` (0x0156), in IFD0.
     pub const TRANSFER_RANGE: Self = Self::new(Namespace::Main, 0x0156);
-    /// `T4Options` (0x0124), in IFD0.
-    pub const T_4_OPTIONS: Self = Self::new(Namespace::Main, 0x0124);
-    /// `T6Options` (0x0125), in IFD0.
-    pub const T_6_OPTIONS: Self = Self::new(Namespace::Main, 0x0125);
     /// `UserComment` (0x9286), in the Exif IFD.
     pub const USER_COMMENT: Self = Self::new(Namespace::Main, 0x9286);
     /// `WaterDepth` (0x9403), in the Exif IFD.
@@ -891,7 +891,7 @@ pub(super) static TAGS: &[TagInfo] = &[
         values: &[],
     },
     TagInfo {
-        tag: Tag::T_4_OPTIONS,
+        tag: Tag::T4_OPTIONS,
         name: "T4Options",
         alias: None,
         ifd: IfdKind::Primary,
@@ -908,7 +908,7 @@ pub(super) static TAGS: &[TagInfo] = &[
         values: &[],
     },
     TagInfo {
-        tag: Tag::T_6_OPTIONS,
+        tag: Tag::T6_OPTIONS,
         name: "T6Options",
         alias: None,
         ifd: IfdKind::Primary,

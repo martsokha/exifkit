@@ -6,74 +6,73 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::tag::{Layout, Tag};
+use crate::tag::Layout;
 use crate::tiff::ByteOrder;
 
-/// Converts `tag`'s UNDEFINED bytes, stored in `from`, to `to`. Bytes that
-/// do not depend on byte order, and bytes that do not follow the tag's
-/// layout (so which of them are numbers is unknown), are left as they are.
-pub(crate) fn reorder(tag: Tag, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
-    if from == to {
-        return;
-    }
-    let Some(layout) = tag.info().and_then(|info| info.layout()) else {
-        return;
-    };
-    // Every field is found before any is swapped: a layout that does not
-    // parse to the end changes nothing.
-    if let Some(fields) = fields(layout, bytes, from) {
-        for (range, width) in fields {
-            if let Some(run) = bytes.get_mut(range) {
-                for field in run.chunks_exact_mut(width) {
-                    field.reverse();
+impl Layout {
+    /// Converts UNDEFINED bytes with this layout, stored in `from`, to
+    /// `to`. Bytes that do not follow the layout (so which of them are
+    /// numbers is unknown) are left as they are.
+    pub(crate) fn reorder(self, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
+        if from == to {
+            return;
+        }
+        // Every field is found before any is swapped: a layout that does
+        // not parse to the end changes nothing.
+        if let Some(fields) = self.fields(bytes, from) {
+            for (range, width) in fields {
+                if let Some(run) = bytes.get_mut(range) {
+                    for field in run.chunks_exact_mut(width) {
+                        field.reverse();
+                    }
                 }
             }
         }
     }
-}
 
-/// The runs of numbers in `bytes`, each with its field width, read with
-/// counts in `order`; `None` if the bytes do not follow `layout`.
-fn fields(layout: Layout, bytes: &[u8], order: ByteOrder) -> Option<Vec<(Range<usize>, usize)>> {
-    let mut parser = Parser {
-        bytes,
-        order,
-        at: 0,
-        fields: Vec::new(),
-    };
-    match layout {
-        Layout::Shorts => parser.run(bytes.len() / 2, 2)?,
-        Layout::Table => {
-            let columns = parser.short()?;
-            let rows = parser.short()?;
-            for _ in 0..columns {
-                parser.text()?;
+    /// The runs of numbers in `bytes`, each with its field width, read with
+    /// counts in `order`; `None` if the bytes do not follow the layout.
+    fn fields(self, bytes: &[u8], order: ByteOrder) -> Option<Vec<(Range<usize>, usize)>> {
+        let mut parser = Parser {
+            bytes,
+            order,
+            at: 0,
+            fields: Vec::new(),
+        };
+        match self {
+            Self::Shorts => parser.run(bytes.len() / 2, 2)?,
+            Self::Table => {
+                let columns = parser.short()?;
+                let rows = parser.short()?;
+                for _ in 0..columns {
+                    parser.text()?;
+                }
+                parser.rationals(usize::from(columns) * usize::from(rows))?;
             }
-            parser.rationals(usize::from(columns) * usize::from(rows))?;
-        }
-        Layout::Cfa => {
-            let columns = parser.short()?;
-            let rows = parser.short()?;
-            parser.skip(usize::from(columns) * usize::from(rows))?;
-        }
-        Layout::ExposureTimes => {
-            parser.rationals(7)?;
-            for _ in 0..parser.short()? {
-                let count = parser.short()?;
-                parser.rationals(usize::from(count))?;
+            Self::Cfa => {
+                let columns = parser.short()?;
+                let rows = parser.short()?;
+                parser.skip(usize::from(columns) * usize::from(rows))?;
+            }
+            Self::ExposureTimes => {
+                parser.rationals(7)?;
+                for _ in 0..parser.short()? {
+                    let count = parser.short()?;
+                    parser.rationals(usize::from(count))?;
+                }
+            }
+            Self::Text => {
+                let code = parser.take(8)?;
+                if code == b"UNICODE\0" {
+                    let rest = bytes.len() - 8;
+                    parser.run(rest / 2, 2)?;
+                } else {
+                    parser.at = bytes.len();
+                }
             }
         }
-        Layout::Text => {
-            let code = parser.take(8)?;
-            if code == b"UNICODE\0" {
-                let rest = bytes.len() - 8;
-                parser.run(rest / 2, 2)?;
-            } else {
-                parser.at = bytes.len();
-            }
-        }
+        (parser.at == bytes.len()).then_some(parser.fields)
     }
-    (parser.at == bytes.len()).then_some(parser.fields)
 }
 
 /// Reads a layout front to back, noting where its numbers are.
@@ -130,6 +129,14 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::tag::{Tag, TagInfo};
+
+    /// What the writer and `merge` do: convert by the tag's layout, if any.
+    fn reorder(tag: Tag, bytes: &mut [u8], from: ByteOrder, to: ByteOrder) {
+        if let Some(layout) = tag.info().and_then(TagInfo::layout) {
+            layout.reorder(bytes, from, to);
+        }
+    }
 
     const LE: ByteOrder = ByteOrder::LittleEndian;
     const BE: ByteOrder = ByteOrder::BigEndian;

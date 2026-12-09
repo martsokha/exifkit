@@ -133,7 +133,7 @@ impl fmt::Display for DisplayValue<'_> {
             return f.write_str(desc);
         }
         if let Some(unit) = info.and_then(|info| info.unit())
-            && let Some(result) = crate::value::write_in_unit(*tag, unit, value, f)
+            && let Some(result) = unit.write(*tag, value, f)
         {
             return result;
         }
@@ -297,6 +297,14 @@ impl Ifd {
             .binary_search_by_key(&tag, |e| e.tag)
             .ok()
             .and_then(|i| self.entries.get(i))
+    }
+
+    /// Every copy of `tag`: the kept entry, then its duplicates in file
+    /// order.
+    pub(crate) fn copies(&self, tag: Tag) -> impl Iterator<Item = &Entry> {
+        self.entry(tag)
+            .into_iter()
+            .chain(self.duplicates.iter().filter(move |e| e.tag == tag))
     }
 
     /// Returns the number of entries.

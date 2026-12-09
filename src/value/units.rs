@@ -8,39 +8,41 @@ use super::apex;
 use crate::tag::{Tag, Unit};
 use crate::value::{FromValue, Rational, Value};
 
-/// Writes `tag`'s `value` in `unit`, or `None` if the value is not one the
-/// unit can show (another count or type, a zero denominator): the caller
-/// writes it plainly instead.
-pub(crate) fn write(
-    tag: Tag,
-    unit: Unit,
-    value: &Value,
-    f: &mut fmt::Formatter<'_>,
-) -> Option<fmt::Result> {
-    if unit == Unit::Lens {
-        return lens(value, f);
+impl Unit {
+    /// Writes `tag`'s `value` in this unit, or `None` if the value is not
+    /// one the unit can show (another count or type, a zero denominator):
+    /// the caller writes it plainly instead.
+    pub(crate) fn write(
+        self,
+        tag: Tag,
+        value: &Value,
+        f: &mut fmt::Formatter<'_>,
+    ) -> Option<fmt::Result> {
+        if self == Self::Lens {
+            return lens(value, f);
+        }
+        if let Some(sentinel) = sentinel(tag, value) {
+            return Some(f.write_str(sentinel));
+        }
+        let x = number(value)?;
+        Some(match self {
+            Self::Seconds => seconds(x, f),
+            Self::FNumber => write!(f, "f/{}", Decimal(x, 1)),
+            Self::ApexShutterSpeed => seconds(apex::exposure_time(x), f),
+            Self::ApexAperture => write!(f, "f/{}", Decimal(apex::f_number(x), 1)),
+            Self::Millimeters => write!(f, "{} mm", Decimal(x, 1)),
+            Self::Meters => write!(f, "{} m", Decimal(x, 2)),
+            Self::Ev if x > 0.0 => write!(f, "+{} EV", Decimal(x, 2)),
+            Self::Ev => write!(f, "{} EV", Decimal(x, 2)),
+            Self::Degrees => write!(f, "{}°", Decimal(x, 2)),
+            Self::Celsius => write!(f, "{} °C", Decimal(x, 1)),
+            Self::Percent => write!(f, "{} %", Decimal(x, 1)),
+            Self::Hectopascals => write!(f, "{} hPa", Decimal(x, 1)),
+            Self::Milligals => write!(f, "{} mGal", Decimal(x, 1)),
+            // Handled above; a unit added later shows plainly until it is.
+            Self::Lens => return None,
+        })
     }
-    if let Some(sentinel) = sentinel(tag, value) {
-        return Some(f.write_str(sentinel));
-    }
-    let x = number(value)?;
-    Some(match unit {
-        Unit::Seconds => seconds(x, f),
-        Unit::FNumber => write!(f, "f/{}", Decimal(x, 1)),
-        Unit::ApexShutterSpeed => seconds(apex::exposure_time(x), f),
-        Unit::ApexAperture => write!(f, "f/{}", Decimal(apex::f_number(x), 1)),
-        Unit::Millimeters => write!(f, "{} mm", Decimal(x, 1)),
-        Unit::Meters => write!(f, "{} m", Decimal(x, 2)),
-        Unit::Ev if x > 0.0 => write!(f, "+{} EV", Decimal(x, 2)),
-        Unit::Ev => write!(f, "{} EV", Decimal(x, 2)),
-        Unit::Degrees => write!(f, "{}°", Decimal(x, 2)),
-        Unit::Celsius => write!(f, "{} °C", Decimal(x, 1)),
-        Unit::Percent => write!(f, "{} %", Decimal(x, 1)),
-        Unit::Hectopascals => write!(f, "{} hPa", Decimal(x, 1)),
-        Unit::Milligals => write!(f, "{} mGal", Decimal(x, 1)),
-        // Handled above; a unit added later shows plainly until it is.
-        Unit::Lens => return None,
-    })
 }
 
 /// The conditions of the shot whose denominator 0xFFFFFFFF means unknown

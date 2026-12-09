@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -70,17 +71,14 @@ fn sha256(path: &Path) -> Option<String> {
     )
 }
 
-/// Percent-encodes everything except unreserved characters and `/`.
-fn encode(path: &str) -> String {
-    path.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                char::from(b).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
+/// What a fixture path keeps unencoded in a URL: unreserved characters
+/// (RFC 3986) and `/`.
+const PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
 
 pub fn fetch(root: &Path) -> Result<(), String> {
     let list = load(root)?;
@@ -100,7 +98,7 @@ pub fn fetch(root: &Path) -> Result<(), String> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        let url = format!("{}{}", source.url, encode(&fixture.path));
+        let url = format!("{}{}", source.url, utf8_percent_encode(&fixture.path, PATH));
         let status = Command::new("curl")
             .args(["-sSfL", "--retry", "3", "-o"])
             .arg(&dest)

@@ -15,10 +15,10 @@ use super::{ExifWriter, MakerNotePolicy};
 use crate::container::Pieces;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
-use crate::ifd::{Entry, IfdKind};
-use crate::tag::{Role, Tag};
+use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::tag::{Role, Tag, TagInfo};
 use crate::tiff::{ByteOrder, Header, Type};
-use crate::value::{FromValue, Value, reorder_undefined};
+use crate::value::FromValue;
 
 /// Where an entry's value comes from.
 enum Data {
@@ -230,15 +230,15 @@ impl Exif {
         let mut ranges = Vec::new();
         for ifd in self.ifds() {
             for (offsets_tag, lengths_tag) in DATA_PAIRS {
-                let offsets: Vec<&Entry> = copies(ifd, offsets_tag).collect();
-                let lengths: Vec<&Entry> = copies(ifd, lengths_tag).collect();
+                let offsets: Vec<&Entry> = ifd.copies(offsets_tag).collect();
+                let lengths: Vec<&Entry> = ifd.copies(lengths_tag).collect();
                 let pairs = if offsets.len() == lengths.len() {
                     offsets.len()
                 } else {
                     1
                 };
                 for (offsets, lengths) in offsets.iter().zip(&lengths).take(pairs) {
-                    for (at, len) in u32s(offsets.value()).zip(u32s(lengths.value())) {
+                    for (at, len) in offsets.value().u32s().zip(lengths.value().u32s()) {
                         let start = at.max(Header::LEN as u32);
                         let end = at.saturating_add(len).min(source_len);
                         if start < end {
@@ -252,30 +252,16 @@ impl Exif {
     }
 }
 
-/// How many ranges [`Exif::referenced`] can collect from `ifds`, at most:
-/// what reading charges before collecting them.
-pub(crate) fn reference_count<'a>(ifds: impl Iterator<Item = &'a crate::ifd::Ifd>) -> usize {
-    ifds.map(|ifd| {
+impl Ifd {
+    /// How many ranges [`Exif::referenced`] can collect from this IFD, at
+    /// most: what reading charges before collecting them.
+    pub(crate) fn reference_count(&self) -> usize {
         DATA_PAIRS
             .iter()
-            .flat_map(|&(offsets_tag, _)| copies(ifd, offsets_tag))
-            .map(|entry| u32s(entry.value()).count())
-            .sum::<usize>()
-    })
-    .sum()
-}
-
-/// Every copy of `tag` in `ifd`: the kept entry, then its duplicates in
-/// file order.
-fn copies(ifd: &crate::ifd::Ifd, tag: Tag) -> impl Iterator<Item = &Entry> {
-    ifd.entry(tag)
-        .into_iter()
-        .chain(ifd.duplicates.iter().filter(move |e| e.tag == tag))
-}
-
-/// The values of an unsigned entry, as `u32`s; nothing for another type.
-fn u32s(value: &Value) -> impl Iterator<Item = u32> + '_ {
-    value.unsigned_iter().into_iter().flatten()
+            .flat_map(|&(offsets_tag, _)| self.copies(offsets_tag))
+            .map(|entry| entry.value().u32s().count())
+            .sum()
+    }
 }
 
 /// The parts of `from` not in `minus`; both sorted and merged.
@@ -592,8 +578,10 @@ impl<'a> Plan<'a> {
                     let Some((ty, count, mut bytes)) = entry.value().encode(order) else {
                         continue;
                     };
-                    if ty == Type::Undefined {
-                        reorder_undefined(tag, &mut bytes, exif.byte_order(), order);
+                    if ty == Type::Undefined
+                        && let Some(layout) = tag.info().and_then(TagInfo::layout)
+                    {
+                        layout.reorder(&mut bytes, exif.byte_order(), order);
                     }
                     // An unchanged value keeps its source offset, so anything
                     // that points into it (an embedded MakerNote, vendor data)

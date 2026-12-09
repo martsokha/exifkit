@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     // such as Photoshop's, unless the file is a TIFF, where one may be
     // needed to decode the image.
     let mut what = Strip::LOCATION | Strip::PERSONAL | Strip::THUMBNAIL | Strip::EMBEDDED;
-    if container::detect(&data) != Some(container::Format::Tiff) {
+    if container::Format::detect(&data) != Some(container::Format::Tiff) {
         what |= Strip::UNKNOWN;
     }
     let removed = exif.strip(what);

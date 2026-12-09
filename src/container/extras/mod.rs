@@ -40,7 +40,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let format = Format::of(&mut input)?;
     dispatch!(format, C => {
         let found = C::xmp(&mut input)?;
-        payload::from_slice(data, found)
+        found.map(|payload| payload.read_slice(data)).transpose()
     })
 }
 
@@ -59,7 +59,7 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
     let format = Format::of(&mut input)?;
     dispatch!(format, C => {
         let found = C::xmp(&mut input)?;
-        payload::from_input(&mut input, found)
+        found.map(|payload| payload.decode(&mut input)).transpose()
     })
 }
 
@@ -83,7 +83,7 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let format = Format::of(&mut input)?;
     dispatch!(format, C => {
         let found = C::icc(&mut input)?;
-        payload::from_slice(data, found)
+        found.map(|payload| payload.read_slice(data)).transpose()
     })
 }
 
@@ -103,7 +103,7 @@ pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
     let format = Format::of(&mut input)?;
     dispatch!(format, C => {
         let found = C::icc(&mut input)?;
-        payload::from_input(&mut input, found)
+        found.map(|payload| payload.decode(&mut input)).transpose()
     })
 }
 

@@ -82,7 +82,7 @@ pub(crate) trait Container {
         _listed: &[Block],
         removed: &[Block],
     ) -> Result<Pieces> {
-        Ok(super::blocks::cut(removed, input.known_len()?, Vec::new()))
+        Ok(Pieces::cut(removed, input.known_len()?, Vec::new()))
     }
 
     /// Where the XMP packet is.

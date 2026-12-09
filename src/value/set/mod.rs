@@ -408,48 +408,51 @@ impl EncodedText {
     }
 }
 
-/// Checks a value against the tag table: an allowed type, an allowed count
-/// and, for enumerations, a defined value. Unknown tags are not checked.
-pub(crate) fn check(tag: Tag, value: &Value) -> Result<(), ValueError> {
-    let Some(info) = tag.info() else {
-        return Ok(());
-    };
-    let ty = value.ty();
-    if !ty.is_some_and(|ty| info.types().contains(&ty)) {
-        return Err(ValueError::WrongType { found: ty });
-    }
-    let count = u32::try_from(value.count()).unwrap_or(u32::MAX);
-    if !info.count().allows(count) {
-        return Err(ValueError::CountNotAllowed {
-            found: value.count(),
-        });
-    }
-    if info.values().next().is_some() {
-        let raw = match value {
-            Value::Short(v) => v.first().copied(),
-            Value::Byte(v) | Value::Undefined(v) => v.first().copied().map(u16::from),
-            _ => None,
+impl Value {
+    /// Checks the value against `tag`'s row of the tag table: an allowed
+    /// type, an allowed count and, for enumerations, a defined value.
+    /// Unknown tags are not checked.
+    pub(crate) fn check_for(&self, tag: Tag) -> Result<(), ValueError> {
+        let Some(info) = tag.info() else {
+            return Ok(());
         };
-        if raw.is_some_and(|raw| info.describe(raw).is_none()) {
-            return Err(ValueError::OutOfRange);
+        let ty = self.ty();
+        if !ty.is_some_and(|ty| info.types().contains(&ty)) {
+            return Err(ValueError::WrongType { found: ty });
         }
+        let count = u32::try_from(self.count()).unwrap_or(u32::MAX);
+        if !info.count().allows(count) {
+            return Err(ValueError::CountNotAllowed {
+                found: self.count(),
+            });
+        }
+        if info.values().next().is_some() {
+            let raw = match self {
+                Self::Short(v) => v.first().copied(),
+                Self::Byte(v) | Self::Undefined(v) => v.first().copied().map(u16::from),
+                _ => None,
+            };
+            if raw.is_some_and(|raw| info.describe(raw).is_none()) {
+                return Err(ValueError::OutOfRange);
+            }
+        }
+        if let Self::Utf8(_) = self
+            && self.text().is_none()
+        {
+            return Err(ValueError::InvalidText);
+        }
+        Ok(())
     }
-    if let Value::Utf8(_) = value
-        && value.text().is_none()
-    {
-        return Err(ValueError::InvalidText);
-    }
-    Ok(())
-}
 
-/// The `ExifVersion` the model has to declare for a value: 3.0 for UTF-8
-/// text and for tags introduced in 3.0 or later.
-pub(crate) fn needs_v3(tag: Tag, value: &Value) -> bool {
-    matches!(value, Value::Utf8(_))
-        || tag
-            .info()
-            .and_then(|info| info.since())
-            .is_some_and(|since| since >= Version::new(3, 0))
+    /// Whether the model has to declare `ExifVersion` 3.0 for this value
+    /// of `tag`: UTF-8 text, and tags introduced in 3.0 or later.
+    pub(crate) fn needs_v3(&self, tag: Tag) -> bool {
+        matches!(self, Self::Utf8(_))
+            || tag
+                .info()
+                .and_then(|info| info.since())
+                .is_some_and(|since| since >= Version::new(3, 0))
+    }
 }
 
 impl Exif {
@@ -483,8 +486,8 @@ impl Exif {
     pub fn set<T: IntoValue>(&mut self, tag: Tag, value: T) -> Result<Option<Value>> {
         let invalid = |error| Error::InvalidValue { tag, error };
         let value = value.into_value(tag).map_err(invalid)?;
-        check(tag, &value).map_err(invalid)?;
-        let v3 = tag != Tag::EXIF_VERSION && needs_v3(tag, &value);
+        value.check_for(tag).map_err(invalid)?;
+        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag);
         let previous = self.insert(Entry::new(tag, value))?;
         if v3 {
             self.require_version_3();

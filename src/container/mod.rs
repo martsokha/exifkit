@@ -96,64 +96,8 @@ impl fmt::Display for Format {
     }
 }
 
-/// How many leading bytes [`detect`] looks at to tell the formats apart.
+/// How many leading bytes [`Format::detect`] looks at to tell the formats apart.
 pub const DETECT_LEN: usize = 16;
-
-/// Detects the format from the first bytes of a file (16 are enough).
-#[must_use]
-pub fn detect(prefix: &[u8]) -> Option<Format> {
-    const HEIF_BRANDS: &[&[u8; 4]] = &[
-        b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis",
-    ];
-    match prefix {
-        [0xFF, 0xD8, 0xFF, ..] => Some(Format::Jpeg),
-        // TIFF, and raw formats with a TIFF structure under their own magic:
-        // Olympus ORF (IIRO, MMOR, IIRS) and Panasonic RW2 (IIU\0).
-        [b'I', b'I', 42, 0, ..]
-        | [b'M', b'M', 0, 42, ..]
-        | [b'I', b'I', b'R', b'O' | b'S', ..]
-        | [b'M', b'M', b'O', b'R', ..]
-        | [b'I', b'I', b'U', 0, ..] => Some(Format::Tiff),
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some(Format::Png),
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            _,
-            _,
-            _,
-            _,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-            ..,
-        ] => Some(Format::WebP),
-        [
-            0,
-            0,
-            0,
-            0x0C,
-            b'J',
-            b'X',
-            b'L',
-            b' ',
-            b'\r',
-            b'\n',
-            0x87,
-            b'\n',
-            ..,
-        ]
-        | [0xFF, 0x0A, ..] => Some(Format::Jxl),
-        [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
-            if HEIF_BRANDS.contains(&&[*a, *b, *c, *d]) =>
-        {
-            Some(Format::Heif)
-        }
-        _ => None,
-    }
-}
 
 /// How the Exif payload is stored in its container: raw, Brotli or hex text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,11 +141,68 @@ pub(crate) fn locate_in(
 }
 
 impl Format {
+    /// Detects the format from the first bytes of a file (16 are enough).
+    #[must_use]
+    pub fn detect(prefix: &[u8]) -> Option<Self> {
+        const HEIF_BRANDS: &[&[u8; 4]] = &[
+            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif",
+            b"avis",
+        ];
+        match prefix {
+            [0xFF, 0xD8, 0xFF, ..] => Some(Self::Jpeg),
+            // TIFF, and raw formats with a TIFF structure under their own magic:
+            // Olympus ORF (IIRO, MMOR, IIRS) and Panasonic RW2 (IIU\0).
+            [b'I', b'I', 42, 0, ..]
+            | [b'M', b'M', 0, 42, ..]
+            | [b'I', b'I', b'R', b'O' | b'S', ..]
+            | [b'M', b'M', b'O', b'R', ..]
+            | [b'I', b'I', b'U', 0, ..] => Some(Self::Tiff),
+            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some(Self::Png),
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => Some(Self::WebP),
+            [
+                0,
+                0,
+                0,
+                0x0C,
+                b'J',
+                b'X',
+                b'L',
+                b' ',
+                b'\r',
+                b'\n',
+                0x87,
+                b'\n',
+                ..,
+            ]
+            | [0xFF, 0x0A, ..] => Some(Self::Jxl),
+            [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
+                if HEIF_BRANDS.contains(&&[*a, *b, *c, *d]) =>
+            {
+                Some(Self::Heif)
+            }
+            _ => None,
+        }
+    }
+
     /// Detects the format of any [`Input`] from its first bytes.
     pub(crate) fn of(input: &mut impl Input) -> Result<Self> {
         let mut prefix = [0u8; DETECT_LEN];
         if input.read_at(0, &mut prefix)? {
-            return detect(&prefix).ok_or(Error::UnknownFormat);
+            return Self::detect(&prefix).ok_or(Error::UnknownFormat);
         }
         // Short file: detect from what there is.
         let len = input.len()?.map_or(0, |n| usize::try_from(n).unwrap_or(0));
@@ -209,7 +210,7 @@ impl Format {
         if !input.read_at(0, &mut short)? {
             return Err(Error::UnknownFormat);
         }
-        detect(&short).ok_or(Error::UnknownFormat)
+        Self::detect(&short).ok_or(Error::UnknownFormat)
     }
 
     /// Finds the Exif data in an [`Input`] of this format.
@@ -262,20 +263,32 @@ mod tests {
 
     #[test]
     fn detects_formats() {
-        assert_eq!(detect(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(Format::Jpeg));
-        assert_eq!(detect(b"II*\0\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"MM\0*\0\0\0\x08"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIRO\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"MMOR\0\0\0\x08"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIRS\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIU\0\x18\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"\x89PNG\r\n\x1a\n\0\0"), Some(Format::Png));
-        assert_eq!(detect(b"RIFF\0\0\0\0WEBPVP8X"), Some(Format::WebP));
-        assert_eq!(detect(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(Format::Heif));
-        assert_eq!(detect(b"\0\0\0\x1cftypavif\0\0\0\0"), Some(Format::Heif));
-        assert_eq!(detect(b"\0\0\0\x0cJXL \r\n\x87\n"), Some(Format::Jxl));
-        assert_eq!(detect(b"GIF89a"), None);
-        assert_eq!(detect(b""), None);
+        assert_eq!(
+            Format::detect(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(Format::Jpeg)
+        );
+        assert_eq!(Format::detect(b"II*\0\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"MM\0*\0\0\0\x08"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIRO\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"MMOR\0\0\0\x08"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIRS\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIU\0\x18\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"\x89PNG\r\n\x1a\n\0\0"), Some(Format::Png));
+        assert_eq!(Format::detect(b"RIFF\0\0\0\0WEBPVP8X"), Some(Format::WebP));
+        assert_eq!(
+            Format::detect(b"\0\0\0\x18ftypheic\0\0\0\0"),
+            Some(Format::Heif)
+        );
+        assert_eq!(
+            Format::detect(b"\0\0\0\x1cftypavif\0\0\0\0"),
+            Some(Format::Heif)
+        );
+        assert_eq!(
+            Format::detect(b"\0\0\0\x0cJXL \r\n\x87\n"),
+            Some(Format::Jxl)
+        );
+        assert_eq!(Format::detect(b"GIF89a"), None);
+        assert_eq!(Format::detect(b""), None);
     }
 
     #[test]

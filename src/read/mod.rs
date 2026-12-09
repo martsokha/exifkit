@@ -143,7 +143,7 @@ impl ExifReader {
             self.check_block_len(u64::try_from(block.len()).unwrap_or(u64::MAX))?;
             return self.decode(block);
         }
-        if container::detect(data) == Some(container::Format::Tiff) {
+        if container::Format::detect(data) == Some(container::Format::Tiff) {
             return self.decode(data);
         }
         self.read_file(&mut Slice(data))
@@ -188,7 +188,7 @@ impl ExifReader {
             self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
             return self.read_block(&mut block);
         }
-        if container::detect(head) == Some(container::Format::Tiff) {
+        if container::Format::detect(head) == Some(container::Format::Tiff) {
             return self.read_block(&mut stream);
         }
         self.read_file(&mut stream)

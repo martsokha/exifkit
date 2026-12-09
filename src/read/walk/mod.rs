@@ -104,7 +104,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         // The ranges the data references cover, charged like any decoded
         // value; past the budget, none are recorded, and a write keeps only
         // what the model references.
-        let count = crate::write::reference_count(self.ifds.values());
+        let count = self.ifds.values().map(Ifd::reference_count).sum::<usize>();
         let track = self.charge(
             count.saturating_mul(core::mem::size_of::<core::ops::Range<u32>>()),
             IfdKind::Primary,

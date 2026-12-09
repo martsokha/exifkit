@@ -80,6 +80,43 @@ impl<'a, I: Input> Text<'a, I> {
         Ok(byte)
     }
 
+    /// Reads one line, giving its bytes to `each`. `None` if the text ends
+    /// first.
+    fn line(&mut self, mut each: impl FnMut(u8)) -> Result<Option<()>> {
+        loop {
+            match self.next()? {
+                None => return Ok(None),
+                Some(b'\n') => return Ok(Some(())),
+                Some(byte) => each(byte),
+            }
+        }
+    }
+
+    /// Reads the length line: a decimal number, with whitespace around it,
+    /// parsed as it is read, so no amount of whitespace is held.
+    fn length(&mut self) -> Result<usize> {
+        let bad = || malformed("malformed PNG raw profile length");
+        let mut value: Option<usize> = None;
+        let mut after_digits = false;
+        loop {
+            match self.next()?.ok_or_else(bad)? {
+                b'\n' => return value.ok_or_else(bad),
+                byte if byte.is_ascii_whitespace() => after_digits = value.is_some(),
+                byte @ b'0'..=b'9' if !after_digits => {
+                    let digit = usize::from(byte - b'0');
+                    value = Some(
+                        value
+                            .unwrap_or(0)
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(digit))
+                            .ok_or_else(bad)?,
+                    );
+                }
+                _ => return Err(bad()),
+            }
+        }
+    }
+
     /// Reads the next step of the stored text, inflating it if compressed.
     fn refill(&mut self) -> Result<()> {
         self.given = 0;
@@ -172,11 +209,11 @@ impl<'a, I: Input> Profile<'a, I> {
         let mut text = Text::new(input, range, compressed, cap);
         // The empty line before the name, and the name.
         for _ in 0..2 {
-            if line(&mut text, |_| ())?.is_none() {
+            if text.line(|_| ())?.is_none() {
                 return Err(malformed("malformed PNG raw profile"));
             }
         }
-        let declared = length(&mut text)?;
+        let declared = text.length()?;
         Ok(Self {
             text,
             declared,
@@ -232,43 +269,6 @@ impl<'a, I: Input> Profile<'a, I> {
         let (hi, lo) = (nibble()?, nibble()?);
         self.decoded = self.decoded.saturating_add(1);
         Ok(u8::try_from(hi * 16 + lo).ok())
-    }
-}
-
-/// Reads one line of `text`, giving its bytes to `each`. `None` if the text
-/// ends first.
-fn line<I: Input>(text: &mut Text<'_, I>, mut each: impl FnMut(u8)) -> Result<Option<()>> {
-    loop {
-        match text.next()? {
-            None => return Ok(None),
-            Some(b'\n') => return Ok(Some(())),
-            Some(byte) => each(byte),
-        }
-    }
-}
-
-/// Reads the length line of `text`: a decimal number, with whitespace
-/// around it, parsed as it is read, so no amount of whitespace is held.
-fn length<I: Input>(text: &mut Text<'_, I>) -> Result<usize> {
-    let bad = || malformed("malformed PNG raw profile length");
-    let mut value: Option<usize> = None;
-    let mut after_digits = false;
-    loop {
-        match text.next()?.ok_or_else(bad)? {
-            b'\n' => return value.ok_or_else(bad),
-            byte if byte.is_ascii_whitespace() => after_digits = value.is_some(),
-            byte @ b'0'..=b'9' if !after_digits => {
-                let digit = usize::from(byte - b'0');
-                value = Some(
-                    value
-                        .unwrap_or(0)
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(digit))
-                        .ok_or_else(bad)?,
-                );
-            }
-            _ => return Err(bad()),
-        }
     }
 }
 

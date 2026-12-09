@@ -343,51 +343,53 @@ fn plan_strip(
     Ok((removed, pieces))
 }
 
-/// The pieces of a `len`-byte JPEG or PNG file without the `removed`
-/// blocks. A JFIF segment losing its thumbnail keeps its bare header.
-/// `replace` lists ranges, in file order and overlapping no removed block,
-/// written by the pieces given instead: a JPEG's MPF segments patched for what the
-/// cut moves.
 #[cfg(feature = "container")]
-pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
-    let mut out = Pieces::default();
-    let mut copied_to = 0u64;
-    let mut replace = replace.into_iter().peekable();
-    let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
-        while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
-            out.copy(*copied_to..range.start);
-            out.extend(piece);
-            *copied_to = range.end;
-        }
-    };
-    for block in removed {
-        put(&mut out, &mut copied_to, block.range.start);
-        // Already cut, as part of the block it lies in.
-        if block.range.end <= copied_to {
-            continue;
-        }
-        #[cfg(feature = "jpeg")]
-        if block.kind == BlockKind::JfifThumbnail {
-            // The JFIF segment stays, as its bare header: its length field
-            // (16 bytes before the thumbnail) and thumbnail width and height
-            // (the 2 bytes before it) change.
-            let header = super::jpeg::JFIF_HEADER;
-            let thumbnail = block.range.start;
-            let length_at = thumbnail.saturating_sub(header).saturating_sub(2);
-            let size_at = thumbnail.saturating_sub(2);
-            out.copy(copied_to..length_at);
-            out.bytes(JFIF_SEGMENT_LEN.to_be_bytes());
-            out.copy(length_at.saturating_add(2)..size_at);
-            out.bytes([0, 0]);
+impl Pieces {
+    /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
+    /// blocks. A JFIF segment losing its thumbnail keeps its bare header.
+    /// `replace` lists ranges, in file order and overlapping no removed block,
+    /// written by the pieces given instead: a JPEG's MPF segments patched for what the
+    /// cut moves.
+    pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
+        let mut out = Pieces::default();
+        let mut copied_to = 0u64;
+        let mut replace = replace.into_iter().peekable();
+        let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
+            while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
+                out.copy(*copied_to..range.start);
+                out.extend(piece);
+                *copied_to = range.end;
+            }
+        };
+        for block in removed {
+            put(&mut out, &mut copied_to, block.range.start);
+            // Already cut, as part of the block it lies in.
+            if block.range.end <= copied_to {
+                continue;
+            }
+            #[cfg(feature = "jpeg")]
+            if block.kind == BlockKind::JfifThumbnail {
+                // The JFIF segment stays, as its bare header: its length field
+                // (16 bytes before the thumbnail) and thumbnail width and height
+                // (the 2 bytes before it) change.
+                let header = super::jpeg::JFIF_HEADER;
+                let thumbnail = block.range.start;
+                let length_at = thumbnail.saturating_sub(header).saturating_sub(2);
+                let size_at = thumbnail.saturating_sub(2);
+                out.copy(copied_to..length_at);
+                out.bytes(JFIF_SEGMENT_LEN.to_be_bytes());
+                out.copy(length_at.saturating_add(2)..size_at);
+                out.bytes([0, 0]);
+                copied_to = block.range.end;
+                continue;
+            }
+            out.copy(copied_to..block.range.start);
             copied_to = block.range.end;
-            continue;
         }
-        out.copy(copied_to..block.range.start);
-        copied_to = block.range.end;
+        put(&mut out, &mut copied_to, u64::MAX);
+        out.copy(copied_to..len);
+        out
     }
-    put(&mut out, &mut copied_to, u64::MAX);
-    out.copy(copied_to..len);
-    out
 }
 
 /// The length field of a JFIF segment without a thumbnail: the header and

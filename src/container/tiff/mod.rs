@@ -325,14 +325,16 @@ const BLOCK_TAGS: [Tag; 4] = [
     Tag::INTER_COLOR_PROFILE,
 ];
 
-/// The tag a TIFF file's block of this kind is, other than its Exif.
-const fn block_tag(kind: BlockKind) -> Option<Tag> {
-    match kind {
-        BlockKind::Xmp => Some(BLOCK_TAGS[0]),
-        BlockKind::Iptc => Some(BLOCK_TAGS[1]),
-        BlockKind::Photoshop => Some(BLOCK_TAGS[2]),
-        BlockKind::Icc => Some(BLOCK_TAGS[3]),
-        _ => None,
+impl BlockKind {
+    /// The tag a TIFF file's block of this kind is, other than its Exif.
+    const fn tiff_tag(self) -> Option<Tag> {
+        match self {
+            Self::Xmp => Some(BLOCK_TAGS[0]),
+            Self::Iptc => Some(BLOCK_TAGS[1]),
+            Self::Photoshop => Some(BLOCK_TAGS[2]),
+            Self::Icc => Some(BLOCK_TAGS[3]),
+            _ => None,
+        }
     }
 }
 
@@ -578,7 +580,7 @@ impl Strip<'_> {
     /// keeps data it does not account for) while reported as removed.
     fn remove_blocks(&mut self) -> Result<()> {
         for block in self.removed {
-            let Some(tag) = block_tag(block.kind) else {
+            let Some(tag) = block.kind.tiff_tag() else {
                 continue;
             };
             if !self.remove_entries(tag, &block.range) {
@@ -676,7 +678,7 @@ impl Strip<'_> {
                 continue;
             }
             let (start, end) = (block.range.start, block.range.end);
-            let kept = match (block.kind, block_tag(block.kind)) {
+            let kept = match (block.kind, block.kind.tiff_tag()) {
                 (BlockKind::Exif, _) => {
                     ifds.contains(&start) && self.ifd0_pointers.contains(&start)
                 }

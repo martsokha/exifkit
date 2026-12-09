@@ -373,7 +373,7 @@ fn strip_leaves_only_rendering_blocks() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let format = container::detect(&data);
+        let format = container::Format::detect(&data);
         if !matches!(format, Some(Format::Jpeg | Format::Png | Format::Tiff)) {
             continue;
         }

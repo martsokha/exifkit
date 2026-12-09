@@ -482,13 +482,10 @@ impl Exif {
                 };
                 // A fresh entry: the donor's offsets mean nothing here.
                 let mut value = entry.value.clone();
-                if let crate::value::Value::Undefined(bytes) = &mut value {
-                    crate::value::reorder_undefined(
-                        entry.tag,
-                        bytes,
-                        other.byte_order,
-                        self.byte_order,
-                    );
+                if let crate::value::Value::Undefined(bytes) = &mut value
+                    && let Some(layout) = entry.tag.info().and_then(crate::tag::TagInfo::layout)
+                {
+                    layout.reorder(bytes, other.byte_order, self.byte_order);
                 }
                 let copy = Entry::new(entry.tag, value);
                 if self.ifd_mut(to).insert(copy).is_ok() {
@@ -502,7 +499,7 @@ impl Exif {
                         }
                     }
                     copied += 1;
-                    version_3 |= crate::value::needs_v3(entry.tag, &entry.value);
+                    version_3 |= entry.value.needs_v3(entry.tag);
                 }
             }
         }

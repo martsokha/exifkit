@@ -33,11 +33,8 @@ pub use self::datetime::{DateTime, Offset, SubSec};
 pub use self::development::DevelopmentType;
 pub use self::gps::{Altitude, AltitudeDatum, Gps};
 pub use self::learning::LearningPolicy;
-pub(crate) use self::reorder::reorder as reorder_undefined;
 pub use self::set::IntoValue;
-pub(crate) use self::set::needs_v3;
 pub use self::text::{Copyright, EncodedText, TextEncoding};
-pub(crate) use self::units::write as write_in_unit;
 
 /// An unsigned rational: numerator over denominator, stored exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -498,6 +495,12 @@ impl Value {
                 .chain(shorts.iter().map(|&v| u32::from(v)))
                 .chain(longs.iter().copied()),
         )
+    }
+
+    /// All unsigned integer values widened to `u32`, read in place; nothing
+    /// for a value of another type.
+    pub(crate) fn u32s(&self) -> impl Iterator<Item = u32> + '_ {
+        self.unsigned_iter().into_iter().flatten()
     }
 
     /// All unsigned integer values widened to `u32`.
