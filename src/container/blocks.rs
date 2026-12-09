@@ -190,9 +190,7 @@ pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Bl
 /// [`blocks`] over any [`Input`].
 fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
     let format = Format::of(input)?;
-    #[cfg(not(feature = "container"))]
-    let _ = &input;
-    dispatch!(format, C => C::blocks(input))
+    dispatch!(format, input, c => c.blocks())
 }
 
 /// Removes every metadata block that `keep` rejects, and returns the rest.
@@ -341,7 +339,7 @@ fn plan_strip(
         pieces.copy(0..len);
         return Ok((removed, pieces));
     }
-    let pieces = dispatch!(format, C => C::remove_blocks(input, &listed, &removed))?;
+    let pieces = dispatch!(format, input, c => c.remove_blocks(&listed, &removed))?;
     Ok((removed, pieces))
 }
 

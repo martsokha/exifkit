@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::Jpeg;
 use crate::container::{Input, InputExt, Pieces};
 use crate::error::Result;
 use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
@@ -11,67 +12,69 @@ use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
 /// MP Entry tag of the MP Index IFD.
 const MP_ENTRY: u16 = 0xB002;
 
-/// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
-/// file order) planned to be patched for a rewrite that changes the file's
-/// size by `delta` at each `(at, delta)` of `resized`, all before EOI. A
-/// rewrite never changes what an MPF segment means: each records its
-/// secondary images' offsets from itself, which move by what changes after
-/// it, and the primary image's size, which changes by everything before
-/// EOI. So every one is patched, a stray copy too; in a valid file there
-/// is one. Returns, in file order, the range of each segment to replace
-/// (from its marker) and the piece that patches it as it is written. A
-/// segment neither change moves is left out; one that cannot be parsed is
-/// copied as it is when written.
-///
-/// The changes after each segment come from running totals over the sorted
-/// changes, so many segments and changes cost one sort, not their product.
-/// Planning reads only what finds each marker (the fill bytes before it, in
-/// small steps); each segment is read and patched only as it is written,
-/// one at a time.
-pub(super) fn patch_mpfs(
-    input: &mut impl Input,
-    mpfs: impl IntoIterator<Item = Range<u64>>,
-    resized: &[(u64, i64)],
-) -> Result<Vec<(Range<u64>, Pieces)>> {
-    let mut resized = resized.to_vec();
-    resized.sort_unstable_by_key(|&(at, _)| at);
-    // `before[i]`: the total change of the first `i` positions.
-    let mut before = Vec::with_capacity(resized.len().saturating_add(1));
-    before.push(0i64);
-    for &(_, delta) in &resized {
-        let sum = before.last().copied().unwrap_or(0).saturating_add(delta);
-        before.push(sum);
-    }
-    let grown = before.last().copied().unwrap_or(0);
-    let mut patched = Vec::new();
-    for mpf in mpfs {
-        let first_after = resized.partition_point(|&(at, _)| at < mpf.end);
-        let moved = grown.saturating_sub(before.get(first_after).copied().unwrap_or(0));
-        if grown == 0 && moved == 0 {
-            continue;
+impl<I: Input> Jpeg<'_, I> {
+    /// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
+    /// file order) planned to be patched for a rewrite that changes the file's
+    /// size by `delta` at each `(at, delta)` of `resized`, all before EOI. A
+    /// rewrite never changes what an MPF segment means: each records its
+    /// secondary images' offsets from itself, which move by what changes after
+    /// it, and the primary image's size, which changes by everything before
+    /// EOI. So every one is patched, a stray copy too; in a valid file there
+    /// is one. Returns, in file order, the range of each segment to replace
+    /// (from its marker) and the piece that patches it as it is written. A
+    /// segment neither change moves is left out; one that cannot be parsed is
+    /// copied as it is when written.
+    ///
+    /// The changes after each segment come from running totals over the sorted
+    /// changes, so many segments and changes cost one sort, not their product.
+    /// Planning reads only what finds each marker (the fill bytes before it, in
+    /// small steps); each segment is read and patched only as it is written,
+    /// one at a time.
+    pub(super) fn patch_mpfs(
+        &mut self,
+        mpfs: impl IntoIterator<Item = Range<u64>>,
+        resized: &[(u64, i64)],
+    ) -> Result<Vec<(Range<u64>, Pieces)>> {
+        let mut resized = resized.to_vec();
+        resized.sort_unstable_by_key(|&(at, _)| at);
+        // `before[i]`: the total change of the first `i` positions.
+        let mut before = Vec::with_capacity(resized.len().saturating_add(1));
+        before.push(0i64);
+        for &(_, delta) in &resized {
+            let sum = before.last().copied().unwrap_or(0).saturating_add(delta);
+            before.push(sum);
         }
-        let Some(marker) = marker_in(input, &mpf)? else {
-            continue;
-        };
-        let mut piece = Pieces::default();
-        piece.patched(
-            marker..mpf.end,
-            alloc::boxed::Box::new(move |segment| patch_mpf(segment, moved, grown)),
-        );
-        patched.push((marker..mpf.end, piece));
+        let grown = before.last().copied().unwrap_or(0);
+        let mut patched = Vec::new();
+        for mpf in mpfs {
+            let first_after = resized.partition_point(|&(at, _)| at < mpf.end);
+            let moved = grown.saturating_sub(before.get(first_after).copied().unwrap_or(0));
+            if grown == 0 && moved == 0 {
+                continue;
+            }
+            let Some(marker) = self.marker_in(&mpf)? else {
+                continue;
+            };
+            let mut piece = Pieces::default();
+            piece.patched(
+                marker..mpf.end,
+                alloc::boxed::Box::new(move |segment| patch_mpf(segment, moved, grown)),
+            );
+            patched.push((marker..mpf.end, piece));
+        }
+        Ok(patched)
     }
-    Ok(patched)
-}
 
-/// Where the marker of the segment listed as `range` is: past the fill
-/// bytes (0xFF) that may precede it, read in small steps so a long run of
-/// them is never held. `None` if the range is all fill.
-pub(super) fn marker_in(input: &mut impl Input, range: &Range<u64>) -> Result<Option<u64>> {
-    // The marker is the last 0xFF before the first other byte.
-    let code = input.find_in(range.clone(), |b| b != 0xFF)?;
-    Ok(code
-        .and_then(|code| code.checked_sub(1))
-        .filter(|&m| m >= range.start))
+    /// Where the marker of the segment listed as `range` is: past the fill
+    /// bytes (0xFF) that may precede it, read in small steps so a long run of
+    /// them is never held. `None` if the range is all fill.
+    pub(super) fn marker_in(&mut self, range: &Range<u64>) -> Result<Option<u64>> {
+        // The marker is the last 0xFF before the first other byte.
+        let code = self.input.find_in(range.clone(), |b| b != 0xFF)?;
+        Ok(code
+            .and_then(|code| code.checked_sub(1))
+            .filter(|&m| m >= range.start))
+    }
 }
 
 /// Rewrites the MP Entries of an MPF segment after a write: the offsets

@@ -138,7 +138,10 @@ pub(crate) fn locate_in(
     diagnostics: &mut Diagnostics,
     scan: ImageDataScan,
 ) -> Result<Located> {
-    Format::of(input)?.locate(input, diagnostics, scan)
+    let format = Format::of(input)?;
+    #[cfg(not(feature = "container"))]
+    let _ = (diagnostics, scan);
+    dispatch!(format, input, c => c.locate(diagnostics, scan))
 }
 
 impl Format {
@@ -212,18 +215,6 @@ impl Format {
             return Err(Error::UnknownFormat);
         }
         Self::detect(&short).ok_or(Error::UnknownFormat)
-    }
-
-    /// Finds the Exif data in an [`Input`] of this format.
-    fn locate(
-        self,
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-        scan: ImageDataScan,
-    ) -> Result<Located> {
-        #[cfg(not(feature = "container"))]
-        let _ = (input, diagnostics, scan);
-        dispatch!(self, C => C::locate(input, diagnostics, scan))
     }
 }
 

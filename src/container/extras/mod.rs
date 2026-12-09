@@ -38,8 +38,8 @@ use crate::error::Result;
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    dispatch!(format, C => {
-        let found = C::xmp(&mut input)?;
+    dispatch!(format, &mut input, c => {
+        let found = c.xmp()?;
         found.map(|payload| payload.read_slice(data)).transpose()
     })
 }
@@ -57,9 +57,9 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = super::Stream(reader);
     let format = Format::of(&mut input)?;
-    dispatch!(format, C => {
-        let found = C::xmp(&mut input)?;
-        found.map(|payload| payload.decode(&mut input)).transpose()
+    dispatch!(format, &mut input, c => {
+        let found = c.xmp()?;
+        found.map(|payload| payload.decode(c.input())).transpose()
     })
 }
 
@@ -81,8 +81,8 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    dispatch!(format, C => {
-        let found = C::icc(&mut input)?;
+    dispatch!(format, &mut input, c => {
+        let found = c.icc()?;
         found.map(|payload| payload.read_slice(data)).transpose()
     })
 }
@@ -101,9 +101,9 @@ pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = super::Stream(reader);
     let format = Format::of(&mut input)?;
-    dispatch!(format, C => {
-        let found = C::icc(&mut input)?;
-        found.map(|payload| payload.decode(&mut input)).transpose()
+    dispatch!(format, &mut input, c => {
+        let found = c.icc()?;
+        found.map(|payload| payload.decode(c.input())).transpose()
     })
 }
 

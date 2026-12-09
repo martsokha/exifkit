@@ -3,9 +3,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use self::mpf::patch_mpfs;
-use self::walk::{End, Walk, segments};
-use self::write::Layout;
+use self::walk::{End, Walk};
 use super::blocks::{Block, BlockKind};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
@@ -19,71 +17,6 @@ use crate::read::ImageDataScan;
 mod mpf;
 mod walk;
 mod write;
-
-/// Finds the TIFF block in the first Exif APP1 segment.
-///
-/// As `scan` says (see [`ImageDataScan`]), the walk goes on past the scan
-/// (see [`Walk`]): an Exif APP1 there is reported as
-/// [`DiagnosticKind::ExifAfterImageData`] and used only if there is no Exif
-/// before the scan. Every Exif APP1 after the first is reported as
-/// [`DiagnosticKind::DuplicateExif`].
-pub(super) fn locate(
-    input: &mut impl Input,
-    diagnostics: &mut Diagnostics,
-    scan: ImageDataScan,
-) -> Result<Located> {
-    let file_len = input.len()?;
-    let mut found: Option<Range<u64>> = None;
-    let mut walk = Walk::new(input, scan != ImageDataScan::Never);
-    while let Some(segment) = walk.next().transpose()? {
-        let Some(exif) = segment.exif else {
-            continue;
-        };
-        if exif.non_standard {
-            let at = segment.payload();
-            diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader).at(at));
-        }
-        if segment.after_scan {
-            let at = segment.start;
-            diagnostics.push(Diagnostic::new(DiagnosticKind::ExifAfterImageData).at(at));
-        }
-        let mut range = exif.tiff..segment.end;
-        if let Some(file_len) = file_len
-            && segment.end > file_len
-        {
-            diagnostics.truncated(segment.start);
-            range.end = file_len.max(range.start);
-        }
-        if found.is_none() {
-            // Found before the scan: the image data need not be read.
-            if scan == ImageDataScan::WhenMissing && !segment.after_scan {
-                walk.stop_at_scan();
-            }
-            found = Some(range);
-        } else {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(segment.start));
-        }
-    }
-    if let Some(
-        End::Eof {
-            at,
-            after_scan: false,
-        }
-        | End::Broken {
-            at,
-            truncated: true,
-            ..
-        }
-        | End::Scan {
-            at,
-            truncated: true,
-        },
-    ) = walk.end()
-    {
-        diagnostics.truncated(at);
-    }
-    Ok(Located::new(Format::Jpeg, found, Encoding::Raw))
-}
 
 /// Length of a JFIF APP0 payload without a thumbnail: `JFIF\0`, version,
 /// units, X and Y density, thumbnail width and height.
@@ -132,45 +65,104 @@ struct IccChunk {
 }
 
 /// JPEG: Exif in an APP1 segment.
-pub(crate) struct Jpeg;
+pub(crate) struct Jpeg<'a, I> {
+    input: &'a mut I,
+}
 
-impl Container for Jpeg {
-    fn locate(
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-        scan: ImageDataScan,
-    ) -> Result<Located> {
-        locate(input, diagnostics, scan)
+impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
+    fn open(input: &'a mut I) -> Self {
+        Self { input }
     }
 
-    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
-        let len = input.known_len()?;
-        Layout::new(input, len)?.plan(input, tiff)
+    fn input(&mut self) -> &mut I {
+        self.input
+    }
+
+    /// Finds the TIFF block in the first Exif APP1 segment.
+    ///
+    /// As `scan` says (see [`ImageDataScan`]), the walk goes on past the scan
+    /// (see [`Walk`]): an Exif APP1 there is reported as
+    /// [`DiagnosticKind::ExifAfterImageData`] and used only if there is no Exif
+    /// before the scan. Every Exif APP1 after the first is reported as
+    /// [`DiagnosticKind::DuplicateExif`].
+    fn locate(&mut self, diagnostics: &mut Diagnostics, scan: ImageDataScan) -> Result<Located> {
+        let file_len = self.input.len()?;
+        let mut found: Option<Range<u64>> = None;
+        let mut walk = Walk::new(self.input, scan != ImageDataScan::Never);
+        while let Some(segment) = walk.next().transpose()? {
+            let Some(exif) = segment.exif else {
+                continue;
+            };
+            if exif.non_standard {
+                let at = segment.payload();
+                diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader).at(at));
+            }
+            if segment.after_scan {
+                let at = segment.start;
+                diagnostics.push(Diagnostic::new(DiagnosticKind::ExifAfterImageData).at(at));
+            }
+            let mut range = exif.tiff..segment.end;
+            if let Some(file_len) = file_len
+                && segment.end > file_len
+            {
+                diagnostics.truncated(segment.start);
+                range.end = file_len.max(range.start);
+            }
+            if found.is_none() {
+                // Found before the scan: the image data need not be read.
+                if scan == ImageDataScan::WhenMissing && !segment.after_scan {
+                    walk.stop_at_scan();
+                }
+                found = Some(range);
+            } else {
+                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(segment.start));
+            }
+        }
+        if let Some(
+            End::Eof {
+                at,
+                after_scan: false,
+            }
+            | End::Broken {
+                at,
+                truncated: true,
+                ..
+            }
+            | End::Scan {
+                at,
+                truncated: true,
+            },
+        ) = walk.end()
+        {
+            diagnostics.truncated(at);
+        }
+        Ok(Located::new(Format::Jpeg, found, Encoding::Raw))
+    }
+
+    /// [`Jpeg::rewrite`] of the file's [`Jpeg::layout`].
+    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let layout = self.layout()?;
+        self.rewrite(&layout, tiff)
     }
 
     /// The file is walked once, to EOI: the same walk gives the old Exif
     /// block (the writer's source) and the plan.
-    fn write(
-        exif: &crate::Exif,
-        input: &mut impl Input,
-        options: &crate::ExifWriter<'_>,
-    ) -> Result<Pieces> {
-        let len = input.known_len()?;
-        let layout = Layout::new(input, len)?;
+    fn write(&mut self, exif: &crate::Exif, options: &crate::ExifWriter<'_>) -> Result<Pieces> {
+        let layout = self.layout()?;
         let located = Located::new(Format::Jpeg, layout.exif(), Encoding::Raw);
-        let tiff = options.block_for(exif, input, &located)?;
-        layout.plan(input, Some(&tiff))
+        let tiff = options.block_for(exif, self.input, &located)?;
+        self.rewrite(&layout, Some(&tiff))
     }
 
     /// The metadata blocks of a JPEG: its application and comment segments
     /// up to EOI, then the bytes after EOI. A thumbnail inside a JFIF
     /// segment is a block of its own, within the segment's range.
-    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
-        let len = input.known_len()?;
-        let (segments, end) = segments(input, len, true)?;
+    fn blocks(&mut self) -> Result<Vec<Block>> {
+        let len = self.input.known_len()?;
+        let (segments, end) = self.segments(len, true)?;
         let mut blocks = Vec::new();
         for segment in &segments {
-            let Some(kind) = segment.kind(input)? else {
+            let Some(kind) = self.segment_kind(segment)? else {
                 continue;
             };
             blocks.push(Block {
@@ -202,12 +194,8 @@ impl Container for Jpeg {
     /// patched for what the cut moves, as a write patches them. They are
     /// found among the listed blocks, so only they are read; the file is
     /// not walked again.
-    fn remove_blocks(
-        input: &mut impl Input,
-        listed: &[Block],
-        removed: &[Block],
-    ) -> Result<Pieces> {
-        let len = input.known_len()?;
+    fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        let len = self.input.known_len()?;
         // Where the cut shrinks the file before EOI: each removed block, but
         // one inside a block already counted, or the trailer after EOI.
         let mut resized = Vec::new();
@@ -242,7 +230,7 @@ impl Container for Jpeg {
             .filter(|block| block.kind == BlockKind::Mpf)
             .map(|block| block.range.clone())
             .collect();
-        replace.extend(patch_mpfs(input, mpfs, &resized)?);
+        replace.extend(self.patch_mpfs(mpfs, &resized)?);
         replace.sort_by_key(|(range, _)| range.start);
         Ok(Pieces::cut(&cut, len, replace))
     }
@@ -250,11 +238,11 @@ impl Container for Jpeg {
     /// Where the standard XMP packet is: the first APP1 segment with the XMP
     /// signature. Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not
     /// merged in.
-    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
-        let len = input.known_len()?;
-        let (segments, _) = segments(input, len, false)?;
+    fn xmp(&mut self) -> Result<Option<Payload>> {
+        let len = self.input.known_len()?;
+        let (segments, _) = self.segments(len, false)?;
         for segment in &segments {
-            if segment.kind(input)? == Some(BlockKind::Xmp) {
+            if self.segment_kind(segment)? == Some(BlockKind::Xmp) {
                 let start = segment.payload().saturating_add(XMP_SIGNATURE.len() as u64);
                 return Ok(Some(Payload::plain(start..segment.end)));
             }
@@ -264,17 +252,17 @@ impl Container for Jpeg {
 
     /// Where the ICC profile is: APP2 `ICC_PROFILE` segments, each with a
     /// 1-based sequence number and the total count, joined in sequence order.
-    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
-        let len = input.known_len()?;
-        let (segments, _) = segments(input, len, false)?;
+    fn icc(&mut self) -> Result<Option<Payload>> {
+        let len = self.input.known_len()?;
+        let (segments, _) = self.segments(len, false)?;
         let mut chunks: Vec<IccChunk> = Vec::new();
         for segment in &segments {
-            if segment.kind(input)? != Some(BlockKind::Icc) {
+            if self.segment_kind(segment)? != Some(BlockKind::Icc) {
                 continue;
             }
             let at = segment.payload().saturating_add(ICC_SIGNATURE.len() as u64);
             let header = if at.saturating_add(2) <= segment.end {
-                input.array::<2>(at)?
+                self.input.array::<2>(at)?
             } else {
                 None
             };

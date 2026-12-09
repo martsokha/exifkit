@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use super::{ICC_SIGNATURE, XMP_EXTENSION, XMP_SIGNATURE};
+use super::{ICC_SIGNATURE, Jpeg, XMP_EXTENSION, XMP_SIGNATURE};
 use crate::container::blocks::BlockKind;
 use crate::container::{Input, InputExt};
 use crate::error::{Error, Result};
@@ -28,7 +28,7 @@ const COM: u8 = 0xFE;
 pub(super) const SOS: u8 = 0xDA;
 /// End of image.
 pub(super) const EOI: u8 = 0xD9;
-/// How much of the entropy-coded data [`next_marker`] reads at a time.
+/// How much of the entropy-coded data [`Walk::next_marker`] reads at a time.
 pub(super) const SCAN_BLOCK: usize = 64 * 1024;
 
 /// One marker segment: `start` includes any fill bytes before the marker,
@@ -51,25 +51,27 @@ impl Segment {
     pub(super) const fn payload(&self) -> u64 {
         self.marker_at.saturating_add(4)
     }
+}
 
-    /// What metadata this segment holds, or `None` for a structural one.
+impl<I: Input> Jpeg<'_, I> {
+    /// What metadata `segment` holds, or `None` for a structural one.
     /// Reads the first bytes of an application segment's payload, where its
     /// signature is.
-    pub(super) fn kind(&self, input: &mut impl Input) -> Result<Option<BlockKind>> {
-        if self.exif.is_some() {
+    pub(super) fn segment_kind(&mut self, segment: &Segment) -> Result<Option<BlockKind>> {
+        if segment.exif.is_some() {
             return Ok(Some(BlockKind::Exif));
         }
-        if self.marker == COM {
+        if segment.marker == COM {
             return Ok(Some(BlockKind::Comment));
         }
-        let Some(app) = self.marker.checked_sub(APP0).filter(|&n| n < 16) else {
+        let Some(app) = segment.marker.checked_sub(APP0).filter(|&n| n < 16) else {
             return Ok(None);
         };
         let mut buf = [0u8; XMP_EXTENSION.len()];
-        let Some(head) = input.head(self.payload()..self.end, &mut buf)? else {
+        let Some(head) = self.input.head(segment.payload()..segment.end, &mut buf)? else {
             return Ok(Some(BlockKind::JpegApp(app)));
         };
-        Ok(Some(match self.marker {
+        Ok(Some(match segment.marker {
             APP0 if head.starts_with(b"JFIF\0") => BlockKind::Jfif,
             APP0 if head.starts_with(b"JFXX\0") => BlockKind::Jfxx,
             APP1 if head.starts_with(XMP_SIGNATURE) => BlockKind::Xmp,
@@ -82,11 +84,42 @@ impl Segment {
         }))
     }
 
-    /// Whether this is the MPF APP2 segment.
-    pub(super) fn is_mpf(&self, input: &mut impl Input) -> Result<bool> {
-        Ok(self.marker == APP2
-            && self.end >= self.payload().saturating_add(4)
-            && input.array::<4>(self.payload())? == Some(*b"MPF\0"))
+    /// Whether `segment` is the MPF APP2 segment.
+    pub(super) fn is_mpf(&mut self, segment: &Segment) -> Result<bool> {
+        Ok(segment.marker == APP2
+            && segment.end >= segment.payload().saturating_add(4)
+            && self.input.array::<4>(segment.payload())? == Some(*b"MPF\0"))
+    }
+
+    /// Every segment of the `len`-byte JPEG, for rewriting it: up to EOI
+    /// with `scan_image_data`, else up to the first SOS. Unlike reading, a
+    /// broken structure before the scan is an error. A segment after the
+    /// scan that runs past the end of the file is cut there.
+    pub(super) fn segments(
+        &mut self,
+        len: u64,
+        scan_image_data: bool,
+    ) -> Result<(Vec<Segment>, End)> {
+        let mut walk = Walk::new(self.input, scan_image_data);
+        let segments = walk
+            .by_ref()
+            .map(|segment| {
+                let mut segment = segment?;
+                if segment.end > len {
+                    if !segment.after_scan {
+                        return Err(Error::malformed(segment.start, "truncated JPEG segment"));
+                    }
+                    segment.end = len;
+                }
+                Ok(segment)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The walk ran until it ended, so it has an end; `Failed` stands in
+        // for one it cannot lack.
+        match walk.end.unwrap_or(End::Failed) {
+            End::Broken { at, reason, .. } => Err(Error::malformed(at, reason)),
+            end => Ok((segments, end)),
+        }
     }
 }
 
@@ -101,28 +134,23 @@ pub(super) struct ExifHeader {
 }
 
 impl ExifHeader {
-    /// Recognizes the header of the `len`-byte APP1 payload at `payload`.
+    /// Recognizes the header of the APP1 payload at `payload` from its
+    /// first 8 bytes, `head`.
     ///
     /// Standard is `Exif\0\0`. **quirk:** `Exif\0` + any byte, and `Exif`
     /// followed directly by a TIFF header, are accepted too.
-    fn parse(input: &mut impl Input, payload: u64, len: u64) -> Result<Option<Self>> {
-        if len < 8 {
-            return Ok(None);
-        }
-        let Some(head) = input.array::<8>(payload)? else {
-            return Ok(None);
-        };
+    const fn parse(payload: u64, head: [u8; 8]) -> Option<Self> {
         let (header_len, non_standard) = match head {
             [b'E', b'x', b'i', b'f', 0, 0, ..] => (6, false),
             [b'E', b'x', b'i', b'f', b'I', b'I', 42, 0]
             | [b'E', b'x', b'i', b'f', b'M', b'M', 0, 42] => (4, true),
             [b'E', b'x', b'i', b'f', 0, _, ..] => (6, true),
-            _ => return Ok(None),
+            _ => return None,
         };
-        Ok(Some(Self {
+        Some(Self {
             tiff: payload.saturating_add(header_len),
             non_standard,
-        }))
+        })
     }
 }
 
@@ -203,6 +231,18 @@ impl<'a, I: Input> Walk<'a, I> {
         self.end
     }
 
+    /// The Exif header of the `len`-byte APP1 payload at `payload`, if it
+    /// has one ([`ExifHeader::parse`]).
+    fn exif_header(&mut self, payload: u64, len: u64) -> Result<Option<ExifHeader>> {
+        if len < 8 {
+            return Ok(None);
+        }
+        Ok(self
+            .input
+            .array::<8>(payload)?
+            .and_then(|head| ExifHeader::parse(payload, head)))
+    }
+
     /// The byte at `at`, or `None` past the end of the input.
     fn byte(&mut self, at: u64) -> Result<Option<u8>> {
         Ok(self.input.array::<1>(at)?.map(|[b]| b))
@@ -244,7 +284,7 @@ impl<'a, I: Input> Walk<'a, I> {
             let after_scan = self.after_scan;
             if after_scan {
                 let next = match self.len {
-                    Some(len) => next_marker(self.input, &mut self.block, self.at, len)?,
+                    Some(len) => self.next_marker(self.at, len)?,
                     // A scan of unknown length cannot be searched.
                     None => None,
                 };
@@ -313,7 +353,7 @@ impl<'a, I: Input> Walk<'a, I> {
                 return Ok(broken(start, "truncated JPEG segment", true));
             }
             let exif = match marker {
-                APP1 => ExifHeader::parse(self.input, payload, end.saturating_sub(payload))?,
+                APP1 => self.exif_header(payload, end.saturating_sub(payload))?,
                 _ => None,
             };
             self.after_scan |= marker == SOS;
@@ -360,22 +400,22 @@ const fn is_standalone(marker: u8) -> bool {
 /// where the previous segment ended, usually inside this block, so keeping
 /// it means each byte of the scan is read once, however many segments sit
 /// between the scans.
-#[derive(Default)]
-pub(super) struct ScanBlock {
+struct ScanBlock {
     /// The bytes read.
     data: Vec<u8>,
     /// Where `data` starts in the file.
     at: u64,
 }
 
-impl ScanBlock {
-    /// The bytes from `from` on: those already held, or a new block read
-    /// there. `None` at the end of the `len`-byte input.
-    fn from(&mut self, input: &mut impl Input, from: u64, len: u64) -> Result<Option<&[u8]>> {
+impl<I: Input> Walk<'_, I> {
+    /// The scan data from `from` on: the bytes the block already holds, or
+    /// a new block read there. `None` at the end of the `len`-byte input.
+    fn scan_from(&mut self, from: u64, len: u64) -> Result<Option<&[u8]>> {
+        let block = &mut self.block;
         let held = from
-            .checked_sub(self.at)
+            .checked_sub(block.at)
             .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|&offset| offset < self.data.len());
+            .filter(|&offset| offset < block.data.len());
         let offset = match held {
             Some(offset) => offset,
             None => {
@@ -384,93 +424,59 @@ impl ScanBlock {
                     return Ok(None);
                 }
                 let n = usize::try_from(left).map_or(SCAN_BLOCK, |n| n.min(SCAN_BLOCK));
-                self.data.resize(n, 0);
-                self.at = from;
-                if !input.read_at(from, &mut self.data)? {
-                    self.data.clear();
+                block.data.resize(n, 0);
+                block.at = from;
+                if !self.input.read_at(from, &mut block.data)? {
+                    block.data.clear();
                     return Ok(None);
                 }
                 0
             }
         };
-        Ok(self.data.get(offset..))
+        Ok(block.data.get(offset..))
     }
-}
 
-/// Finds the next marker at or after `from` in entropy-coded data: the
-/// first `FF` (or run of `FF` fill bytes) followed by a byte that is not
-/// `00` (a stuffed `FF` data byte) or RST0-7 (which belong to the scan).
-/// Returns where the `FF` run starts, or `None` if the `len`-byte input
-/// ends first.
-///
-/// Reads the data through `block`, in blocks, so a stream is read
-/// sequentially and only once. A run of `FF` bytes may straddle two blocks.
-pub(super) fn next_marker(
-    input: &mut impl Input,
-    block: &mut ScanBlock,
-    from: u64,
-    len: u64,
-) -> Result<Option<u64>> {
-    // Where the current run of `FF` bytes started, if we are in one.
-    let mut run: Option<u64> = None;
-    let mut at = from;
-    while let Some(bytes) = block.from(input, at, len)? {
-        let offset = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-        let mut i = 0;
-        while let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) {
-            match run {
-                None => {
-                    let Some(ff) = rest.iter().position(|&b| b == 0xFF) else {
-                        break;
-                    };
-                    run = Some(offset(i.saturating_add(ff)));
-                    i = i.saturating_add(ff).saturating_add(1);
-                }
-                Some(start) => {
-                    let Some((skip, &next)) = rest.iter().enumerate().find(|&(_, &b)| b != 0xFF)
-                    else {
-                        break;
-                    };
-                    if !matches!(next, 0x00 | 0xD0..=0xD7) {
-                        return Ok(Some(start));
+    /// Finds the next marker at or after `from` in entropy-coded data: the
+    /// first `FF` (or run of `FF` fill bytes) followed by a byte that is not
+    /// `00` (a stuffed `FF` data byte) or RST0-7 (which belong to the scan).
+    /// Returns where the `FF` run starts, or `None` if the `len`-byte input
+    /// ends first.
+    ///
+    /// Reads the data through the walk's [`ScanBlock`], in blocks, so a
+    /// stream is read sequentially and only once. A run of `FF` bytes may
+    /// straddle two blocks.
+    pub(super) fn next_marker(&mut self, from: u64, len: u64) -> Result<Option<u64>> {
+        // Where the current run of `FF` bytes started, if we are in one.
+        let mut run: Option<u64> = None;
+        let mut at = from;
+        while let Some(bytes) = self.scan_from(at, len)? {
+            let offset = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+            let mut i = 0;
+            while let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) {
+                match run {
+                    None => {
+                        let Some(ff) = rest.iter().position(|&b| b == 0xFF) else {
+                            break;
+                        };
+                        run = Some(offset(i.saturating_add(ff)));
+                        i = i.saturating_add(ff).saturating_add(1);
                     }
-                    run = None;
-                    i = i.saturating_add(skip).saturating_add(1);
+                    Some(start) => {
+                        let Some((skip, &next)) =
+                            rest.iter().enumerate().find(|&(_, &b)| b != 0xFF)
+                        else {
+                            break;
+                        };
+                        if !matches!(next, 0x00 | 0xD0..=0xD7) {
+                            return Ok(Some(start));
+                        }
+                        run = None;
+                        i = i.saturating_add(skip).saturating_add(1);
+                    }
                 }
             }
+            at = offset(bytes.len());
         }
-        at = offset(bytes.len());
-    }
-    Ok(None)
-}
-
-/// Every segment of a JPEG, for rewriting it: up to EOI with
-/// `scan_image_data`, else up to the first SOS. Unlike reading, a broken
-/// structure before the scan is an error. A segment after the scan that runs
-/// past the end of the file is cut there.
-pub(super) fn segments(
-    input: &mut impl Input,
-    len: u64,
-    scan_image_data: bool,
-) -> Result<(Vec<Segment>, End)> {
-    let mut walk = Walk::new(input, scan_image_data);
-    let segments = walk
-        .by_ref()
-        .map(|segment| {
-            let mut segment = segment?;
-            if segment.end > len {
-                if !segment.after_scan {
-                    return Err(Error::malformed(segment.start, "truncated JPEG segment"));
-                }
-                segment.end = len;
-            }
-            Ok(segment)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // The walk ran until it ended, so it has an end; `Failed` stands in
-    // for one it cannot lack.
-    match walk.end.unwrap_or(End::Failed) {
-        End::Broken { at, reason, .. } => Err(Error::malformed(at, reason)),
-        end => Ok((segments, end)),
+        Ok(None)
     }
 }

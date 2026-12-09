@@ -23,19 +23,29 @@ mod blocks;
 mod strip;
 
 /// TIFF, including the raw formats built on it (DNG, NEF, CR2, ORF, RW2…).
-pub(crate) struct Tiff;
+pub(crate) struct Tiff<'a, I> {
+    input: &'a mut I,
+}
 
-impl Container for Tiff {
+impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
+    fn open(input: &'a mut I) -> Self {
+        Self { input }
+    }
+
+    fn input(&mut self) -> &mut I {
+        self.input
+    }
+
     /// The whole file is the TIFF block.
-    fn locate(input: &mut impl Input, _: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
-        let len = input.len()?.ok_or(Error::Unsupported {
+    fn locate(&mut self, _: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
+        let len = self.input.len()?.ok_or(Error::Unsupported {
             what: "TIFF stream of unknown length",
         })?;
         Ok(Located::new(Format::Tiff, Some(0..len), Encoding::Raw))
     }
 
     /// Removing a TIFF file's Exif would remove its structure.
-    fn plan(_: &mut impl Input, _: Option<&[u8]>) -> Result<Pieces> {
+    fn plan(&mut self, _: Option<&[u8]>) -> Result<Pieces> {
         Err(Error::Unsupported {
             what: "removing Exif from a TIFF file (its metadata is the file's structure)",
         })
@@ -45,8 +55,8 @@ impl Container for Tiff {
     /// unchanged values keep their offsets and the strips and tiles are
     /// copied through. A caller's source replaces it, image data included:
     /// the pieces then copy from that source, not from the file.
-    fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
-        let magic = magic(input)?;
+    fn write(&mut self, exif: &Exif, options: &ExifWriter<'_>) -> Result<Pieces> {
+        let magic = self.magic()?;
         // Checked on what the rewrite copies from: the caller's source, or
         // the file itself.
         if let Some(source) = options.source {
@@ -62,9 +72,9 @@ impl Container for Tiff {
                 .tiff_pieces(options, &source, magic)
                 .map(Pieces::reading_source);
         }
-        let len = input.known_len()?;
+        let len = self.input.known_len()?;
         addressable(len)?;
-        Paged::with(input, len, |paged| {
+        Paged::with(self.input, len, |paged| {
             let header = Header::parse(&paged.header()?)?;
             let view = View::paged(paged, header.byte_order);
             check_own_file(view, header.ifd0_offset, exif, &options.limits)?;
@@ -72,22 +82,18 @@ impl Container for Tiff {
         })
     }
 
-    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
-        let len = input.known_len()?;
-        blocks::blocks(input, len)
+    fn blocks(&mut self) -> Result<Vec<Block>> {
+        let len = self.input.known_len()?;
+        self.metadata_blocks(len)
     }
 
     /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
     /// removed from the model, and the file is rewritten as [`Tiff::write`]
     /// does.
-    fn remove_blocks(
-        input: &mut impl Input,
-        listed: &[Block],
-        removed: &[Block],
-    ) -> Result<Pieces> {
-        let len = input.known_len()?;
+    fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        let len = self.input.known_len()?;
         addressable(len)?;
-        Paged::with(input, len, |paged| {
+        Paged::with(self.input, len, |paged| {
             let header = Header::parse(&paged.header()?)?;
             let reader = View::paged(paged, header.byte_order);
             strip::stripped(reader, header.ifd0_offset, listed, removed)?.tiff_pieces(
@@ -98,12 +104,12 @@ impl Container for Tiff {
         })
     }
 
-    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
-        tag(input, Tag::XML_PACKET.id())
+    fn xmp(&mut self) -> Result<Option<Payload>> {
+        self.tag(Tag::XML_PACKET.id())
     }
 
-    fn icc(input: &mut impl Input) -> Result<Option<Payload>> {
-        tag(input, Tag::INTER_COLOR_PROFILE.id())
+    fn icc(&mut self) -> Result<Option<Payload>> {
+        self.tag(Tag::INTER_COLOR_PROFILE.id())
     }
 }
 
@@ -124,14 +130,39 @@ fn addressable(len: u64) -> Result<()> {
     Ok(())
 }
 
-/// The magic number of the TIFF file behind `input`: 42, or a raw format's.
-fn magic(input: &mut impl Input) -> Result<u16> {
-    let mut header = [0u8; 8];
-    Ok(if input.read_at(0, &mut header)? {
-        Header::parse(&header).map_or(Header::TIFF, |h| h.magic)
-    } else {
-        Header::TIFF
-    })
+impl<I: Input> Tiff<'_, I> {
+    /// The file's magic number: 42, or a raw format's.
+    fn magic(&mut self) -> Result<u16> {
+        let mut header = [0u8; 8];
+        Ok(if self.input.read_at(0, &mut header)? {
+            Header::parse(&header).map_or(Header::TIFF, |h| h.magic)
+        } else {
+            Header::TIFF
+        })
+    }
+
+    /// Where the value of a tag in IFD0 is. `None` if the file has no such
+    /// tag, or its header or IFD0 is malformed; an I/O error fails.
+    fn tag(&mut self, tag: u16) -> Result<Option<Payload>> {
+        let len = self.input.known_len()?;
+        Paged::with(self.input, len, |paged| {
+            let header = match paged.header() {
+                Ok(header) => header,
+                Err(Error::InvalidHeader) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            Ok((|| {
+                let header = Header::parse(&header).ok()?;
+                let reader = View::paged(paged, header.byte_order);
+                let entry = RawIfd::parse(reader, header.ifd0_offset)?
+                    .entries()
+                    .find(|e| e.tag == tag)?;
+                let start = u64::from(entry.data_offset().ok()?);
+                let end = start.checked_add(u64::from(entry.byte_len().ok()?))?;
+                (end <= len).then_some(Payload::plain(start..end))
+            })())
+        })
+    }
 }
 
 /// Photoshop image resources in IFD0, which the tag table does not list.
@@ -229,29 +260,6 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
                    `Exif::merge` the metadata into its own)",
         })
     }
-}
-
-/// Where the value of a tag in IFD0 of a TIFF file is. `None` if the file
-/// has no such tag, or its header or IFD0 is malformed; an I/O error fails.
-fn tag(input: &mut impl Input, tag: u16) -> Result<Option<Payload>> {
-    let len = input.known_len()?;
-    Paged::with(input, len, |paged| {
-        let header = match paged.header() {
-            Ok(header) => header,
-            Err(Error::InvalidHeader) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        Ok((|| {
-            let header = Header::parse(&header).ok()?;
-            let reader = View::paged(paged, header.byte_order);
-            let entry = RawIfd::parse(reader, header.ifd0_offset)?
-                .entries()
-                .find(|e| e.tag == tag)?;
-            let start = u64::from(entry.data_offset().ok()?);
-            let end = start.checked_add(u64::from(entry.byte_len().ok()?))?;
-            (end <= len).then_some(Payload::plain(start..end))
-        })())
-    })
 }
 
 #[cfg(test)]

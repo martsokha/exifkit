@@ -27,7 +27,8 @@ mod locate {
 
     fn find_with(data: &[u8], scan: ImageDataScan) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let found = locate(&mut Slice(data), &mut diagnostics, scan)
+        let found = Jpeg::open(&mut Slice(data))
+            .locate(&mut diagnostics, scan)
             .unwrap()
             .exif;
         (found, diagnostics)
@@ -148,7 +149,9 @@ mod locate {
                 data: Slice(&data),
                 read: 0,
             };
-            let found = locate(&mut input, &mut Diagnostics::default(), scan).unwrap();
+            let found = Jpeg::open(&mut input)
+                .locate(&mut Diagnostics::default(), scan)
+                .unwrap();
             assert!(found.exif.is_some());
             input.read
         };
@@ -203,15 +206,11 @@ mod locate {
         assert!(always > 1 << 20, "{always} bytes read");
     }
 
-    /// [`next_marker`] over `data` from `from`, with a fresh block.
+    /// [`Walk::next_marker`] over `data` from `from`, with a fresh block.
     fn search(data: &[u8], from: usize) -> Option<u64> {
-        next_marker(
-            &mut Slice(data),
-            &mut ScanBlock::default(),
-            from as u64,
-            data.len() as u64,
-        )
-        .unwrap()
+        Walk::new(&mut Slice(data), true)
+            .next_marker(from as u64, data.len() as u64)
+            .unwrap()
     }
 
     /// A slice that counts the bytes read through it.
@@ -251,7 +250,8 @@ mod locate {
         };
         let mut diagnostics = Diagnostics::default();
         assert!(
-            locate(&mut input, &mut diagnostics, ImageDataScan::Always)
+            Jpeg::open(&mut input)
+                .locate(&mut diagnostics, ImageDataScan::Always)
                 .unwrap()
                 .exif
                 .is_some()
@@ -561,10 +561,11 @@ mod splice {
     /// [`mpf_fields`] of every MPF segment of `data`, in file order.
     pub(super) fn all_mpf_fields(data: &[u8]) -> Vec<(u32, u32)> {
         let mut input = Slice(data);
-        let (segments, _) = segments(&mut input, data.len() as u64, true).unwrap();
+        let mut jpeg = Jpeg::open(&mut input);
+        let (segments, _) = jpeg.segments(data.len() as u64, true).unwrap();
         segments
             .iter()
-            .filter(|s| s.is_mpf(&mut input).unwrap())
+            .filter(|s| jpeg.is_mpf(s).unwrap())
             .map(|s| {
                 let mp = &data[s.marker_at as usize + 8..s.end as usize];
                 let u32_at = |at: usize| u32::from_be_bytes(mp[at..at + 4].try_into().unwrap());
@@ -989,23 +990,29 @@ mod blocks {
 
     #[test]
     fn the_marker_is_found_past_any_fill() {
+        use super::super::Jpeg;
         use crate::container::Slice;
+        use crate::container::dispatch::Container;
 
         // 1,000 fill bytes, then the marker: found across read steps.
         let mut data = vec![0xFF; 1000];
         data.extend_from_slice(&[0xE2, 0, 2]);
         let range = 0..data.len() as u64;
         assert_eq!(
-            super::super::mpf::marker_in(&mut Slice(&data), &range).unwrap(),
+            Jpeg::open(&mut Slice(&data)).marker_in(&range).unwrap(),
             Some(999)
         );
         // Nothing but fill, or no 0xFF before the marker byte: none.
         assert_eq!(
-            super::super::mpf::marker_in(&mut Slice(&[0xFF; 8]), &(0..8)).unwrap(),
+            Jpeg::open(&mut Slice(&[0xFF; 8]))
+                .marker_in(&(0..8))
+                .unwrap(),
             None
         );
         assert_eq!(
-            super::super::mpf::marker_in(&mut Slice(&[0xE2, 0]), &(0..2)).unwrap(),
+            Jpeg::open(&mut Slice(&[0xE2, 0]))
+                .marker_in(&(0..2))
+                .unwrap(),
             None
         );
         // A strip patches an MPF segment behind such a run.
@@ -1068,7 +1075,9 @@ mod blocks {
             .collect();
         let mut input = Slice(&data);
         let len = input.known_len().unwrap();
-        let pieces = super::super::Jpeg::remove_blocks(&mut input, &listed, &removed).unwrap();
+        let pieces = super::super::Jpeg::open(&mut input)
+            .remove_blocks(&listed, &removed)
+            .unwrap();
         assert_eq!(pieces.held(), 0);
         // Written out, each segment is patched.
         let out = pieces.to_vec(&mut Slice(&data)).unwrap();

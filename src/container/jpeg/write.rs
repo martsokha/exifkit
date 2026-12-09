@@ -4,19 +4,20 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::mpf::patch_mpfs;
-use super::walk::{APP0, APP1, SOI, Segment, segments};
+use super::Jpeg;
+use super::walk::{APP0, APP1, SOI, Segment};
 use crate::container::pieces::Splice;
-use crate::container::{Input, Pieces};
+use crate::container::{Input, InputExt, Pieces};
 use crate::error::{Error, Result};
 
 /// Largest TIFF block an APP1 segment can hold: the u16 length counts
 /// itself (2) and the `Exif\0\0` header (6).
 pub(super) const MAX_TIFF: usize = u16::MAX as usize - 2 - 6;
 
-/// A JPEG walked once for rewriting, to EOI: its segments and its MPF
-/// segment. Both the writer's source block ([`Layout::exif`]) and the plan
-/// ([`Layout::plan`]) come from it, so the file is walked only once.
+/// A JPEG walked once for rewriting, to EOI ([`Jpeg::layout`]): its
+/// segments and its MPF segment. Both the writer's source block
+/// ([`Layout::exif`]) and the plan ([`Jpeg::rewrite`]) come from it, so the
+/// file is walked only once.
 pub(super) struct Layout {
     /// Every segment, in file order.
     segments: Vec<Segment>,
@@ -37,54 +38,48 @@ enum Fate {
     Drop,
 }
 
-impl Layout {
-    /// Walks `input`, `len` bytes long.
-    pub(super) fn new(input: &mut impl Input, len: u64) -> Result<Self> {
-        let (segments, _) = segments(input, len, true)?;
+impl<I: Input> Jpeg<'_, I> {
+    /// Walks the file to EOI.
+    pub(super) fn layout(&mut self) -> Result<Layout> {
+        let len = self.input.known_len()?;
+        let (segments, _) = self.segments(len, true)?;
         let mut mpfs = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
-            if segment.is_mpf(input)? {
+            if self.is_mpf(segment)? {
                 mpfs.push(index);
             }
         }
-        Ok(Self {
+        Ok(Layout {
             segments,
             mpfs,
             len,
         })
     }
 
-    /// The TIFF block of the first Exif APP1 segment, the one a write
-    /// replaces: what [`locate`](super::locate) finds.
-    pub(super) fn exif(&self) -> Option<Range<u64>> {
-        self.segments
-            .iter()
-            .find_map(|segment| Some(segment.exif?.tiff..segment.end))
-    }
-
-    /// Plans replacing the Exif APP1 segment with one holding `tiff`,
-    /// inserting it after any JFIF/JFXX APP0 segments if there is none, or
-    /// removing every Exif APP1 segment when `tiff` is `None`, including those
-    /// after the scan. An Exif block found only after the scan is replaced by
-    /// one in the usual place, before it. Everything else is copied verbatim;
-    /// MPF offsets are adjusted when the change sits behind them. Only the MPF
-    /// segment is read, besides the bytes copied.
-    pub(super) fn plan(&self, input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
+    /// Plans replacing the Exif APP1 segment of the file `layout` describes
+    /// with one holding `tiff`, inserting it after any JFIF/JFXX APP0
+    /// segments if there is none, or removing every Exif APP1 segment when
+    /// `tiff` is `None`, including those after the scan. An Exif block found
+    /// only after the scan is replaced by one in the usual place, before it.
+    /// Everything else is copied verbatim; MPF offsets are adjusted when the
+    /// change sits behind them. Only the MPF segment is read, besides the
+    /// bytes copied.
+    pub(super) fn rewrite(&mut self, layout: &Layout, tiff: Option<&[u8]>) -> Result<Pieces> {
         let new_segment = tiff.map(exif_segment).transpose()?;
-        let fates = self.fates(new_segment.is_some());
+        let fates = layout.fates(new_segment.is_some());
         let insert_at = match new_segment {
-            Some(_) => self.insert_at(&fates),
+            Some(_) => layout.insert_at(&fates),
             None => None,
         };
         let new_len = new_segment
             .as_ref()
             .map_or(0, |s| u64::try_from(s.len()).unwrap_or(u64::MAX));
-        let resized = self.resized(&fates, insert_at, new_len);
-        let patched = patch_mpfs(
-            input,
-            self.mpfs
+        let resized = layout.resized(&fates, insert_at, new_len);
+        let patched = self.patch_mpfs(
+            layout
+                .mpfs
                 .iter()
-                .filter_map(|&m| self.segments.get(m))
+                .filter_map(|&m| layout.segments.get(m))
                 .map(|s| s.start..s.end),
             &resized,
         )?;
@@ -100,7 +95,7 @@ impl Layout {
         let mut copied_to = 2u64;
         // In file order, as the segments are: each is taken by its own.
         let mut patched = patched.into_iter().peekable();
-        for (index, (segment, fate)) in self.segments.iter().zip(&fates).enumerate() {
+        for (index, (segment, fate)) in layout.segments.iter().zip(&fates).enumerate() {
             out.copy(copied_to..segment.start);
             copied_to = segment.end;
             splice.at(index, &mut out);
@@ -116,8 +111,19 @@ impl Layout {
             }
         }
         splice.rest(&mut out);
-        out.copy(copied_to..self.len);
+        out.copy(copied_to..layout.len);
         Ok(out)
+    }
+}
+
+impl Layout {
+    /// The TIFF block of the first Exif APP1 segment, the one a write
+    /// replaces: what
+    /// [`Jpeg::locate`](crate::container::dispatch::Container::locate) finds.
+    pub(super) fn exif(&self) -> Option<Range<u64>> {
+        self.segments
+            .iter()
+            .find_map(|segment| Some(segment.exif?.tiff..segment.end))
     }
 
     /// What a write does with each segment: with `writing`, the first Exif

@@ -11,7 +11,7 @@ use core::ops::Range;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use super::raw_profile_text_cap;
+use super::{Probe, raw_profile_text_cap};
 use crate::container::Input;
 use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
@@ -33,8 +33,8 @@ struct Text<'a, I> {
     /// Text ready to be given, and how much of it was.
     ready: Vec<u8>,
     given: usize,
-    /// How much more text may be given: counted down as it is, and shared
-    /// by every read given the same budget.
+    /// How much more text may be given: the probe's budget, counted down
+    /// as it is, so shared by every profile the probe reads.
     budget: &'a mut usize,
     ended: bool,
     /// Whether a compressed text reached its stream's end, where zlib
@@ -43,15 +43,17 @@ struct Text<'a, I> {
 }
 
 impl<'a, I: Input> Text<'a, I> {
-    fn new(input: &'a mut I, stored: Range<u64>, compressed: bool, budget: &'a mut usize) -> Self {
+    /// The text stored in `stored` of the probe's input, read within its
+    /// budget.
+    fn new(probe: &'a mut Probe<'_, I>, stored: Range<u64>, compressed: bool) -> Self {
         Self {
-            input,
+            input: &mut *probe.png.input,
             stored,
             inflater: compressed.then(|| InflateState::new_boxed(DataFormat::Zlib)),
             pending: Vec::new(),
             ready: Vec::new(),
             given: 0,
-            budget,
+            budget: &mut probe.budget,
             ended: false,
             complete: false,
         }
@@ -190,22 +192,22 @@ pub(super) struct Profile<'a, I> {
     decoded: usize,
 }
 
-impl<'a, I: Input> Profile<'a, I> {
-    /// Opens the raw profile stored in `range` of `input`, reading its
+impl<I: Input> Probe<'_, I> {
+    /// Opens the raw profile stored in `range` of the input, reading its
     /// header: `"\n<name>\n"` and its length. Every byte of text read, here
-    /// and later, is taken from `budget`, and none is read once it is spent.
+    /// and later, is taken from the probe's budget, and none is read once it
+    /// is spent.
     ///
     /// # Errors
     ///
     /// [`Error::Malformed`] for text that is not a raw profile, and the
     /// errors of reading it.
-    pub(super) fn open(
-        input: &'a mut I,
+    pub(super) fn profile(
+        &mut self,
         range: Range<u64>,
         compressed: bool,
-        budget: &'a mut usize,
-    ) -> Result<Self> {
-        let mut text = Text::new(input, range, compressed, budget);
+    ) -> Result<Profile<'_, I>> {
+        let mut text = Text::new(self, range, compressed);
         // The empty line before the name, and the name.
         for _ in 0..2 {
             if text.line(|_| ())?.is_none() {
@@ -213,13 +215,15 @@ impl<'a, I: Input> Profile<'a, I> {
             }
         }
         let declared = text.length()?;
-        Ok(Self {
+        Ok(Profile {
             text,
             declared,
             decoded: 0,
         })
     }
+}
 
+impl<I: Input> Profile<'_, I> {
     /// Reads the rest of the text, past the declared bytes, and makes sure
     /// it is whole: a compressed one must reach its stream's end, so a
     /// damaged or cut stream (its checksum is at the end) is not taken for
@@ -285,8 +289,8 @@ const fn malformed(reason: &'static str) -> Error {
 pub(in crate::container) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
     let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let mut input = crate::container::Slice(text);
-    let mut budget = raw_profile_text_cap(limit);
-    let mut profile = Profile::open(&mut input, 0..len, compressed, &mut budget)?;
+    let mut probe = Probe::new(&mut input, raw_profile_text_cap(limit));
+    let mut profile = probe.profile(0..len, compressed)?;
     if profile.declared() > limit {
         return Err(Error::LimitExceeded(Limit::Metadata));
     }

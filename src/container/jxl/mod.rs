@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use super::bmff::{self, BmffBox};
+use super::bmff::{self, BmffBox, BmffInput};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::{Pieces, Splice};
@@ -28,77 +28,44 @@ enum Exif {
 }
 
 impl BmffBox {
-    /// How this box holds Exif, if it does: a plain `Exif` box, or a `brob`
-    /// box wrapping one.
-    fn exif_kind(&self, input: &mut impl Input) -> Result<Option<Exif>> {
-        Ok(match &self.kind {
+    /// Whether this box holds the codestream.
+    fn is_codestream(&self) -> bool {
+        &self.kind == b"jxlc" || &self.kind == b"jxlp"
+    }
+}
+
+/// JPEG XL: Exif in an `Exif` box, or a Brotli-compressed `brob` box.
+pub(crate) struct Jxl<'a, I> {
+    input: &'a mut I,
+}
+
+impl<I: Input> Jxl<'_, I> {
+    /// How `b` holds Exif, if it does: a plain `Exif` box, or a `brob` box
+    /// wrapping one.
+    fn exif_kind(&mut self, b: &BmffBox) -> Result<Option<Exif>> {
+        Ok(match &b.kind {
             b"Exif" => Some(Exif::Plain),
-            b"brob" if self.len() >= 4 && input.array::<4>(self.data.start)? == Some(*b"Exif") => {
+            b"brob" if b.len() >= 4 && self.input.array::<4>(b.data.start)? == Some(*b"Exif") => {
                 Some(Exif::Brotli)
             }
             _ => None,
         })
     }
 
-    /// Whether this box holds the codestream.
-    fn is_codestream(&self) -> bool {
-        &self.kind == b"jxlc" || &self.kind == b"jxlp"
-    }
-
-    /// The size of this Exif box's payload (the u32 offset and the TIFF
-    /// block), decompressed for a `brob` box.
-    fn payload_size(&self, input: &mut impl Input, kind: &Exif) -> Result<u64> {
+    /// The size of the payload of `b`, an Exif box of `kind` (the u32
+    /// offset and the TIFF block), decompressed for a `brob` box.
+    fn payload_size(&mut self, b: &BmffBox, kind: &Exif) -> Result<u64> {
         match kind {
-            Exif::Plain => Ok(self.len()),
+            Exif::Plain => Ok(b.len()),
             // Decompressed straight from the box, so only the capped output
             // is ever held.
             Exif::Brotli => {
-                let range = self.data.start.saturating_add(4)..self.data.end;
-                let payload = decompress(input, range, super::METADATA_LIMIT)?;
+                let range = b.data.start.saturating_add(4)..b.data.end;
+                let payload = decompress(self.input, range, super::METADATA_LIMIT)?;
                 Ok(u64::try_from(payload.len()).unwrap_or(u64::MAX))
             }
         }
     }
-}
-
-/// Finds the Exif box. A bare codestream has none. A second Exif box is
-/// reported as [`DiagnosticKind::DuplicateExif`].
-pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
-    if input.array::<2>(0)? == Some(CODESTREAM) {
-        return Ok(Located::new(Format::Jxl, None, Encoding::Raw));
-    }
-    let len = input.len()?.unwrap_or(u64::MAX);
-    let (boxes, broken) = bmff::boxes(input, 0..len)?;
-    if let Some(at) = broken {
-        diagnostics.truncated(at);
-    }
-    let mut found = None;
-    for b in &boxes {
-        let Some(kind) = b.exif_kind(input)? else {
-            continue;
-        };
-        if found.is_some() {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(b.start));
-            continue;
-        }
-        found = Some(match kind {
-            Exif::Plain => match bmff::exif_tiff(input, b.data.clone())? {
-                Some(tiff) => Located::new(Format::Jxl, Some(tiff), Encoding::Raw),
-                None => {
-                    diagnostics
-                        .push(Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start));
-                    Located::new(Format::Jxl, None, Encoding::Raw)
-                }
-            },
-            // The compressed data after the 4-byte box type.
-            Exif::Brotli => Located::new(
-                Format::Jxl,
-                Some(b.data.start.saturating_add(4)..b.data.end),
-                Encoding::Brotli,
-            ),
-        });
-    }
-    Ok(found.unwrap_or_else(|| Located::new(Format::Jxl, None, Encoding::Raw)))
 }
 
 /// Decompresses the `brob` Exif payload in `range` of `input` and returns
@@ -116,7 +83,8 @@ pub(super) fn decode_brob(
 /// the TIFF block.
 fn tiff_of_payload(mut out: Vec<u8>) -> Result<Vec<u8>> {
     let len = u64::try_from(out.len()).unwrap_or(u64::MAX);
-    let tiff = bmff::exif_tiff(&mut super::Slice(&out), 0..len)?
+    let tiff = super::Slice(&out)
+        .exif_tiff(0..len)?
         .ok_or(Error::malformed(0, "Exif TIFF header offset out of bounds"))?;
     Ok(out.split_off(usize::try_from(tiff.start).unwrap_or(out.len())))
 }
@@ -319,16 +287,53 @@ impl<I: Input> std::io::Read for RangeReader<'_, I> {
     }
 }
 
-/// JPEG XL: Exif in an `Exif` box, or a Brotli-compressed `brob` box.
-pub(crate) struct Jxl;
+impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
+    fn open(input: &'a mut I) -> Self {
+        Self { input }
+    }
 
-impl Container for Jxl {
-    fn locate(
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-        _: ImageDataScan,
-    ) -> Result<Located> {
-        locate(input, diagnostics)
+    fn input(&mut self) -> &mut I {
+        self.input
+    }
+
+    /// Finds the Exif box. A bare codestream has none. A second Exif box is
+    /// reported as [`DiagnosticKind::DuplicateExif`].
+    fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
+        if self.input.array::<2>(0)? == Some(CODESTREAM) {
+            return Ok(Located::new(Format::Jxl, None, Encoding::Raw));
+        }
+        let len = self.input.len()?.unwrap_or(u64::MAX);
+        let (boxes, broken) = self.input.boxes(0..len)?;
+        if let Some(at) = broken {
+            diagnostics.truncated(at);
+        }
+        let mut found = None;
+        for b in &boxes {
+            let Some(kind) = self.exif_kind(b)? else {
+                continue;
+            };
+            if found.is_some() {
+                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(b.start));
+                continue;
+            }
+            found = Some(match kind {
+                Exif::Plain => match self.input.exif_tiff(b.data.clone())? {
+                    Some(tiff) => Located::new(Format::Jxl, Some(tiff), Encoding::Raw),
+                    None => {
+                        diagnostics
+                            .push(Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start));
+                        Located::new(Format::Jxl, None, Encoding::Raw)
+                    }
+                },
+                // The compressed data after the 4-byte box type.
+                Exif::Brotli => Located::new(
+                    Format::Jxl,
+                    Some(b.data.start.saturating_add(4)..b.data.end),
+                    Encoding::Brotli,
+                ),
+            });
+        }
+        Ok(found.unwrap_or_else(|| Located::new(Format::Jxl, None, Encoding::Raw)))
     }
 
     /// Plans replacing the Exif box with one holding `tiff` (always as a plain
@@ -338,10 +343,10 @@ impl Container for Jxl {
     /// Exif, as the format requires. Boxes do not reference each other, so
     /// nothing else changes, except that a file with JPEG reconstruction data
     /// keeps its Exif payload size (see [`reconstructable`]).
-    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces> {
-        let len = input.known_len()?;
+    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces> {
+        let len = self.input.known_len()?;
         let mut out = Pieces::default();
-        if input.array::<2>(0)? == Some(CODESTREAM) {
+        if self.input.array::<2>(0)? == Some(CODESTREAM) {
             if let Some(tiff) = tiff {
                 out.bytes(SIGNATURE);
                 out.bytes(ftyp());
@@ -351,16 +356,16 @@ impl Container for Jxl {
             out.copy(0..len);
             return Ok(out);
         }
-        if input.array::<12>(0)? != Some(SIGNATURE) {
+        if self.input.array::<12>(0)? != Some(SIGNATURE) {
             return Err(Error::malformed(0, "not a JPEG XL file"));
         }
-        let (boxes, broken) = bmff::boxes(input, 0..len)?;
+        let (boxes, broken) = self.input.boxes(0..len)?;
         if let Some(at) = broken {
             return Err(Error::malformed(at, "truncated JPEG XL box"));
         }
         let mut exif = Vec::with_capacity(boxes.len());
         for b in &boxes {
-            exif.push(b.exif_kind(input)?);
+            exif.push(self.exif_kind(b)?);
         }
         let target = exif.iter().position(Option::is_some);
         // With JPEG reconstruction data that records an Exif segment, the Exif
@@ -372,7 +377,7 @@ impl Container for Jxl {
                     .data
                     .end
                     .min(jbrd.data.start.saturating_add(JBRD_HEADER_MAX));
-                Recorded::parse(&input.read_range(jbrd.data.start..end)?)
+                Recorded::parse(&self.input.read_range(jbrd.data.start..end)?)
             }
             None => Recorded::Nothing,
         };
@@ -381,7 +386,7 @@ impl Container for Jxl {
             (Recorded::Exif(size), _) => Some(size),
             // Unreadable: keep the box's current size, the safe choice. Only
             // here does a `brob` box need decompressing.
-            (Recorded::Unreadable, Some((b, kind))) => Some(b.payload_size(input, kind)?),
+            (Recorded::Unreadable, Some((b, kind))) => Some(self.payload_size(b, kind)?),
             _ => None,
         };
         let new_box = match size {
@@ -416,16 +421,16 @@ impl Container for Jxl {
 
     /// Where the XMP packet is: the `xml ` box, or a `brob` box whose payload
     /// starts with `xml ` (Brotli-compressed). A bare codestream has no boxes.
-    fn xmp(input: &mut impl Input) -> Result<Option<Payload>> {
-        let len = input.known_len()?;
-        if input.array::<2>(0)? == Some(CODESTREAM) {
+    fn xmp(&mut self) -> Result<Option<Payload>> {
+        let len = self.input.known_len()?;
+        if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(None);
         }
-        let (boxes, _) = bmff::boxes(input, 0..len)?;
+        let (boxes, _) = self.input.boxes(0..len)?;
         for b in &boxes {
             match &b.kind {
                 b"xml " => return Ok(Some(Payload::plain(b.data.clone()))),
-                b"brob" if input.array::<4>(b.data.start)? == Some(*b"xml ") => {
+                b"brob" if self.input.array::<4>(b.data.start)? == Some(*b"xml ") => {
                     let start = b.data.start.saturating_add(4);
                     return Ok(Some(Payload::Brotli(start..b.data.end)));
                 }
@@ -437,7 +442,7 @@ impl Container for Jxl {
 
     /// The color encoding is in the codestream header, which would need a
     /// codestream decoder to reach.
-    fn icc(_: &mut impl Input) -> Result<Option<Payload>> {
+    fn icc(&mut self) -> Result<Option<Payload>> {
         Err(Error::Unsupported {
             what: "the ICC profile of a JPEG XL file (it is in the codestream)",
         })

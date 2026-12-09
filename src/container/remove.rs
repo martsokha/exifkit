@@ -28,7 +28,7 @@ use crate::error::Result;
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(original);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::remove_exif(&mut input))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
     pieces.to_vec(&mut input)
 }
 
@@ -54,7 +54,7 @@ where
 {
     let mut input = super::Stream(src);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::remove_exif(&mut input))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
     pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))
 }
 
@@ -68,6 +68,6 @@ where
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::plan(&mut input, tiff))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.plan(tiff))?;
     pieces.to_vec(&mut input)
 }

@@ -884,8 +884,9 @@ mod extras {
     fn an_input_of_unknown_length_is_an_error() {
         let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
         let mut input = Unmeasured(Slice(tiff));
-        assert!(super::super::Tiff::xmp(&mut input).is_err());
-        assert!(super::super::Tiff::icc(&mut input).is_err());
+        let mut tiff = super::super::Tiff::open(&mut input);
+        assert!(tiff.xmp().is_err());
+        assert!(tiff.icc().is_err());
     }
 }
 

@@ -5,13 +5,13 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use super::{PHOTOSHOP, is_exif_or_gps_pointer};
+use super::{PHOTOSHOP, Tiff, is_exif_or_gps_pointer};
 use crate::container::{Block, BlockKind, Input};
 use crate::error::{Error, Result};
 use crate::tag::Tag;
 use crate::tiff::{Header, Paged, RawEntry, RawIfd, Type, View};
 
-/// Most IFDs [`blocks`] visits: a cap against offset loops.
+/// Most IFDs [`Tiff::metadata_blocks`] visits: a cap against offset loops.
 pub(super) const MAX_IFDS: usize = 1024;
 
 /// SubIFDs tag: offsets of further image IFDs (DNG raw data, previews).
@@ -25,17 +25,19 @@ const INTER_COLOR_PROFILE: u16 = Tag::INTER_COLOR_PROFILE.id();
 /// Exif IFD pointer tag.
 const EXIF_IFD_POINTER: u16 = Tag::EXIF_IFD_POINTER.id();
 
-/// The metadata blocks of a TIFF file: the XMP, IPTC, Photoshop and ICC tags
-/// of every IFD that can hold them (the IFD0 chain, so every page, the Exif
-/// IFD and SubIFDs), and the Exif and GPS IFDs.
-pub(super) fn blocks(input: &mut impl Input, len: u64) -> Result<Vec<Block>> {
-    let mut blocks = Paged::with(input, len, |paged| blocks_in(paged, len))?;
-    // In file order, each block once: the same block may be listed from
-    // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
-    // so blocks are sorted by kind too, which makes repeats adjacent.
-    blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
-    blocks.dedup();
-    Ok(blocks)
+impl<I: Input> Tiff<'_, I> {
+    /// The metadata blocks of the `len`-byte file: the XMP, IPTC, Photoshop
+    /// and ICC tags of every IFD that can hold them (the IFD0 chain, so
+    /// every page, the Exif IFD and SubIFDs), and the Exif and GPS IFDs.
+    pub(super) fn metadata_blocks(&mut self, len: u64) -> Result<Vec<Block>> {
+        let mut blocks = Paged::with(self.input, len, |paged| blocks_in(paged, len))?;
+        // In file order, each block once: the same block may be listed from
+        // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
+        // so blocks are sorted by kind too, which makes repeats adjacent.
+        blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
+        blocks.dedup();
+        Ok(blocks)
+    }
 }
 
 /// The IFDs [`blocks_in`] has still to visit. Offsets are recorded when
@@ -138,7 +140,7 @@ impl IfdQueue {
     }
 }
 
-/// [`blocks`], over the file read on demand, in the order found. A read
+/// [`Tiff::metadata_blocks`], over the file read on demand, in the order found. A read
 /// that fails ends the walk; [`Paged::with`] then returns its error.
 fn blocks_in<'a>(paged: &'a Paged<'a>, len: u64) -> Result<Vec<Block>> {
     let header = Header::parse(&paged.header()?)?;

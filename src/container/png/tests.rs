@@ -23,7 +23,9 @@ pub(crate) mod locate {
 
     fn find(data: &[u8]) -> (Located, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let located = locate(&mut Slice(data), &mut diagnostics).unwrap();
+        let located = Png::open(&mut Slice(data))
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
         (located, diagnostics)
     }
 
@@ -192,10 +194,14 @@ pub(crate) mod locate {
         text.extend_from_slice(b"49492a0008000000\n");
         let data = png(&[chunk(b"tEXt", &text)]);
         let mut diagnostics = Diagnostics::default();
-        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 100).unwrap();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 100)
+            .unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
         // Within the cap, it is known.
-        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 1000).unwrap();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 1000)
+            .unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
     }
 
@@ -241,7 +247,9 @@ pub(crate) mod locate {
             read: 0,
         };
         let mut diagnostics = Diagnostics::default();
-        let located = locate(&mut input, &mut diagnostics).unwrap();
+        let located = Png::open(&mut input)
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
         assert_eq!(located.encoding, Encoding::Raw);
         assert!(input.read < 16 * 1024, "read {} bytes", input.read);
         let duplicates = diagnostics
@@ -262,11 +270,15 @@ pub(crate) mod locate {
         let good = spaced_profile(3, b"8\n49492a0008000000\n");
         let data = png(&[bad.clone(), bad.clone(), bad.clone(), good]);
         let mut diagnostics = Diagnostics::default();
-        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 1000).unwrap();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 1000)
+            .unwrap();
         let third = (8 + 2 * bad.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(third));
         // With a budget for all, the good one is.
-        let located = locate_with_cap(&mut Slice(&data), &mut diagnostics, 2000).unwrap();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 2000)
+            .unwrap();
         let fourth = (8 + 3 * bad.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(fourth));
     }
@@ -286,7 +298,8 @@ pub(crate) mod locate {
     fn listing_blocks_shares_one_budget() {
         // 1,000 bytes tell three; the rest, past the budget, are text.
         let data = spaced_app1_profiles();
-        let kinds: Vec<_> = blocks_with_cap(&mut Slice(&data), 1000)
+        let kinds: Vec<_> = Png::open(&mut Slice(&data))
+            .blocks_with_cap(1000)
             .unwrap()
             .iter()
             .map(|b| b.kind)
@@ -303,12 +316,13 @@ pub(crate) mod locate {
         // fails rather than keep a profile that may be Exif.
         let data = spaced_app1_profiles();
         assert!(matches!(
-            plan_with_cap(&mut Slice(&data), None, 1000),
+            Png::open(&mut Slice(&data)).plan_with_cap(None, 1000),
             Err(crate::Error::LimitExceeded(_))
         ));
         // A budget that tells all ten removes all ten.
         let mut input = Slice(&data);
-        let out = plan_with_cap(&mut input, None, 100_000)
+        let out = Png::open(&mut input)
+            .plan_with_cap(None, 100_000)
             .unwrap()
             .to_vec(&mut input)
             .unwrap();
@@ -389,7 +403,9 @@ mod splice {
     }
 
     fn crcs_valid(data: &[u8]) -> bool {
-        let (spans, _) = spans(&mut Slice(data), data.len() as u64).unwrap();
+        let (spans, _) = Png::open(&mut Slice(data))
+            .spans(data.len() as u64)
+            .unwrap();
         spans.iter().all(|s| {
             let (start, end) = (s.start as usize, s.end as usize);
             let body = &data[start + 4..end - 4];
@@ -436,13 +452,11 @@ mod splice {
         assert_eq!(splice(&original, None).unwrap(), png(&[comment, idat]));
         let mut diagnostics = Diagnostics::default();
         assert!(
-            locate(
-                &mut Slice(&splice(&original, None).unwrap()),
-                &mut diagnostics
-            )
-            .unwrap()
-            .exif
-            .is_none()
+            Png::open(&mut Slice(&splice(&original, None).unwrap()))
+                .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+                .unwrap()
+                .exif
+                .is_none()
         );
     }
 
@@ -763,10 +777,8 @@ mod peek {
         let first = |stored: &[u8], compressed: bool| {
             let mut input = crate::container::Slice(stored);
             let len = stored.len() as u64;
-            let mut budget = 1 << 20;
-            let mut profile =
-                super::super::profile::Profile::open(&mut input, 0..len, compressed, &mut budget)
-                    .unwrap();
+            let mut probe = super::super::Probe::new(&mut input, 1 << 20);
+            let mut profile = probe.profile(0..len, compressed).unwrap();
             (0..10)
                 .map(|_| profile.next().unwrap().unwrap())
                 .collect::<Vec<u8>>()
