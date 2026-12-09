@@ -20,12 +20,8 @@ pub(crate) fn write(
     if unit == Unit::Lens {
         return lens(value, f);
     }
-    // 0xFFFFFFFF/1 means infinity (section 4.6.6.7.19).
-    if tag == Tag::SUBJECT_DISTANCE
-        && let Value::Rational(v) = value
-        && let [Rational { num: u32::MAX, .. }] = v.as_slice()
-    {
-        return Some(f.write_str("infinity"));
+    if let Some(sentinel) = sentinel(tag, value) {
+        return Some(f.write_str(sentinel));
     }
     let x = number(value)?;
     Some(match unit {
@@ -45,6 +41,37 @@ pub(crate) fn write(
         // Handled above; a unit added later shows plainly until it is.
         Unit::Lens => return None,
     })
+}
+
+/// The conditions of the shot whose denominator 0xFFFFFFFF means unknown
+/// (section 4.6.6.8); for the signed ones, that is a denominator of -1.
+const UNKNOWN_BY_DENOMINATOR: [Tag; 6] = [
+    Tag::TEMPERATURE,
+    Tag::HUMIDITY,
+    Tag::PRESSURE,
+    Tag::WATER_DEPTH,
+    Tag::ACCELERATION,
+    Tag::CAMERA_ELEVATION_ANGLE,
+];
+
+/// What a value the spec gives a special meaning stands for, rather than a
+/// number: `SubjectDistance` 0xFFFFFFFF is infinity and 0 unknown (section
+/// 4.6.6.7.19), and the conditions of the shot have an unknown denominator.
+fn sentinel(tag: Tag, value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Rational(v) if tag == Tag::SUBJECT_DISTANCE => match v.as_slice() {
+            [Rational { num: u32::MAX, .. }] => Some("infinity"),
+            [Rational { num: 0, .. }] => Some("unknown"),
+            _ => None,
+        },
+        Value::Rational(v) if UNKNOWN_BY_DENOMINATOR.contains(&tag) => {
+            matches!(v.as_slice(), [r] if r.den == u32::MAX).then_some("unknown")
+        }
+        Value::SRational(v) if UNKNOWN_BY_DENOMINATOR.contains(&tag) => {
+            matches!(v.as_slice(), [r] if r.den == -1).then_some("unknown")
+        }
+        _ => None,
+    }
 }
 
 /// A single rational, signed rational or unsigned integer, as `f64`.
@@ -179,6 +206,17 @@ mod tests {
                 "SubjectDistance: 1.25 m",
             ),
             (Tag::GPS_ALTITUDE, r(1234, 10), "GPSAltitude: 123.4 m"),
+            (Tag::SUBJECT_DISTANCE, r(0, 1), "SubjectDistance: unknown"),
+            (Tag::HUMIDITY, r(1, u32::MAX), "Humidity: unknown"),
+            (Tag::PRESSURE, r(0, u32::MAX), "Pressure: unknown"),
+            (Tag::TEMPERATURE, s(1, -1), "Temperature: unknown"),
+            (
+                Tag::CAMERA_ELEVATION_ANGLE,
+                s(5, -1),
+                "CameraElevationAngle: unknown",
+            ),
+            // A measurement that happens to be negative is still one.
+            (Tag::TEMPERATURE, s(-3, 1), "Temperature: -3 °C"),
             // Only SubjectDistance gives 0xFFFFFFFF a meaning.
             (
                 Tag::GPS_ALTITUDE,

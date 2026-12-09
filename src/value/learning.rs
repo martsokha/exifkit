@@ -119,50 +119,34 @@ impl LearningPolicy {
 
     /// Builds a policy from its sets in stored order, checking the spec's
     /// rules: the first is for all usages, and no usage appears twice.
-    /// Sorting finds a repeat, so a long list costs `n log n`, not `n²`.
-    fn from_sets(sets: impl IntoIterator<Item = Set>) -> Result<Self, ValueError> {
+    fn from_sets(sets: Vec<Set>) -> Result<Self, ValueError> {
+        check_codes(sets.iter().map(|&(usage, _)| usage.to_u16()))?;
         let mut sets = sets.into_iter();
-        let Some((first, all)) = sets.next() else {
-            return Err(ValueError::Invalid);
-        };
+        let (_, all) = sets.next().ok_or(ValueError::Invalid)?;
         // Canonical, so a usage given as `Other(n)` compares as its code.
-        let usages: Vec<Set> = sets
+        let usages = sets
             .map(|(u, i)| (LearningUsage::from_u16(u.to_u16()), i))
             .collect();
-        let mut seen: Vec<u16> = usages.iter().map(|&(u, _)| u.to_u16()).collect();
-        seen.sort_unstable();
-        let listed = seen.len();
-        seen.dedup();
-        if first.to_u16() != ALL
-            || listed > MAX_USAGES
-            || seen.len() != listed
-            || seen.first() == Some(&ALL)
-        {
-            return Err(ValueError::Invalid);
-        }
         Ok(Self { all, usages })
+    }
+
+    /// Checks the tag's bytes, stored in `order`, against the spec's layout
+    /// and rules, without allocating: what reading does for every file.
+    pub(crate) fn check(bytes: &[u8], order: ByteOrder) -> Result<(), ValueError> {
+        check_codes(raw_sets(bytes, order)?.map(|(usage, _)| usage))
     }
 
     /// Decodes the tag's bytes, stored in `order`.
     pub(crate) fn decode(bytes: &[u8], order: ByteOrder) -> Result<Self, ValueError> {
-        let (shorts, []) = bytes.as_chunks::<2>() else {
-            return Err(ValueError::Invalid);
-        };
-        let Some((&count, sets)) = shorts.split_first() else {
-            return Err(ValueError::Invalid);
-        };
-        let (sets, []) = sets.as_chunks::<2>() else {
-            return Err(ValueError::Invalid);
-        };
-        if sets.is_empty() || sets.len() != usize::from(order.u16(count)) {
-            return Err(ValueError::Invalid);
-        }
-        Self::from_sets(sets.iter().map(|&[usage, intention]| {
-            (
-                LearningUsage::from_u16(order.u16(usage)),
-                LearningIntention::from_u16(order.u16(intention)),
-            )
-        }))
+        Self::check(bytes, order)?;
+        let mut sets = raw_sets(bytes, order)?;
+        let (_, all) = sets.next().ok_or(ValueError::Invalid)?;
+        Ok(Self {
+            all: LearningIntention::from_u16(all),
+            usages: sets
+                .map(|(u, i)| (LearningUsage::from_u16(u), LearningIntention::from_u16(i)))
+                .collect(),
+        })
     }
 
     /// The tag's bytes, in `order`.
@@ -178,6 +162,56 @@ impl LearningPolicy {
         }
         out
     }
+}
+
+/// The `(usage, intention)` codes of the tag's bytes, stored in `order`,
+/// if the bytes have the spec's layout: a SHORT count, then that many
+/// pairs of SHORTs.
+fn raw_sets(
+    bytes: &[u8],
+    order: ByteOrder,
+) -> Result<impl Iterator<Item = (u16, u16)> + '_, ValueError> {
+    let (shorts, []) = bytes.as_chunks::<2>() else {
+        return Err(ValueError::Invalid);
+    };
+    let Some((&count, sets)) = shorts.split_first() else {
+        return Err(ValueError::Invalid);
+    };
+    let (sets, []) = sets.as_chunks::<2>() else {
+        return Err(ValueError::Invalid);
+    };
+    if sets.is_empty() || sets.len() != usize::from(order.u16(count)) {
+        return Err(ValueError::Invalid);
+    }
+    Ok(sets
+        .iter()
+        .map(move |&[usage, intention]| (order.u16(usage), order.u16(intention))))
+}
+
+/// Checks a policy's usage codes in stored order against the spec's rules:
+/// the first is for all usages, no usage appears twice, and there are no
+/// more than a SHORT count can say. A bitmap of the codes seen finds a
+/// repeat in one pass and takes no allocation.
+fn check_codes(mut codes: impl Iterator<Item = u16>) -> Result<(), ValueError> {
+    if codes.next() != Some(ALL) {
+        return Err(ValueError::Invalid);
+    }
+    // One bit per code; the catch-all's is set, as it may not come again.
+    let mut seen = [0u64; 1 << 10];
+    if let Some(word) = seen.first_mut() {
+        *word = 1;
+    }
+    for (index, code) in codes.enumerate() {
+        let bit = 1u64 << (code & 63);
+        let word = seen
+            .get_mut(usize::from(code >> 6))
+            .ok_or(ValueError::Invalid)?;
+        if index >= MAX_USAGES || *word & bit != 0 {
+            return Err(ValueError::Invalid);
+        }
+        *word |= bit;
+    }
+    Ok(())
 }
 
 impl TryFrom<Vec<(LearningUsage, LearningIntention)>> for LearningPolicy {

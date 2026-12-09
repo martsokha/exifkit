@@ -1,7 +1,8 @@
-//! Cleans a photo for sharing: removes location, personal details and the
-//! thumbnail from its Exif, zeroes every byte of the old Exif block nothing
-//! references, and drops every other metadata block (XMP, IPTC, comments,
-//! a second Exif segment), keeping only what the image needs to render.
+//! Cleans a photo for sharing: removes location, personal details, XMP and
+//! IPTC carried in Exif tags, and the thumbnail from its Exif, zeroes every
+//! byte of the old Exif block nothing references, and drops every other
+//! metadata block (XMP, IPTC, comments, a second Exif segment), keeping
+//! only what the image needs to render.
 //!
 //! ```bash
 //! cargo run --example redact -- photo.jpg shared.jpg
@@ -20,7 +21,15 @@ fn main() -> Result<()> {
     let (mut exif, _) = ExifReader::new()
         .read(&data)
         .with_context(|| format!("reading Exif from {input}"))?;
-    let removed = exif.strip(Strip::LOCATION | Strip::PERSONAL | Strip::THUMBNAIL);
+    // `EMBEDDED`: XMP and IPTC stored in Exif tags, which can hold their
+    // own GPS fields and names. `UNKNOWN`: tags the table does not know,
+    // such as Photoshop's, unless the file is a TIFF, where one may be
+    // needed to decode the image.
+    let mut what = Strip::LOCATION | Strip::PERSONAL | Strip::THUMBNAIL | Strip::EMBEDDED;
+    if container::detect(&data) != Some(container::Format::Tiff) {
+        what |= Strip::UNKNOWN;
+    }
+    let removed = exif.strip(what);
     // A clean write: removed values and their data are zeroed, and so is
     // anything an earlier tool left behind. The MakerNote is dropped, as
     // vendor data can hold serial numbers and locations too.

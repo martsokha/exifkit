@@ -154,9 +154,13 @@ impl ExifReader {
     /// in place: its IFDs, values and thumbnail are read on demand (through
     /// a small page cache), never its image data.
     ///
-    /// A JPEG is read to its end by default, to find an Exif segment placed
-    /// after the image data; [`ExifReader::scan_image_data`] turns that
-    /// off, so only the marker headers before the scan are read.
+    /// A JPEG's image data is read only as [`ExifReader::scan_image_data`]
+    /// says: by default ([`ImageDataScan::WhenMissing`]) only the marker
+    /// headers before the scan are read when they hold Exif, and the rest
+    /// of the file, to find an Exif segment after the image data, only when
+    /// they do not; [`ImageDataScan::Always`] reads to the end to report
+    /// every such segment, and [`ImageDataScan::Never`] reads only the
+    /// headers.
     ///
     /// # Errors
     ///

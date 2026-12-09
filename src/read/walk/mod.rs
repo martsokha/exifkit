@@ -551,7 +551,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         if tag == Tag::LEARNING_OPT_OUT_IN
             && let Value::Undefined(bytes) = value
-            && crate::value::LearningPolicy::decode(bytes, self.reader.byte_order()).is_err()
+            && crate::value::LearningPolicy::check(bytes, self.reader.byte_order()).is_err()
         {
             self.report(diagnostic(DiagnosticKind::InvalidValue));
         }

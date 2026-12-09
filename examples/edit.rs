@@ -36,6 +36,8 @@ fn main() -> Result<()> {
     let temp = format!("{path}.tmp");
     let created = File::create_new(&temp).with_context(|| format!("creating {temp}"))?;
     let written = (|| -> Result<()> {
+        // The original's permissions: a private photo stays private.
+        created.set_permissions(std::fs::metadata(&path)?.permissions())?;
         let src = BufReader::new(File::open(&path)?);
         let mut dst = BufWriter::new(created);
         ExifWriter::new().write_stream(&exif, src, &mut dst)?;

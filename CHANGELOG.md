@@ -74,7 +74,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - Units: `TagInfo::unit` gives a tag's `Unit`, and `Entry::display_value`
   (and so an entry's `Display`) shows its value in it (`ExposureTime: 1/250
   s`, `FNumber: f/7.1`, `LensSpecification: 24-70 mm f/2.8`), APEX values
-  converted. `value::apex`
+  converted, and the values the spec reserves shown as what they mean
+  (`SubjectDistance: infinity`, `Humidity: unknown`). `value::apex`
   converts APEX time and aperture values; `Exif::exposure_time` and
   `Exif::f_number` fall back to them. (#16)
 - Exif Annex H: `TagInfo::rank` gives each tag its post-processing `Rank`

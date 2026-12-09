@@ -23,7 +23,9 @@ fn main() -> Result<()> {
     let (mut exif, _) = ExifReader::new()
         .read(&data)
         .with_context(|| format!("reading Exif from {path}"))?;
-    let by = jiff::Span::new().hours(hours);
+    let by = jiff::Span::new()
+        .try_hours(hours)
+        .context("too many hours for a time span")?;
     let moved = |time: DateTime| -> Result<DateTime> {
         // The wall-clock time, shifted; sub-seconds and offset carried over.
         let civil = civil::DateTime::try_from(time)?.checked_add(by)?;
@@ -49,7 +51,12 @@ fn main() -> Result<()> {
 fn replace(path: &str, bytes: &[u8]) -> Result<()> {
     let temp = format!("{path}.tmp");
     let mut file = File::create_new(&temp).with_context(|| format!("creating {temp}"))?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    // The original's permissions: a private photo stays private.
+    let written = std::fs::metadata(path)
+        .and_then(|meta| file.set_permissions(meta.permissions()))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(anyhow::Error::new(err).context(format!("writing {temp}")));
     }

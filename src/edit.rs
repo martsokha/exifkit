@@ -112,8 +112,11 @@ impl Exif {
     /// - Removes the Update 0 tags that describe the old pixels and cannot
     ///   be recomputed here: `SubjectArea`, `SubjectLocation` (positions in
     ///   the old image) and `CompressedBitsPerPixel`.
-    /// - Removes the thumbnail, which shows the old pixels (set a new one
-    ///   with [`Exif::set_thumbnail`]).
+    /// - Removes the IFD1 JPEG thumbnail, which shows the old pixels, as
+    ///   [`Strip::THUMBNAIL`](crate::Strip::THUMBNAIL) does (set a new one
+    ///   with [`Exif::set_thumbnail`]). Image data IFD1 holds in strips or
+    ///   tiles stays, as it may be a TIFF page: remove IFD1 with
+    ///   [`Exif::remove_ifd`] if it is a thumbnail of the old pixels too.
     ///
     /// Freeze tags (capture settings and time, location, `ImageUniqueID`)
     /// are left alone, as Annex H asks. So are the tags that say how the
