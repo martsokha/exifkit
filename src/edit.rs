@@ -2,8 +2,11 @@
 //! the metadata ([`Exif::prepare_for_metadata_edit`]) or the image
 //! ([`Exif::prepare_for_image_edit`]).
 
+use alloc::vec::Vec;
+
 use crate::error::Result;
 use crate::exif::Exif;
+use crate::ifd::IfdKind;
 use crate::tag::Tag;
 use crate::value::DateTime;
 
@@ -85,12 +88,17 @@ impl Exif {
     ///
     /// # Errors
     ///
-    /// As [`Exif::set`], if `software` is not valid text for its tag.
+    /// As [`Exif::set`], if `software` is not valid text for its tag;
+    /// nothing is changed then.
     pub fn prepare_for_metadata_edit(
         &mut self,
         time: DateTime,
         software: Option<&str>,
     ) -> Result<()> {
+        // Check the name first, so a failure changes nothing.
+        let software = software
+            .map(|name| Self::checked(Tag::METADATA_EDITING_SOFTWARE, name))
+            .transpose()?;
         self.set_date_time(time)?;
         if let Some(software) = software {
             self.set(Tag::METADATA_EDITING_SOFTWARE, software)?;
@@ -112,6 +120,9 @@ impl Exif {
     /// - Removes the Update 0 tags that describe the old pixels and cannot
     ///   be recomputed here: `SubjectArea`, `SubjectLocation` (positions in
     ///   the old image) and `CompressedBitsPerPixel`.
+    ///
+    /// Tags are removed from the main image only (IFD0 and the Exif IFD):
+    /// a SubIFD or later page describes other pixels.
     /// - Removes the IFD1 JPEG thumbnail, which shows the old pixels, as
     ///   [`Strip::THUMBNAIL`](crate::Strip::THUMBNAIL) does (set a new one
     ///   with [`Exif::set_thumbnail`]). Image data IFD1 holds in strips or
@@ -126,21 +137,40 @@ impl Exif {
     ///
     /// # Errors
     ///
-    /// As [`Exif::set`], if a given name is not valid text for its tag.
+    /// As [`Exif::set`], if a given name is not valid text for its tag;
+    /// nothing is changed then.
     pub fn prepare_for_image_edit(&mut self, edit: &ImageEdit<'_>) -> Result<()> {
-        self.set_date_time(edit.time)?;
-        if let Some(software) = edit.software {
-            self.set(Tag::IMAGE_EDITING_SOFTWARE, software)?;
-        }
-        if let Some(editor) = edit.editor {
-            self.set(Tag::IMAGE_EDITOR, editor)?;
-        }
-        for tag in STALE_AFTER_IMAGE_EDIT {
-            self.remove(tag);
+        // Check every value first, so a failure changes nothing.
+        let mut values = Vec::new();
+        for (tag, name) in [
+            (Tag::IMAGE_EDITING_SOFTWARE, edit.software),
+            (Tag::IMAGE_EDITOR, edit.editor),
+        ] {
+            if let Some(name) = name {
+                values.push((tag, Self::checked(tag, name)?));
+            }
         }
         if let Some((width, height)) = edit.size {
-            self.set(Tag::PIXEL_X_DIMENSION, width)?;
-            self.set(Tag::PIXEL_Y_DIMENSION, height)?;
+            values.push((
+                Tag::PIXEL_X_DIMENSION,
+                Self::checked(Tag::PIXEL_X_DIMENSION, width)?,
+            ));
+            values.push((
+                Tag::PIXEL_Y_DIMENSION,
+                Self::checked(Tag::PIXEL_Y_DIMENSION, height)?,
+            ));
+        }
+        self.set_date_time(edit.time)?;
+        // Only the main image's: another page describes other pixels.
+        for ifd in &mut self.ifds {
+            if matches!(ifd.kind(), IfdKind::Primary | IfdKind::Exif) {
+                for tag in STALE_AFTER_IMAGE_EDIT {
+                    ifd.remove(tag);
+                }
+            }
+        }
+        for (tag, value) in values {
+            self.set(tag, value)?;
         }
         self.strip(crate::Strip::THUMBNAIL);
         Ok(())
@@ -236,6 +266,94 @@ mod tests {
         // How the pixels are stored is the encoder's to say.
         assert_eq!(exif.get::<u32>(Tag::IMAGE_WIDTH), Ok(Some(4000)));
         assert!(exif.entry(Tag::SUBJECT_AREA).is_none());
+    }
+
+    /// The entries an edit must leave alone when it fails.
+    const KEPT_ON_FAILURE: [Tag; 7] = [
+        Tag::DATE_TIME,
+        Tag::SUB_SEC_TIME,
+        Tag::OFFSET_TIME,
+        Tag::METADATA_EDITING_SOFTWARE,
+        Tag::IMAGE_EDITING_SOFTWARE,
+        Tag::EXIF_VERSION,
+        Tag::PIXEL_X_DIMENSION,
+    ];
+
+    /// `edited`, with the parts of an older time and software already
+    /// recorded.
+    fn recorded() -> Exif {
+        let mut exif = edited();
+        exif.set(Tag::SUB_SEC_TIME, "67").unwrap();
+        exif.set(Tag::OFFSET_TIME, "+01:00").unwrap();
+        exif.set(Tag::METADATA_EDITING_SOFTWARE, "Tagger 0.9")
+            .unwrap();
+        exif.set(Tag::IMAGE_EDITING_SOFTWARE, "Painter 2").unwrap();
+        exif.set(Tag::EXIF_VERSION, "0232").unwrap();
+        exif
+    }
+
+    #[test]
+    fn a_rejected_metadata_edit_changes_nothing() {
+        let mut exif = recorded();
+        let before = exif.clone();
+        assert!(matches!(
+            exif.prepare_for_metadata_edit(now(), Some("Tag\0ger")),
+            Err(crate::Error::InvalidValue {
+                tag: Tag::METADATA_EDITING_SOFTWARE,
+                ..
+            })
+        ));
+        for tag in KEPT_ON_FAILURE {
+            assert_eq!(exif.entry(tag), before.entry(tag), "{tag}");
+        }
+        assert_eq!(exif, before);
+    }
+
+    #[test]
+    fn a_rejected_image_edit_changes_nothing() {
+        let mut exif = recorded();
+        let before = exif.clone();
+        let edit = ImageEdit::new(now())
+            .software("Painter 3")
+            .editor("Ja\0ne")
+            .size(1600, 1200);
+        assert!(matches!(
+            exif.prepare_for_image_edit(&edit),
+            Err(crate::Error::InvalidValue {
+                tag: Tag::IMAGE_EDITOR,
+                ..
+            })
+        ));
+        for tag in KEPT_ON_FAILURE {
+            assert_eq!(exif.entry(tag), before.entry(tag), "{tag}");
+        }
+        assert_eq!(exif.thumbnail(), before.thumbnail());
+        assert_eq!(exif, before);
+    }
+
+    #[test]
+    fn an_image_edit_leaves_other_images_alone() {
+        use crate::ifd::Entry;
+
+        let mut exif = edited();
+        for kind in [IfdKind::SubIfd(0), IfdKind::Chain(2)] {
+            exif.ifd_mut(kind)
+                .insert(Entry::new(Tag::PIXEL_X_DIMENSION, Value::Long(vec![640])))
+                .unwrap();
+        }
+        exif.prepare_for_image_edit(&ImageEdit::new(now())).unwrap();
+        for kind in [IfdKind::Primary, IfdKind::Exif] {
+            let ifd = exif.ifd(kind).unwrap();
+            assert!(ifd.entry(Tag::PIXEL_X_DIMENSION).is_none(), "{kind}");
+        }
+        for kind in [IfdKind::SubIfd(0), IfdKind::Chain(2)] {
+            let ifd = exif.ifd(kind).unwrap();
+            assert_eq!(
+                ifd.entry(Tag::PIXEL_X_DIMENSION).map(|e| e.value()),
+                Some(&Value::Long(vec![640])),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

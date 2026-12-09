@@ -11,6 +11,7 @@ use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::IfdKind;
+use crate::ranges::overlaps;
 use crate::tag::{Namespace, Tag};
 use crate::tiff::{RawIfd, View};
 use crate::value::{FromValue, Value};
@@ -159,6 +160,7 @@ impl Strip<'_> {
         }
         holds_the_whole_file(diagnostics)?;
         self.remove_blocks()?;
+        self.check_shared_data()?;
         self.keep_one_copy()?;
         self.check_kept()?;
         self.check_writable()?;
@@ -241,6 +243,34 @@ impl Strip<'_> {
                 what: "stripping a TIFF file whose model does not hold every block it lists",
             })
         }
+    }
+
+    /// Makes sure no removed block shares bytes with image data the model
+    /// still references (strips, tiles or an unextracted thumbnail). The
+    /// reader marks a block's bytes as metadata the rewrite may free, so
+    /// the writer would lose the data they share. Blocks overlapping only
+    /// each other (copies of the same metadata) are fine.
+    fn check_shared_data(&self) -> Result<()> {
+        let len = self
+            .exif
+            .layout
+            .as_ref()
+            .map_or(u32::MAX, |layout| layout.len);
+        let data = self.exif.referenced(len);
+        let shared = self.removed.iter().any(|block| {
+            data.iter().any(|range| {
+                overlaps(
+                    &block.range,
+                    &(u64::from(range.start)..u64::from(range.end)),
+                )
+            })
+        });
+        if shared {
+            return Err(Error::Unsupported {
+                what: "stripping a TIFF file whose removed metadata shares bytes with image data",
+            });
+        }
+        Ok(())
     }
 
     /// Makes sure every copy the strip keeps survives the rewrite. A TIFF

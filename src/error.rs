@@ -134,12 +134,17 @@ mod tests {
         let mut exif = Exif::new();
         exif.set(Tag::ORIENTATION, 6u16).unwrap();
         assert!(matches!(orientation(&exif), Ok(Some(6))));
-        exif.set(
+        // Two values, inserted unchecked: the getter refuses them.
+        exif.insert(crate::ifd::Entry::new(
             Tag::ORIENTATION,
             crate::value::Value::Short(alloc::vec![1, 2]),
-        )
-        .ok();
-        let err = Error::from(ValueError::WrongCount { found: 2 });
+        ))
+        .unwrap();
+        let err = orientation(&exif).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Value(ValueError::WrongCount { found: 2 })
+        ));
         assert!(core::error::Error::source(&err).is_some());
         assert_eq!(err.to_string(), "invalid value: expected 1 value, found 2");
     }

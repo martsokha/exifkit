@@ -9,13 +9,46 @@ use crate::container::{Encoding, Input, InputExt};
 use crate::error::Error;
 use crate::error::Result;
 
+/// The text-chunk keyword of an Exif hex "raw profile".
+const EXIF_KEYWORD: &[u8] = b"Raw profile type exif";
+
+/// The text-chunk keyword of an APP1 hex "raw profile", which holds Exif
+/// or XMP.
+const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
+
 /// Text-chunk keywords that carry Exif as a hex "raw profile".
-const RAW_PROFILE_KEYWORDS: &[&[u8]] = &[b"Raw profile type exif", b"Raw profile type APP1"];
+const RAW_PROFILE_KEYWORDS: &[&[u8]] = &[EXIF_KEYWORD, APP1_KEYWORD];
 
 impl Chunk {
     /// If a text chunk carries an Exif raw profile, returns how to decode it.
     pub(super) fn raw_profile(&self, input: &mut impl Input) -> Result<Option<Encoding>> {
         self.raw_profile_with(input, RAW_PROFILE_KEYWORDS)
+    }
+
+    /// If a text chunk is a `Raw profile type exif`, returns how to decode
+    /// it: the file's legacy Exif, whatever it holds.
+    pub(super) fn exif_profile(&self, input: &mut impl Input) -> Result<Option<Encoding>> {
+        self.raw_profile_with(input, &[EXIF_KEYWORD])
+    }
+
+    /// If a text chunk is a `Raw profile type APP1`, returns how to decode
+    /// it. Such a profile may hold Exif or XMP: [`Chunk::app1_is_exif`]
+    /// tells them apart.
+    pub(super) fn app1_profile(&self, input: &mut impl Input) -> Result<Option<Encoding>> {
+        self.raw_profile_with(input, &[APP1_KEYWORD])
+    }
+
+    /// Whether an APP1 raw profile's payload is Exif. Without `png-legacy`
+    /// it cannot be decoded, and counts as Exif, as it always has.
+    ///
+    /// # Errors
+    ///
+    /// As [`Chunk::is_exif_payload`]: a limit or I/O error while decoding
+    /// the payload's first bytes.
+    pub(super) fn app1_is_exif(&self, input: &mut impl Input, encoding: Encoding) -> Result<bool> {
+        Ok(self
+            .is_exif_payload(input, encoding)?
+            .unwrap_or(!cfg!(feature = "png-legacy")))
     }
 
     /// If a text chunk is a raw profile under one of `keywords`, returns how to
@@ -146,7 +179,7 @@ impl Span {
         let chunk = self.chunk();
         // `Raw profile type APP1` holds Exif or XMP, which only decoding
         // tells apart. One this build cannot decode is just text.
-        if let Some(encoding) = chunk.raw_profile_with(input, &[b"Raw profile type APP1"])? {
+        if let Some(encoding) = chunk.raw_profile_with(input, &[APP1_KEYWORD])? {
             return Ok(match chunk.is_exif_payload(input, encoding)? {
                 Some(true) => BlockKind::Exif,
                 Some(false) => BlockKind::Xmp,

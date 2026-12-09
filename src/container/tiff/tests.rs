@@ -753,6 +753,26 @@ mod blocks {
     }
 
     #[test]
+    fn a_removed_block_sharing_bytes_with_a_strip_refuses_the_strip() {
+        // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
+        // and the one strip the same 6 bytes at 50: the writer would free
+        // the strip with the XMP.
+        let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(data.len(), 50);
+        data.extend_from_slice(b"<x:x/>");
+        assert!(matches!(
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { what }) if what.contains("image data")
+        ));
+        // Keeping the XMP keeps the strip too.
+        retain_blocks(&data, |_| true).unwrap();
+    }
+
+    #[test]
     fn two_different_thumbnail_offsets_refuse_the_strip() {
         // The second offset points elsewhere: the rewrite would lose it.
         let data = with_thumbnail_offsets([74, 70]);

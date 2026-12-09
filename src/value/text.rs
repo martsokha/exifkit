@@ -93,14 +93,15 @@ impl TryFrom<EncodedTextRepr> for EncodedText {
 impl EncodedText {
     /// Encodes text for `UserComment` and the GPS text tags: with the ASCII
     /// prefix when it is ASCII, else as UTF-16 (`UNICODE`) in `order`, which
-    /// should be the [`Exif::byte_order`] it is stored in.
+    /// should be the [`Exif::byte_order`] it is stored in. UTF-16 starts
+    /// with a byte-order mark, so a reader need not guess the order.
     #[must_use]
     pub fn new(text: &str, order: ByteOrder) -> Self {
         if text.is_ascii() {
             return Self::from_parts(TextEncoding::Ascii, text.as_bytes().to_vec(), order);
         }
-        let mut data = Vec::with_capacity(text.len().saturating_mul(2));
-        for unit in text.encode_utf16() {
+        let mut data = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
+        for unit in core::iter::once(0xFEFF).chain(text.encode_utf16()) {
             order.put_u16(&mut data, unit);
         }
         Self::from_parts(TextEncoding::Unicode, data, order)
@@ -414,6 +415,27 @@ mod tests {
             .bytes()
             .chain("é".encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(text(&accented.collect::<Vec<_>>()), Some("é".into()));
+    }
+
+    #[test]
+    fn new_unicode_text_round_trips_in_either_order() {
+        for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+            for text in ["Ā", "中", "Zoë 中"] {
+                let encoded = EncodedText::new(text, order);
+                assert_eq!(encoded.encoding(), TextEncoding::Unicode);
+                assert_eq!(encoded.text().as_deref(), Some(text), "{order:?}");
+                // Read back from the bytes stored, in a block of either order.
+                for block in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+                    let parsed = EncodedText::parse(&encoded.to_bytes(), block).unwrap();
+                    assert_eq!(parsed.text().as_deref(), Some(text), "{order:?}");
+                }
+            }
+        }
+        // The mark comes first, in the given order.
+        let le = EncodedText::new("Ā", ByteOrder::LittleEndian);
+        assert_eq!(le.data(), [0xFF, 0xFE, 0x00, 0x01]);
+        let be = EncodedText::new("Ā", ByteOrder::BigEndian);
+        assert_eq!(be.data(), [0xFE, 0xFF, 0x01, 0x00]);
     }
 
     #[test]

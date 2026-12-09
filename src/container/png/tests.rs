@@ -118,6 +118,49 @@ pub(crate) mod locate {
         );
     }
 
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_xmp_app1_profile_does_not_hide_the_exif_one() {
+        // An APP1 profile holding XMP, then the Exif profile: the XMP is no
+        // Exif candidate, so the Exif one is read and is no duplicate.
+        let xmp = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n      4\n3c782f3e\n",
+        );
+        let exif = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n      14\n49492a00080000000000000000\n00\n",
+        );
+        let data = png(&[xmp.clone(), exif]);
+        let (located, diagnostics) = find(&data);
+        // The Exif chunk's data follows the signature, the XMP chunk and its
+        // own length and type.
+        let start = (8 + xmp.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(start));
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+        let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_exif_profile_takes_the_place_of_an_exif_app1_one() {
+        // Two Exif candidates: the one named Exif is read, the APP1 one is
+        // the duplicate.
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n49492a0008000000\n",
+        );
+        let exif = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let (located, diagnostics) = find(&png(&[app1.clone(), exif]));
+        let start = (8 + app1.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(start));
+        assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+    }
+
     #[test]
     fn exif_chunk_wins_over_raw_profile() {
         let text = chunk(

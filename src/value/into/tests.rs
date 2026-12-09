@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::{Entry, IfdKind};
 use crate::tag::{FileSource, Orientation, Tag};
+use crate::tiff::ByteOrder;
 use crate::value::{Copyright, DateTime, EncodedText, Offset, Rational, SubSec, Value, ValueError};
 use crate::{ExifReader, ExifWriter};
 
@@ -63,6 +64,62 @@ fn integers_take_the_tags_type() {
     assert_eq!(
         invalid(exif.set(Tag::ORIENTATION, 70_000u32)),
         Some(ValueError::OutOfRange)
+    );
+}
+
+#[test]
+fn unsigned_integers_take_a_signed_only_type() {
+    use crate::value::SRational;
+
+    let mut exif = Exif::new();
+    exif.set(Tag::TEMPERATURE, 20u8).unwrap();
+    assert_eq!(
+        exif.entry(Tag::TEMPERATURE).unwrap().value(),
+        &Value::SRational(vec![SRational::new(20, 1)])
+    );
+    exif.set(Tag::EXPOSURE_BIAS_VALUE, 1u32).unwrap();
+    assert_eq!(
+        exif.entry(Tag::EXPOSURE_BIAS_VALUE).unwrap().value(),
+        &Value::SRational(vec![SRational::new(1, 1)])
+    );
+    // As the signed value would.
+    let mut signed = Exif::new();
+    signed.set(Tag::TEMPERATURE, 20i32).unwrap();
+    assert_eq!(signed.entry(Tag::TEMPERATURE), exif.entry(Tag::TEMPERATURE));
+    // Too big for SRATIONAL's i32.
+    assert_eq!(
+        invalid(exif.set(Tag::TEMPERATURE, u32::MAX)),
+        Some(ValueError::OutOfRange)
+    );
+    // A tag taking no integer still refuses one.
+    assert!(matches!(
+        invalid(exif.set(Tag::ARTIST, 1u8)),
+        Some(ValueError::WrongType { .. })
+    ));
+}
+
+#[test]
+fn encoded_text_cannot_contain_nul() {
+    let mut exif = Exif::new();
+    for tag in [
+        Tag::USER_COMMENT,
+        Tag::GPS_PROCESSING_METHOD,
+        Tag::GPS_AREA_INFORMATION,
+    ] {
+        assert_eq!(
+            invalid(exif.set(tag, "a\0b")),
+            Some(ValueError::Invalid),
+            "{tag}"
+        );
+        assert!(exif.entry(tag).is_none(), "{tag}");
+    }
+    // Bytes given as they are stay unchecked.
+    let raw = b"ASCII\0\0\0a\0b".to_vec();
+    exif.set(Tag::USER_COMMENT, Value::Undefined(raw.clone()))
+        .unwrap();
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &Value::Undefined(raw)
     );
 }
 
@@ -250,6 +307,19 @@ fn encoded_text_and_copyright_round_trip() {
     ));
     assert_eq!(exif.copyright().unwrap(), Some(copyright));
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
+}
+
+#[test]
+fn unicode_user_comments_read_back() {
+    for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+        for text in ["Ā", "中"] {
+            let mut exif = Exif::new();
+            exif.set(Tag::USER_COMMENT, EncodedText::new(text, order))
+                .unwrap();
+            let back = exif.user_comment().unwrap().unwrap();
+            assert_eq!(back.text().as_deref(), Some(text), "{order:?}");
+        }
+    }
 }
 
 #[test]

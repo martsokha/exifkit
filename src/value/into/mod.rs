@@ -41,11 +41,10 @@ fn narrow<T: TryFrom<i64>>(values: impl Iterator<Item = i64>) -> Option<Vec<T>> 
     values.map(|v| T::try_from(v).ok()).collect()
 }
 
-/// Unsigned integers: the first allowed integer type they all fit in.
-fn unsigned(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value, ValueError> {
-    // An unknown tag gets the smallest of SHORT and LONG.
-    let candidates = candidates(tag, &[Type::Short, Type::Long]);
-    let value = candidates.iter().find_map(|&ty| {
+/// The values as the first of `candidates`' unsigned types (RATIONAL
+/// included) they all fit in.
+fn as_unsigned(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -> Option<Value> {
+    candidates.iter().find_map(|&ty| {
         let values = values.clone();
         Some(match ty {
             Type::Byte => Value::Byte(narrow(values)?),
@@ -61,30 +60,13 @@ fn unsigned(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value
             ),
             _ => return None,
         })
-    });
-    if let Some(value) = value {
-        return Ok(value);
-    }
-    let integer = candidates.iter().any(|t| {
-        matches!(
-            t,
-            Type::Byte | Type::Undefined | Type::Short | Type::Long | Type::Rational
-        )
-    });
-    Err(if integer {
-        ValueError::OutOfRange
-    } else {
-        ValueError::WrongType {
-            found: Some(Type::Long),
-        }
     })
 }
 
-/// Signed integers: the first allowed signed type they all fit in, else,
-/// when none is negative, as [`unsigned`].
-fn signed(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value, ValueError> {
-    let candidates = candidates(tag, &[Type::SShort, Type::SLong]);
-    let value = candidates.iter().find_map(|&ty| {
+/// The values as the first of `candidates`' signed types (SRATIONAL
+/// included) they all fit in.
+fn as_signed(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -> Option<Value> {
+    candidates.iter().find_map(|&ty| {
         let values = values.clone();
         Some(match ty {
             Type::SByte => Value::SByte(narrow(values)?),
@@ -98,8 +80,47 @@ fn signed(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value, 
             ),
             _ => return None,
         })
-    });
-    if let Some(value) = value {
+    })
+}
+
+/// Unsigned integers: the first allowed unsigned type they all fit in, or,
+/// for a tag that allows none (`Temperature`, say), the first allowed
+/// signed type.
+fn unsigned(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value, ValueError> {
+    // An unknown tag gets the smallest of SHORT and LONG.
+    let candidates = candidates(tag, &[Type::Short, Type::Long]);
+    if let Some(value) = as_unsigned(candidates, values.clone()) {
+        return Ok(value);
+    }
+    let allows = |types: &[Type]| candidates.iter().any(|t| types.contains(t));
+    if allows(&[
+        Type::Byte,
+        Type::Undefined,
+        Type::Short,
+        Type::Long,
+        Type::Rational,
+    ]) {
+        return Err(ValueError::OutOfRange);
+    }
+    if let Some(value) = as_signed(candidates, values) {
+        return Ok(value);
+    }
+    Err(
+        if allows(&[Type::SByte, Type::SShort, Type::SLong, Type::SRational]) {
+            ValueError::OutOfRange
+        } else {
+            ValueError::WrongType {
+                found: Some(Type::Long),
+            }
+        },
+    )
+}
+
+/// Signed integers: the first allowed signed type they all fit in, else,
+/// when none is negative, as [`unsigned`].
+fn signed(tag: Tag, values: impl Iterator<Item = i64> + Clone) -> Result<Value, ValueError> {
+    let candidates = candidates(tag, &[Type::SShort, Type::SLong]);
+    if let Some(value) = as_signed(candidates, values.clone()) {
         return Ok(value);
     }
     // Non-negative values may still fit an unsigned tag.
@@ -186,6 +207,10 @@ impl IntoValue for &str {
             // ASCII one; other text needs a byte order for UTF-16, so it has
             // to come through `EncodedText::new`.
             if info.and_then(TagInfo::layout) == Some(Layout::Text) {
+                // Text cannot contain NUL, here as in an ASCII value.
+                if self.contains('\0') {
+                    return Err(ValueError::Invalid);
+                }
                 if !self.is_ascii() {
                     return Err(ValueError::WrongType {
                         found: Some(Type::Utf8),

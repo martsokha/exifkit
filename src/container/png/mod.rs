@@ -76,11 +76,20 @@ impl Chunk {
     }
 }
 
-/// Finds the Exif payload. `eXIf` wins over a legacy raw profile; any
-/// further Exif source is reported as [`DiagnosticKind::DuplicateExif`].
+/// Finds the Exif payload. `eXIf` wins over a legacy raw profile, and a
+/// `Raw profile type exif` over a `Raw profile type APP1` one; any further
+/// Exif source is reported as [`DiagnosticKind::DuplicateExif`].
+///
+/// An APP1 profile may hold XMP, which only decoding its first bytes tells
+/// apart, and decoding can fail. So the walk only notes APP1 profiles: the
+/// first whose payload is Exif is taken only if nothing else is found, and
+/// its decoding errors stand then; otherwise APP1 profiles are checked only
+/// to report duplicates, and one that cannot be decoded is not reported.
 pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> Result<Located> {
     let mut found: Option<(Range<u64>, Encoding)> = None;
-    let mut legacy: Option<(Range<u64>, Encoding)> = None;
+    let mut named: Option<(Range<u64>, Encoding)> = None;
+    // The APP1 raw profiles, with their stored CRCs, in file order.
+    let mut app1: Vec<(Chunk, Option<u32>, Encoding)> = Vec::new();
     let mut seen_idat = false;
     let mut at: u64 = 8;
     if input.array::<8>(0)? != Some(SIGNATURE) {
@@ -106,18 +115,31 @@ pub(super) fn locate(input: &mut impl Input, diagnostics: &mut Diagnostics) -> R
                 found = Some((chunk.data, Encoding::Raw));
             }
             b"tEXt" | b"zTXt" | b"iTXt" => {
-                if let Some(encoding) = chunk.raw_profile(input)? {
-                    if legacy.is_some() {
+                if let Some(encoding) = chunk.exif_profile(input)? {
+                    if named.is_some() {
                         diagnostics.push(
                             Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start),
                         );
-                    } else {
-                        chunk.check_crc(crc, input, diagnostics)?;
-                        legacy = Some((chunk.data, encoding));
+                        continue;
                     }
+                    chunk.check_crc(crc, input, diagnostics)?;
+                    named = Some((chunk.data, encoding));
+                } else if let Some(encoding) = chunk.app1_profile(input)? {
+                    app1.push((chunk, crc, encoding));
                 }
             }
             _ => {}
+        }
+    }
+    let mut legacy = named;
+    for (chunk, crc, encoding) in app1 {
+        if found.is_none() && legacy.is_none() {
+            if chunk.app1_is_exif(input, encoding)? {
+                chunk.check_crc(crc, input, diagnostics)?;
+                legacy = Some((chunk.data, encoding));
+            }
+        } else if chunk.app1_is_exif(input, encoding).unwrap_or(false) {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
         }
     }
     if found.is_some() && legacy.is_some() {
