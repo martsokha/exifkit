@@ -241,6 +241,7 @@ pub(crate) mod locate {
         )
     }
 
+    #[cfg(feature = "png-legacy")]
     const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
 
     #[cfg(feature = "png-legacy")]

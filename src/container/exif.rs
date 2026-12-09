@@ -7,7 +7,7 @@ use core::ops::Range;
 use super::Stream;
 use super::{Encoding, Input, Located, Slice, locate_in};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::read::ImageDataScan;
 
 /// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
@@ -94,6 +94,7 @@ pub(crate) struct TiffBlock<'a> {
     pub(crate) start: Option<u64>,
 }
 
+#[cfg(feature = "png")]
 impl TiffBlock<'_> {
     /// The block, owning its bytes.
     fn into_owned(self) -> TiffBlock<'static> {
@@ -153,7 +154,7 @@ impl Located {
             .read_one(&mut *input, len, limit, max, &mut first)
             .map(|block| block.map(TiffBlock::into_owned))
         {
-            Err(error @ Error::Malformed { .. }) => error,
+            Err(error @ crate::error::Error::Malformed { .. }) => error,
             read => {
                 diagnostics.extend(first);
                 return read;
