@@ -49,8 +49,12 @@ fn spans<'a>(
 }
 
 impl Ifd {
-    /// Whether the offset/length pair `tag` belongs to references data outside
-    /// `source` (or, for an offset without its length, starts outside it).
+    /// Whether the data `tag`'s offset/length pair references runs past the
+    /// end of a source of `source_len` bytes. An offset without a length, or
+    /// with a length of 0, references nothing to copy, so it never dangles:
+    /// whether it did would depend on the source's length, which writing
+    /// changes, and writing the output again would then drop what the first
+    /// write kept.
     pub(crate) fn dangles(&self, tag: Tag, source_len: u64) -> bool {
         let Some((offsets, lengths)) = DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
         else {
@@ -59,7 +63,7 @@ impl Ifd {
         let Some(offsets) = self.entry(offsets) else {
             return false;
         };
-        spans(offsets, self.entry(lengths)).any(|r| r.start >= source_len || r.end > source_len)
+        spans(offsets, self.entry(lengths)).any(|r| !r.is_empty() && r.end > source_len)
     }
 
     /// Whether the `len` bytes at `at` (its first byte if `len` is 0)

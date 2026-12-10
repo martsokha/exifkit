@@ -1075,6 +1075,42 @@ fn an_old_style_jpeg_page_keeps_its_jpeg() {
 }
 
 #[test]
+fn a_reference_without_a_length_is_kept_however_long_the_source() {
+    // StripOffsets at 200, with no StripByteCounts, then with a count of 0:
+    // nothing to copy. Written against a 256-byte source without its
+    // unreferenced bytes, the output is shorter than 200 bytes, so if
+    // keeping the entry depended on where the offset falls, writing the
+    // output again would drop it.
+    for counts in [None, Some(0u32)] {
+        let mut block = b"II*\0\x08\0\0\0".to_vec();
+        let entries: u16 = if counts.is_some() { 2 } else { 1 };
+        block.extend(entries.to_le_bytes());
+        block.extend([0x11, 0x01, 4, 0, 1, 0, 0, 0, 200, 0, 0, 0]);
+        if let Some(count) = counts {
+            block.extend([0x17, 0x01, 4, 0, 1, 0, 0, 0]);
+            block.extend(count.to_le_bytes());
+        }
+        block.extend([0; 4]);
+        block.resize(256, 0);
+        let (exif, _) = ExifReader::new().read(&block).unwrap();
+        let writer = |source| {
+            ExifWriter::new()
+                .preserve_unreferenced(false)
+                .source(source)
+        };
+        let out = writer(&block).encode(&exif).unwrap();
+        assert!(out.len() < 200);
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            back.entry(Tag::STRIP_OFFSETS).map(|e| e.value().clone()),
+            Some(Value::Long(vec![200]))
+        );
+        let again = writer(&out).encode(&back).unwrap();
+        assert_eq!(again, out, "{counts:?}");
+    }
+}
+
+#[test]
 fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
     // IFD1 holds a thumbnail, extracted, and a strip of its own apart from
     // it: the writer writes the thumbnail, but only a source has the strip.

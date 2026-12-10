@@ -209,8 +209,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 
 - `container::exif`, `xmp` and `icc_profile` return a file's Exif block, XMP
   packet and ICC profile. From a JPEG, PNG, WebP or JPEG XL file cut short
-  they read a payload as far as it goes (a cut `brob` box gives none); a
-  TIFF value cut short gives none.
+  they read a payload as far as it goes; a compressed one (a JPEG XL `brob`
+  box, a PNG `iCCP` or compressed text chunk) cut short cannot be inflated
+  and gives none, as does a TIFF value cut short.
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
   and `container::retain_blocks` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF

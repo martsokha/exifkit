@@ -443,7 +443,8 @@ impl<I: Input> Png<'_, I> {
 
     /// The chunks of a PNG of `len` bytes, read leniently, as Exif is: data
     /// cut at the end of the file, and the walk stopped at a broken header.
-    fn readable_chunks(&mut self, len: u64) -> Result<Vec<Chunk>> {
+    /// Each comes with whether the file ended inside its data.
+    fn readable_chunks(&mut self, len: u64) -> Result<Vec<(Chunk, bool)>> {
         if self.input.array::<8>(0)? != Some(SIGNATURE) {
             return Err(Error::malformed(0, "not a PNG"));
         }
@@ -451,8 +452,9 @@ impl<I: Input> Png<'_, I> {
         let mut chunks = Chunks::new(Some(len));
         while let Some(span) = chunks.next(self.input)? {
             let mut chunk = span.chunk();
+            let cut = chunk.data.end > len;
             chunk.data.end = chunk.data.end.min(len);
-            found.push(chunk);
+            found.push((chunk, cut));
         }
         Ok(found)
     }
@@ -552,12 +554,14 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
     /// Where the XMP packet is: the `iTXt` chunk with keyword
     /// `XML:com.adobe.xmp`, or with `png-legacy` an ImageMagick
     /// `Raw profile type xmp` text chunk when there is none. As for Exif, a
-    /// truncated file is read as far as it goes.
+    /// truncated file is read as far as it goes; but compressed text cut
+    /// short cannot be inflated in any build, so such a packet is none, as a
+    /// cut JPEG XL `brob` box is.
     fn xmp(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
         const KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
         let chunks = self.readable_chunks(len)?;
-        for chunk in chunks.iter().filter(|c| &c.kind == b"iTXt") {
+        for (chunk, cut) in chunks.iter().filter(|(c, _)| &c.kind == b"iTXt") {
             // Keyword, NUL, compression flag and method, language, NUL,
             // translated keyword, NUL, then the text.
             let mut buf = [0u8; KEYWORD.len() + 2];
@@ -574,26 +578,30 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
                 continue;
             };
             let range = start..data.end;
-            return Ok(Some(match flag {
-                0 => Payload::plain(range),
-                _ => Payload::Zlib {
+            return Ok(match (flag, cut) {
+                (0, _) => Some(Payload::plain(range)),
+                (_, true) => None,
+                _ => Some(Payload::Zlib {
                     range,
                     what: "compressed PNG XMP (enable the `inflate` feature)",
-                },
-            }));
+                }),
+            });
         }
         // **quirk:** ImageMagick stores XMP as a hex raw profile, like its
         // legacy Exif profiles.
         #[cfg(feature = "png-legacy")]
-        for chunk in chunks
+        for (chunk, cut) in chunks
             .iter()
-            .filter(|c| matches!(&c.kind, b"tEXt" | b"zTXt" | b"iTXt"))
+            .filter(|(c, _)| matches!(&c.kind, b"tEXt" | b"zTXt" | b"iTXt"))
         {
             if let Some(Encoding::PngRawProfile {
                 compressed,
                 text_offset,
             }) = self.raw_profile(chunk, &[b"Raw profile type xmp"])?
             {
+                if compressed && *cut {
+                    return Ok(None);
+                }
                 let start = chunk.data.start.saturating_add(u64::from(text_offset));
                 return Ok(Some(Payload::RawProfile {
                     range: start..chunk.data.end,
@@ -604,14 +612,18 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
         Ok(None)
     }
 
-    /// Where the ICC profile is: the `iCCP` chunk, zlib-compressed. As for
-    /// Exif, a truncated file is read as far as it goes.
+    /// Where the ICC profile is: the `iCCP` chunk, zlib-compressed. A
+    /// profile cut short by the end of the file cannot be inflated in any
+    /// build, so it is none, as a cut JPEG XL `brob` box is.
     fn icc(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
         let chunks = self.readable_chunks(len)?;
-        let Some(chunk) = chunks.iter().find(|c| &c.kind == b"iCCP") else {
+        let Some((chunk, cut)) = chunks.iter().find(|(c, _)| &c.kind == b"iCCP") else {
             return Ok(None);
         };
+        if *cut {
+            return Ok(None);
+        }
         // Profile name (1 to 79 bytes), NUL, compression method (0 = zlib),
         // then the data.
         let mut buf = [0u8; 81];

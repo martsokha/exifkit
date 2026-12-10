@@ -797,6 +797,63 @@ mod splice {
 
     #[test]
     #[cfg(feature = "inflate")]
+    fn compressed_payloads_cut_short_are_none() {
+        let profile = &[7u8; 3000][..];
+        let mut iccp = b"sRGB\0\0".to_vec();
+        iccp.extend(miniz_oxide::deflate::compress_to_vec_zlib(profile, 6));
+        let mut itxt = b"XML:com.adobe.xmp\0\x01\0\0\0".to_vec();
+        itxt.extend(miniz_oxide::deflate::compress_to_vec_zlib(
+            b"<x:xmpmeta/>",
+            6,
+        ));
+        type Read = fn(&[u8]) -> crate::Result<Option<alloc::borrow::Cow<'_, [u8]>>>;
+        let cases: [(Vec<u8>, Read, &[u8]); 2] = [
+            (
+                chunk(b"iCCP", &iccp),
+                crate::container::icc_profile,
+                profile,
+            ),
+            (
+                chunk(b"iTXt", &itxt),
+                crate::container::xmp,
+                b"<x:xmpmeta/>",
+            ),
+        ];
+        for (last, read, expected) in cases {
+            let mut data = SIGNATURE.to_vec();
+            data.extend(chunk(b"IHDR", &[0; 13]));
+            data.extend(last);
+            // Only the CRC missing: the whole stream is there, and inflates.
+            let whole = &data[..data.len() - 4];
+            assert_eq!(read(whole).unwrap().as_deref(), Some(expected));
+            // One byte of the stream missing too: it cannot be inflated.
+            let cut = &data[..data.len() - 5];
+            assert_eq!(read(cut).unwrap(), None);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "inflate"))]
+    fn without_inflate_a_whole_compressed_payload_is_refused_and_a_cut_one_is_none() {
+        let iccp = chunk(b"iCCP", b"sRGB\0\0zlib data");
+        let itxt = chunk(b"iTXt", b"XML:com.adobe.xmp\0\x01\0\0\0zlib data");
+        type Read = fn(&[u8]) -> crate::Result<Option<alloc::borrow::Cow<'_, [u8]>>>;
+        let cases: [(Vec<u8>, Read); 2] = [
+            (iccp, crate::container::icc_profile),
+            (itxt, crate::container::xmp),
+        ];
+        for (last, read) in cases {
+            let mut data = SIGNATURE.to_vec();
+            data.extend(chunk(b"IHDR", &[0; 13]));
+            data.extend(last);
+            // Whole, `inflate` would read it; cut, no build could.
+            assert!(matches!(read(&data), Err(crate::Error::Unsupported { .. })));
+            assert_eq!(read(&data[..data.len() - 5]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "inflate")]
     fn inflates_iccp_and_compressed_xmp() {
         // Highly compressible, as ICC lookup tables are: far beyond 4:1.
         let profile = &[7u8; 300_000][..];
@@ -832,6 +889,32 @@ mod splice {
             crate::container::icc_profile(&data),
             Err(Error::Malformed { .. })
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "png-legacy")]
+    fn a_compressed_raw_profile_xmp_cut_short_is_none() {
+        let mut ztxt = b"Raw profile type xmp\0\0".to_vec();
+        ztxt.extend(miniz_oxide::deflate::compress_to_vec_zlib(
+            b"\nxmp\n   4\n3c782f3e\n",
+            6,
+        ));
+        let mut data = SIGNATURE.to_vec();
+        data.extend(chunk(b"IHDR", &[0; 13]));
+        data.extend(chunk(b"zTXt", &ztxt));
+        // Only the CRC missing: the whole stream is there.
+        #[cfg(feature = "inflate")]
+        assert_eq!(
+            crate::container::xmp(&data[..data.len() - 4])
+                .unwrap()
+                .as_deref(),
+            Some(&b"<x/>"[..])
+        );
+        // One byte of the stream missing too: no build can inflate it.
+        assert_eq!(
+            crate::container::xmp(&data[..data.len() - 5]).unwrap(),
+            None
+        );
     }
 
     #[test]

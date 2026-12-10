@@ -494,7 +494,7 @@ fn written_value(
     {
         return None;
     }
-    // A data reference that already pointed outside the source
+    // A data reference whose data runs past the end of the source
     // would point at unrelated bytes in the output: drop it.
     if let Some(source) = cx.source
         && tag.is_data_reference()
