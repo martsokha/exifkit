@@ -638,4 +638,4 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

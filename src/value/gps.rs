@@ -169,7 +169,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::exif::tests_support::exif_with;
+    use crate::test_util::internal::exif_with;
 
     fn r(num: u32, den: u32) -> Rational {
         Rational::new(num, den)

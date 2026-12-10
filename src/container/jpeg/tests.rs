@@ -4,13 +4,8 @@ mod locate {
     use super::super::walk::*;
     use super::super::*;
     use crate::container::Slice;
-
-    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0xFF, marker];
-        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
+    use crate::test_util::files::jpeg::segment;
+    use crate::test_util::internal::CountedInput;
 
     fn jpeg(segments: &[Vec<u8>]) -> Vec<u8> {
         let mut out = SOI.to_vec();
@@ -114,15 +109,22 @@ mod locate {
 
     #[test]
     fn finds_exif_after_the_scan_unless_told_not_to() {
-        for data in [
-            progressive(&[], &[segment(APP1, EXIF)], &[]),
-            progressive(&[], &[segment(0xC4, &[0; 3])], &[segment(APP1, EXIF)]),
+        // The APP1 segment starts after one scan, or after a DHT segment and
+        // two scans (with the fill bytes before its marker).
+        for (data, at) in [
+            (progressive(&[], &[segment(APP1, EXIF)], &[]), 14),
+            (
+                progressive(&[], &[segment(0xC4, &[0; 3])], &[segment(APP1, EXIF)]),
+                33,
+            ),
         ] {
             let (found, diagnostics) = find(&data);
             let range = found.unwrap();
             assert_eq!(&data[range.start as usize..range.end as usize], &EXIF[6..]);
-            assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
-            assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+            assert_eq!(
+                diagnostics.listed(),
+                [(DiagnosticKind::ExifAfterImageData, Some(at))]
+            );
             // With nothing before the scan, the default looks past it too.
             assert_eq!(find_with(&data, ImageDataScan::WhenMissing).0, Some(range));
             let (found, diagnostics) = find_with(&data, ImageDataScan::Never);
@@ -140,8 +142,14 @@ mod locate {
         );
         let (found, diagnostics) = find(&data);
         assert_eq!(found.map(|r| r.start), Some(12));
-        assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
-        assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+        // Both at the later APP1, from the fill bytes before its marker.
+        assert_eq!(
+            diagnostics.listed(),
+            [
+                (DiagnosticKind::ExifAfterImageData, Some(44)),
+                (DiagnosticKind::DuplicateExif, Some(44))
+            ]
+        );
         // The default stops at the scan once it has Exif: the same block,
         // the later one unreported.
         let (found, diagnostics) = find_with(&data, ImageDataScan::WhenMissing);
@@ -157,10 +165,7 @@ mod locate {
         data.resize(data.len() + (1 << 20), 0x11);
         data.extend_from_slice(&[0xFF, EOI]);
         let read = |scan| {
-            let mut input = Counting {
-                data: Slice(&data),
-                read: 0,
-            };
+            let mut input = CountedInput::new(&data);
             let found = Jpeg::open(&mut input)
                 .locate(&mut Diagnostics::default(), scan)
                 .unwrap();
@@ -174,29 +179,8 @@ mod locate {
     #[test]
     #[cfg(feature = "std")]
     fn the_default_reader_does_not_read_the_image_data_of_a_file_with_exif() {
-        use std::io::{Cursor, Read, Seek, SeekFrom};
-
+        use crate::test_util::streams::CountedStream;
         use crate::{ExifReader, ImageDataScan};
-
-        /// A stream that counts the bytes read from it.
-        struct Counting {
-            inner: Cursor<Vec<u8>>,
-            read: usize,
-        }
-
-        impl Read for Counting {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.inner.read(buf)?;
-                self.read += n;
-                Ok(n)
-            }
-        }
-
-        impl Seek for Counting {
-            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-                self.inner.seek(pos)
-            }
-        }
 
         // Valid Exif (an empty IFD0) before 1 MiB of scan data.
         let mut data = SOI.to_vec();
@@ -205,12 +189,9 @@ mod locate {
         data.resize(data.len() + (1 << 20), 0x11);
         data.extend_from_slice(&[0xFF, EOI]);
         let read = |reader: ExifReader| {
-            let mut input = Counting {
-                inner: Cursor::new(data.clone()),
-                read: 0,
-            };
+            let mut input = CountedStream::new(&data);
             reader.read_from(&mut input).unwrap();
-            input.read
+            input.bytes_read()
         };
         // Past the segments, only what the stream reads ahead.
         let default = read(ExifReader::new());
@@ -224,23 +205,6 @@ mod locate {
         Walk::new(&mut Slice(data), true)
             .next_marker(from as u64, data.len() as u64)
             .unwrap()
-    }
-
-    /// A slice that counts the bytes read through it.
-    struct Counting<'a> {
-        data: Slice<'a>,
-        read: usize,
-    }
-
-    impl Input for Counting<'_> {
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<bool> {
-            self.read += buf.len();
-            self.data.read_at(offset, buf)
-        }
-
-        fn len(&mut self) -> Result<Option<u64>> {
-            self.data.len()
-        }
     }
 
     #[test]
@@ -257,10 +221,7 @@ mod locate {
         data.resize(data.len() + SCAN_STEP, 0x11);
         data.extend(segment(APP1, EXIF));
         data.extend_from_slice(&[0xFF, EOI]);
-        let mut input = Counting {
-            data: Slice(&data),
-            read: 0,
-        };
+        let mut input = CountedInput::new(&data);
         let mut diagnostics = Diagnostics::default();
         assert!(
             Jpeg::open(&mut input)
@@ -387,7 +348,10 @@ mod locate {
             }
             // The default reader reports it, and a strict one fails.
             let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
-            assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+            assert_eq!(
+                diagnostics.listed(),
+                [(DiagnosticKind::TruncatedContainer, Some(at))]
+            );
             assert!(crate::ExifReader::new().strict(true).read(&data).is_err());
         }
         // A whole header is not, whether the scan after it is read or not.
@@ -413,22 +377,9 @@ mod splice {
     use super::super::walk::*;
     use super::super::write::MAX_TIFF;
     use super::super::*;
-    use crate::container::Slice;
-
-    /// The write plan, run over a file held in memory.
-    fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
-        crate::container::splice(data, tiff)
-    }
-
-    const TIFF_A: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
-    const TIFF_B: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
-
-    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0xFF, marker];
-        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
+    use crate::container::{Slice, splice};
+    use crate::test_util::files::jpeg::segment;
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
     fn exif(tiff: &[u8]) -> Vec<u8> {
         let mut payload = b"Exif\0\0".to_vec();
@@ -453,32 +404,35 @@ mod splice {
     #[test]
     fn replaces_exif_in_place() {
         let dqt = segment(0xDB, &[0; 5]);
-        let original = jpeg(&[jfif(), exif(TIFF_A), dqt.clone()]);
-        let out = splice(&original, Some(TIFF_B)).unwrap();
-        assert_eq!(out, jpeg(&[jfif(), exif(TIFF_B), dqt]));
+        let original = jpeg(&[jfif(), exif(EMPTY_TIFF), dqt.clone()]);
+        let out = splice(&original, Some(EMPTY_TIFF_BE)).unwrap();
+        assert_eq!(out, jpeg(&[jfif(), exif(EMPTY_TIFF_BE), dqt]));
     }
 
     #[test]
     fn inserts_after_jfif() {
         let dqt = segment(0xDB, &[0; 5]);
-        let out = splice(&jpeg(&[jfif(), dqt.clone()]), Some(TIFF_A)).unwrap();
-        assert_eq!(out, jpeg(&[jfif(), exif(TIFF_A), dqt.clone()]));
+        let out = splice(&jpeg(&[jfif(), dqt.clone()]), Some(EMPTY_TIFF)).unwrap();
+        assert_eq!(out, jpeg(&[jfif(), exif(EMPTY_TIFF), dqt.clone()]));
         // Without JFIF it goes right after SOI.
-        let out = splice(&jpeg(core::slice::from_ref(&dqt)), Some(TIFF_A)).unwrap();
-        assert_eq!(out, jpeg(&[exif(TIFF_A), dqt]));
+        let out = splice(&jpeg(core::slice::from_ref(&dqt)), Some(EMPTY_TIFF)).unwrap();
+        assert_eq!(out, jpeg(&[exif(EMPTY_TIFF), dqt]));
     }
 
     #[test]
     fn removes_every_exif_segment_and_keeps_xmp() {
         let xmp = segment(APP1, b"http://ns.adobe.com/xap/1.0/\0<x/>");
-        let original = jpeg(&[jfif(), exif(TIFF_A), xmp.clone(), exif(TIFF_B)]);
+        let original = jpeg(&[jfif(), exif(EMPTY_TIFF), xmp.clone(), exif(EMPTY_TIFF_BE)]);
         assert_eq!(
             splice(&original, None).unwrap(),
             jpeg(&[jfif(), xmp.clone()])
         );
         // Writing keeps a duplicate as it was: only the first is replaced.
-        let out = splice(&original, Some(TIFF_B)).unwrap();
-        assert_eq!(out, jpeg(&[jfif(), exif(TIFF_B), xmp, exif(TIFF_B)]));
+        let out = splice(&original, Some(EMPTY_TIFF_BE)).unwrap();
+        assert_eq!(
+            out,
+            jpeg(&[jfif(), exif(EMPTY_TIFF_BE), xmp, exif(EMPTY_TIFF_BE)])
+        );
     }
 
     /// SOI, `before`, a scan, `between`, a second scan, `after`, EOI and a
@@ -499,9 +453,9 @@ mod splice {
     fn removes_exif_after_and_between_scans() {
         let dht = segment(0xC4, &[0; 3]);
         let original = progressive(
-            &[jfif(), exif(TIFF_A)],
-            &[exif(TIFF_B), dht.clone()],
-            &[exif(TIFF_A)],
+            &[jfif(), exif(EMPTY_TIFF)],
+            &[exif(EMPTY_TIFF_BE), dht.clone()],
+            &[exif(EMPTY_TIFF)],
         );
         assert_eq!(
             splice(&original, None).unwrap(),
@@ -509,11 +463,11 @@ mod splice {
         );
         // Writing replaces the first and keeps the later ones, as before the scan.
         assert_eq!(
-            splice(&original, Some(TIFF_B)).unwrap(),
+            splice(&original, Some(EMPTY_TIFF_BE)).unwrap(),
             progressive(
-                &[jfif(), exif(TIFF_B)],
-                &[exif(TIFF_B), dht],
-                &[exif(TIFF_A)]
+                &[jfif(), exif(EMPTY_TIFF_BE)],
+                &[exif(EMPTY_TIFF_BE), dht],
+                &[exif(EMPTY_TIFF)]
             )
         );
     }
@@ -524,10 +478,10 @@ mod splice {
         let mut original = progressive(&[jfif()], &[], &[]);
         let eoi = original.len() - 5;
         let mut tail = vec![0xFF, 0xC4, 0, 1];
-        tail.extend(exif(TIFF_A));
+        tail.extend(exif(EMPTY_TIFF));
         original.splice(eoi..eoi, tail);
         let out = splice(&original, None).unwrap();
-        assert_eq!(out.len(), original.len() - exif(TIFF_A).len());
+        assert_eq!(out.len(), original.len() - exif(EMPTY_TIFF).len());
         assert!(matches!(
             crate::ExifReader::new().read(&out),
             Err(Error::NoExif)
@@ -537,17 +491,17 @@ mod splice {
 
     #[test]
     fn exif_only_after_the_scan_moves_before_it() {
-        let original = progressive(&[jfif()], &[], &[exif(TIFF_A)]);
+        let original = progressive(&[jfif()], &[], &[exif(EMPTY_TIFF)]);
         assert_eq!(
-            splice(&original, Some(TIFF_B)).unwrap(),
-            progressive(&[jfif(), exif(TIFF_B)], &[], &[])
+            splice(&original, Some(EMPTY_TIFF_BE)).unwrap(),
+            progressive(&[jfif(), exif(EMPTY_TIFF_BE)], &[], &[])
         );
     }
 
     #[test]
     fn mpf_follows_removal_after_the_scan() {
-        let exif_len = exif(TIFF_A).len() as u32;
-        let original = progressive(&[mpf(1000)], &[], &[exif(TIFF_A)]);
+        let exif_len = exif(EMPTY_TIFF).len() as u32;
+        let original = progressive(&[mpf(1000)], &[], &[exif(EMPTY_TIFF)]);
         assert_eq!(
             mpf_fields(&splice(&original, None).unwrap()),
             (PRIMARY - exif_len, 1000 - exif_len)
@@ -555,7 +509,7 @@ mod splice {
         // Moved to the front, ahead of the MPF segment: only the removal
         // behind it moves the offset, and the primary image keeps its size.
         assert_eq!(
-            mpf_fields(&splice(&original, Some(TIFF_A)).unwrap()),
+            mpf_fields(&splice(&original, Some(EMPTY_TIFF)).unwrap()),
             (PRIMARY, 1000 - exif_len)
         );
     }
@@ -617,11 +571,11 @@ mod splice {
 
     #[test]
     fn mpf_follows_exif_changes() {
-        let exif_len = exif(TIFF_A).len() as u32;
+        let exif_len = exif(EMPTY_TIFF).len() as u32;
         // Exif after MPF: the secondary image moves, so its offset changes,
         // and the primary image grows or shrinks with it.
-        let original = jpeg(&[mpf(1000), exif(TIFF_A)]);
-        let bigger = [TIFF_A, &[0u8; 10]].concat();
+        let original = jpeg(&[mpf(1000), exif(EMPTY_TIFF)]);
+        let bigger = [EMPTY_TIFF, &[0u8; 10]].concat();
         let out = splice(&original, Some(&bigger)).unwrap();
         assert_eq!(mpf_fields(&out), (PRIMARY + 10, 1010));
         assert_eq!(
@@ -630,16 +584,16 @@ mod splice {
         );
         // Exif before MPF: both move together, so the offset stays, but the
         // primary image still grows.
-        let original = jpeg(&[exif(TIFF_A), mpf(1000)]);
+        let original = jpeg(&[exif(EMPTY_TIFF), mpf(1000)]);
         let out = splice(&original, Some(&bigger)).unwrap();
         assert_eq!(mpf_fields(&out), (PRIMARY + 10, 1000));
         // Inserted where there was none.
         let original = jpeg(&[mpf(1000)]);
-        let out = splice(&original, Some(TIFF_A)).unwrap();
+        let out = splice(&original, Some(EMPTY_TIFF)).unwrap();
         assert_eq!(mpf_fields(&out), (PRIMARY + exif_len, 1000));
         // A primary size that cannot shrink that far is left alone; the
         // offset is still fixed.
-        let mut tiny = jpeg(&[mpf(1000), exif(TIFF_A)]);
+        let mut tiny = jpeg(&[mpf(1000), exif(EMPTY_TIFF)]);
         let size_at = tiny
             .windows(4)
             .position(|w| w == PRIMARY.to_be_bytes())
@@ -671,13 +625,13 @@ mod splice {
     #[test]
     fn scan_data_is_copied_verbatim_and_broken_files_refused() {
         let original = jpeg(&[jfif()]);
-        let out = splice(&original, Some(TIFF_A)).unwrap();
+        let out = splice(&original, Some(EMPTY_TIFF)).unwrap();
         let scan = original.iter().position(|&b| b == SOS).unwrap() - 1;
         assert!(out.ends_with(&original[scan..]));
-        let mut cut = jpeg(&[jfif(), exif(TIFF_A)]);
+        let mut cut = jpeg(&[jfif(), exif(EMPTY_TIFF)]);
         cut.truncate(8);
         assert!(matches!(
-            splice(&cut, Some(TIFF_B)),
+            splice(&cut, Some(EMPTY_TIFF_BE)),
             Err(Error::Malformed { .. })
         ));
     }
@@ -694,7 +648,7 @@ mod splice {
         let xmp_segment = segment(APP1, &[XMP_SIGNATURE, b"<x:xmpmeta/>"].concat());
         let data = jpeg(&[
             jfif(),
-            exif(TIFF_A),
+            exif(EMPTY_TIFF),
             xmp_segment,
             icc(2, 2, b"world"),
             icc(1, 2, b"hello "),
@@ -732,7 +686,7 @@ mod splice {
             ));
         }
         // Writing Exif leaves both alone.
-        let written = splice(&data, Some(TIFF_B)).unwrap();
+        let written = splice(&data, Some(EMPTY_TIFF_BE)).unwrap();
         assert_eq!(
             crate::container::xmp(&written).unwrap().as_deref(),
             Some(&b"<x:xmpmeta/>"[..])
@@ -750,13 +704,7 @@ mod blocks {
 
     use crate::container::blocks::tests::*;
     use crate::container::{Block, BlockKind, blocks, retain_blocks};
-
-    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0xFF, marker];
-        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
+    use crate::test_util::files::jpeg::segment;
 
     const SCAN: &[u8] = &[0xFF, 0xDA, 0, 3, 1, 0x12, 0xFF, 0x00, 0x34];
 
@@ -956,29 +904,6 @@ mod blocks {
         assert_eq!(out, data);
     }
 
-    /// A stream that counts the bytes read from it.
-    #[cfg(feature = "std")]
-    struct Counted<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        read: usize,
-    }
-
-    #[cfg(feature = "std")]
-    impl std::io::Read for Counted<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.read += n;
-            Ok(n)
-        }
-    }
-
-    #[cfg(feature = "std")]
-    impl std::io::Seek for Counted<'_> {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
-
     #[test]
     #[cfg(feature = "std")]
     fn a_streamed_strip_walks_the_file_once() {
@@ -989,17 +914,15 @@ mod blocks {
         data.extend_from_slice(&[0xFF, 0xDA, 0, 3, 1]);
         data.resize(data.len() + (1 << 20), 0x12);
         data.extend_from_slice(&[0xFF, 0xD9]);
-        let mut src = Counted {
-            inner: std::io::Cursor::new(&data),
-            read: 0,
-        };
+        let mut src = crate::test_util::streams::CountedStream::new(&data);
         let mut out = Vec::new();
         crate::container::retain_blocks_stream(&mut src, &mut out, |b| {
             b.kind != BlockKind::Comment
         })
         .unwrap();
         assert_eq!(out.len(), data.len() - segment(0xFE, b"a comment").len());
-        assert!(src.read < data.len() * 5 / 2, "read {} bytes", src.read);
+        let read = src.bytes_read();
+        assert!(read < data.len() * 5 / 2, "read {read} bytes");
     }
 
     #[test]
@@ -1035,7 +958,7 @@ mod blocks {
         );
         // A write growing the Exif segment between them patches both the
         // same way.
-        let small: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        let small = crate::test_util::files::EMPTY_TIFF;
         let exif = segment(0xE1, &[&b"Exif\0\0"[..], small].concat());
         let data = with_secondary(&[mpf(1000), exif, mpf(1000)]);
         let bigger = [small, &[0u8; 10]].concat();

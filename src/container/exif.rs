@@ -320,45 +320,34 @@ impl Encoding {
 mod tests {
     #[allow(unused_imports, reason = "which tests build depends on the features")]
     use super::*;
-
-    /// A minimal little-endian TIFF block: IFD0 with one SHORT entry.
     #[cfg(any(feature = "jpeg", feature = "png"))]
-    const TIFF: &[u8] = &[
-        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    use crate::test_util::files::ORIENTED_TIFF;
 
     #[test]
     #[cfg(feature = "jpeg")]
     fn a_raw_jpeg_block_is_borrowed() {
-        let mut data = alloc::vec![0xFF, 0xD8, 0xFF, 0xE1];
-        data.extend_from_slice(&u16::try_from(6 + TIFF.len() + 2).unwrap().to_be_bytes());
-        data.extend_from_slice(b"Exif\0\0");
-        data.extend_from_slice(TIFF);
-        data.extend_from_slice(&[0xFF, 0xDA, 0, 2, 0xFF, 0xD9]);
+        let data = crate::test_util::files::jpeg::jpeg_with(&[b"Exif\0\0", ORIENTED_TIFF].concat());
         let block = exif(&data).unwrap().unwrap();
         assert!(matches!(block, Cow::Borrowed(_)));
-        assert_eq!(&*block, TIFF);
+        assert_eq!(&*block, ORIENTED_TIFF);
         #[cfg(feature = "std")]
         assert_eq!(
             exif_from(std::io::Cursor::new(&data)).unwrap().as_deref(),
-            Some(TIFF)
+            Some(ORIENTED_TIFF)
         );
     }
 
     #[test]
     #[cfg(feature = "png")]
     fn a_raw_png_block_is_borrowed_past_the_exif_header() {
-        use crate::container::png::tests::locate::chunk;
+        use crate::test_util::files::png::{chunk, png};
 
         let mut payload = b"Exif\0\0".to_vec();
-        payload.extend_from_slice(TIFF);
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        data.extend(chunk(b"IHDR", &[0; 13]));
-        data.extend(chunk(b"eXIf", &payload));
-        data.extend(chunk(b"IEND", b""));
+        payload.extend_from_slice(ORIENTED_TIFF);
+        let data = png(&[chunk(b"IHDR", &[0; 13]), chunk(b"eXIf", &payload)]);
         let block = exif(&data).unwrap().unwrap();
         assert!(matches!(block, Cow::Borrowed(_)));
-        assert_eq!(&*block, TIFF);
+        assert_eq!(&*block, ORIENTED_TIFF);
         // The reader reports the header, and offsets past it from the file.
         let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
         assert!(

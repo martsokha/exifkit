@@ -15,6 +15,8 @@ mod ranges;
 mod read;
 mod references;
 mod strip;
+#[cfg(test)]
+mod test_util;
 mod write;
 
 pub mod container;

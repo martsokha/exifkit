@@ -1,25 +1,17 @@
-pub(crate) mod locate {
+mod locate {
+    #[cfg(feature = "png-legacy")]
     use alloc::vec::Vec;
 
     use super::super::*;
     use crate::container::Slice;
-
-    pub(crate) fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
-        out
-    }
-
-    fn png(chunks: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = SIGNATURE.to_vec();
-        for c in chunks {
-            out.extend_from_slice(c);
-        }
-        out.extend(chunk(b"IEND", b""));
-        out
-    }
+    #[cfg(feature = "png-legacy")]
+    use crate::test_util::files::EMPTY_TIFF_BE;
+    use crate::test_util::files::png::{chunk, png};
+    use crate::test_util::files::{EMPTY_TIFF, ORIENTED_TIFF};
+    #[cfg(feature = "png-legacy")]
+    use crate::test_util::internal::{CountedInput, FailingInput};
+    #[cfg(feature = "png-legacy")]
+    use crate::test_util::read_both;
 
     fn find(data: &[u8]) -> (Located, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
@@ -84,15 +76,11 @@ pub(crate) mod locate {
     #[test]
     fn a_truncated_file_is_reported_once_and_read_as_far_as_it_goes() {
         // IFD0 with one SHORT entry, then the next-IFD offset.
-        const FULL: &[u8] = &[
-            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
-            0,
-        ];
         let ihdr = chunk(b"IHDR", &[0; 13]);
         let at = (SIGNATURE.len() + ihdr.len()) as u64;
-        let mut data = png(&[ihdr, chunk(b"eXIf", FULL)]);
+        let mut data = png(&[ihdr, chunk(b"eXIf", ORIENTED_TIFF)]);
         // Cut inside the TIFF block's next-IFD offset.
-        data.truncate(at as usize + 8 + FULL.len() - 2);
+        data.truncate(at as usize + 8 + ORIENTED_TIFF.len() - 2);
         let (located, diagnostics) = find(&data);
         assert_eq!(located.exif, Some(at + 8..data.len() as u64));
         assert_eq!(
@@ -117,14 +105,13 @@ pub(crate) mod locate {
     #[test]
     fn exif_headers_are_skipped_and_reported_at_the_payload() {
         // An empty IFD0.
-        const EMPTY: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
         // Every form a JPEG accepts.
         for header in [&b"Exif\0\0"[..], b"Exif\0\x01", b"Exif"] {
             let ihdr = chunk(b"IHDR", &[0; 13]);
             let at = (SIGNATURE.len() + ihdr.len() + 8) as u64;
-            let data = png(&[ihdr, chunk(b"eXIf", &[header, EMPTY].concat())]);
+            let data = png(&[ihdr, chunk(b"eXIf", &[header, EMPTY_TIFF].concat())]);
             let block = crate::container::exif(&data).unwrap().unwrap();
-            assert_eq!(&*block, EMPTY);
+            assert_eq!(&*block, EMPTY_TIFF);
             let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
             assert_eq!(
                 diagnostics.listed(),
@@ -157,12 +144,15 @@ pub(crate) mod locate {
         tiff.resize(150_000, 0xAB);
         let good = png(&[chunk(b"eXIf", &tiff)]);
         let (_, diagnostics) = find(&good);
-        assert!(!diagnostics.contains(DiagnosticKind::CrcMismatch));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let mut bad = good.clone();
         let in_last_step = SIGNATURE.len() + 8 + 140_000;
         bad[in_last_step] ^= 0xFF;
         let (_, diagnostics) = find(&bad);
-        assert!(diagnostics.contains(DiagnosticKind::CrcMismatch));
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::CrcMismatch, Some(SIGNATURE.len() as u64))]
+        );
     }
 
     #[test]
@@ -226,9 +216,9 @@ pub(crate) mod locate {
         // own length and type.
         let start = (8 + xmp.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(start));
-        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
-        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[cfg(feature = "png-legacy")]
@@ -247,7 +237,7 @@ pub(crate) mod locate {
         let (located, diagnostics) = find(&png(&[app1.clone(), exif]));
         let start = (8 + app1.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(start));
-        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[cfg(feature = "png-legacy")]
@@ -319,30 +309,6 @@ pub(crate) mod locate {
         assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
     }
 
-    /// An input whose reads in `failing` fail.
-    #[cfg(feature = "png-legacy")]
-    struct Failing<'a> {
-        data: &'a [u8],
-        failing: core::ops::Range<u64>,
-    }
-
-    #[cfg(feature = "png-legacy")]
-    impl crate::container::Input for Failing<'_> {
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
-            let end = offset + buf.len() as u64;
-            if offset < self.failing.end && self.failing.start < end {
-                return Err(crate::Error::Unsupported {
-                    what: "a failing read",
-                });
-            }
-            Slice(self.data).read_at(offset, buf)
-        }
-
-        fn len(&mut self) -> crate::error::Result<Option<u64>> {
-            Ok(Some(self.data.len() as u64))
-        }
-    }
-
     #[cfg(feature = "png-legacy")]
     #[test]
     fn a_fallback_that_cannot_be_told_does_not_fail_the_read() {
@@ -360,7 +326,7 @@ pub(crate) mod locate {
         // Past the first 32 bytes, which the walk reads for the keyword.
         let text = (8 + good.len() + 8 + 32) as u64;
         let end = (8 + good.len() + app1.len() - 4) as u64;
-        let mut input = Failing {
+        let mut input = FailingInput {
             data: &data,
             failing: text..end,
         };
@@ -372,7 +338,7 @@ pub(crate) mod locate {
         assert!(located.fallback.is_none());
         // Alone, its error is the read's.
         let data = png(core::slice::from_ref(&app1));
-        let mut input = Failing {
+        let mut input = FailingInput {
             data: &data,
             failing: (8 + 8 + 32)..(8 + app1.len() - 4) as u64,
         };
@@ -431,8 +397,7 @@ pub(crate) mod locate {
     #[cfg(feature = "png-legacy")]
     #[test]
     fn every_entry_point_reads_the_fallback_alike() {
-        const TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
-        let app1 = app1_profile(TIFF, 0);
+        let app1 = app1_profile(EMPTY_TIFF_BE, 0);
         let data = png(&[app1.clone(), bad_exif_profile()]);
         // The malformed profile, reported as a second Exif source at its
         // chunk.
@@ -445,18 +410,15 @@ pub(crate) mod locate {
                 .collect::<Vec<_>>()
         };
         let block = crate::container::exif(&data).unwrap().unwrap();
-        assert_eq!(&*block, TIFF);
+        assert_eq!(&*block, EMPTY_TIFF_BE);
         let reader = crate::ExifReader::new();
-        let (exif, diagnostics) = reader.read(&data).unwrap();
+        let (exif, diagnostics) = read_both(&reader, &data).unwrap();
         assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
         assert_eq!(duplicate(&diagnostics), [primary]);
         #[cfg(feature = "std")]
         {
-            let stream = || std::io::Cursor::new(&data);
-            let from = crate::container::exif_from(stream()).unwrap();
-            assert_eq!(from.as_deref(), Some(TIFF));
-            let (_, streamed) = reader.read_from(stream()).unwrap();
-            assert_eq!(streamed, diagnostics);
+            let from = crate::container::exif_from(std::io::Cursor::new(&data)).unwrap();
+            assert_eq!(from.as_deref(), Some(EMPTY_TIFF_BE));
         }
         // The writer builds against the same block.
         let written = crate::ExifWriter::new().write(&exif, &data).unwrap();
@@ -518,10 +480,7 @@ pub(crate) mod locate {
         text.resize(text.len() + 3000, b' ');
         text.extend_from_slice(b"49492a0008000000\n");
         let data = png(&alloc::vec![chunk(b"tEXt", &text); 10]);
-        let mut input = Counted {
-            data: &data,
-            read: 0,
-        };
+        let mut input = CountedInput::new(&data);
         let _ = Png::open(&mut input).blocks_with_cap(1000).unwrap();
         assert!(input.read < 8 * 1024, "read {} bytes", input.read);
     }
@@ -548,25 +507,6 @@ pub(crate) mod locate {
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
     }
 
-    /// An input that counts the bytes read from it.
-    #[cfg(feature = "png-legacy")]
-    struct Counted<'a> {
-        data: &'a [u8],
-        read: usize,
-    }
-
-    #[cfg(feature = "png-legacy")]
-    impl crate::container::Input for Counted<'_> {
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
-            self.read += buf.len();
-            Slice(self.data).read_at(offset, buf)
-        }
-
-        fn len(&mut self) -> crate::error::Result<Option<u64>> {
-            Ok(Some(self.data.len() as u64))
-        }
-    }
-
     /// A `Raw profile type exif` text chunk whose length line holds
     /// `space` spaces, then `rest`.
     #[cfg(feature = "png-legacy")]
@@ -585,10 +525,7 @@ pub(crate) mod locate {
         let mut chunks = alloc::vec![chunk(b"eXIf", TIFF)];
         chunks.extend((0..50).map(|_| spaced_profile(10_000, b"x\n")));
         let data = png(&chunks);
-        let mut input = Counted {
-            data: &data,
-            read: 0,
-        };
+        let mut input = CountedInput::new(&data);
         let mut diagnostics = Diagnostics::default();
         let located = Png::open(&mut input)
             .locate(&mut diagnostics, ImageDataScan::WhenMissing)
@@ -699,7 +636,13 @@ pub(crate) mod locate {
         data.extend_from_slice(b"eXIf");
         let (located, diagnostics) = find(&data);
         assert!(located.exif.is_none());
-        assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+        assert_eq!(
+            diagnostics.listed(),
+            [(
+                DiagnosticKind::TruncatedContainer,
+                Some(SIGNATURE.len() as u64)
+            )]
+        );
     }
 
     #[cfg(feature = "png-legacy")]
@@ -720,35 +663,10 @@ pub(crate) mod locate {
 }
 
 mod splice {
-    use alloc::vec::Vec;
-
     use super::super::*;
-
-    /// The write plan, run over a file held in memory.
-    fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<Vec<u8>> {
-        crate::container::splice(data, tiff)
-    }
-    use crate::container::Slice;
-
-    const TIFF: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
-    const OTHER: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
-
-    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
-        out
-    }
-
-    fn png(chunks: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = SIGNATURE.to_vec();
-        for c in chunks {
-            out.extend_from_slice(c);
-        }
-        out.extend(chunk(b"IEND", b""));
-        out
-    }
+    use crate::container::{Slice, splice};
+    use crate::test_util::files::png::{chunk, png};
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
     fn crcs_valid(data: &[u8]) -> bool {
         let (spans, _) = Png::open(&mut Slice(data))
@@ -766,15 +684,15 @@ mod splice {
     fn replaces_in_place_and_inserts_before_idat() {
         let ihdr = chunk(b"IHDR", &[0; 13]);
         let idat = chunk(b"IDAT", b"pixels");
-        let original = png(&[ihdr.clone(), chunk(b"eXIf", TIFF), idat.clone()]);
-        let out = splice(&original, Some(OTHER)).unwrap();
+        let original = png(&[ihdr.clone(), chunk(b"eXIf", EMPTY_TIFF), idat.clone()]);
+        let out = splice(&original, Some(EMPTY_TIFF_BE)).unwrap();
         assert_eq!(
             out,
-            png(&[ihdr.clone(), chunk(b"eXIf", OTHER), idat.clone()])
+            png(&[ihdr.clone(), chunk(b"eXIf", EMPTY_TIFF_BE), idat.clone()])
         );
         assert!(crcs_valid(&out));
-        let out = splice(&png(&[ihdr.clone(), idat.clone()]), Some(TIFF)).unwrap();
-        assert_eq!(out, png(&[ihdr, chunk(b"eXIf", TIFF), idat]));
+        let out = splice(&png(&[ihdr.clone(), idat.clone()]), Some(EMPTY_TIFF)).unwrap();
+        assert_eq!(out, png(&[ihdr, chunk(b"eXIf", EMPTY_TIFF), idat]));
     }
 
     #[test]
@@ -788,14 +706,14 @@ mod splice {
         let original = png(&[
             legacy,
             comment.clone(),
-            chunk(b"eXIf", TIFF),
+            chunk(b"eXIf", EMPTY_TIFF),
             idat.clone(),
-            chunk(b"eXIf", TIFF),
+            chunk(b"eXIf", EMPTY_TIFF),
         ]);
-        let out = splice(&original, Some(OTHER)).unwrap();
+        let out = splice(&original, Some(EMPTY_TIFF_BE)).unwrap();
         assert_eq!(
             out,
-            png(&[comment.clone(), chunk(b"eXIf", OTHER), idat.clone()])
+            png(&[comment.clone(), chunk(b"eXIf", EMPTY_TIFF_BE), idat.clone()])
         );
         assert_eq!(splice(&original, None).unwrap(), png(&[comment, idat]));
         let mut diagnostics = Diagnostics::default();
@@ -825,7 +743,7 @@ mod splice {
             chunk(b"tEXt", &text)
         };
         let xmp = profile(b"http://ns.adobe.com/xap/1.0/\0<x/>");
-        let exif = profile(&[b"Exif\0\0", TIFF].concat());
+        let exif = profile(&[b"Exif\0\0", EMPTY_TIFF].concat());
         let idat = chunk(b"IDAT", b"pixels");
         let original = png(&[xmp.clone(), exif, idat.clone()]);
         assert_eq!(splice(&original, None).unwrap(), png(&[xmp, idat]));
@@ -836,7 +754,7 @@ mod splice {
         let mut cut = png(&[chunk(b"IDAT", b"pixels")]);
         cut.truncate(cut.len() - 14);
         assert!(matches!(
-            splice(&cut, Some(TIFF)),
+            splice(&cut, Some(EMPTY_TIFF)),
             Err(Error::Malformed { .. })
         ));
     }
@@ -903,7 +821,7 @@ mod splice {
             Some(&b"<x:xmpmeta/>"[..])
         );
         // Writing Exif leaves both alone.
-        let written = splice(&data, Some(TIFF)).unwrap();
+        let written = splice(&data, Some(EMPTY_TIFF)).unwrap();
         assert_eq!(
             crate::container::icc_profile(&written).unwrap().as_deref(),
             Some(profile)
@@ -932,16 +850,8 @@ mod blocks {
     use alloc::vec::Vec;
 
     use crate::container::blocks::tests::*;
-    use crate::container::png::crc32;
     use crate::container::{BlockKind, blocks, retain_blocks};
-
-    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
-        out
-    }
+    use crate::test_util::files::png::chunk;
 
     fn sample() -> Vec<u8> {
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -1002,35 +912,33 @@ mod blocks {
     }
 }
 
+/// A PNG with one text chunk `kind` holding `keyword` and `text`.
+#[cfg(feature = "png-legacy")]
+fn text_png(kind: &[u8; 4], keyword: &[u8], text: &[u8]) -> alloc::vec::Vec<u8> {
+    use crate::test_util::files::png::{chunk, png};
+
+    let mut data = keyword.to_vec();
+    data.push(0);
+    if kind == b"zTXt" {
+        data.push(0);
+        data.extend(miniz_oxide::deflate::compress_to_vec_zlib(text, 6));
+    } else {
+        data.extend_from_slice(text);
+    }
+    png(&[chunk(b"IHDR", &[0; 13]), chunk(kind, &data)])
+}
+
 #[cfg(all(feature = "png-legacy", feature = "std"))]
 mod peek {
     use alloc::vec::Vec;
 
-    use super::locate::chunk;
+    use crate::container::blocks::tests::kinds;
     use crate::container::{BlockKind, blocks_from};
-
-    /// A stream that counts the bytes read from it.
-    struct Counted<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        read: usize,
-    }
-
-    impl std::io::Read for Counted<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.read += n;
-            Ok(n)
-        }
-    }
-
-    impl std::io::Seek for Counted<'_> {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
+    use crate::test_util::files::png::{chunk, png};
+    use crate::test_util::streams::CountedStream;
 
     /// A PNG with one `Raw profile type APP1` chunk holding `payload`.
-    fn png(payload: &[u8], compressed: bool) -> Vec<u8> {
+    fn profile_png(payload: &[u8], compressed: bool) -> Vec<u8> {
         let mut text: Vec<u8> = alloc::format!("\nAPP1\n{}\n", payload.len()).into_bytes();
         for line in payload.chunks(36) {
             for b in line {
@@ -1038,19 +946,8 @@ mod peek {
             }
             text.push(b'\n');
         }
-        let mut data = b"Raw profile type APP1\0".to_vec();
-        if compressed {
-            data.push(0);
-            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
-        } else {
-            data.extend(text);
-        }
         let kind = if compressed { b"zTXt" } else { b"tEXt" };
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        out.extend(chunk(b"IHDR", &[0; 13]));
-        out.extend(chunk(kind, &data));
-        out.extend(chunk(b"IEND", b""));
-        out
+        super::text_png(kind, b"Raw profile type APP1", &text)
     }
 
     #[test]
@@ -1060,26 +957,16 @@ mod peek {
         let mut payload = b"Exif\0\0II*\0\x08\0\0\0".to_vec();
         payload.resize(1 << 20, 0);
         for compressed in [false, true] {
-            let data = png(&payload, compressed);
-            let mut stream = Counted {
-                inner: std::io::Cursor::new(&data),
-                read: 0,
-            };
-            let kinds: Vec<_> = blocks_from(&mut stream)
-                .unwrap()
-                .iter()
-                .map(|b| b.kind)
-                .collect();
+            let data = profile_png(&payload, compressed);
+            let mut stream = CountedStream::new(&data);
+            let kinds = kinds(&blocks_from(&mut stream).unwrap());
             assert_eq!(kinds, [BlockKind::Exif], "compressed: {compressed}");
-            assert!(stream.read < 256 * 1024, "read {} bytes", stream.read);
+            let read = stream.bytes_read();
+            assert!(read < 256 * 1024, "read {read} bytes");
         }
         // XMP in the same chunk is told apart the same way.
-        let data = png(b"http://ns.adobe.com/xap/1.0/\0<x/>", true);
-        let kinds: Vec<_> = blocks_from(std::io::Cursor::new(&data))
-            .unwrap()
-            .iter()
-            .map(|b| b.kind)
-            .collect();
+        let data = profile_png(b"http://ns.adobe.com/xap/1.0/\0<x/>", true);
+        let kinds = kinds(&blocks_from(std::io::Cursor::new(&data)).unwrap());
         assert_eq!(kinds, [BlockKind::Xmp]);
     }
 
@@ -1089,21 +976,12 @@ mod peek {
         // text, known from its start.
         let mut text = b"Raw profile type APP1\0\nAPP1\n      14\nzz".to_vec();
         text.resize(text.len() + (1 << 20), b'0');
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        data.extend(chunk(b"IHDR", &[0; 13]));
-        data.extend(chunk(b"tEXt", &text));
-        data.extend(chunk(b"IEND", b""));
-        let mut stream = Counted {
-            inner: std::io::Cursor::new(&data),
-            read: 0,
-        };
-        let kinds: Vec<_> = blocks_from(&mut stream)
-            .unwrap()
-            .iter()
-            .map(|b| b.kind)
-            .collect();
+        let data = png(&[chunk(b"IHDR", &[0; 13]), chunk(b"tEXt", &text)]);
+        let mut stream = CountedStream::new(&data);
+        let kinds = kinds(&blocks_from(&mut stream).unwrap());
         assert_eq!(kinds, [BlockKind::Text]);
-        assert!(stream.read < 64 * 1024, "read {} bytes", stream.read);
+        let read = stream.bytes_read();
+        assert!(read < 64 * 1024, "read {read} bytes");
     }
 
     #[test]
@@ -1140,26 +1018,10 @@ mod peek {
 mod raw_text {
     use alloc::vec::Vec;
 
-    use super::locate::chunk;
+    use super::text_png as png;
+    use crate::container::blocks::tests::kinds;
     use crate::container::{BlockKind, blocks};
     use crate::{ExifReader, Limits};
-
-    /// A PNG with one text chunk `kind` holding `keyword` and `text`.
-    fn png(kind: &[u8; 4], keyword: &[u8], text: &[u8]) -> Vec<u8> {
-        let mut data = keyword.to_vec();
-        data.push(0);
-        if kind == b"zTXt" {
-            data.push(0);
-            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(text, 6));
-        } else {
-            data.extend_from_slice(text);
-        }
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        out.extend(chunk(b"IHDR", &[0; 13]));
-        out.extend(chunk(kind, &data));
-        out.extend(chunk(b"IEND", b""));
-        out
-    }
 
     #[test]
     fn a_compressed_profile_inflates_past_its_block_size() {
@@ -1177,8 +1039,7 @@ mod raw_text {
         // hex past them: it is not Exif.
         let text = b"\nAPP1\n4\n45786966000049492a00\n";
         let data = png(b"tEXt", b"Raw profile type APP1", text);
-        let kinds: Vec<_> = blocks(&data).unwrap().iter().map(|b| b.kind).collect();
-        assert_eq!(kinds, [BlockKind::Xmp]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
 
     #[test]
@@ -1201,7 +1062,8 @@ mod raw_text {
 mod inconclusive {
     use alloc::vec::Vec;
 
-    use super::locate::chunk;
+    use super::text_png;
+    use crate::container::blocks::tests::kinds;
     use crate::container::{BlockKind, blocks, remove_exif};
 
     /// A PNG with one `Raw profile type APP1` chunk whose hex follows
@@ -1210,19 +1072,8 @@ mod inconclusive {
         let mut text = b"\nAPP1\n      14\n".to_vec();
         text.resize(text.len() + space, b' ');
         text.extend_from_slice(b"45786966000049492a0008000000\n");
-        let mut data = b"Raw profile type APP1\0".to_vec();
-        if compressed {
-            data.push(0);
-            data.extend(miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
-        } else {
-            data.extend(text);
-        }
         let kind = if compressed { b"zTXt" } else { b"tEXt" };
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        out.extend(chunk(b"IHDR", &[0; 13]));
-        out.extend(chunk(kind, &data));
-        out.extend(chunk(b"IEND", b""));
-        out
+        text_png(kind, b"Raw profile type APP1", &text)
     }
 
     #[test]
@@ -1231,7 +1082,7 @@ mod inconclusive {
         // whole profile is decoded, it is Exif, and removing Exif removes it.
         for (space, compressed) in [(70 * 1024, false), (8192, true)] {
             let data = png(space, compressed);
-            let kinds: Vec<_> = blocks(&data).unwrap().iter().map(|b| b.kind).collect();
+            let kinds = kinds(&blocks(&data).unwrap());
             assert_eq!(kinds, [BlockKind::Exif], "{space} {compressed}");
             let removed = remove_exif(&data).unwrap();
             assert!(blocks(&removed).unwrap().is_empty());

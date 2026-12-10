@@ -317,7 +317,7 @@ fn encoded_text_and_copyright_round_trip() {
     // A model read from a big-endian block keeps that order, which UTF-8
     // text does not depend on.
     let big_endian = ExifReader::new()
-        .read(b"MM\0*\0\0\0\x08\0\0\0\0\0\0")
+        .read(crate::test_util::files::EMPTY_TIFF_BE)
         .unwrap()
         .0;
     for mut model in [Exif::new(), big_endian] {

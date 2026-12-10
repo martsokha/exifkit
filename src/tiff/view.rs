@@ -312,6 +312,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "std")]
     use crate::container::Slice;
+    #[cfg(feature = "std")]
+    use crate::test_util::internal::FailingInput;
 
     #[test]
     fn reads_are_bounds_checked() {
@@ -326,28 +328,14 @@ mod tests {
         assert!(!r.contains(&(2..5)));
     }
 
-    #[cfg(feature = "std")]
-    /// An input whose reads fail.
-    struct Broken;
-
-    #[cfg(feature = "std")]
-    impl Input for Broken {
-        fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<bool> {
-            Err(Error::Unsupported {
-                what: "broken input",
-            })
-        }
-
-        fn len(&mut self) -> Result<Option<u64>> {
-            Ok(Some(100))
-        }
-    }
-
     #[test]
     #[cfg(feature = "std")]
     fn a_failed_header_read_reports_the_failure() {
         // Found in review: not `InvalidHeader`, which would hide it.
-        let mut input = Broken;
+        let mut input = FailingInput {
+            data: &[0; 100],
+            failing: 0..u64::MAX,
+        };
         let paged = Paged::new(&mut input, 100);
         assert!(matches!(paged.header(), Err(Error::Unsupported { .. })));
         // A block shorter than a header is still `InvalidHeader`.
