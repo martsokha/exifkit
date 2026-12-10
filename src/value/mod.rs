@@ -15,79 +15,72 @@ use core::fmt;
 
 use crate::tiff::{ByteOrder, Type};
 
+pub mod apex;
 mod datetime;
+mod development;
 #[cfg(feature = "serde")]
 mod floats;
 mod gps;
+mod into;
 #[cfg(feature = "jiff")]
 mod jiff;
-mod set;
+mod learning;
+mod reorder;
 mod text;
+mod units;
 
 pub use self::datetime::{DateTime, Offset, SubSec};
+pub use self::development::DevelopmentType;
 pub use self::gps::{Altitude, AltitudeDatum, Gps};
-pub use self::set::IntoValue;
-pub(crate) use self::set::needs_v3;
-pub use self::text::{Copyright, EncodedText, TextEncoding};
+pub use self::into::IntoValue;
+pub use self::learning::LearningPolicy;
+pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};
+pub(crate) use self::text::{utf16_fallback_as_utf8, utf16_text_as_utf8};
 
-/// An unsigned rational: numerator over denominator, stored exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Rational {
-    /// Numerator.
-    pub num: u32,
-    /// Denominator.
-    pub den: u32,
+/// A rational of numerator and denominator type `$int`: the struct, `new`,
+/// `to_f64` and `Display` as `num/den`.
+macro_rules! rational {
+    ($(#[$doc:meta])* $name:ident($int:ty)) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub struct $name {
+            /// Numerator.
+            pub num: $int,
+            /// Denominator.
+            pub den: $int,
+        }
+
+        impl $name {
+            /// Creates a rational. It is not normalized.
+            #[must_use]
+            pub const fn new(num: $int, den: $int) -> Self {
+                Self { num, den }
+            }
+
+            /// Returns the value as `f64`, or `None` if the denominator is zero.
+            #[must_use]
+            pub fn to_f64(self) -> Option<f64> {
+                (self.den != 0).then(|| f64::from(self.num) / f64::from(self.den))
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}/{}", self.num, self.den)
+            }
+        }
+    };
 }
 
-impl Rational {
-    /// Creates a rational. It is not normalized.
-    #[must_use]
-    pub const fn new(num: u32, den: u32) -> Self {
-        Self { num, den }
-    }
-
-    /// Returns the value as `f64`, or `None` if the denominator is zero.
-    #[must_use]
-    pub fn to_f64(self) -> Option<f64> {
-        (self.den != 0).then(|| f64::from(self.num) / f64::from(self.den))
-    }
+rational! {
+    /// An unsigned rational: numerator over denominator, stored exactly.
+    Rational(u32)
 }
 
-impl fmt::Display for Rational {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.num, self.den)
-    }
-}
-
-/// A signed rational: numerator over denominator, stored exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SRational {
-    /// Numerator.
-    pub num: i32,
-    /// Denominator.
-    pub den: i32,
-}
-
-impl SRational {
-    /// Creates a rational. It is not normalized.
-    #[must_use]
-    pub const fn new(num: i32, den: i32) -> Self {
-        Self { num, den }
-    }
-
-    /// Returns the value as `f64`, or `None` if the denominator is zero.
-    #[must_use]
-    pub fn to_f64(self) -> Option<f64> {
-        (self.den != 0).then(|| f64::from(self.num) / f64::from(self.den))
-    }
-}
-
-impl fmt::Display for SRational {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.num, self.den)
-    }
+rational! {
+    /// A signed rational: numerator over denominator, stored exactly.
+    SRational(i32)
 }
 
 /// The value of an IFD entry, exactly as stored: one variant per field type.
@@ -184,23 +177,26 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+/// The bytes of `text` followed by a NUL terminator, as text values store
+/// them.
+fn nul_terminated(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len().saturating_add(1));
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    bytes
+}
+
 impl Value {
     /// Creates an ASCII value from text, adding the NUL terminator.
     #[must_use]
     pub fn ascii(text: &str) -> Self {
-        let mut bytes = Vec::with_capacity(text.len().saturating_add(1));
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.push(0);
-        Self::Ascii(bytes)
+        Self::Ascii(nul_terminated(text))
     }
 
     /// Creates a UTF-8 value from text, adding the NUL terminator.
     #[must_use]
     pub fn utf8(text: &str) -> Self {
-        let mut bytes = Vec::with_capacity(text.len().saturating_add(1));
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.push(0);
-        Self::Utf8(bytes)
+        Self::Utf8(nul_terminated(text))
     }
 
     /// Returns the field type, or `None` for [`Value::Unknown`].
@@ -454,7 +450,36 @@ fn single<T: Copy>(values: &[T]) -> Result<T, ValueError> {
     }
 }
 
+/// The one item of a value's iterator, read without collecting; `found` is
+/// the value's count.
+fn single_of<T>(found: usize, mut values: impl Iterator<Item = T>) -> Result<T, ValueError> {
+    match (found, values.next()) {
+        (1, Some(v)) => Ok(v),
+        _ => Err(ValueError::WrongCount { found }),
+    }
+}
+
 impl Value {
+    /// A single rational or signed rational as `f64`.
+    ///
+    /// Fails with [`ValueError::Invalid`] for a zero denominator.
+    pub(crate) fn real(&self) -> Result<f64, ValueError> {
+        match self {
+            Self::Rational(_) => Rational::from_value(self)?.to_f64(),
+            Self::SRational(_) => SRational::from_value(self)?.to_f64(),
+            _ => return Err(self.wrong_type()),
+        }
+        .ok_or(ValueError::Invalid)
+    }
+
+    /// The text before the first NUL, for a conversion that needs text:
+    /// [`ValueError::WrongType`] for a value that is not text, and
+    /// [`ValueError::InvalidText`] for text that is not valid UTF-8.
+    pub(crate) fn expect_text(&self) -> Result<&str, ValueError> {
+        let bytes = self.text_bytes().ok_or_else(|| self.wrong_type())?;
+        core::str::from_utf8(bytes).map_err(|_| ValueError::InvalidText)
+    }
+
     /// The error for a value of a type a conversion does not take.
     fn wrong_type(&self) -> ValueError {
         ValueError::WrongType { found: self.ty() }
@@ -479,6 +504,12 @@ impl Value {
         )
     }
 
+    /// All unsigned integer values widened to `u32`, read in place; nothing
+    /// for a value of another type.
+    pub(crate) fn u32s(&self) -> impl Iterator<Item = u32> + '_ {
+        self.unsigned_iter().into_iter().flatten()
+    }
+
     /// All unsigned integer values widened to `u32`.
     fn unsigned(&self) -> Result<Vec<u32>, ValueError> {
         self.unsigned_iter()
@@ -486,20 +517,29 @@ impl Value {
             .ok_or_else(|| self.wrong_type())
     }
 
-    /// All signed integer values widened to `i32`.
-    fn signed(&self) -> Result<Vec<i32>, ValueError> {
-        Ok(match self {
-            Self::SByte(v) => v.iter().copied().map(i32::from).collect(),
-            Self::SShort(v) => v.iter().copied().map(i32::from).collect(),
-            Self::SLong(v) => v.clone(),
-            _ => return Err(self.wrong_type()),
-        })
+    /// All signed integer values widened to `i32`, read in place; `None` for
+    /// a value of another type.
+    fn signed_iter(&self) -> Option<impl Iterator<Item = i32> + '_> {
+        let (bytes, shorts, longs): (&[i8], &[i16], &[i32]) = match self {
+            Self::SByte(v) => (v, &[], &[]),
+            Self::SShort(v) => (&[], v, &[]),
+            Self::SLong(v) => (&[], &[], v),
+            _ => return None,
+        };
+        Some(
+            bytes
+                .iter()
+                .map(|&v| i32::from(v))
+                .chain(shorts.iter().map(|&v| i32::from(v)))
+                .chain(longs.iter().copied()),
+        )
     }
 }
 
 impl FromValue for u32 {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        single(&value.unsigned()?)
+        let values = value.unsigned_iter().ok_or_else(|| value.wrong_type())?;
+        single_of(value.count(), values)
     }
 }
 
@@ -517,7 +557,8 @@ impl FromValue for u8 {
 
 impl FromValue for i32 {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        single(&value.signed()?)
+        let values = value.signed_iter().ok_or_else(|| value.wrong_type())?;
+        single_of(value.count(), values)
     }
 }
 
@@ -566,10 +607,7 @@ impl FromValue for SRational {
 
 impl FromValue for String {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        let bytes = value.text_bytes().ok_or_else(|| value.wrong_type())?;
-        core::str::from_utf8(bytes)
-            .map(Into::into)
-            .map_err(|_| ValueError::InvalidText)
+        value.expect_text().map(Into::into)
     }
 }
 
@@ -615,6 +653,33 @@ mod tests {
             u32::from_value(&Value::Rational(vec![Rational::new(1, 2)])),
             Err(ValueError::WrongType {
                 found: Some(Type::Rational)
+            })
+        );
+    }
+
+    #[test]
+    fn scalars_read_one_value_of_any_width() {
+        assert_eq!(u8::from_value(&Value::Long(vec![200])), Ok(200));
+        assert_eq!(u16::from_value(&Value::Byte(vec![7])), Ok(7));
+        assert_eq!(
+            u8::from_value(&Value::Short(vec![256])),
+            Err(ValueError::OutOfRange)
+        );
+        assert_eq!(
+            u32::from_value(&Value::Long(vec![])),
+            Err(ValueError::WrongCount { found: 0 })
+        );
+        assert_eq!(i32::from_value(&Value::SByte(vec![-3])), Ok(-3));
+        assert_eq!(i32::from_value(&Value::SShort(vec![-300])), Ok(-300));
+        assert_eq!(i32::from_value(&Value::SLong(vec![i32::MIN])), Ok(i32::MIN));
+        assert_eq!(
+            i32::from_value(&Value::SLong(vec![1, 2, 3])),
+            Err(ValueError::WrongCount { found: 3 })
+        );
+        assert_eq!(
+            i32::from_value(&Value::Long(vec![1])),
+            Err(ValueError::WrongType {
+                found: Some(Type::Long)
             })
         );
     }

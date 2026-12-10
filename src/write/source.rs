@@ -1,62 +1,40 @@
-//! The new Exif block for a file that keeps Exif as one payload: built
-//! against the file's own block, decoded as the reader decodes it, so that
-//! it is a minimal diff of the old one.
+//! The block the writer copies from: the TIFF block the model was read
+//! from, in memory or as a stream.
 
-use alloc::vec::Vec;
+use alloc::borrow::Cow;
+use core::ops::Range;
 
-use super::ExifWriter;
-use crate::container::{Input, Located};
-use crate::diagnostic::Diagnostics;
-use crate::error::Result;
-use crate::exif::Exif;
+/// The TIFF block the model was read from, as the writer reads it: a slice
+/// in memory, or a stream read on demand ([`Paged`](crate::tiff::Paged)).
+/// The writer only needs its length and a few small reads; image data is
+/// copied by range, never read into the plan.
+pub(crate) trait Source {
+    /// The length of the block.
+    fn len(&self) -> u64;
+    /// The bytes in `range`, or `None` past the end.
+    fn get(&self, range: Range<u64>) -> Option<Cow<'_, [u8]>>;
+}
 
-impl ExifWriter<'_> {
-    /// The new TIFF block for a file whose Exif payload is at `located`,
-    /// built against the file's own block (or the caller's source), so that
-    /// it is a minimal diff of the old one.
-    pub(crate) fn block_for(
-        &self,
-        exif: &Exif,
-        input: &mut impl Input,
-        located: &Located,
-    ) -> Result<Vec<u8>> {
-        let own = self.own_source(input, located)?;
-        let mut options = *self;
-        options.source = options.source.or(own.as_deref());
-        options.encode(exif)
+impl Source for &[u8] {
+    fn len(&self) -> u64 {
+        u64::try_from(<[u8]>::len(self)).unwrap_or(u64::MAX)
     }
 
-    /// The file's own Exif block, read by the reader's own function, to serve
-    /// as the writer's source (`None` if the file has none or the caller gave a
-    /// source). So the source is exactly the block the model was read from:
-    /// decoded the same way, without the same `Exif\0\0` quirk, and cut short
-    /// where the file is. Both write paths take it from here, so they agree.
-    ///
-    /// Memory stays bounded by the metadata: a block this build cannot decode
-    /// fails before it is read; one stored over its share of
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) is refused;
-    /// a compressed one is decompressed as it is read, output capped the same
-    /// way.
-    ///
-    /// # Errors
-    ///
-    /// When the block cannot serve, the write fails rather than silently giving
-    /// a different file: [`Error::Unsupported`](crate::Error::Unsupported) if
-    /// this build cannot decode it,
-    /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past the cap, or
-    /// the decoding error.
-    fn own_source(&self, input: &mut impl Input, located: &Located) -> Result<Option<Vec<u8>>> {
-        if self.source.is_some() {
-            return Ok(None);
-        }
-        let limits = &self.limits;
-        let file_len = input
-            .len()?
-            .and_then(|len| usize::try_from(len).ok())
-            .unwrap_or(usize::MAX);
-        let budget = limits.metadata_budget(file_len);
-        let mut diagnostics = Diagnostics::default();
-        let block = located.read_tiff(input, budget, limits.max_metadata, &mut diagnostics)?;
-        Ok(block.map(|block| block.bytes.into_owned()))
+    fn get(&self, range: Range<u64>) -> Option<Cow<'_, [u8]>> {
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        <[u8]>::get(self, start..end).map(Cow::Borrowed)
+    }
+}
+
+#[cfg(any(feature = "std", feature = "tiff"))]
+impl Source for crate::tiff::Paged<'_> {
+    fn len(&self) -> u64 {
+        crate::tiff::Paged::len(self)
+    }
+
+    fn get(&self, range: Range<u64>) -> Option<Cow<'_, [u8]>> {
+        crate::tiff::Paged::get(self, range.start, range.end.saturating_sub(range.start))
+            .map(Cow::Owned)
     }
 }

@@ -11,7 +11,7 @@ use core::ops::Range;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use super::raw_profile_text_cap;
+use super::{Probe, raw_profile_text_cap};
 use crate::container::Input;
 use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
@@ -21,7 +21,7 @@ const STEP: usize = 4096;
 
 /// The text of a raw profile stored in `range` of an input, given a byte at
 /// a time: read in steps, inflated as it comes if compressed, and refused
-/// past `cap` bytes.
+/// once its budget is spent.
 struct Text<'a, I> {
     input: &'a mut I,
     /// What is left of the stored range.
@@ -33,9 +33,9 @@ struct Text<'a, I> {
     /// Text ready to be given, and how much of it was.
     ready: Vec<u8>,
     given: usize,
-    /// How much text was given in all, and the most there may be.
-    total: usize,
-    cap: usize,
+    /// How much more text may be given: the probe's budget, counted down
+    /// as it is, so shared by every profile the probe reads.
+    budget: &'a mut usize,
     ended: bool,
     /// Whether a compressed text reached its stream's end, where zlib
     /// checks its checksum.
@@ -43,16 +43,17 @@ struct Text<'a, I> {
 }
 
 impl<'a, I: Input> Text<'a, I> {
-    fn new(input: &'a mut I, stored: Range<u64>, compressed: bool, cap: usize) -> Self {
+    /// The text stored in `stored` of the probe's input, read within its
+    /// budget.
+    fn new(probe: &'a mut Probe<'_, I>, stored: Range<u64>, compressed: bool) -> Self {
         Self {
-            input,
+            input: &mut *probe.png.input,
             stored,
             inflater: compressed.then(|| InflateState::new_boxed(DataFormat::Zlib)),
             pending: Vec::new(),
             ready: Vec::new(),
             given: 0,
-            total: 0,
-            cap,
+            budget: &mut probe.budget,
             ended: false,
             complete: false,
         }
@@ -62,22 +63,63 @@ impl<'a, I: Input> Text<'a, I> {
     ///
     /// # Errors
     ///
-    /// [`Error::LimitExceeded`] past the cap, [`Error::Malformed`] for zlib
+    /// [`Error::LimitExceeded`] past the budget, [`Error::Malformed`] for zlib
     /// data that does not inflate, or the input's error.
     fn next(&mut self) -> Result<Option<u8>> {
         while self.given == self.ready.len() {
             if self.ended {
                 return Ok(None);
             }
+            // No text is read once the budget is spent.
+            if *self.budget == 0 {
+                return Err(Error::LimitExceeded(Limit::Metadata));
+            }
             self.refill()?;
         }
-        if self.total >= self.cap {
+        if *self.budget == 0 {
             return Err(Error::LimitExceeded(Limit::Metadata));
         }
         let byte = self.ready.get(self.given).copied();
         self.given = self.given.saturating_add(1);
-        self.total = self.total.saturating_add(1);
+        *self.budget = self.budget.saturating_sub(1);
         Ok(byte)
+    }
+
+    /// Reads one line, giving its bytes to `each`. `None` if the text ends
+    /// first.
+    fn line(&mut self, mut each: impl FnMut(u8)) -> Result<Option<()>> {
+        loop {
+            match self.next()? {
+                None => return Ok(None),
+                Some(b'\n') => return Ok(Some(())),
+                Some(byte) => each(byte),
+            }
+        }
+    }
+
+    /// Reads the length line: a decimal number, with whitespace around it,
+    /// parsed as it is read, so no amount of whitespace is held.
+    fn length(&mut self) -> Result<usize> {
+        let bad = || malformed("malformed PNG raw profile length");
+        let mut value: Option<usize> = None;
+        let mut after_digits = false;
+        loop {
+            match self.next()?.ok_or_else(bad)? {
+                b'\n' => return value.ok_or_else(bad),
+                byte if byte.is_ascii_whitespace() => after_digits = value.is_some(),
+                byte @ b'0'..=b'9' if !after_digits => {
+                    let digit = usize::from(byte - b'0');
+                    value = Some(
+                        value
+                            .unwrap_or(0)
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(digit))
+                            .ok_or_else(bad)?,
+                    );
+                }
+                _ => return Err(bad()),
+            }
+        }
     }
 
     /// Reads the next step of the stored text, inflating it if compressed.
@@ -154,36 +196,42 @@ pub(super) struct Profile<'a, I> {
     decoded: usize,
 }
 
-impl<'a, I: Input> Profile<'a, I> {
-    /// Opens the raw profile stored in `range` of `input`, reading its
-    /// header: `"\n<name>\n"` and its length. At most `cap` bytes of text
-    /// are read in all.
+impl<I: Input> Probe<'_, I> {
+    /// Opens the raw profile stored in `range` of the input, reading its
+    /// header: `"\n<name>\n"` and its length. Every byte of text read, here
+    /// and later, is taken from the probe's budget, and none is read once it
+    /// is spent.
     ///
     /// # Errors
     ///
     /// [`Error::Malformed`] for text that is not a raw profile, and the
     /// errors of reading it.
-    pub(super) fn open(
-        input: &'a mut I,
+    pub(super) fn profile(
+        &mut self,
         range: Range<u64>,
         compressed: bool,
-        cap: usize,
-    ) -> Result<Self> {
-        let mut text = Text::new(input, range, compressed, cap);
+    ) -> Result<Profile<'_, I>> {
+        // Nothing is read, or inflated, once the budget is spent.
+        if self.budget == 0 {
+            return Err(Error::LimitExceeded(Limit::Metadata));
+        }
+        let mut text = Text::new(self, range, compressed);
         // The empty line before the name, and the name.
         for _ in 0..2 {
-            if line(&mut text, |_| ())?.is_none() {
+            if text.line(|_| ())?.is_none() {
                 return Err(malformed("malformed PNG raw profile"));
             }
         }
-        let declared = length(&mut text)?;
-        Ok(Self {
+        let declared = text.length()?;
+        Ok(Profile {
             text,
             declared,
             decoded: 0,
         })
     }
+}
 
+impl<I: Input> Profile<'_, I> {
     /// Reads the rest of the text, past the declared bytes, and makes sure
     /// it is whole: a compressed one must reach its stream's end, so a
     /// damaged or cut stream (its checksum is at the end) is not taken for
@@ -235,43 +283,6 @@ impl<'a, I: Input> Profile<'a, I> {
     }
 }
 
-/// Reads one line of `text`, giving its bytes to `each`. `None` if the text
-/// ends first.
-fn line<I: Input>(text: &mut Text<'_, I>, mut each: impl FnMut(u8)) -> Result<Option<()>> {
-    loop {
-        match text.next()? {
-            None => return Ok(None),
-            Some(b'\n') => return Ok(Some(())),
-            Some(byte) => each(byte),
-        }
-    }
-}
-
-/// Reads the length line of `text`: a decimal number, with whitespace
-/// around it, parsed as it is read, so no amount of whitespace is held.
-fn length<I: Input>(text: &mut Text<'_, I>) -> Result<usize> {
-    let bad = || malformed("malformed PNG raw profile length");
-    let mut value: Option<usize> = None;
-    let mut after_digits = false;
-    loop {
-        match text.next()?.ok_or_else(bad)? {
-            b'\n' => return value.ok_or_else(bad),
-            byte if byte.is_ascii_whitespace() => after_digits = value.is_some(),
-            byte @ b'0'..=b'9' if !after_digits => {
-                let digit = usize::from(byte - b'0');
-                value = Some(
-                    value
-                        .unwrap_or(0)
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(digit))
-                        .ok_or_else(bad)?,
-                );
-            }
-            _ => return Err(bad()),
-        }
-    }
-}
-
 const fn malformed(reason: &'static str) -> Error {
     Error::Malformed { offset: 0, reason }
 }
@@ -283,10 +294,11 @@ const fn malformed(reason: &'static str) -> Error {
 /// [`Error::LimitExceeded`] for a profile declaring more than `limit`
 /// bytes, or whose text is over [`raw_profile_text_cap`] of it; [`Error::Malformed`]
 /// for one that does not decode.
-pub(super) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
+pub(in crate::container) fn decode(text: &[u8], compressed: bool, limit: usize) -> Result<Vec<u8>> {
     let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
     let mut input = crate::container::Slice(text);
-    let mut profile = Profile::open(&mut input, 0..len, compressed, raw_profile_text_cap(limit))?;
+    let mut probe = Probe::new(&mut input, raw_profile_text_cap(limit));
+    let mut profile = probe.profile(0..len, compressed)?;
     if profile.declared() > limit {
         return Err(Error::LimitExceeded(Limit::Metadata));
     }

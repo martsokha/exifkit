@@ -22,7 +22,18 @@ Read, edit and write Exif metadata in pure Rust.
   rewritten.
 - **Typed and checked**: `exif.set(Tag::ORIENTATION, Orientation::Rotate90)`
   picks the field type from the tag table and rejects values the spec does
-  not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed.
+  not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed. Exif 3.1's
+  `LearningOptOutIn` and `DevelopmentType` have types of their own
+  (`LearningPolicy`, `DevelopmentType`), checked against the spec's rules.
+- **Readable**: an entry prints with its unit, as `ExposureTime: 1/250 s`,
+  `FNumber: f/7.1` or `LensSpecification: 24-70 mm f/2.8`, and APEX values
+  are converted: `exif.exposure_time()` and `exif.f_number()` fall back to
+  `ShutterSpeedValue` and `ApertureValue`.
+- **Edits as the spec asks**: `exif.prepare_for_image_edit(&ImageEdit::new(now))`
+  and `prepare_for_metadata_edit` apply Exif Annex H after an edit: they
+  update the time of the last edit, record the editing software, and drop
+  what describes the old pixels, leaving capture data alone. Every tag
+  carries its Annex H rank.
 - **Lossless edits**: only the Exif data is rewritten, as a minimal diff:
   unchanged values, MakerNotes and data exifkit does not understand keep
   their offsets, so vendor MakerNotes still decode. Removed data is zeroed,
@@ -50,7 +61,8 @@ Read, edit and write Exif metadata in pure Rust.
   keep how the pixels are stored and shown (layout, orientation, color) and
   the structure. A raw file also needs its Make, Model and MakerNote to
   decode: strip one with `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`.
-- **Small**: no dependencies by default, and `no_std + alloc` compatible.
+- **Small**: one dependency by default (`libm`, for floating-point math
+  without `std`), and `no_std + alloc` compatible.
 
 ## Usage
 
@@ -70,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("{orientation:?} {taken:?} {position:?}");
     for entry in exif.entries().map(|(_, entry)| entry) {
-        println!("{entry}"); // e.g. "Orientation: Rotate 90 CW"
+        println!("{entry}"); // e.g. "Orientation: Rotate 90 CW", "FNumber: f/7.1"
     }
     // Malformed data never panics; problems are reported here instead.
     for diagnostic in &diagnostics {
@@ -133,12 +145,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for block in container::blocks(&data)? {
         println!("{:?} at {:?}", block.kind, block.range);
     }
-    let (clean, removed) = container::strip(&data, |block| block.kind.is_rendering())?;
+    let (clean, removed) = container::retain_blocks(&data, |block| block.kind.is_rendering())?;
     println!("removed {} blocks", removed.len());
     std::fs::write("photo-clean.jpg", clean)?;
     Ok(())
 }
 ```
+
+More in [`examples/`](https://github.com/martsokha/exifkit/tree/main/examples): `dump` and `summary` print a file's Exif,
+`edit` rewrites a file in place through a stream, `redact` cleans a photo
+for sharing, and `shift_time` fixes a camera clock with `jiff`.
+
+## Performance
+
+[`bench/`](https://github.com/martsokha/exifkit/tree/main/bench) compares
+exifkit with kamadak-exif and little_exif reading, editing, encoding,
+removing and displaying Exif in camera JPEGs, TIFF and raw files, PNG, WebP
+and JPEG XL. A JPEG is read from its headers alone unless it has no Exif
+before the image data; `scan_image_data(ImageDataScan::Always)` reads the
+whole file to report every Exif block after it.
 
 ## Specification
 
@@ -156,13 +181,18 @@ It is copyrighted, so it is not included in this repository.
 | `tiff`       | yes     | Writing, listing and stripping TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
-| `heif`       | yes     | HEIF/HEIC/AVIF container (detected, not yet read)    |
+| `heif`       | yes     | HEIF/HEIC/AVIF: detected and reported as unsupported for now; reading them comes with [#15](https://github.com/martsokha/exifkit/issues/15) |
 | `jxl`        | yes     | JPEG XL `Exif` box                                   |
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |
 | `serde`      | no      | `Serialize`/`Deserialize` for the model, values, tags, diagnostics and blocks |
 | `jiff`       | no      | Conversions between `DateTime`/`Offset` and `jiff`'s `civil::DateTime`, `Timestamp`, `ZonedDateTime` and `tz::Offset` |
+
+## Minimum supported Rust version
+
+exifkit builds on Rust 1.95 and later, checked in CI. Raising the minimum
+is done in a minor release, never in a patch release.
 
 ## Changelog
 

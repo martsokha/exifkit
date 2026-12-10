@@ -28,6 +28,21 @@ pub enum ByteOrder {
 }
 
 impl ByteOrder {
+    /// The other byte order.
+    ///
+    /// ```
+    /// use exifkit::tiff::ByteOrder;
+    ///
+    /// assert_eq!(ByteOrder::LittleEndian.opposite(), ByteOrder::BigEndian);
+    /// ```
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::LittleEndian => Self::BigEndian,
+            Self::BigEndian => Self::LittleEndian,
+        }
+    }
+
     /// Decodes a `u16` stored in this byte order.
     #[must_use]
     pub const fn u16(self, bytes: [u8; 2]) -> u16 {
@@ -168,6 +183,23 @@ impl Type {
             Self::Long | Self::SLong | Self::Float | Self::Ifd => 4,
             Self::Rational | Self::SRational | Self::Double => 8,
         }
+    }
+}
+
+/// Looks a field-type id up, as [`Type::from_u16`] does; the error is the
+/// unknown id.
+impl TryFrom<u16> for Type {
+    type Error = u16;
+
+    fn try_from(id: u16) -> core::result::Result<Self, Self::Error> {
+        Self::from_u16(id).ok_or(id)
+    }
+}
+
+/// The field-type id, as [`Type::to_u16`] returns it.
+impl From<Type> for u16 {
+    fn from(ty: Type) -> Self {
+        ty.to_u16()
     }
 }
 
@@ -346,5 +378,12 @@ mod tests {
                 assert_eq!(ty.to_u16(), id);
             }
         }
+    }
+
+    #[test]
+    fn types_convert_to_and_from_ids() {
+        assert_eq!(Type::try_from(129), Ok(Type::Utf8));
+        assert_eq!(Type::try_from(14), Err(14));
+        assert_eq!(u16::from(Type::Rational), 5);
     }
 }

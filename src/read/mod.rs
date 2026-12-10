@@ -22,6 +22,33 @@ mod walk;
 ))]
 mod tests;
 
+/// When [`ExifReader`] reads a JPEG's image data, looking for an Exif
+/// segment after it.
+///
+/// Metadata usually comes before the scan, but an Exif APP1 segment may
+/// also follow it (or sit between the scans of a progressive JPEG), and
+/// other readers find it there. Such a segment is reported as
+/// [`DiagnosticKind::ExifAfterImageData`], and read if the file has no Exif
+/// before the scan. Looking for it means reading the whole file, which
+/// costs time in proportion to its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ImageDataScan {
+    /// Never: read only the marker headers before the scan. Fast on any
+    /// file, but misses an Exif segment after it.
+    Never,
+    /// Only when there is no Exif before the scan: a file with Exif in the
+    /// usual place is read as fast as with [`Never`](Self::Never), and one
+    /// with it only after the image data is still read. A second, later
+    /// segment in a file that has one before the scan goes unreported.
+    #[default]
+    WhenMissing,
+    /// Always, to report every Exif segment after the scan
+    /// ([`DiagnosticKind::ExifAfterImageData`],
+    /// [`DiagnosticKind::DuplicateExif`]) even when one comes before it.
+    Always,
+}
+
 /// Reads Exif data from image files, or from bare Exif blocks.
 ///
 /// It reads JPEG, TIFF, PNG, WebP and JPEG XL files, detecting the format,
@@ -46,7 +73,7 @@ pub struct ExifReader {
     pub(crate) strict: bool,
     pub(crate) limits: Limits,
     pub(crate) load_thumbnail: bool,
-    pub(crate) scan_image_data: bool,
+    pub(crate) scan_image_data: ImageDataScan,
 }
 
 impl ExifReader {
@@ -58,7 +85,7 @@ impl ExifReader {
             strict: false,
             limits: Limits::DEFAULT,
             load_thumbnail: true,
-            scan_image_data: true,
+            scan_image_data: ImageDataScan::WhenMissing,
         }
     }
 
@@ -85,21 +112,11 @@ impl ExifReader {
         self
     }
 
-    /// Look for a JPEG's Exif segment past the start of the image data, up
-    /// to EOI. Default: `true`.
-    ///
-    /// Metadata usually comes before the scan, but an Exif APP1 segment may
-    /// also follow it (or sit between the scans of a progressive JPEG), and
-    /// other readers find it there. Such a segment is reported as
-    /// [`DiagnosticKind::ExifAfterImageData`],
-    /// and read if the file has no Exif before the scan.
-    ///
-    /// Finding it means reading the whole file. Set this to `false` to read
-    /// only the marker headers before the scan, which keeps
-    /// [`ExifReader::read_from`] fast on large files but misses such a
-    /// segment. Other formats ignore it.
+    /// When to look for a JPEG's Exif segment past the start of the image
+    /// data, up to EOI. Default: [`ImageDataScan::WhenMissing`]. Other
+    /// formats ignore it.
     #[must_use]
-    pub const fn scan_image_data(mut self, scan: bool) -> Self {
+    pub const fn scan_image_data(mut self, scan: ImageDataScan) -> Self {
         self.scan_image_data = scan;
         self
     }
@@ -126,7 +143,7 @@ impl ExifReader {
             self.check_block_len(u64::try_from(block.len()).unwrap_or(u64::MAX))?;
             return self.decode(block);
         }
-        if container::detect(data) == Some(container::Format::Tiff) {
+        if container::Format::detect(data) == Some(container::Format::Tiff) {
             return self.decode(data);
         }
         self.read_file(&mut Slice(data))
@@ -137,9 +154,13 @@ impl ExifReader {
     /// in place: its IFDs, values and thumbnail are read on demand (through
     /// a small page cache), never its image data.
     ///
-    /// A JPEG is read to its end by default, to find an Exif segment placed
-    /// after the image data; [`ExifReader::scan_image_data`] turns that
-    /// off, so only the marker headers before the scan are read.
+    /// A JPEG's image data is read only as [`ExifReader::scan_image_data`]
+    /// says: by default ([`ImageDataScan::WhenMissing`]) only the marker
+    /// headers before the scan are read when they hold Exif, and the rest
+    /// of the file, to find an Exif segment after the image data, only when
+    /// they do not; [`ImageDataScan::Always`] reads to the end to report
+    /// every such segment, and [`ImageDataScan::Never`] reads only the
+    /// headers.
     ///
     /// # Errors
     ///
@@ -167,7 +188,7 @@ impl ExifReader {
             self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
             return self.read_block(&mut block);
         }
-        if container::detect(head) == Some(container::Format::Tiff) {
+        if container::Format::detect(head) == Some(container::Format::Tiff) {
             return self.read_block(&mut stream);
         }
         self.read_file(&mut stream)
@@ -181,13 +202,23 @@ impl ExifReader {
     fn read_file(&self, input: &mut impl container::Input) -> Result<(Exif, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
         let located = container::locate_in(input, &mut diagnostics, self.scan_image_data)?;
-        let file_len = input.len()?.and_then(|len| usize::try_from(len).ok());
+        if located.exif.is_none() {
+            return Err(Error::NoExif);
+        }
+        let len = input.len()?;
+        let file_len = len.and_then(|len| usize::try_from(len).ok());
         let limit = self.limits.metadata_budget(file_len.unwrap_or(usize::MAX));
         // A payload stored in more bytes than a block of `max_metadata` takes
         // is refused before it is read, whether the file is in memory or
         // streamed, so both agree.
         let block = located
-            .read_tiff(input, limit, self.limits.max_metadata, &mut diagnostics)?
+            .read_tiff(
+                input,
+                len,
+                limit,
+                self.limits.max_metadata,
+                &mut diagnostics,
+            )?
             .ok_or(Error::NoExif)?;
         let (exif, mut more) = self.decode_lenient(&block.bytes)?;
         // IFD offsets are relative to the TIFF block; report them relative to
@@ -206,10 +237,7 @@ impl ExifReader {
     /// one: without it, it cannot be told from a TIFF file, which is walked
     /// in place and exempt.
     fn check_block_len(&self, len: u64) -> Result<()> {
-        if usize::try_from(len).map_or(true, |len| len > self.limits.max_metadata) {
-            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata));
-        }
-        Ok(())
+        crate::limits::check_metadata_len(len, self.limits.max_metadata)
     }
 
     /// Decodes a TIFF structure held in memory.
@@ -224,13 +252,11 @@ impl ExifReader {
     #[cfg(feature = "std")]
     fn read_block(&self, input: &mut impl container::Input) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
-        let paged = crate::tiff::Paged::new(input, len);
-        let header = Header::parse(&paged.header()?)?;
-        let view = View::paged(&paged, header.byte_order);
-        let (exif, diagnostics) = self.walk(view, header.ifd0_offset);
-        if let Some(err) = paged.take_error() {
-            return Err(err);
-        }
+        let (exif, diagnostics) = crate::tiff::Paged::with(input, len, |paged| {
+            let header = Header::parse(&paged.header()?)?;
+            let view = View::paged(paged, header.byte_order);
+            Ok(self.walk(view, header.ifd0_offset))
+        })?;
         self.check_strict(&diagnostics)?;
         Ok((exif, diagnostics))
     }

@@ -373,7 +373,7 @@ fn strip_leaves_only_rendering_blocks() {
         let Some(data) = fixture(&external.join(&rel)) else {
             continue;
         };
-        let format = container::detect(&data);
+        let format = container::Format::detect(&data);
         if !matches!(format, Some(Format::Jpeg | Format::Png | Format::Tiff)) {
             continue;
         }
@@ -381,7 +381,7 @@ fn strip_leaves_only_rendering_blocks() {
         // A TIFF file's Exif is its structure: it is always kept.
         let keep_exif = format == Some(Format::Tiff);
         let keep = |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
-        let (out, removed) = match container::strip(&data, keep) {
+        let (out, removed) = match container::retain_blocks(&data, keep) {
             Ok(result) => result,
             // Files too broken to walk are refused, not half-stripped.
             Err(exifkit::Error::Malformed { .. }) => continue,
@@ -422,7 +422,7 @@ fn strip_leaves_only_rendering_blocks() {
             let _ = writeln!(report, "{name}: stripped TIFF does not read: {err}");
         }
         // Stripping again finds nothing.
-        if !container::strip(&out, keep).unwrap().1.is_empty() {
+        if !container::retain_blocks(&out, keep).unwrap().1.is_empty() {
             let _ = writeln!(report, "{name}: a second strip removed more");
         }
     }
@@ -536,10 +536,10 @@ fn container_streams_match_slices() {
             ),
         ];
         let mut streamed = Vec::new();
-        let stripped = container::strip_stream(Cursor::new(&data), &mut streamed, keep);
+        let stripped = container::retain_blocks_stream(Cursor::new(&data), &mut streamed, keep);
         checks.push((
             "strip",
-            show(container::strip(&data, keep)),
+            show(container::retain_blocks(&data, keep)),
             show(stripped.map(|removed| (streamed, removed))),
         ));
         let mut streamed = Vec::new();

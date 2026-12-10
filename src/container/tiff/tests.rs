@@ -2,7 +2,7 @@ mod blocks {
     use alloc::vec::Vec;
 
     use crate::container::blocks::tests::*;
-    use crate::container::{Block, BlockKind, blocks, strip};
+    use crate::container::{Block, BlockKind, blocks, retain_blocks};
     use crate::error::Error;
     use crate::tag::Tag;
 
@@ -21,14 +21,17 @@ mod blocks {
         gone: &[&[u8]],
         kept: &[&[u8]],
     ) -> (Vec<u8>, Vec<Block>) {
-        let (out, removed) = strip(data, &keep).unwrap();
+        let (out, removed) = retain_blocks(data, &keep).unwrap();
         #[cfg(feature = "std")]
         {
             let mut streamed = Vec::new();
-            let removed_streamed =
-                crate::container::strip_stream(std::io::Cursor::new(data), &mut streamed, &keep)
-                    .unwrap();
-            assert_eq!(streamed, out, "strip_stream wrote another file");
+            let removed_streamed = crate::container::retain_blocks_stream(
+                std::io::Cursor::new(data),
+                &mut streamed,
+                &keep,
+            )
+            .unwrap();
+            assert_eq!(streamed, out, "retain_blocks_stream wrote another file");
             assert_eq!(removed_streamed, removed);
         }
         for bytes in gone {
@@ -162,7 +165,7 @@ mod blocks {
     fn too_many_ifds_is_an_error_not_a_shorter_list() {
         // 1,025 empty IFDs in a chain, the last holding XMP.
         let mut data = b"II*\0\x08\0\0\0".to_vec();
-        for n in 0..crate::container::tiff::MAX_IFDS {
+        for n in 0..crate::container::tiff::blocks::MAX_IFDS {
             let next = 8 + 6 * (n as u32 + 1);
             data.extend_from_slice(&0u16.to_le_bytes());
             data.extend_from_slice(&next.to_le_bytes());
@@ -232,7 +235,7 @@ mod blocks {
         data.extend_from_slice(b"<x:x/>");
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
         assert!(matches!(
-            strip(&data, rendering),
+            retain_blocks(&data, rendering),
             Err(Error::LimitExceeded(crate::diagnostic::Limit::SubIfds))
         ));
     }
@@ -243,17 +246,17 @@ mod blocks {
         // XMP on page 2 is found and removed.
         let data = chain(&[&[(0x0100, 7, b"width!")], &[(0x02BC, 1, b"<x:x/>")]]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [Xmp]);
-        let (out, removed) = strip(&data, rendering).unwrap();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
         assert_eq!(kinds(&removed), [Xmp]);
         assert!(blocks(&out).unwrap().is_empty());
         // An Exif IFD is Exif: it must be kept, and its tags are walked.
         let data = chain(&[&[(0x8769, 4, b"")], &[(0x83BB, 7, b"iptc!!")]]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, Iptc]);
         assert!(matches!(
-            strip(&data, rendering),
+            retain_blocks(&data, rendering),
             Err(Error::Unsupported { .. })
         ));
-        let (out, _) = strip(&data, with_exif).unwrap();
+        let (out, _) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
         // An IFD that points at itself is visited once.
         let mut looped = chain(&[&[(0x02BC, 1, b"<x:x/>")]]);
@@ -295,7 +298,7 @@ mod blocks {
 
     #[test]
     fn a_rejected_icc_profile_goes() {
-        let (out, removed) = strip(&sample(), |b| b.kind != BlockKind::Icc).unwrap();
+        let (out, removed) = retain_blocks(&sample(), |b| b.kind != BlockKind::Icc).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Icc]);
         assert_eq!(super::super::super::icc_profile(&out).unwrap(), None);
         assert!(super::super::super::xmp(&out).unwrap().is_some());
@@ -350,7 +353,7 @@ mod blocks {
         let listed = blocks(&data).unwrap();
         assert_eq!(kinds(&listed), [BlockKind::Iptc, BlockKind::Iptc]);
         let second = listed[1].range.clone();
-        let (out, removed) = strip(&data, |b| b.range != second).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.range != second).unwrap();
         assert_eq!(removed.len(), 1);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
@@ -377,13 +380,13 @@ mod blocks {
         // Removing the copy the model lacks: IFD0's is not removed in its
         // place; the strip fails.
         assert!(matches!(
-            strip(&data, |b| b.range != in_sub_ifd),
+            retain_blocks(&data, |b| b.range != in_sub_ifd),
             Err(Error::Unsupported { .. })
         ));
         // Keeping it: the rewrite would lose it, reported as kept; the
         // strip fails too.
         assert!(matches!(
-            strip(&data, |b| b.range != in_ifd0),
+            retain_blocks(&data, |b| b.range != in_ifd0),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -410,7 +413,7 @@ mod blocks {
             .unwrap()
             .range
             .clone();
-        let (out, removed) = strip(&data, |b| b.range != short).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.range != short).unwrap();
         assert_eq!(removed.len(), 1);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         let xmp: Vec<_> = exif
@@ -433,7 +436,7 @@ mod blocks {
         let listed = blocks(&data).unwrap();
         assert_eq!(kinds(&listed), [BlockKind::Xmp, BlockKind::Xmp]);
         let first = listed[0].range.clone();
-        let (out, _) = strip(&data, |b| b.range != first).unwrap();
+        let (out, _) = retain_blocks(&data, |b| b.range != first).unwrap();
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
             exif.entry(Tag::XML_PACKET).map(|e| e.value()),
@@ -446,7 +449,7 @@ mod blocks {
             (0x83BB, 7, b"iptc!!"),
         ]]);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Iptc),
+            retain_blocks(&data, |b| b.kind != BlockKind::Iptc),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -506,7 +509,7 @@ mod blocks {
             kinds(&blocks(&data).unwrap()),
             [BlockKind::Xmp, BlockKind::Icc]
         );
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert_eq!(
             super::super::super::icc_profile(&out).unwrap().as_deref(),
@@ -534,7 +537,7 @@ mod blocks {
         let listed = blocks(&data).unwrap();
         assert_eq!(listed[1].range, u64::from(outer + 2)..u64::from(outer + 8));
         let outer = listed[0].range.clone();
-        let (out, removed) = strip(&data, |b| b.range != outer).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.range != outer).unwrap();
         assert_eq!(removed.len(), 1);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
@@ -575,7 +578,7 @@ mod blocks {
         // cannot write the latter, so stripping the XMP is refused.
         let data = chain(&[&[(0x02BC, 1, b"<x:x/>"), (0xC000, 99, b"ab")]]);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
         // Make twice with different values: the second would be lost.
@@ -585,7 +588,7 @@ mod blocks {
             (0x02BC, 1, b"<x:x/>"),
         ]]);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
         // Twice with the same value: nothing is lost.
@@ -594,7 +597,7 @@ mod blocks {
             (0x010F, 2, b"one\0"),
             (0x02BC, 1, b"<x:x/>"),
         ]]);
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
@@ -638,7 +641,7 @@ mod blocks {
         }
         let listed = blocks(&data).unwrap();
         assert_eq!(listed.len(), 2, "{listed:?}");
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Icc]);
     }
@@ -657,7 +660,7 @@ mod blocks {
             [BlockKind::Xmp, BlockKind::Exif]
         );
         assert!(matches!(
-            strip(&data, with_exif_but_not_xmp),
+            retain_blocks(&data, with_exif_but_not_xmp),
             Err(Error::Unsupported { .. })
         ));
         // On page 1, it is kept where it is.
@@ -665,7 +668,7 @@ mod blocks {
             &[(0x02BC, 1, b"<x:x/>"), (0x8769, 4, b"")],
             &[(0x9000, 7, b"0232")],
         ]);
-        let (out, removed) = strip(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
     }
@@ -688,7 +691,7 @@ mod blocks {
         data.extend_from_slice(&[0, 0, 0, 0]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -704,7 +707,7 @@ mod blocks {
         data.extend_from_slice(&[0; 6]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Exif]);
         assert!(matches!(
-            strip(&data, rendering),
+            retain_blocks(&data, rendering),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -724,7 +727,7 @@ mod blocks {
         data.extend_from_slice(&[0; 6]);
         assert_eq!(data.len(), 62);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -750,11 +753,62 @@ mod blocks {
     }
 
     #[test]
+    fn a_removed_block_sharing_bytes_with_a_strip_refuses_the_strip() {
+        // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
+        // and the one strip the same 6 bytes at 50: the writer would free
+        // the strip with the XMP.
+        let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(data.len(), 50);
+        data.extend_from_slice(b"<x:x/>");
+        assert!(matches!(
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
+            Err(Error::Unsupported { what }) if what.contains("image data")
+        ));
+        // Keeping the XMP keeps the strip too.
+        retain_blocks(&data, |_| true).unwrap();
+    }
+
+    #[test]
+    fn a_removed_block_apart_from_the_strips_goes() {
+        // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
+        // and the strip 6 bytes each at 50 and 56, in either order: they
+        // share no bytes, so the XMP goes and the strip stays.
+        for (xmp_at, strip_at) in [(50u32, 56u32), (56, 50)] {
+            let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+            data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0]);
+            data.extend_from_slice(&xmp_at.to_le_bytes());
+            data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0]);
+            data.extend_from_slice(&strip_at.to_le_bytes());
+            data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+            data.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(data.len(), 50);
+            let (first, second): (&[u8], &[u8]) = if xmp_at < strip_at {
+                (b"<x:x/>", b"PIXELS")
+            } else {
+                (b"PIXELS", b"<x:x/>")
+            };
+            data.extend_from_slice(first);
+            data.extend_from_slice(second);
+            let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+            assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+            let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
+            assert!(exif.entry(Tag::XML_PACKET).is_none());
+            let offsets = exif.entry(Tag::STRIP_OFFSETS).unwrap().value();
+            let at = usize::try_from(offsets.u32s().next().unwrap()).unwrap();
+            assert_eq!(out.get(at..at + 6), Some(&b"PIXELS"[..]), "{xmp_at}");
+        }
+    }
+
+    #[test]
     fn two_different_thumbnail_offsets_refuse_the_strip() {
         // The second offset points elsewhere: the rewrite would lose it.
         let data = with_thumbnail_offsets([74, 70]);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -764,7 +818,7 @@ mod blocks {
         // The same offset twice: nothing is lost, so stripping the XMP works
         // and keeps the thumbnail.
         let data = with_thumbnail_offsets([74, 74]);
-        let (out, removed) = strip(&data, |b| b.kind != BlockKind::Xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(exif.thumbnail(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
@@ -783,7 +837,7 @@ mod blocks {
         data.extend_from_slice(&[0; 6]);
         assert_eq!(data.len(), 50);
         assert!(matches!(
-            strip(&data, |b| b.kind != BlockKind::Xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -802,7 +856,7 @@ mod blocks {
         data.extend_from_slice(&[0; 6]);
         assert_eq!(data.len(), 62);
         assert!(matches!(
-            strip(&data, with_exif_but_not_xmp),
+            retain_blocks(&data, with_exif_but_not_xmp),
             Err(Error::Unsupported { .. })
         ));
     }
@@ -830,8 +884,9 @@ mod extras {
     fn an_input_of_unknown_length_is_an_error() {
         let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
         let mut input = Unmeasured(Slice(tiff));
-        assert!(super::super::Tiff::xmp(&mut input).is_err());
-        assert!(super::super::Tiff::icc(&mut input).is_err());
+        let mut tiff = super::super::Tiff::open(&mut input);
+        assert!(tiff.xmp().is_err());
+        assert!(tiff.icc().is_err());
     }
 }
 
@@ -915,7 +970,8 @@ mod large {
         assert_eq!(blocks_from(stream()).unwrap().len(), 1);
         let unsupported =
             |result: crate::error::Result<()>| matches!(result, Err(Error::Unsupported { .. }));
-        let strip = crate::container::strip_stream(stream(), std::io::sink(), |_| false).map(drop);
+        let strip =
+            crate::container::retain_blocks_stream(stream(), std::io::sink(), |_| false).map(drop);
         assert!(unsupported(strip));
         let write =
             crate::ExifWriter::new().write_stream(&crate::Exif::new(), stream(), std::io::sink());

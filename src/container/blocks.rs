@@ -114,11 +114,11 @@ const PNG_RENDERING: &[&[u8; 4]] = &[
 impl BlockKind {
     /// Whether the image needs this block to render as intended.
     ///
-    /// These are the blocks [`strip`] keeps: the ICC profile, JPEG JFIF
+    /// These are the blocks [`retain_blocks`] keeps: the ICC profile, JPEG JFIF
     /// (without its thumbnail) and Adobe segments, and the PNG chunks for
     /// transparency, color, pixel size and animation (`tRNS gAMA cHRM sRGB
     /// sBIT bKGD pHYs cICP mDCv cLLi acTL fcTL fdAT`). Exif is not among
-    /// them, though it holds the orientation; see [`strip`].
+    /// them, though it holds the orientation; see [`retain_blocks`].
     #[must_use]
     pub fn is_rendering(&self) -> bool {
         match self {
@@ -141,7 +141,7 @@ impl BlockKind {
 /// - **TIFF:** the XMP, IPTC, Photoshop and ICC tags of every page, the
 ///   Exif IFD and the SubIFDs, and the Exif and GPS IFDs.
 ///
-/// Everything [`strip`] can remove is listed, so checking that a file has
+/// Everything [`retain_blocks`] can remove is listed, so checking that a file has
 /// nothing left but rendering blocks (and Exif, if kept) is a check of this
 /// list:
 ///
@@ -162,10 +162,12 @@ impl BlockKind {
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, JPEG XL,
 /// HEIF and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
 /// the container cannot be walked (a TIFF file whose SubIFD tables overlap
-/// included). With `png-legacy`, [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a PNG
-/// `Raw profile type APP1` chunk whose payload cannot be told Exif or not
-/// within the default [`Limits::max_metadata`](field@crate::Limits::max_metadata) (whitespace
-/// before its hex, say): it is never taken for text, or for Exif, unread.
+/// included). With `png-legacy`, a PNG `Raw profile type APP1` chunk is
+/// Exif or XMP by the start of its payload, read for all such chunks within
+/// one budget of what the default
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows one
+/// profile's text: one that cannot be told within it (whitespace before its
+/// hex, say) is listed as text.
 pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
     blocks_in(&mut Slice(data))
 }
@@ -188,9 +190,7 @@ pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Bl
 /// [`blocks`] over any [`Input`].
 fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
     let format = Format::of(input)?;
-    #[cfg(not(feature = "container"))]
-    let _ = &input;
-    dispatch!(format, C => C::blocks(input))
+    dispatch!(format, input, c => c.blocks())
 }
 
 /// Removes every metadata block that `keep` rejects, and returns the rest.
@@ -206,12 +206,12 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// ```no_run
 /// # fn main() -> exifkit::Result<()> {
 /// # let data = std::fs::read("photo.jpg")?;
-/// use exifkit::container::{BlockKind, strip};
+/// use exifkit::container::{BlockKind, retain_blocks};
 ///
 /// // Everything but what the image needs to render.
-/// let (clean, removed) = strip(&data, |block| block.kind.is_rendering())?;
+/// let (clean, removed) = retain_blocks(&data, |block| block.kind.is_rendering())?;
 /// // The same, keeping Exif.
-/// let (clean, removed) = strip(&data, |block| {
+/// let (clean, removed) = retain_blocks(&data, |block| {
 ///     block.kind.is_rendering() || block.kind == BlockKind::Exif
 /// })?;
 /// # Ok(())
@@ -257,7 +257,10 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// As [`blocks`], plus [`Error::Unsupported`](crate::Error::Unsupported) for a TIFF file whose Exif
 /// or GPS IFD `keep` would remove, or that the rewrite cannot keep whole,
 /// and the errors of reading and writing a TIFF file's metadata.
-pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, Vec<Block>)> {
+pub fn retain_blocks(
+    data: &[u8],
+    keep: impl FnMut(&Block) -> bool,
+) -> Result<(Vec<u8>, Vec<Block>)> {
     let mut input = Slice(data);
     let (removed, pieces) = plan_strip(&mut input, keep)?;
     Ok((pieces.to_vec(&mut input)?, removed))
@@ -266,7 +269,7 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 /// Removes every metadata block that `keep` rejects, between two streams.
 ///
 /// The file read from `src` is written to `dst` without those blocks, as
-/// [`strip`] would, and the removed blocks are returned.
+/// [`retain_blocks`] would, and the removed blocks are returned.
 ///
 /// Only what planning the cut needs is read: what [`blocks_from`] reads,
 /// and the fill bytes before a JPEG's MPF markers. The rest is copied
@@ -277,10 +280,10 @@ pub fn strip(data: &[u8], keep: impl FnMut(&Block) -> bool) -> Result<(Vec<u8>, 
 ///
 /// # Errors
 ///
-/// As [`strip`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error, `dst`
+/// As [`retain_blocks`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error, `dst`
 /// may hold a partial file.
 #[cfg(feature = "std")]
-pub fn strip_stream<R, W>(
+pub fn retain_blocks_stream<R, W>(
     src: R,
     mut dst: W,
     keep: impl FnMut(&Block) -> bool,
@@ -336,63 +339,44 @@ fn plan_strip(
         pieces.copy(0..len);
         return Ok((removed, pieces));
     }
-    let pieces = dispatch!(format, C => C::strip(input, &listed, &removed))?;
+    let pieces = dispatch!(format, input, c => c.remove_blocks(&listed, &removed))?;
     Ok((removed, pieces))
 }
 
-/// The pieces of a `len`-byte JPEG or PNG file without the `removed`
-/// blocks. A JFIF segment losing its thumbnail keeps its bare header.
-/// `replace` lists ranges, in file order and overlapping no removed block,
-/// written by the pieces given instead: a JPEG's MPF segments patched for what the
-/// cut moves.
 #[cfg(feature = "container")]
-pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
-    let mut out = Pieces::default();
-    let mut copied_to = 0u64;
-    let mut replace = replace.into_iter().peekable();
-    let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
-        while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
-            out.copy(*copied_to..range.start);
-            out.extend(piece);
-            *copied_to = range.end;
-        }
-    };
-    for block in removed {
-        put(&mut out, &mut copied_to, block.range.start);
-        // Already cut, as part of the block it lies in.
-        if block.range.end <= copied_to {
-            continue;
-        }
-        #[cfg(feature = "jpeg")]
-        if block.kind == BlockKind::JfifThumbnail {
-            // The JFIF segment stays, as its bare header: its length field
-            // (16 bytes before the thumbnail) and thumbnail width and height
-            // (the 2 bytes before it) change.
-            let header = super::jpeg::JFIF_HEADER;
-            let thumbnail = block.range.start;
-            let length_at = thumbnail.saturating_sub(header).saturating_sub(2);
-            let size_at = thumbnail.saturating_sub(2);
-            out.copy(copied_to..length_at);
-            out.bytes(JFIF_SEGMENT_LEN.to_be_bytes());
-            out.copy(length_at.saturating_add(2)..size_at);
-            out.bytes([0, 0]);
+impl Pieces {
+    /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
+    /// blocks. `replace` lists ranges, in file order and overlapping no
+    /// removed block, written by the pieces given instead: a JPEG's MPF
+    /// segments patched for what the cut moves, and its JFIF segments that
+    /// lose only their thumbnail, kept as their bare header.
+    pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
+        let mut out = Pieces::default();
+        let mut copied_to = 0u64;
+        let mut replace = replace.into_iter().peekable();
+        let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
+            while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
+                out.copy(*copied_to..range.start);
+                out.extend(piece);
+                *copied_to = range.end;
+            }
+        };
+        for block in removed {
+            put(&mut out, &mut copied_to, block.range.start);
+            // Already cut, as part of the block it lies in.
+            if block.range.end <= copied_to {
+                continue;
+            }
+            out.copy(copied_to..block.range.start);
             copied_to = block.range.end;
-            continue;
         }
-        out.copy(copied_to..block.range.start);
-        copied_to = block.range.end;
+        put(&mut out, &mut copied_to, u64::MAX);
+        out.copy(copied_to..len);
+        out
     }
-    put(&mut out, &mut copied_to, u64::MAX);
-    out.copy(copied_to..len);
-    out
 }
 
-/// The length field of a JFIF segment without a thumbnail: the header and
-/// the 2 bytes of the field itself.
-#[cfg(feature = "jpeg")]
-const JFIF_SEGMENT_LEN: u16 = 16;
-
-/// Helpers for the format modules' tests of [`blocks`] and [`strip`].
+/// Helpers for the format modules' tests of [`blocks`] and [`retain_blocks`].
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

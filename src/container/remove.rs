@@ -14,17 +14,21 @@ use crate::error::Result;
 /// gets the new offsets of the images it indexes, and a WebP file's `VP8X` Exif flag
 /// and RIFF size are updated. A file without Exif is returned unchanged.
 ///
+/// With `png-legacy`, a PNG `Raw profile type APP1` chunk goes only if it
+/// is told Exif, within one budget of text read for all such chunks; a file
+/// whose profiles spend it before they are told apart fails with
+/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) rather than keep
+/// one that may be Exif.
+///
 /// # Errors
 ///
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for TIFF (its metadata is
 /// the file's structure) and HEIF, or [`Error::Malformed`](crate::Error::Malformed) if the
-/// file is too broken to rewrite safely. With `png-legacy`, as
-/// [`blocks`](super::blocks()) for a PNG raw profile that cannot be told
-/// Exif or not: removing Exif never leaves it behind silently.
+/// file is too broken to rewrite safely.
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(original);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::remove_exif(&mut input))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
     pieces.to_vec(&mut input)
 }
 
@@ -50,7 +54,7 @@ where
 {
     let mut input = super::Stream(src);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::remove_exif(&mut input))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
     pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))
 }
 
@@ -64,6 +68,6 @@ where
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, C => C::plan(&mut input, tiff))?;
+    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.plan(tiff))?;
     pieces.to_vec(&mut input)
 }

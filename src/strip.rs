@@ -1,8 +1,11 @@
-//! [`Strip`]: groups of metadata to remove with [`Exif::strip`](crate::Exif::strip).
+//! [`Strip`]: groups of metadata to remove, and [`Exif::strip`](crate::Exif::strip),
+//! which removes them.
 
 use core::fmt;
 use core::ops::{BitOr, BitOrAssign, Sub, SubAssign};
 
+use crate::exif::Exif;
+use crate::ifd::{Ifd, IfdKind};
 use crate::tag::{Category, Tag};
 
 /// Groups of metadata for [`Exif::strip`](crate::Exif::strip) to remove,
@@ -101,10 +104,12 @@ impl Strip {
     pub const RIGHTS: Self = Self(1 << 4);
     /// The IFD1 JPEG thumbnail, which shows the image as it was before any
     /// edit to its pixels: extracted or not, its references go too. IFD1
-    /// itself stays, and so does a TIFF page's image data in it.
+    /// itself stays, and so does a TIFF page's image data in it (with a
+    /// `JPEGInterchangeFormat` on the page's strips or tiles, which is the
+    /// page's image).
     ///
     /// The writer zeroes an unextracted thumbnail's bytes where IFD1 gives
-    /// its offset and length. A duplicate offset with no length of its own
+    /// its offset and length, except bytes another reference still uses. A duplicate offset with no length of its own
     /// has no known extent, so its bytes stay, as any bytes no tag bounds
     /// do; write with
     /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
@@ -198,6 +203,104 @@ impl fmt::Debug for Strip {
             }
         }
         f.write_str(")")
+    }
+}
+
+impl Exif {
+    /// Removes the groups of metadata `what` names, and returns how many
+    /// entries were removed, counting the thumbnail as one.
+    ///
+    /// ```
+    /// use exifkit::{Exif, Strip};
+    /// use exifkit::tag::Tag;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(Tag::MAKE, "Canon")?;
+    /// exif.set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")?;
+    /// exif.set(Tag::ORIENTATION, 1u16)?;
+    ///
+    /// assert_eq!(exif.strip(Strip::DEVICE | Strip::TIME), 2);
+    /// assert!(exif.entry(Tag::ORIENTATION).is_some());
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    pub fn strip(&mut self, what: Strip) -> usize {
+        let mut removed = 0;
+        if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
+            removed += 1;
+        }
+        // The whole GPS IFD: every tag in it is a location, known or not.
+        if what.contains(Strip::LOCATION)
+            && let Some(gps) = self.remove_ifd(IfdKind::Gps)
+        {
+            removed += gps.entries.len() + gps.duplicates.len();
+        }
+        removed + self.retain(|_, entry| !what.removes(entry.tag))
+    }
+
+    /// Removes the thumbnail, held or still referenced from IFD1, and
+    /// returns whether there was one. A thumbnail the reader did not extract
+    /// is referenced by IFD1's `JPEGInterchangeFormat`; every copy of the
+    /// reference goes, and the writer frees the bytes they no longer
+    /// reference. In a TIFF page (IFD1 with strips or tiles of its own),
+    /// `JPEGInterchangeFormat` can be the image itself: it stays if its
+    /// bytes overlap the page's strips or tiles.
+    fn remove_thumbnail(&mut self) -> bool {
+        let held = self.thumbnail.take().is_some();
+        let Some(ifd1) = self
+            .ifds
+            .iter_mut()
+            .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+        else {
+            return held;
+        };
+        if jpeg_is_page_data(ifd1) {
+            return held;
+        }
+        let offset = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT).is_some();
+        let length = ifd1.remove(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some();
+        held || offset || length
+    }
+}
+
+/// Whether IFD1's `JPEGInterchangeFormat` overlaps the bytes of the
+/// page's own strips or tiles, so the page uses them
+/// ([`Ifd::image_data_overlaps`]). Without a length, the JPEG is its first
+/// byte.
+fn jpeg_is_page_data(ifd1: &Ifd) -> bool {
+    let first = |tag| ifd1.entry(tag).and_then(|e| e.value().u32s().next());
+    let Some(at) = first(Tag::JPEG_INTERCHANGE_FORMAT) else {
+        return false;
+    };
+    let len = first(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).unwrap_or(0);
+    ifd1.image_data_overlaps(at, len)
+}
+
+impl Ifd {
+    /// Whether the `len` bytes at `at` (its first byte if `len` is 0)
+    /// overlap the bytes of this IFD's own strips or tiles. Strips or tiles
+    /// without lengths could be anywhere, so they count as overlapping; an
+    /// empty strip or tile overlaps nothing.
+    pub(crate) fn image_data_overlaps(&self, at: u32, len: u32) -> bool {
+        let range = u64::from(at)..u64::from(at) + u64::from(len.max(1));
+        [
+            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
+            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
+        ]
+        .into_iter()
+        .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
+        .any(|(offsets, lengths)| {
+            let Some(lengths) = lengths else {
+                return true;
+            };
+            offsets
+                .value()
+                .u32s()
+                .zip(lengths.value().u32s())
+                .any(|(start, len)| {
+                    let start = u64::from(start);
+                    len > 0 && start < range.end && range.start < start + u64::from(len)
+                })
+        })
     }
 }
 
@@ -344,5 +447,67 @@ mod tests {
             format!("{:?}", Strip::TIME | Strip::LOCATION),
             "Strip(LOCATION | TIME)"
         );
+    }
+
+    #[test]
+    fn a_pages_jpeg_goes_unless_it_is_the_pages_data() {
+        // IFD1 is a TIFF page with a strip at 100..150, and a JPEG thumbnail
+        // the reader did not extract at `jpeg`.
+        let page = |jpeg: u32| {
+            let mut exif = Exif::new();
+            let ifd1 = exif.ifd_mut(IfdKind::Thumbnail);
+            for (tag, value) in [
+                (Tag::STRIP_OFFSETS, 100),
+                (Tag::STRIP_BYTE_COUNTS, 50),
+                (Tag::JPEG_INTERCHANGE_FORMAT, jpeg),
+                (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
+            ] {
+                ifd1.entries
+                    .push(Entry::new(tag, Value::Long(alloc::vec![value])));
+            }
+            ifd1.normalize();
+            exif
+        };
+        let has = |exif: &Exif, tag| {
+            exif.ifd(IfdKind::Thumbnail)
+                .is_some_and(|ifd| ifd.entry(tag).is_some())
+        };
+        // Apart from the strip: the thumbnail goes, the strip stays.
+        let mut exif = page(200);
+        assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
+        assert!(!has(&exif, Tag::JPEG_INTERCHANGE_FORMAT));
+        assert!(!has(&exif, Tag::JPEG_INTERCHANGE_FORMAT_LENGTH));
+        assert!(has(&exif, Tag::STRIP_OFFSETS));
+        // On the strip's bytes: the page uses them, and they stay.
+        for jpeg in [100, 140, 81] {
+            let mut exif = page(jpeg);
+            assert_eq!(exif.strip(Strip::THUMBNAIL), 0, "{jpeg}");
+            assert!(has(&exif, Tag::JPEG_INTERCHANGE_FORMAT), "{jpeg}");
+        }
+        // Touching it is apart.
+        let mut exif = page(150);
+        assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
+    }
+
+    #[test]
+    fn an_empty_strip_is_no_pages_data() {
+        // A JPEG at 140..160, and an empty strip at 145: it overlaps no
+        // byte of the JPEG, which goes.
+        let mut exif = Exif::new();
+        let ifd1 = exif.ifd_mut(IfdKind::Thumbnail);
+        for (tag, value) in [
+            (Tag::STRIP_OFFSETS, 145),
+            (Tag::STRIP_BYTE_COUNTS, 0),
+            (Tag::JPEG_INTERCHANGE_FORMAT, 140),
+            (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
+        ] {
+            ifd1.entries
+                .push(Entry::new(tag, Value::Long(alloc::vec![value])));
+        }
+        ifd1.normalize();
+        assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
+        let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+        assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_none());
+        assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_some());
     }
 }

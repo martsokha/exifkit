@@ -7,6 +7,9 @@
 //! The table lives in `data/tags.toml`. `cargo xtask codegen` turns it into
 //! `generated.rs` and `enums.rs`, which are committed and must not be edited.
 
+#[macro_use]
+mod macros;
+
 mod enums;
 mod generated;
 
@@ -16,6 +19,7 @@ pub use self::enums::*;
 use self::generated::{NAMES, TAGS};
 use crate::ifd::IfdKind;
 use crate::tiff::Type;
+use crate::value::{Value, ValueError};
 
 /// A tag id space: the main IFDs, the GPS IFD or the Interoperability IFD.
 ///
@@ -126,8 +130,32 @@ impl fmt::Display for Tag {
     }
 }
 
+/// Parses a tag by its spec name or its ExifTool alias, as
+/// [`Tag::from_name`] does.
+impl core::str::FromStr for Tag {
+    type Err = UnknownTag;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::from_name(name).ok_or(UnknownTag)
+    }
+}
+
+/// The error of parsing a [`Tag`] from a name the tag table does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnknownTag;
+
+impl fmt::Display for UnknownTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown tag name")
+    }
+}
+
+impl core::error::Error for UnknownTag {}
+
 /// How many values a tag holds: any number, a fixed number, or one of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Count {
     /// Any number of values.
     Any,
@@ -245,25 +273,169 @@ pub enum Category {
     Structure,
 }
 
+/// The structure of UNDEFINED data that holds numbers in the block's byte
+/// order, so a change of byte order can convert them. See
+/// `data/tags.toml` for what each covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Every two bytes are one SHORT or UCS-2 unit.
+    Shorts,
+    /// A SHORT count n, then exactly n pairs of SHORTs:
+    /// `LearningOptOutIn`.
+    CountedPairs,
+    /// Two SHORTs (columns, rows), the column names (NUL-terminated
+    /// ASCII), then columns × rows rationals: `OECF`,
+    /// `SpatialFrequencyResponse`.
+    Table,
+    /// Two SHORTs (the repeat), then one byte per filter: `CFAPattern`.
+    Cfa,
+    /// Seven rationals, a SHORT count of sequences, and per sequence a
+    /// SHORT count and as many rationals:
+    /// `SourceExposureTimesOfCompositeImage`.
+    ExposureTimes,
+    /// An 8-byte character code, then the text: UCS-2 units if the code is
+    /// `UNICODE` (with a NUL or, as some writers do, a space after it) in a
+    /// model before Exif 3.0, which made it UTF-8 (see
+    /// [`UnicodeForm`](crate::value::UnicodeForm)).
+    Text,
+}
+
+/// How a tag is to be handled when software edits the image: its rank in
+/// Exif Annex H (Tables 63-67), which the spec gives as guidance.
+///
+/// [`Exif::prepare_for_metadata_edit`](crate::Exif::prepare_for_metadata_edit)
+/// and [`Exif::prepare_for_image_edit`](crate::Exif::prepare_for_image_edit)
+/// apply it.
+/// Tags Annex H does not list (TIFF tags outside Exif, DNG, vendor and
+/// unknown tags) have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Rank {
+    /// Update 0: updated when the image structure changes (size, color
+    /// space, the time of the last edit).
+    Update0,
+    /// Update 1: may be updated whether or not the image changes
+    /// (descriptions, copyright, the editor and editing software).
+    Update1,
+    /// Freeze 0: never deleted or updated (`ImageUniqueID`).
+    Freeze0,
+    /// Freeze 1: deleted only in special cases, such as protecting a
+    /// person's safety or privacy (capture settings, make and model).
+    Freeze1,
+    /// Freeze 2: corrected if wrong, added if empty, deleted in special
+    /// cases (capture time, location, lens, owner).
+    Freeze2,
+}
+
+/// What a tag's numbers are in, so they can be shown with their unit
+/// ([`Entry`](crate::ifd::Entry)'s `Display`: `ExposureTime: 1/250 s`).
+///
+/// Units a reference tag picks (`GPSSpeedRef`, `ResolutionUnit`, …) are not
+/// recorded: the value alone cannot be read without its reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Unit {
+    /// Seconds, shown as a fraction below a quarter second: `1/250 s`.
+    Seconds,
+    /// An f-number: `f/7.1`.
+    FNumber,
+    /// Millimeters: `50 mm`.
+    Millimeters,
+    /// Meters: `12.5 m`.
+    Meters,
+    /// Exposure values (APEX), signed: `+0.7 EV`.
+    Ev,
+    /// Degrees of angle: `90°`.
+    Degrees,
+    /// Degrees Celsius: `21.5 °C`.
+    Celsius,
+    /// Percent: `40 %`.
+    Percent,
+    /// Hectopascals: `1013 hPa`.
+    Hectopascals,
+    /// Milligals: `980 mGal`.
+    Milligals,
+    /// `LensSpecification`'s four rationals, focal lengths then f-numbers:
+    /// `24-70 mm f/2.8`.
+    Lens,
+    /// An APEX time value, shown as the exposure time it stands for:
+    /// `1/250 s`. See [`apex::exposure_time`](crate::value::apex::exposure_time).
+    ApexShutterSpeed,
+    /// An APEX aperture value, shown as the f-number it stands for:
+    /// `f/7.1`. See [`apex::f_number`](crate::value::apex::f_number).
+    ApexAperture,
+}
+
 /// An Exif version, such as 2.32 or 3.0, as the tag table records it.
+///
+/// The minor version is in hundredths, as `ExifVersion`'s last two digits
+/// write it: 2.32 is `{ major: 2, minor: 32 }`, 2.3 is `{ major: 2, minor:
+/// 30 }` and 3.1 is `{ major: 3, minor: 10 }`, so versions order as
+/// decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     /// Major version.
     pub major: u8,
-    /// Minor version, as written: 2.32 is `{ major: 2, minor: 32 }`.
+    /// Minor version, in hundredths from 0 to 99: 2.3 has 30.
     pub minor: u8,
 }
 
 impl Version {
-    /// Creates a version.
+    /// Creates a version; `minor` is in hundredths, from 0 to 99
+    /// (`Version::new(2, 30)` is 2.3).
     #[must_use]
     pub const fn new(major: u8, minor: u8) -> Self {
         Self { major, minor }
+    }
+
+    /// Parses `ExifVersion`'s four ASCII digits: `"0232"` is 2.32, `"0300"`
+    /// is 3.0 and `"0310"` is 3.1. Bytes past the fourth are ignored.
+    pub(crate) fn from_digits(bytes: &[u8]) -> Option<Self> {
+        let &[a, b, c, d, ..] = bytes else {
+            return None;
+        };
+        let digit = |x: u8| x.is_ascii_digit().then(|| x - b'0');
+        Some(Self::new(
+            digit(a)? * 10 + digit(b)?,
+            digit(c)? * 10 + digit(d)?,
+        ))
+    }
+
+    /// `ExifVersion`'s four ASCII digits for this version: 3.1 is `"0310"`.
+    /// `None` if the major or minor version is over 99.
+    pub(crate) const fn digits(self) -> Option<[u8; 4]> {
+        if self.major > 99 || self.minor > 99 {
+            return None;
+        }
+        Some([
+            b'0' + self.major / 10,
+            b'0' + self.major % 10,
+            b'0' + self.minor / 10,
+            b'0' + self.minor % 10,
+        ])
+    }
+}
+
+/// The version as a decimal: `2.3`, `2.32`, `3.0`, `3.1`. A minor of 100
+/// or more, which is out of range, is written as it is after the point.
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { major, minor } = *self;
+        if minor >= 100 {
+            write!(f, "{major}.{minor}")
+        } else if minor % 10 == 0 {
+            write!(f, "{major}.{}", minor / 10)
+        } else {
+            write!(f, "{major}.{minor:02}")
+        }
     }
 }
 
 /// Whether a string tag holds ASCII, UTF-8 or either, as the spec allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StringKind {
     /// ASCII only.
     Ascii,
@@ -288,6 +460,9 @@ pub struct TagInfo {
     since: Option<Version>,
     category: Category,
     personal: bool,
+    rank: Option<Rank>,
+    unit: Option<Unit>,
+    layout: Option<Layout>,
     values: &'static [(u16, &'static str)],
 }
 
@@ -361,6 +536,24 @@ impl TagInfo {
         self.personal
     }
 
+    /// Returns the tag's Annex H post-processing rank, if Annex H lists it.
+    #[must_use]
+    pub const fn rank(&self) -> Option<Rank> {
+        self.rank
+    }
+
+    /// The structure of the tag's UNDEFINED data, if it holds numbers in
+    /// the block's byte order.
+    pub(crate) const fn layout(&self) -> Option<Layout> {
+        self.layout
+    }
+
+    /// Returns what the tag's numbers are in, if the table records it.
+    #[must_use]
+    pub const fn unit(&self) -> Option<Unit> {
+        self.unit
+    }
+
     /// Returns the named values of a tag that holds an enumeration, with
     /// their descriptions; none for other tags.
     pub fn values(&self) -> impl ExactSizeIterator<Item = (u16, &'static str)> + use<> {
@@ -388,11 +581,59 @@ impl TagInfo {
             .find(|&&(v, _)| v == value)
             .map(|&(_, desc)| desc)
     }
+
+    /// Checks a value against this row of the tag table: an allowed type,
+    /// an allowed count and, for enumerations, a defined value.
+    pub(crate) fn check(&self, value: &Value) -> Result<(), ValueError> {
+        let ty = value.ty();
+        if !ty.is_some_and(|ty| self.types().contains(&ty)) {
+            return Err(ValueError::WrongType { found: ty });
+        }
+        let count = u32::try_from(value.count()).unwrap_or(u32::MAX);
+        if !self.count().allows(count) {
+            return Err(ValueError::CountNotAllowed {
+                found: value.count(),
+            });
+        }
+        if self.values().next().is_some() {
+            let raw = match value {
+                Value::Short(v) => v.first().copied(),
+                Value::Byte(v) | Value::Undefined(v) => v.first().copied().map(u16::from),
+                _ => None,
+            };
+            if raw.is_some_and(|raw| self.describe(raw).is_none()) {
+                return Err(ValueError::OutOfRange);
+            }
+        }
+        if let Value::Utf8(_) = value
+            && value.text().is_none()
+        {
+            return Err(ValueError::InvalidText);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
+
+    #[test]
+    fn versions_parse_and_compare_as_decimals() {
+        let parse = |s: &str| Version::from_digits(s.as_bytes());
+        assert_eq!(parse("0232"), Some(Version::new(2, 32)));
+        assert_eq!(parse("0230"), Some(Version::new(2, 30)));
+        assert_eq!(parse("0300"), Some(Version::new(3, 0)));
+        assert_eq!(parse("0310"), Some(Version::new(3, 10)));
+        assert_eq!(parse("0310\0"), Some(Version::new(3, 10)));
+        assert_eq!(parse("030"), None);
+        assert_eq!(parse("03a0"), None);
+        assert!(parse("0221") < parse("0230"));
+        assert!(parse("0230") < parse("0231"));
+        assert!(parse("0232") < parse("0300"));
+    }
 
     #[test]
     fn table_is_sorted_and_unique() {
@@ -529,5 +770,28 @@ mod tests {
             Tag::GPS_ALTITUDE_REF.info().and_then(|i| i.describe(1)),
             Some("Negative ellipsoidal height (below the ellipsoidal surface)")
         );
+    }
+
+    #[test]
+    fn tags_parse_from_names() {
+        assert_eq!("Orientation".parse::<Tag>(), Ok(Tag::ORIENTATION));
+        assert_eq!("NoSuchTag".parse::<Tag>(), Err(UnknownTag));
+        assert_eq!(UnknownTag.to_string(), "unknown tag name");
+    }
+
+    #[test]
+    fn versions_display_as_decimals() {
+        for (version, shown) in [
+            (Version::new(2, 30), "2.3"),
+            (Version::new(2, 32), "2.32"),
+            (Version::new(3, 0), "3.0"),
+            (Version::new(3, 10), "3.1"),
+            (Version::new(2, 1), "2.01"),
+            // Out of range: the raw minor, not a misleading decimal.
+            (Version::new(2, 100), "2.100"),
+            (Version::new(2, 255), "2.255"),
+        ] {
+            assert_eq!(version.to_string(), shown);
+        }
     }
 }

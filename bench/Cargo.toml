@@ -1,0 +1,33 @@
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Benchmarks of exifkit against kamadak-exif and little_exif; see README.md."
+
+[dependencies]
+exifkit = { path = ".." }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+kamadak-exif = "0.6"
+little_exif = "0.6"
+
+# One target per operation: `cargo bench -p bench --bench read`.
+[[bench]]
+name = "read"
+harness = false
+
+[[bench]]
+name = "edit"
+harness = false
+
+[[bench]]
+name = "encode"
+harness = false
+
+[[bench]]
+name = "remove"
+harness = false
+
+[[bench]]
+name = "display"
+harness = false

@@ -33,6 +33,22 @@ pub enum IfdKind {
     SubIfd(u16),
 }
 
+/// The IFD's name: `IFD0`, `IFD1`, `IFD2` and on for the chain, `Exif IFD`,
+/// `GPS IFD`, `Interoperability IFD`, and `SubIFD 0` and on.
+impl fmt::Display for IfdKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Primary => f.write_str("IFD0"),
+            Self::Thumbnail => f.write_str("IFD1"),
+            Self::Chain(n) => write!(f, "IFD{n}"),
+            Self::Exif => f.write_str("Exif IFD"),
+            Self::Gps => f.write_str("GPS IFD"),
+            Self::Interop => f.write_str("Interoperability IFD"),
+            Self::SubIfd(n) => write!(f, "SubIFD {n}"),
+        }
+    }
+}
+
 /// One entry of an IFD: a tag and its value, exactly as stored.
 ///
 /// Equality compares the tag and value, not where the value sat in the
@@ -42,9 +58,6 @@ pub enum IfdKind {
 pub struct Entry {
     pub(crate) tag: Tag,
     pub(crate) value: Value,
-    /// Offset of the value's data in the source block, if it was out of line.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) source: Option<u32>,
     /// Where the value sat in the source block: its data's range, inside
     /// the entry itself for an inline value. What identifies the entry to a
     /// strip, which removes it by the block it listed.
@@ -67,9 +80,18 @@ impl Entry {
         Self {
             tag,
             value,
-            source: None,
             at: None,
         }
+    }
+
+    /// Offset of the value's data in the source block, if it was out of
+    /// line: longer than the 4 bytes the entry itself holds.
+    pub(crate) fn source(&self) -> Option<u32> {
+        let at = self.at.as_ref()?;
+        if at.end.saturating_sub(at.start) <= 4 {
+            return None;
+        }
+        u32::try_from(at.start).ok()
     }
 
     /// Returns the tag.
@@ -84,6 +106,25 @@ impl Entry {
         &self.value
     }
 
+    /// The value for people to read: an enumerated value described
+    /// (`Rotate 90 CW`), a number in its [`Unit`](crate::tag::Unit)
+    /// (`1/250 s`, `f/7.1`, APEX values converted), anything else as
+    /// [`Value`] shows it.
+    ///
+    /// ```
+    /// use exifkit::ifd::Entry;
+    /// use exifkit::tag::Tag;
+    /// use exifkit::value::{Rational, Value};
+    ///
+    /// let entry = Entry::new(Tag::F_NUMBER, Value::Rational(vec![Rational::new(71, 10)]));
+    /// assert_eq!(entry.display_value().to_string(), "f/7.1");
+    /// assert_eq!(entry.to_string(), "FNumber: f/7.1");
+    /// ```
+    #[must_use]
+    pub const fn display_value(&self) -> DisplayValue<'_> {
+        DisplayValue(self)
+    }
+
     /// Consumes the entry, returning its value.
     #[must_use]
     pub fn into_value(self) -> Value {
@@ -92,16 +133,33 @@ impl Entry {
 }
 
 impl fmt::Display for Entry {
-    /// Formats as `Name: value`, describing enumerated values
-    /// (`Orientation: Rotate 90 CW`).
+    /// Formats as `Name: value`, the value as [`Entry::display_value`]
+    /// shows it: `Orientation: Rotate 90 CW`, `ExposureTime: 1/250 s`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(info) = self.tag.info()
-            && let Ok(raw) = u16::from_value(&self.value)
+        write!(f, "{}: {}", self.tag, self.display_value())
+    }
+}
+
+/// An entry's value for people to read; see [`Entry::display_value`].
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayValue<'a>(&'a Entry);
+
+impl fmt::Display for DisplayValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Entry { tag, value, .. } = self.0;
+        let info = tag.info();
+        if let Some(info) = info
+            && let Ok(raw) = u16::from_value(value)
             && let Some(desc) = info.describe(raw)
         {
-            return write!(f, "{}: {desc}", self.tag);
+            return f.write_str(desc);
         }
-        write!(f, "{}: {}", self.tag, self.value)
+        if let Some(unit) = info.and_then(|info| info.unit())
+            && let Some(result) = unit.write(*tag, value, f)
+        {
+            return result;
+        }
+        write!(f, "{value}")
     }
 }
 
@@ -263,6 +321,14 @@ impl Ifd {
             .and_then(|i| self.entries.get(i))
     }
 
+    /// Every copy of `tag`: the kept entry, then its duplicates in file
+    /// order.
+    pub(crate) fn copies(&self, tag: Tag) -> impl Iterator<Item = &Entry> {
+        self.entry(tag)
+            .into_iter()
+            .chain(self.duplicates.iter().filter(move |e| e.tag == tag))
+    }
+
     /// Returns the number of entries.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -357,7 +423,7 @@ impl Ifd {
 
 impl IfdKind {
     /// A stable order for IFD kinds that are not SubIFDs.
-    pub(crate) const fn rank(self) -> u8 {
+    pub(crate) const fn read_order(self) -> u8 {
         match self {
             Self::Primary => 0,
             Self::Exif => 1,
@@ -399,6 +465,20 @@ impl IfdKind {
             Self::Gps => Namespace::Gps,
             Self::Interop => Namespace::Interop,
             _ => Namespace::Main,
+        }
+    }
+
+    /// The kind of the IFD before this one in the IFD0 chain (IFD0, IFD1,
+    /// IFD2 and on), whose next-IFD offset leads here; `None` for IFD0 and
+    /// IFDs outside the chain. Pages are numbered from 2 (IFD0 and IFD1
+    /// have kinds of their own), so `Chain(0)` and `Chain(1)` are never
+    /// built; they map to `Chain(0)`, as the writer's tables always did.
+    pub(crate) fn prev_in_chain(self) -> Option<Self> {
+        match self {
+            Self::Thumbnail => Some(Self::Primary),
+            Self::Chain(2) => Some(Self::Thumbnail),
+            Self::Chain(n) => Some(Self::Chain(n.saturating_sub(1))),
+            _ => None,
         }
     }
 

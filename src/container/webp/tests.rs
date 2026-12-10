@@ -25,7 +25,10 @@ mod locate {
 
     fn find(data: &[u8]) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let found = locate(&mut Slice(data), &mut diagnostics).unwrap();
+        let found = WebP::open(&mut Slice(data))
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap()
+            .exif;
         (found, diagnostics)
     }
 
@@ -185,8 +188,10 @@ mod splice {
         lossless.pop();
         let out = splice(&webp(&[vp8x(0, 8, 8), lossless]), Some(TIFF)).unwrap();
         let mut diagnostics = Diagnostics::default();
-        let range = locate(&mut crate::container::Slice(&out), &mut diagnostics)
+        let range = WebP::open(&mut crate::container::Slice(&out))
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
             .unwrap()
+            .exif
             .unwrap();
         assert_eq!(&out[range.start as usize..range.end as usize], TIFF);
         assert_eq!(out.len() % 2, 0);

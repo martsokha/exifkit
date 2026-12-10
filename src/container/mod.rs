@@ -1,9 +1,10 @@
 //! Image containers: where the Exif and other metadata sit in each format.
 //!
 //! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
-//! [`xmp`] and [`icc_profile`] the other metadata as stored, and
-//! [`blocks()`] and [`strip`] list and remove every metadata block.
-//! [`remove_exif`] removes only the Exif data.
+//! [`xmp`] and [`icc_profile`] the other metadata as stored.
+//! [`blocks()`] and [`retain_blocks`] list and remove every metadata block
+//! of a JPEG, PNG or TIFF file; for WebP and JPEG XL they return
+//! [`Error::Unsupported`]. [`remove_exif`] removes only the Exif data.
 //!
 //! Each format implements one internal trait, so every function treats every
 //! format alike, and each format's walk works over an internal `Input`
@@ -22,13 +23,21 @@ pub(crate) mod jpeg;
 #[cfg(feature = "jxl")]
 pub(crate) mod jxl;
 mod pieces;
+#[cfg(feature = "png")]
+pub(crate) mod png;
 mod remove;
 #[cfg(feature = "tiff")]
 pub(crate) mod tiff;
+#[cfg(feature = "webp")]
+pub(crate) mod webp;
 
-pub use self::blocks::{Block, BlockKind, blocks, strip};
+use core::fmt;
+use core::ops::Range;
+
+pub use self::blocks::{Block, BlockKind, blocks, retain_blocks};
 #[cfg(feature = "std")]
-pub use self::blocks::{blocks_from, strip_stream};
+pub use self::blocks::{blocks_from, retain_blocks_stream};
+use self::dispatch::dispatch;
 #[cfg(feature = "jxl")]
 pub(crate) use self::exif::METADATA_LIMIT;
 pub use self::exif::exif;
@@ -37,6 +46,11 @@ pub use self::exif::exif_from;
 pub use self::extras::{icc_profile, xmp};
 #[cfg(feature = "std")]
 pub use self::extras::{icc_profile_from, xmp_from};
+#[cfg(feature = "container")]
+pub(crate) use self::input::InputExt;
+pub(crate) use self::input::{Input, Slice};
+#[cfg(feature = "std")]
+pub(crate) use self::input::{Skip, Stream};
 pub(crate) use self::pieces::Pieces;
 pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
@@ -46,22 +60,9 @@ pub use self::remove::remove_exif_stream;
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
 pub(crate) use self::remove::splice;
-#[cfg(feature = "png")]
-pub(crate) mod png;
-#[cfg(feature = "webp")]
-pub(crate) mod webp;
-
-use core::fmt;
-use core::ops::Range;
-
-use self::dispatch::dispatch;
-#[cfg(feature = "container")]
-pub(crate) use self::input::InputExt;
-pub(crate) use self::input::{Input, Slice};
-#[cfg(feature = "std")]
-pub(crate) use self::input::{Skip, Stream};
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
+use crate::read::ImageDataScan;
 
 /// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,9 +77,10 @@ pub enum Format {
     Png,
     /// WebP.
     WebP,
-    /// HEIF, HEIC or AVIF. Detected, not yet readable (milestone M3).
+    /// HEIF, HEIC or AVIF. Detected, but reported as unsupported until
+    /// issue #15.
     Heif,
-    /// JPEG XL. Detected, not yet readable (milestone M3).
+    /// JPEG XL, a bare codestream or the container.
     Jxl,
 }
 
@@ -95,64 +97,8 @@ impl fmt::Display for Format {
     }
 }
 
-/// How many leading bytes [`detect`] looks at to tell the formats apart.
+/// How many leading bytes [`Format::detect`] looks at to tell the formats apart.
 pub const DETECT_LEN: usize = 16;
-
-/// Detects the format from the first bytes of a file (16 are enough).
-#[must_use]
-pub fn detect(prefix: &[u8]) -> Option<Format> {
-    const HEIF_BRANDS: &[&[u8; 4]] = &[
-        b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis",
-    ];
-    match prefix {
-        [0xFF, 0xD8, 0xFF, ..] => Some(Format::Jpeg),
-        // TIFF, and raw formats with a TIFF structure under their own magic:
-        // Olympus ORF (IIRO, MMOR, IIRS) and Panasonic RW2 (IIU\0).
-        [b'I', b'I', 42, 0, ..]
-        | [b'M', b'M', 0, 42, ..]
-        | [b'I', b'I', b'R', b'O' | b'S', ..]
-        | [b'M', b'M', b'O', b'R', ..]
-        | [b'I', b'I', b'U', 0, ..] => Some(Format::Tiff),
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some(Format::Png),
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            _,
-            _,
-            _,
-            _,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-            ..,
-        ] => Some(Format::WebP),
-        [
-            0,
-            0,
-            0,
-            0x0C,
-            b'J',
-            b'X',
-            b'L',
-            b' ',
-            b'\r',
-            b'\n',
-            0x87,
-            b'\n',
-            ..,
-        ]
-        | [0xFF, 0x0A, ..] => Some(Format::Jxl),
-        [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
-            if HEIF_BRANDS.contains(&&[*a, *b, *c, *d]) =>
-        {
-            Some(Format::Heif)
-        }
-        _ => None,
-    }
-}
 
 /// How the Exif payload is stored in its container: raw, Brotli or hex text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,27 +129,89 @@ pub(crate) struct Located {
     pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
     pub(crate) encoding: Encoding,
+    /// Where else Exif may be, read if this payload turns out malformed: a
+    /// PNG's first Exif `Raw profile type APP1` beside the chosen
+    /// `Raw profile type exif`, whose header alone was checked.
+    #[cfg(feature = "png")]
+    pub(crate) fallback: Option<alloc::boxed::Box<png::Fallback>>,
 }
 
-/// Finds the Exif data in any [`Input`]. `scan_image_data` lets a JPEG
-/// walk go on past the scan (see [`ExifReader::scan_image_data`]); other
-/// formats ignore it.
-///
-/// [`ExifReader::scan_image_data`]: crate::ExifReader::scan_image_data
+/// Finds the Exif data in any [`Input`]. `scan` says whether a JPEG walk
+/// goes on past the scan (see [`ImageDataScan`]); other formats ignore it.
 pub(crate) fn locate_in(
     input: &mut impl Input,
     diagnostics: &mut Diagnostics,
-    scan_image_data: bool,
+    scan: ImageDataScan,
 ) -> Result<Located> {
-    Format::of(input)?.locate(input, diagnostics, scan_image_data)
+    let format = Format::of(input)?;
+    #[cfg(not(feature = "container"))]
+    let _ = (diagnostics, scan);
+    dispatch!(format, input, c => c.locate(diagnostics, scan))
 }
 
 impl Format {
+    /// Detects the format from the first bytes of a file (16 are enough).
+    #[must_use]
+    pub fn detect(prefix: &[u8]) -> Option<Self> {
+        const HEIF_BRANDS: &[&[u8; 4]] = &[
+            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif",
+            b"avis",
+        ];
+        match prefix {
+            [0xFF, 0xD8, 0xFF, ..] => Some(Self::Jpeg),
+            // TIFF, and raw formats with a TIFF structure under their own magic:
+            // Olympus ORF (IIRO, MMOR, IIRS) and Panasonic RW2 (IIU\0).
+            [b'I', b'I', 42, 0, ..]
+            | [b'M', b'M', 0, 42, ..]
+            | [b'I', b'I', b'R', b'O' | b'S', ..]
+            | [b'M', b'M', b'O', b'R', ..]
+            | [b'I', b'I', b'U', 0, ..] => Some(Self::Tiff),
+            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some(Self::Png),
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => Some(Self::WebP),
+            [
+                0,
+                0,
+                0,
+                0x0C,
+                b'J',
+                b'X',
+                b'L',
+                b' ',
+                b'\r',
+                b'\n',
+                0x87,
+                b'\n',
+                ..,
+            ]
+            | [0xFF, 0x0A, ..] => Some(Self::Jxl),
+            [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
+                if HEIF_BRANDS.contains(&&[*a, *b, *c, *d]) =>
+            {
+                Some(Self::Heif)
+            }
+            _ => None,
+        }
+    }
+
     /// Detects the format of any [`Input`] from its first bytes.
     pub(crate) fn of(input: &mut impl Input) -> Result<Self> {
         let mut prefix = [0u8; DETECT_LEN];
         if input.read_at(0, &mut prefix)? {
-            return detect(&prefix).ok_or(Error::UnknownFormat);
+            return Self::detect(&prefix).ok_or(Error::UnknownFormat);
         }
         // Short file: detect from what there is.
         let len = input.len()?.map_or(0, |n| usize::try_from(n).unwrap_or(0));
@@ -211,30 +219,21 @@ impl Format {
         if !input.read_at(0, &mut short)? {
             return Err(Error::UnknownFormat);
         }
-        detect(&short).ok_or(Error::UnknownFormat)
-    }
-
-    /// Finds the Exif data in an [`Input`] of this format.
-    fn locate(
-        self,
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-        scan_image_data: bool,
-    ) -> Result<Located> {
-        #[cfg(not(feature = "container"))]
-        let _ = (input, diagnostics, scan_image_data);
-        dispatch!(self, C => C::locate(input, diagnostics, scan_image_data))
+        Self::detect(&short).ok_or(Error::UnknownFormat)
     }
 }
 
 impl Located {
-    /// A payload stored as the TIFF block itself.
-    #[cfg(any(feature = "tiff", feature = "jpeg", feature = "webp"))]
-    const fn raw(format: Format, exif: Option<Range<u64>>) -> Self {
+    /// A file of `format` whose Exif payload, if it has one, is at `exif`,
+    /// stored as `encoding` says.
+    #[cfg(feature = "container")]
+    const fn new(format: Format, exif: Option<Range<u64>>, encoding: Encoding) -> Self {
         Self {
             format,
             exif,
-            encoding: Encoding::Raw,
+            encoding,
+            #[cfg(feature = "png")]
+            fallback: None,
         }
     }
 }
@@ -242,7 +241,13 @@ impl Located {
 impl Error {
     /// A structural error at `offset`: what the container walkers return
     /// when a file is too broken to rewrite safely.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "tiff",
+        feature = "jxl"
+    ))]
     pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Self {
         Self::Malformed { offset, reason }
     }
@@ -264,24 +269,36 @@ mod tests {
 
     #[test]
     fn detects_formats() {
-        assert_eq!(detect(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(Format::Jpeg));
-        assert_eq!(detect(b"II*\0\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"MM\0*\0\0\0\x08"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIRO\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"MMOR\0\0\0\x08"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIRS\x08\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"IIU\0\x18\0\0\0"), Some(Format::Tiff));
-        assert_eq!(detect(b"\x89PNG\r\n\x1a\n\0\0"), Some(Format::Png));
-        assert_eq!(detect(b"RIFF\0\0\0\0WEBPVP8X"), Some(Format::WebP));
-        assert_eq!(detect(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(Format::Heif));
-        assert_eq!(detect(b"\0\0\0\x1cftypavif\0\0\0\0"), Some(Format::Heif));
-        assert_eq!(detect(b"\0\0\0\x0cJXL \r\n\x87\n"), Some(Format::Jxl));
-        assert_eq!(detect(b"GIF89a"), None);
-        assert_eq!(detect(b""), None);
+        assert_eq!(
+            Format::detect(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(Format::Jpeg)
+        );
+        assert_eq!(Format::detect(b"II*\0\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"MM\0*\0\0\0\x08"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIRO\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"MMOR\0\0\0\x08"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIRS\x08\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"IIU\0\x18\0\0\0"), Some(Format::Tiff));
+        assert_eq!(Format::detect(b"\x89PNG\r\n\x1a\n\0\0"), Some(Format::Png));
+        assert_eq!(Format::detect(b"RIFF\0\0\0\0WEBPVP8X"), Some(Format::WebP));
+        assert_eq!(
+            Format::detect(b"\0\0\0\x18ftypheic\0\0\0\0"),
+            Some(Format::Heif)
+        );
+        assert_eq!(
+            Format::detect(b"\0\0\0\x1cftypavif\0\0\0\0"),
+            Some(Format::Heif)
+        );
+        assert_eq!(
+            Format::detect(b"\0\0\0\x0cJXL \r\n\x87\n"),
+            Some(Format::Jxl)
+        );
+        assert_eq!(Format::detect(b"GIF89a"), None);
+        assert_eq!(Format::detect(b""), None);
     }
 
     #[test]
-    fn heif_and_jxl_are_reported_as_unsupported() {
+    fn heif_is_unsupported_and_unknown_formats_are_refused() {
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
         assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
         assert!(matches!(exif(b"GIF89a......."), Err(Error::UnknownFormat)));

@@ -7,30 +7,16 @@
 //! Supports JPEG, TIFF (including DNG and other TIFF-based raw files), PNG and
 //! WebP. Build with `--all-features` to also read legacy PNG text chunks.
 
-use std::process::ExitCode;
-
+use anyhow::{Context, Result};
 use exifkit::ExifReader;
 use exifkit::ifd::IfdKind;
 
-fn main() -> ExitCode {
-    let Some(path) = std::env::args().nth(1) else {
-        eprintln!("usage: dump <file>");
-        return ExitCode::from(2);
-    };
-    let data = match std::fs::read(&path) {
-        Ok(data) => data,
-        Err(err) => {
-            eprintln!("{path}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let (exif, diagnostics) = match ExifReader::new().read(&data) {
-        Ok(read) => read,
-        Err(err) => {
-            eprintln!("{path}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+fn main() -> Result<()> {
+    let path = std::env::args().nth(1).context("usage: dump <file>")?;
+    let data = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
+    let (exif, diagnostics) = ExifReader::new()
+        .read(&data)
+        .with_context(|| format!("reading Exif from {path}"))?;
 
     let mut current: Option<IfdKind> = None;
     for (kind, entry) in exif.entries() {
@@ -49,5 +35,5 @@ fn main() -> ExitCode {
     for diagnostic in &diagnostics {
         println!("warning: {diagnostic}");
     }
-    ExitCode::SUCCESS
+    Ok(())
 }

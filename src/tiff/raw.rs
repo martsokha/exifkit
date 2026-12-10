@@ -1,7 +1,6 @@
 //! Zero-copy parsing of one IFD.
 
 use alloc::borrow::Cow;
-use core::fmt;
 
 use super::{Type, View};
 
@@ -120,7 +119,6 @@ pub(crate) struct RawEntry<'a> {
 
 /// Why an entry's value could not be read: unknown type, size or offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub(crate) enum DataError {
     /// The field type is unknown, so the data size cannot be computed.
     UnknownType(u16),
@@ -131,16 +129,6 @@ pub(crate) enum DataError {
         /// TIFF-relative offset the entry points to.
         offset: u32,
     },
-}
-
-impl fmt::Display for DataError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownType(id) => write!(f, "unknown field type {id}"),
-            Self::TooLarge => f.write_str("value size overflows"),
-            Self::OutOfBounds { offset } => write!(f, "value at offset {offset} is out of bounds"),
-        }
-    }
 }
 
 impl<'a> RawEntry<'a> {

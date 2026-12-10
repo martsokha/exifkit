@@ -23,7 +23,9 @@ pub(crate) mod locate {
 
     fn find(data: &[u8]) -> (Located, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let located = locate(&mut Slice(data), &mut diagnostics).unwrap();
+        let located = Png::open(&mut Slice(data))
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
         (located, diagnostics)
     }
 
@@ -118,6 +120,441 @@ pub(crate) mod locate {
         );
     }
 
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_xmp_app1_profile_does_not_hide_the_exif_one() {
+        // An APP1 profile holding XMP, then the Exif profile: the XMP is no
+        // Exif candidate, so the Exif one is read and is no duplicate.
+        let xmp = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n      4\n3c782f3e\n",
+        );
+        let exif = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n      14\n49492a00080000000000000000\n00\n",
+        );
+        let data = png(&[xmp.clone(), exif]);
+        let (located, diagnostics) = find(&data);
+        // The Exif chunk's data follows the signature, the XMP chunk and its
+        // own length and type.
+        let start = (8 + xmp.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(start));
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+        let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_exif_profile_takes_the_place_of_an_exif_app1_one() {
+        // Two Exif candidates: the one named Exif is read. The APP1 one is
+        // not decoded to tell whether it is a duplicate, so none is reported.
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n49492a0008000000\n",
+        );
+        let exif = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let (located, diagnostics) = find(&png(&[app1.clone(), exif]));
+        let start = (8 + app1.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(start));
+        assert!(!diagnostics.contains(DiagnosticKind::DuplicateExif));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_exif_profile_with_a_malformed_header_does_not_hide_an_app1_one() {
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n49492a0008000000\n",
+        );
+        let bad = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   eight\n49492a0008000000\n",
+        );
+        let data = png(&[app1, bad.clone()]);
+        let (located, _) = find(&data);
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
+        // Alone, it is still what the file has, and its error stands.
+        assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_app1_profile_is_read_when_the_chosen_exif_one_is_malformed() {
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n4d4d002a00000008\n",
+        );
+        // A good header, but its hex is not.
+        let bad = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\nzz492a0008000000\n",
+        );
+        let data = png(&[app1.clone(), bad.clone()]);
+        // `Raw profile type exif` comes first, its header alone checked.
+        let (located, _) = find(&data);
+        let bad_at = (8 + app1.len() + 8) as u64;
+        assert_eq!(located.exif.as_ref().map(|range| range.start), Some(bad_at));
+        let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::DuplicateExif && d.offset == Some(bad_at))
+        );
+        // Extracting the block from a slice gives way too, as from a stream.
+        let block = crate::container::exif(&data).unwrap().unwrap();
+        assert_eq!(&block[..], b"MM\0*\0\0\0\x08");
+        #[cfg(feature = "std")]
+        assert_eq!(
+            crate::container::exif_from(std::io::Cursor::new(&data))
+                .unwrap()
+                .as_deref(),
+            Some(&b"MM\0*\0\0\0\x08"[..])
+        );
+        // A good one keeps its place before the APP1 one.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let (exif, _) = crate::ExifReader::new().read(&png(&[app1, good])).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
+        // Alone, its error stands.
+        assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
+    }
+
+    /// An input whose reads in `failing` fail.
+    #[cfg(feature = "png-legacy")]
+    struct Failing<'a> {
+        data: &'a [u8],
+        failing: core::ops::Range<u64>,
+    }
+
+    #[cfg(feature = "png-legacy")]
+    impl crate::container::Input for Failing<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
+            let end = offset + buf.len() as u64;
+            if offset < self.failing.end && self.failing.start < end {
+                return Err(crate::Error::Unsupported {
+                    what: "a failing read",
+                });
+            }
+            Slice(self.data).read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> crate::error::Result<Option<u64>> {
+            Ok(Some(self.data.len() as u64))
+        }
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallback_that_cannot_be_told_does_not_fail_the_read() {
+        // A good named profile, then an APP1 one whose text cannot be read:
+        // it is only the fallback, so the named one is still read.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n4d4d002a00000008\n",
+        );
+        let data = png(&[good.clone(), app1.clone()]);
+        // Past the first 32 bytes, which the walk reads for the keyword.
+        let text = (8 + good.len() + 8 + 32) as u64;
+        let end = (8 + good.len() + app1.len() - 4) as u64;
+        let mut input = Failing {
+            data: &data,
+            failing: text..end,
+        };
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut input)
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        assert!(located.fallback.is_none());
+        // Alone, its error is the read's.
+        let data = png(core::slice::from_ref(&app1));
+        let mut input = Failing {
+            data: &data,
+            failing: (8 + 8 + 32)..(8 + app1.len() - 4) as u64,
+        };
+        assert!(
+            Png::open(&mut input)
+                .locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)
+                .is_err()
+        );
+    }
+
+    /// A `Raw profile type APP1` chunk holding `payload`, after `space`
+    /// spaces.
+    #[cfg(feature = "png-legacy")]
+    fn app1_profile(payload: &[u8], space: usize) -> Vec<u8> {
+        let mut text =
+            alloc::format!("Raw profile type APP1\0\nAPP1\n{}\n", payload.len()).into_bytes();
+        text.resize(text.len() + space, b' ');
+        for b in payload {
+            text.extend_from_slice(alloc::format!("{b:02x}").as_bytes());
+        }
+        text.push(b'\n');
+        chunk(b"tEXt", &text)
+    }
+
+    /// A `Raw profile type exif` chunk with a good header and bad hex.
+    #[cfg(feature = "png-legacy")]
+    fn bad_exif_profile() -> Vec<u8> {
+        chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\nzz492a0008000000\n",
+        )
+    }
+
+    #[cfg(feature = "png-legacy")]
+    const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn the_fallback_is_the_first_app1_profile_told_exif() {
+        // XMP first, then Exif: the Exif one stands in.
+        let data = png(&[
+            app1_profile(XMP, 0),
+            app1_profile(b"Exif\0\0MM\0*\0\0\0\x08", 0),
+            bad_exif_profile(),
+        ]);
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        // XMP alone: the named profile's error stands.
+        let data = png(&[app1_profile(XMP, 0), bad_exif_profile()]);
+        assert!(matches!(
+            crate::ExifReader::new().read(&data),
+            Err(crate::Error::Malformed { .. })
+        ));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallback_not_told_apart_stands_in_only_as_tiff() {
+        // Past a small budget, the APP1 profile is not told apart: it is
+        // the fallback, but its XMP is not TIFF, so the first error stands.
+        let data = png(&[app1_profile(XMP, 200), bad_exif_profile()]);
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 100)
+            .unwrap();
+        assert!(located.fallback.is_some());
+        let mut input = Slice(&data);
+        let read = located.read_tiff(
+            &mut input,
+            Some(data.len() as u64),
+            1 << 20,
+            1 << 20,
+            &mut diagnostics,
+        );
+        assert!(matches!(read, Err(crate::Error::Malformed { .. })));
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallbacks_crc_is_checked_when_it_is_read() {
+        let mut app1 = app1_profile(b"MM\0*\0\0\0\x08", 0);
+        let end = app1.len();
+        app1[end - 1] ^= 0xFF;
+        let data = png(&[app1, bad_exif_profile()]);
+        let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::CrcMismatch && d.offset == Some(8 + 8))
+        );
+        // Not read, it is not checked.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let mut app1 = app1_profile(b"MM\0*\0\0\0\x08", 0);
+        let end = app1.len();
+        app1[end - 1] ^= 0xFF;
+        let (_, diagnostics) = crate::ExifReader::new().read(&png(&[app1, good])).unwrap();
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::CrcMismatch)
+        );
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_spent_budget_reads_no_more_text() {
+        // Ten APP1 profiles of 3,000 bytes of text each: once the first has
+        // spent a budget of 1,000, the others' text is not read.
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 3000, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        let data = png(&alloc::vec![chunk(b"tEXt", &text); 10]);
+        let mut input = Counted {
+            data: &data,
+            read: 0,
+        };
+        let _ = Png::open(&mut input).blocks_with_cap(1000).unwrap();
+        assert!(input.read < 8 * 1024, "read {} bytes", input.read);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn an_app1_profile_past_the_probe_cap_is_taken() {
+        // Whitespace before the hex runs past the cap telling the kind
+        // reads: not known to be Exif, it is still the candidate, as a
+        // reader allowing more metadata could read it.
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 200, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        let data = png(&[chunk(b"tEXt", &text)]);
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 100)
+            .unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        // Within the cap, it is known.
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 1000)
+            .unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+    }
+
+    /// An input that counts the bytes read from it.
+    #[cfg(feature = "png-legacy")]
+    struct Counted<'a> {
+        data: &'a [u8],
+        read: usize,
+    }
+
+    #[cfg(feature = "png-legacy")]
+    impl crate::container::Input for Counted<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
+            self.read += buf.len();
+            Slice(self.data).read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> crate::error::Result<Option<u64>> {
+            Ok(Some(self.data.len() as u64))
+        }
+    }
+
+    /// A `Raw profile type exif` text chunk whose length line holds
+    /// `space` spaces, then `rest`.
+    #[cfg(feature = "png-legacy")]
+    fn spaced_profile(space: usize, rest: &[u8]) -> Vec<u8> {
+        let mut text = b"Raw profile type exif\0\nexif\n".to_vec();
+        text.resize(text.len() + space, b' ');
+        text.extend_from_slice(rest);
+        chunk(b"tEXt", &text)
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn raw_profiles_beside_an_exif_chunk_are_not_decoded() {
+        // Fifty profiles whose headers go bad only after 10,000 spaces: with
+        // an `eXIf` chunk, none is decoded, and each is a duplicate.
+        let mut chunks = alloc::vec![chunk(b"eXIf", TIFF)];
+        chunks.extend((0..50).map(|_| spaced_profile(10_000, b"x\n")));
+        let data = png(&chunks);
+        let mut input = Counted {
+            data: &data,
+            read: 0,
+        };
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut input)
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
+        assert_eq!(located.encoding, Encoding::Raw);
+        assert!(input.read < 16 * 1024, "read {} bytes", input.read);
+        let duplicates = diagnostics
+            .iter()
+            .filter(|d| d.kind == DiagnosticKind::DuplicateExif)
+            .count();
+        assert_eq!(duplicates, 50);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn raw_profiles_share_one_budget() {
+        // Three profiles found malformed after 400 spaces each, then a good
+        // one: with 1,000 bytes for all, the third runs out of the budget
+        // before it is found malformed, so it is taken, and the rest is not
+        // decoded.
+        let bad = spaced_profile(400, b"x\n");
+        let good = spaced_profile(3, b"8\n49492a0008000000\n");
+        let data = png(&[bad.clone(), bad.clone(), bad.clone(), good]);
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 1000)
+            .unwrap();
+        let third = (8 + 2 * bad.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(third));
+        // With a budget for all, the good one is.
+        let located = Png::open(&mut Slice(&data))
+            .locate_with_cap(&mut diagnostics, 2000)
+            .unwrap();
+        let fourth = (8 + 3 * bad.len() + 8) as u64;
+        assert_eq!(located.exif.map(|range| range.start), Some(fourth));
+    }
+
+    /// A PNG of ten `Raw profile type APP1` chunks holding Exif, each with
+    /// 300 spaces before its hex: some 330 bytes of text to tell each.
+    #[cfg(feature = "png-legacy")]
+    fn spaced_app1_profiles() -> Vec<u8> {
+        let mut text = b"Raw profile type APP1\0\nAPP1\n   8\n".to_vec();
+        text.resize(text.len() + 300, b' ');
+        text.extend_from_slice(b"49492a0008000000\n");
+        png(&alloc::vec![chunk(b"tEXt", &text); 10])
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn listing_blocks_shares_one_budget() {
+        // 1,000 bytes tell three; the rest, past the budget, are text.
+        let data = spaced_app1_profiles();
+        let kinds: Vec<_> = Png::open(&mut Slice(&data))
+            .blocks_with_cap(1000)
+            .unwrap()
+            .iter()
+            .map(|b| b.kind)
+            .collect();
+        let mut expected = alloc::vec![BlockKind::Exif; 3];
+        expected.extend([BlockKind::Text; 7]);
+        assert_eq!(kinds, expected);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn planning_shares_one_budget() {
+        // 1,000 bytes tell three; the fourth spends the budget, and the plan
+        // fails rather than keep a profile that may be Exif.
+        let data = spaced_app1_profiles();
+        assert!(matches!(
+            Png::open(&mut Slice(&data)).plan_with_cap(None, 1000),
+            Err(crate::Error::LimitExceeded(_))
+        ));
+        // A budget that tells all ten removes all ten.
+        let mut input = Slice(&data);
+        let out = Png::open(&mut input)
+            .plan_with_cap(None, 100_000)
+            .unwrap()
+            .to_vec(&mut input)
+            .unwrap();
+        let left = out
+            .windows(b"Raw profile type APP1".len())
+            .filter(|w| w == b"Raw profile type APP1")
+            .count();
+        assert_eq!(left, 0);
+    }
+
     #[test]
     fn exif_chunk_wins_over_raw_profile() {
         let text = chunk(
@@ -188,7 +625,9 @@ mod splice {
     }
 
     fn crcs_valid(data: &[u8]) -> bool {
-        let (spans, _) = spans(&mut Slice(data), data.len() as u64).unwrap();
+        let (spans, _) = Png::open(&mut Slice(data))
+            .spans(data.len() as u64)
+            .unwrap();
         spans.iter().all(|s| {
             let (start, end) = (s.start as usize, s.end as usize);
             let body = &data[start + 4..end - 4];
@@ -235,13 +674,11 @@ mod splice {
         assert_eq!(splice(&original, None).unwrap(), png(&[comment, idat]));
         let mut diagnostics = Diagnostics::default();
         assert!(
-            locate(
-                &mut Slice(&splice(&original, None).unwrap()),
-                &mut diagnostics
-            )
-            .unwrap()
-            .exif
-            .is_none()
+            Png::open(&mut Slice(&splice(&original, None).unwrap()))
+                .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+                .unwrap()
+                .exif
+                .is_none()
         );
     }
 
@@ -370,7 +807,7 @@ mod blocks {
 
     use crate::container::blocks::tests::*;
     use crate::container::png::crc32;
-    use crate::container::{BlockKind, blocks, strip};
+    use crate::container::{BlockKind, blocks, retain_blocks};
 
     fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
@@ -427,14 +864,14 @@ mod blocks {
                 Trailer
             ]
         );
-        let (out, removed) = strip(&data, rendering).unwrap();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
         assert_eq!(
             kinds(&removed),
             [Exif, Xmp, Text, app1, Time, PngChunk(*b"vpAg"), Trailer]
         );
         assert_clean(&out, rendering);
         assert!(out.ends_with(&chunk(b"IEND", &[])));
-        let (out, _) = strip(&data, with_exif).unwrap();
+        let (out, _) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&blocks(&out).unwrap()), [PngChunk(*b"gAMA"), Exif]);
     }
 }
@@ -562,9 +999,8 @@ mod peek {
         let first = |stored: &[u8], compressed: bool| {
             let mut input = crate::container::Slice(stored);
             let len = stored.len() as u64;
-            let mut profile =
-                super::super::profile::Profile::open(&mut input, 0..len, compressed, 1 << 20)
-                    .unwrap();
+            let mut probe = super::super::Probe::new(&mut input, 1 << 20);
+            let mut profile = probe.profile(0..len, compressed).unwrap();
             (0..10)
                 .map(|_| profile.next().unwrap().unwrap())
                 .collect::<Vec<u8>>()

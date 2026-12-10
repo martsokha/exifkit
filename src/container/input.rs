@@ -72,6 +72,45 @@ pub(crate) trait InputExt: Input {
         let mut buf = [0u8; N];
         Ok(self.read_at(offset, &mut buf)?.then_some(buf))
     }
+
+    /// The first bytes of `range`, as many as fit in `buf` (fewer if the
+    /// range is shorter), read into it. `None` if the input ends first.
+    #[cfg(any(feature = "jpeg", feature = "png"))]
+    fn head<'b>(
+        &mut self,
+        range: core::ops::Range<u64>,
+        buf: &'b mut [u8],
+    ) -> Result<Option<&'b [u8]>> {
+        let available = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0);
+        let head = buf.get_mut(..available.min(buf.len())).unwrap_or_default();
+        Ok(self.read_at(range.start, head)?.then_some(&*head))
+    }
+
+    /// Where the first byte in `range` that `matches` accepts is, read in
+    /// small steps so a range of any length is searched in bounded memory.
+    /// `None` if there is none, or the input ends first.
+    #[cfg(any(feature = "jpeg", feature = "png"))]
+    fn find_in(
+        &mut self,
+        range: core::ops::Range<u64>,
+        mut matches: impl FnMut(u8) -> bool,
+    ) -> Result<Option<u64>> {
+        const STEP: u64 = 256;
+        let mut buf = [0u8; STEP as usize];
+        let mut at = range.start;
+        while at < range.end {
+            let n = usize::try_from(range.end.saturating_sub(at).min(STEP)).unwrap_or(0);
+            let step = buf.get_mut(..n).unwrap_or_default();
+            if !self.read_at(at, step)? {
+                return Ok(None);
+            }
+            if let Some(found) = step.iter().position(|&b| matches(b)) {
+                return Ok(Some(at.saturating_add(u64::try_from(found).unwrap_or(0))));
+            }
+            at = at.saturating_add(STEP);
+        }
+        Ok(None)
+    }
 }
 
 impl<I: Input + ?Sized> InputExt for I {}

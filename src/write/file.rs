@@ -45,7 +45,7 @@ impl ExifWriter<'_> {
     pub fn write(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>> {
         let mut input = Slice(original);
         let format = Format::of(&mut input)?;
-        let pieces: Pieces = dispatch!(format, C => C::write(exif, &mut input, self))?;
+        let pieces: Pieces = dispatch!(format, &mut input, c => c.write(exif, self))?;
         #[cfg(feature = "tiff")]
         if pieces.reads_source() {
             return pieces.to_vec(&mut Slice(self.source.unwrap_or_default()));
@@ -113,7 +113,7 @@ impl ExifWriter<'_> {
     {
         let mut input = crate::container::Stream(src);
         let format = Format::of(&mut input)?;
-        let pieces: Pieces = dispatch!(format, C => C::write(exif, &mut input, self))?;
+        let pieces: Pieces = dispatch!(format, &mut input, c => c.write(exif, self))?;
         let mut sink = |bytes: &[u8]| Ok(dst.write_all(bytes)?);
         #[cfg(feature = "tiff")]
         if pieces.reads_source() {

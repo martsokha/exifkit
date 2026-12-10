@@ -7,8 +7,8 @@ use core::ops::Range;
 
 use crate::Limits;
 use crate::container::{Input, InputExt, Slice};
-use crate::diagnostic::Limit;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::limits::check_metadata_len;
 
 /// Most bytes a payload may decode to: [`Limits::max_metadata`](field@Limits::max_metadata)'s default.
 const LIMIT: usize = Limits::DEFAULT.max_metadata;
@@ -56,14 +56,23 @@ impl Payload {
         }
     }
 
+    /// The payload's bytes in `data`: borrowed if they are stored as is,
+    /// else decoded, up to [`LIMIT`] bytes.
+    pub(crate) fn read_slice(self, data: &[u8]) -> Result<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.stored_as_is(data) {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        self.decode(&mut Slice(data)).map(Cow::Owned)
+    }
+
     /// Reads and decodes the payload, up to [`LIMIT`] bytes.
-    fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
+    pub(crate) fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
         match self {
             Self::Plain(ranges) => {
                 let total = ranges.iter().fold(0u64, |sum, r| {
                     sum.saturating_add(r.end.saturating_sub(r.start))
                 });
-                check(total, LIMIT)?;
+                check_metadata_len(total, LIMIT)?;
                 let mut out = Vec::new();
                 for range in ranges {
                     out.extend(input.read_range(range)?);
@@ -81,7 +90,7 @@ impl Payload {
                 #[cfg(not(feature = "inflate"))]
                 {
                     let _ = range;
-                    Err(Error::Unsupported { what })
+                    Err(crate::error::Error::Unsupported { what })
                 }
             }
             // Decompressed as it is read, output capped at LIMIT.
@@ -98,40 +107,8 @@ impl Payload {
     }
 }
 
-/// A found payload, from a file held in memory: borrowed when it is stored
-/// as is in one range.
-pub(crate) fn from_slice(data: &[u8], payload: Option<Payload>) -> Result<Option<Cow<'_, [u8]>>> {
-    let Some(payload) = payload else {
-        return Ok(None);
-    };
-    if let Some(bytes) = payload.stored_as_is(data) {
-        return Ok(Some(Cow::Borrowed(bytes)));
-    }
-    payload
-        .decode(&mut Slice(data))
-        .map(|bytes| Some(Cow::Owned(bytes)))
-}
-
-/// A found payload, read from any [`Input`].
-#[cfg(feature = "std")]
-pub(crate) fn from_input(
-    input: &mut impl Input,
-    payload: Option<Payload>,
-) -> Result<Option<Vec<u8>>> {
-    payload.map(|payload| payload.decode(input)).transpose()
-}
-
-/// The bytes in `range`, borrowed from a slice, refusing more than `max`.
 #[cfg(any(feature = "inflate", feature = "png-legacy"))]
 fn read(input: &mut impl Input, range: Range<u64>, max: usize) -> Result<Cow<'_, [u8]>> {
-    check(range.end.saturating_sub(range.start), max)?;
+    check_metadata_len(range.end.saturating_sub(range.start), max)?;
     input.bytes(range)
-}
-
-/// Refuses a payload over `max` bytes.
-fn check(len: u64, max: usize) -> Result<()> {
-    if usize::try_from(len).map_or(true, |len| len > max) {
-        return Err(Error::LimitExceeded(Limit::Metadata));
-    }
-    Ok(())
 }

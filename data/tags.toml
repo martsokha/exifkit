@@ -3,6 +3,9 @@
 #
 # [[enum]] fields:
 #   name      Rust type name.
+#   part_of   { tag, field, bits }: the values of one field of a tag's value,
+#             not of a whole tag, 8 or 16 bits wide [16]. Gets no conversions
+#             from or to a tag's value.
 #   values    { value, variant, desc }. Every enum also gets `Other(u16)` for
 #             values the spec does not define, so `variant = "Other"` is reserved.
 #
@@ -16,6 +19,14 @@
 #   types     Allowed field types, preferred first: byte ascii short long rational
 #             sbyte undefined sshort slong srational float double ifd utf8
 #   count     An integer, "any", or a list of allowed counts. Strings count the NUL.
+#   layout    For UNDEFINED data holding numbers in the block's byte order, its
+#             structure, so a change of byte order converts them:
+#             shorts (every 2 bytes) | counted-pairs (a SHORT count n, then
+#             n pairs of SHORTs) | table (OECF, SFR: two SHORTs, column
+#             names, rationals) | cfa (two SHORTs, bytes) | exposure-times
+#             (seven rationals, SHORT-counted runs of rationals) | text (an
+#             8-byte character code, then UCS-2 if it is UNICODE before
+#             Exif 3.0, UTF-8 since)
 #   role      value | pointer | data-offset | data-length | maker-note | computed  [value]
 #   target    For role = "pointer": exif | gps | interop | sub-ifd
 #   origin    tiff | tiff-ep | exif | dng | adobe | microsoft | other  [exif]
@@ -25,6 +36,13 @@
 #             layout | image | capture | device | time | location | person
 #             | rights | description | embedded | vendor | structure
 #   personal  Can identify a person; removed by `Strip::PERSONAL`.   [false]
+#   rank      Annex H post-processing rank (Tables 64-67); see `Rank` in
+#             src/tag/mod.rs: update-0 | update-1 | freeze-0 | freeze-1 | freeze-2.
+#             Tags Annex H does not list have none.
+#   unit      What the numbers are in, for display; see `Unit` in src/tag/mod.rs:
+#             seconds | f-number | millimeters | meters | ev | degrees | celsius
+#             | percent | hectopascals | milligals | lens
+#             | apex-shutter-speed | apex-aperture (APEX values, shown converted)
 #   verified  false while a row still has to be checked against the CIPA PDF.  [true]
 #
 # Exif rows are checked against CIPA DC-008-2026 (Exif 3.1): types and counts
@@ -320,6 +338,47 @@ values = [
     { value = 3, variant = "CapturedWhenShooting", desc = "Composite image captured when shooting" },
 ]
 
+# The fields of LearningOptOutIn's sets (section 4.6.6.4.3) and of
+# DevelopmentType's two bytes (section 4.6.6.7.47, Figure 26).
+
+[[enum]]
+name = "LearningUsage"
+part_of = { tag = "LearningOptOutIn", field = "usage" }
+values = [
+    { value = 0, variant = "All", desc = "All / individual usage not specified" },
+    { value = 1, variant = "NonGenerativeTraining", desc = "Non-generative AI/ML training" },
+    { value = 2, variant = "GenerativeTraining", desc = "Generative AI/ML training" },
+    { value = 3, variant = "DataMining", desc = "Data mining" },
+    { value = 4, variant = "FoundationModelInput", desc = "Input to a foundation model (inference)" },
+]
+
+[[enum]]
+name = "LearningIntention"
+part_of = { tag = "LearningOptOutIn", field = "intention" }
+values = [
+    { value = 0, variant = "OptOut", desc = "Opt-out" },
+    { value = 1, variant = "OptIn", desc = "Opt-in" },
+    { value = 2, variant = "Unspecified", desc = "Unspecified" },
+]
+
+[[enum]]
+name = "DevelopmentCharacteristic"
+part_of = { tag = "DevelopmentType", field = "development characteristic (high byte)", bits = 8 }
+values = [
+    { value = 1, variant = "Faithful", desc = "Faithful reproduction of the captured scene" },
+    { value = 2, variant = "NotExtreme", desc = "Not identical to the captured scene, but no extreme difference" },
+    { value = 4, variant = "Extreme", desc = "Extreme difference from the captured scene" },
+]
+
+[[enum]]
+name = "DevelopmentDifference"
+part_of = { tag = "DevelopmentType", field = "difference from the factory default (low byte)", bits = 8 }
+values = [
+    { value = 1, variant = "FactoryDefault", desc = "Not different from the factory default" },
+    { value = 2, variant = "Different", desc = "Different from the factory default" },
+    { value = 4, variant = "Unknown", desc = "Unknown" },
+]
+
 # ---------------------------------------------------------------------------
 # IFD0 / IFD1 (TIFF tags and other tags placed there)
 # ---------------------------------------------------------------------------
@@ -339,6 +398,7 @@ types = ["long", "short"]
 count = 1
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "ImageLength"
@@ -348,6 +408,7 @@ types = ["long", "short"]
 count = 1
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "BitsPerSample"
@@ -356,6 +417,7 @@ types = ["short"]
 count = "any"
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "Compression"
@@ -365,6 +427,7 @@ count = 1
 origin = "tiff"
 enum = "Compression"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "PhotometricInterpretation"
@@ -374,6 +437,7 @@ count = 1
 origin = "tiff"
 enum = "PhotometricInterpretation"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "DocumentName"
@@ -390,6 +454,7 @@ types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
 category = "description"
+rank = "update-1"
 
 [[tag]]
 name = "Make"
@@ -398,6 +463,7 @@ types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
 category = "device"
+rank = "freeze-1"
 
 [[tag]]
 name = "Model"
@@ -406,6 +472,7 @@ types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
 category = "device"
+rank = "freeze-1"
 
 [[tag]]
 name = "StripOffsets"
@@ -415,6 +482,7 @@ count = "any"
 role = "data-offset"
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "Orientation"
@@ -424,6 +492,7 @@ count = 1
 origin = "tiff"
 enum = "Orientation"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "SamplesPerPixel"
@@ -432,6 +501,7 @@ types = ["short"]
 count = 1
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "RowsPerStrip"
@@ -440,6 +510,7 @@ types = ["long", "short"]
 count = 1
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "StripByteCounts"
@@ -449,6 +520,7 @@ count = "any"
 role = "data-length"
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "XResolution"
@@ -457,6 +529,7 @@ types = ["rational"]
 count = 1
 origin = "tiff"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "YResolution"
@@ -465,6 +538,7 @@ types = ["rational"]
 count = 1
 origin = "tiff"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "PlanarConfiguration"
@@ -474,6 +548,7 @@ count = 1
 origin = "tiff"
 enum = "PlanarConfiguration"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "ResolutionUnit"
@@ -483,6 +558,7 @@ count = 1
 origin = "tiff"
 enum = "ResolutionUnit"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "TransferFunction"
@@ -491,6 +567,7 @@ types = ["short"]
 count = 768
 origin = "tiff"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "Software"
@@ -499,6 +576,7 @@ types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
 category = "device"
+rank = "update-1"
 
 [[tag]]
 name = "DateTime"
@@ -508,6 +586,7 @@ types = ["ascii"]
 count = 20
 origin = "tiff"
 category = "time"
+rank = "update-0"
 
 [[tag]]
 name = "Artist"
@@ -517,6 +596,7 @@ count = "any"
 origin = "tiff"
 category = "person"
 personal = true
+rank = "update-1"
 
 [[tag]]
 name = "HostComputer"
@@ -534,6 +614,7 @@ types = ["rational"]
 count = 2
 origin = "tiff"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "PrimaryChromaticities"
@@ -542,6 +623,7 @@ types = ["rational"]
 count = 6
 origin = "tiff"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "ColorMap"
@@ -794,6 +876,7 @@ count = 1
 role = "data-offset"
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "JPEGInterchangeFormatLength"
@@ -806,6 +889,7 @@ count = 1
 role = "data-length"
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "YCbCrCoefficients"
@@ -814,6 +898,7 @@ types = ["rational"]
 count = 3
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "YCbCrSubSampling"
@@ -822,6 +907,7 @@ types = ["short"]
 count = 2
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "YCbCrPositioning"
@@ -831,6 +917,7 @@ count = 1
 origin = "tiff"
 enum = "YCbCrPositioning"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "ReferenceBlackWhite"
@@ -839,6 +926,7 @@ types = ["rational"]
 count = 6
 origin = "tiff"
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "XMLPacket"
@@ -873,6 +961,7 @@ types = ["ascii", "utf8"]
 count = "any"
 origin = "tiff"
 category = "rights"
+rank = "update-1"
 
 [[tag]]
 name = "IPTCNAA"
@@ -894,6 +983,7 @@ count = 1
 role = "pointer"
 target = "exif"
 category = "structure"
+rank = "update-0"
 
 [[tag]]
 name = "InterColorProfile"
@@ -914,6 +1004,7 @@ count = 1
 role = "pointer"
 target = "gps"
 category = "structure"
+rank = "update-0"
 
 [[tag]]
 name = "XPTitle"
@@ -980,6 +1071,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "seconds"
+rank = "freeze-1"
 
 [[tag]]
 name = "FNumber"
@@ -988,6 +1081,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "f-number"
+rank = "freeze-1"
 
 [[tag]]
 name = "ExposureProgram"
@@ -997,6 +1092,7 @@ types = ["short"]
 count = 1
 enum = "ExposureProgram"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SpectralSensitivity"
@@ -1005,6 +1101,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "PhotographicSensitivity"
@@ -1014,6 +1111,7 @@ ifd = "exif"
 types = ["short"]
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "OECF"
@@ -1022,8 +1120,10 @@ const = "OECF"
 id = 0x8828
 ifd = "exif"
 types = ["undefined"]
+layout = "table"
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SensitivityType"
@@ -1034,6 +1134,7 @@ count = 1
 since = "2.3"
 enum = "SensitivityType"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "StandardOutputSensitivity"
@@ -1043,6 +1144,7 @@ types = ["long"]
 count = 1
 since = "2.3"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "RecommendedExposureIndex"
@@ -1052,6 +1154,7 @@ types = ["long"]
 count = 1
 since = "2.3"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ISOSpeed"
@@ -1062,6 +1165,7 @@ types = ["long"]
 count = 1
 since = "2.3"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ISOSpeedLatitudeyyy"
@@ -1072,6 +1176,7 @@ types = ["long"]
 count = 1
 since = "2.3"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ISOSpeedLatitudezzz"
@@ -1082,6 +1187,7 @@ types = ["long"]
 count = 1
 since = "2.3"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ExifVersion"
@@ -1090,6 +1196,7 @@ ifd = "exif"
 types = ["undefined"]
 count = 4
 category = "structure"
+rank = "freeze-1"
 
 [[tag]]
 name = "DateTimeOriginal"
@@ -1098,6 +1205,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 20
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "DateTimeDigitized"
@@ -1107,6 +1215,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 20
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "OffsetTime"
@@ -1116,6 +1225,7 @@ types = ["ascii"]
 count = 7
 since = "2.31"
 category = "time"
+rank = "update-0"
 
 [[tag]]
 name = "OffsetTimeOriginal"
@@ -1125,6 +1235,7 @@ types = ["ascii"]
 count = 7
 since = "2.31"
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "OffsetTimeDigitized"
@@ -1134,6 +1245,7 @@ types = ["ascii"]
 count = 7
 since = "2.31"
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "ComponentsConfiguration"
@@ -1142,6 +1254,7 @@ ifd = "exif"
 types = ["undefined"]
 count = 4
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "CompressedBitsPerPixel"
@@ -1150,6 +1263,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "ShutterSpeedValue"
@@ -1158,6 +1272,8 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 category = "capture"
+unit = "apex-shutter-speed"
+rank = "freeze-1"
 
 [[tag]]
 name = "ApertureValue"
@@ -1166,6 +1282,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "apex-aperture"
+rank = "freeze-1"
 
 [[tag]]
 name = "BrightnessValue"
@@ -1174,6 +1292,8 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 category = "capture"
+unit = "ev"
+rank = "freeze-1"
 
 [[tag]]
 name = "ExposureBiasValue"
@@ -1183,6 +1303,8 @@ ifd = "exif"
 types = ["srational"]
 count = 1
 category = "capture"
+unit = "ev"
+rank = "freeze-1"
 
 [[tag]]
 name = "MaxApertureValue"
@@ -1191,6 +1313,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "apex-aperture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SubjectDistance"
@@ -1199,6 +1323,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "meters"
+rank = "freeze-1"
 
 [[tag]]
 name = "MeteringMode"
@@ -1208,6 +1334,7 @@ types = ["short"]
 count = 1
 enum = "MeteringMode"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "LightSource"
@@ -1217,6 +1344,7 @@ types = ["short"]
 count = 1
 enum = "LightSource"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "Flash"
@@ -1225,6 +1353,7 @@ ifd = "exif"
 types = ["short"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FocalLength"
@@ -1233,6 +1362,8 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+unit = "millimeters"
+rank = "freeze-1"
 
 [[tag]]
 name = "SubjectArea"
@@ -1241,6 +1372,7 @@ ifd = "exif"
 types = ["short"]
 count = [2, 3, 4]
 category = "capture"
+rank = "update-0"
 
 [[tag]]
 name = "MakerNote"
@@ -1250,23 +1382,28 @@ types = ["undefined"]
 count = "any"
 role = "maker-note"
 category = "vendor"
+rank = "freeze-1"
 
 [[tag]]
 name = "UserComment"
 id = 0x9286
 ifd = "exif"
 types = ["undefined"]
+layout = "text"
 count = "any"
 category = "description"
+rank = "update-1"
 
 [[tag]]
 name = "LearningOptOutIn"
 id = 0x9287
 ifd = "exif"
 types = ["undefined"]
+layout = "counted-pairs"
 count = "any"
 since = "3.1"
 category = "rights"
+rank = "update-1"
 
 [[tag]]
 name = "SubSecTime"
@@ -1275,6 +1412,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 category = "time"
+rank = "update-0"
 
 [[tag]]
 name = "SubSecTimeOriginal"
@@ -1283,6 +1421,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "SubSecTimeDigitized"
@@ -1291,6 +1430,7 @@ ifd = "exif"
 types = ["ascii"]
 count = "any"
 category = "time"
+rank = "freeze-2"
 
 [[tag]]
 name = "Temperature"
@@ -1301,6 +1441,8 @@ types = ["srational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "celsius"
+rank = "freeze-2"
 
 [[tag]]
 name = "Humidity"
@@ -1310,6 +1452,8 @@ types = ["rational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "percent"
+rank = "freeze-2"
 
 [[tag]]
 name = "Pressure"
@@ -1319,6 +1463,8 @@ types = ["rational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "hectopascals"
+rank = "freeze-2"
 
 [[tag]]
 name = "WaterDepth"
@@ -1328,6 +1474,8 @@ types = ["srational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "meters"
+rank = "freeze-2"
 
 [[tag]]
 name = "Acceleration"
@@ -1337,6 +1485,8 @@ types = ["rational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "milligals"
+rank = "freeze-2"
 
 [[tag]]
 name = "CameraElevationAngle"
@@ -1346,6 +1496,8 @@ types = ["srational"]
 count = 1
 since = "2.31"
 category = "capture"
+unit = "degrees"
+rank = "freeze-2"
 
 [[tag]]
 name = "FlashpixVersion"
@@ -1354,6 +1506,7 @@ ifd = "exif"
 types = ["undefined"]
 count = 4
 category = "structure"
+rank = "freeze-1"
 
 [[tag]]
 name = "ColorSpace"
@@ -1363,6 +1516,7 @@ types = ["short"]
 count = 1
 enum = "ColorSpace"
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "PixelXDimension"
@@ -1372,6 +1526,7 @@ ifd = "exif"
 types = ["long", "short"]
 count = 1
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "PixelYDimension"
@@ -1381,6 +1536,7 @@ ifd = "exif"
 types = ["long", "short"]
 count = 1
 category = "layout"
+rank = "update-0"
 
 [[tag]]
 name = "RelatedSoundFile"
@@ -1389,6 +1545,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 13
 category = "description"
+rank = "update-0"
 
 [[tag]]
 name = "InteroperabilityIFDPointer"
@@ -1401,6 +1558,7 @@ count = 1
 role = "pointer"
 target = "interop"
 category = "structure"
+rank = "update-0"
 
 [[tag]]
 name = "FlashEnergy"
@@ -1409,14 +1567,17 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SpatialFrequencyResponse"
 id = 0xA20C
 ifd = "exif"
 types = ["undefined"]
+layout = "table"
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FocalPlaneXResolution"
@@ -1425,6 +1586,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FocalPlaneYResolution"
@@ -1433,6 +1595,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FocalPlaneResolutionUnit"
@@ -1442,6 +1605,7 @@ types = ["short"]
 count = 1
 enum = "ResolutionUnit"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SubjectLocation"
@@ -1450,6 +1614,7 @@ ifd = "exif"
 types = ["short"]
 count = 2
 category = "capture"
+rank = "update-0"
 
 [[tag]]
 name = "ExposureIndex"
@@ -1458,6 +1623,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SensingMethod"
@@ -1467,6 +1633,7 @@ types = ["short"]
 count = 1
 enum = "SensingMethod"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FileSource"
@@ -1476,6 +1643,7 @@ types = ["undefined"]
 count = 1
 enum = "FileSource"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SceneType"
@@ -1485,6 +1653,7 @@ types = ["undefined"]
 count = 1
 enum = "SceneType"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "CFAPattern"
@@ -1492,8 +1661,10 @@ const = "CFA_PATTERN"
 id = 0xA302
 ifd = "exif"
 types = ["undefined"]
+layout = "cfa"
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "CustomRendered"
@@ -1503,6 +1674,7 @@ types = ["short"]
 count = 1
 enum = "CustomRendered"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ExposureMode"
@@ -1512,6 +1684,7 @@ types = ["short"]
 count = 1
 enum = "ExposureMode"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "WhiteBalance"
@@ -1521,6 +1694,7 @@ types = ["short"]
 count = 1
 enum = "WhiteBalance"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "DigitalZoomRatio"
@@ -1529,6 +1703,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "FocalLengthIn35mmFilm"
@@ -1539,6 +1714,8 @@ ifd = "exif"
 types = ["short"]
 count = 1
 category = "capture"
+unit = "millimeters"
+rank = "freeze-1"
 
 [[tag]]
 name = "SceneCaptureType"
@@ -1548,6 +1725,7 @@ types = ["short"]
 count = 1
 enum = "SceneCaptureType"
 category = "capture"
+rank = "freeze-1"
 
 # Table 18 lists RATIONAL; the definition (section 4.6.6.7.41) says SHORT. SHORT is right.
 [[tag]]
@@ -1558,6 +1736,7 @@ types = ["short"]
 count = 1
 enum = "GainControl"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "Contrast"
@@ -1567,6 +1746,7 @@ types = ["short"]
 count = 1
 enum = "Contrast"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "Saturation"
@@ -1576,6 +1756,7 @@ types = ["short"]
 count = 1
 enum = "Saturation"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "Sharpness"
@@ -1585,14 +1766,17 @@ types = ["short"]
 count = 1
 enum = "Sharpness"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "DeviceSettingDescription"
 id = 0xA40B
 ifd = "exif"
 types = ["undefined"]
+layout = "shorts"
 count = "any"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SubjectDistanceRange"
@@ -1602,6 +1786,7 @@ types = ["short"]
 count = 1
 enum = "SubjectDistanceRange"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "DevelopmentType"
@@ -1611,6 +1796,7 @@ types = ["short"]
 count = 1
 since = "3.1"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "DevelopmentTypeDescription"
@@ -1620,6 +1806,7 @@ types = ["utf8"]
 count = "any"
 since = "3.1"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "DistortionCorrection"
@@ -1630,6 +1817,7 @@ count = 1
 since = "3.1"
 enum = "Correction"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ChromaticAberrationCorrection"
@@ -1640,6 +1828,7 @@ count = 1
 since = "3.1"
 enum = "Correction"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ShadingCorrection"
@@ -1650,6 +1839,7 @@ count = 1
 since = "3.1"
 enum = "Correction"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "NoiseReduction"
@@ -1660,6 +1850,7 @@ count = 1
 since = "3.1"
 enum = "NoiseReduction"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "ImageUniqueID"
@@ -1669,6 +1860,7 @@ ifd = "exif"
 types = ["ascii"]
 count = 33
 category = "capture"
+rank = "freeze-0"
 
 [[tag]]
 name = "CameraOwnerName"
@@ -1680,6 +1872,7 @@ count = "any"
 since = "2.3"
 category = "person"
 personal = true
+rank = "freeze-2"
 
 [[tag]]
 name = "BodySerialNumber"
@@ -1691,6 +1884,7 @@ count = "any"
 since = "2.3"
 category = "device"
 personal = true
+rank = "freeze-1"
 
 [[tag]]
 name = "LensSpecification"
@@ -1701,6 +1895,8 @@ types = ["rational"]
 count = 4
 since = "2.3"
 category = "device"
+unit = "lens"
+rank = "freeze-2"
 
 [[tag]]
 name = "LensMake"
@@ -1710,6 +1906,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "2.3"
 category = "device"
+rank = "freeze-2"
 
 [[tag]]
 name = "LensModel"
@@ -1719,6 +1916,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "2.3"
 category = "device"
+rank = "freeze-2"
 
 [[tag]]
 name = "LensSerialNumber"
@@ -1729,6 +1927,7 @@ count = "any"
 since = "2.3"
 category = "device"
 personal = true
+rank = "freeze-2"
 
 [[tag]]
 name = "ImageTitle"
@@ -1738,6 +1937,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
 category = "description"
+rank = "update-1"
 
 [[tag]]
 name = "Photographer"
@@ -1748,6 +1948,7 @@ count = "any"
 since = "3.0"
 category = "person"
 personal = true
+rank = "freeze-2"
 
 [[tag]]
 name = "ImageEditor"
@@ -1758,6 +1959,7 @@ count = "any"
 since = "3.0"
 category = "person"
 personal = true
+rank = "update-1"
 
 [[tag]]
 name = "CameraFirmware"
@@ -1767,6 +1969,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
 category = "device"
+rank = "freeze-2"
 
 [[tag]]
 name = "RAWDevelopingSoftware"
@@ -1777,6 +1980,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
 category = "device"
+rank = "freeze-2"
 
 [[tag]]
 name = "ImageEditingSoftware"
@@ -1786,6 +1990,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
 category = "device"
+rank = "update-1"
 
 [[tag]]
 name = "MetadataEditingSoftware"
@@ -1795,6 +2000,7 @@ types = ["ascii", "utf8"]
 count = "any"
 since = "3.0"
 category = "device"
+rank = "update-1"
 
 [[tag]]
 name = "CompositeImage"
@@ -1805,6 +2011,7 @@ count = 1
 since = "2.32"
 enum = "CompositeImage"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SourceImageNumberOfCompositeImage"
@@ -1815,6 +2022,7 @@ types = ["short"]
 count = 2
 since = "2.32"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "SourceExposureTimesOfCompositeImage"
@@ -1822,9 +2030,11 @@ alias = "CompositeImageExposureTimes"
 id = 0xA462
 ifd = "exif"
 types = ["undefined"]
+layout = "exposure-times"
 count = "any"
 since = "2.32"
 category = "capture"
+rank = "freeze-1"
 
 [[tag]]
 name = "Gamma"
@@ -1833,6 +2043,7 @@ ifd = "exif"
 types = ["rational"]
 count = 1
 category = "image"
+rank = "update-0"
 
 [[tag]]
 name = "OffsetSchema"
@@ -1856,6 +2067,7 @@ id = 0x0000
 types = ["byte"]
 count = 4
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSLatitudeRef"
@@ -1864,6 +2076,7 @@ id = 0x0001
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSLatitude"
@@ -1872,6 +2085,7 @@ id = 0x0002
 types = ["rational"]
 count = 3
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSLongitudeRef"
@@ -1880,6 +2094,7 @@ id = 0x0003
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSLongitude"
@@ -1888,6 +2103,7 @@ id = 0x0004
 types = ["rational"]
 count = 3
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSAltitudeRef"
@@ -1898,6 +2114,7 @@ count = 1
 # Exif 3.0 redefined 0/1 as ellipsoidal height; before 3.0 they meant sea level.
 enum = "AltitudeRef"
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSAltitude"
@@ -1906,6 +2123,8 @@ id = 0x0006
 types = ["rational"]
 count = 1
 category = "location"
+unit = "meters"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSTimeStamp"
@@ -1914,6 +2133,7 @@ id = 0x0007
 types = ["rational"]
 count = 3
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSSatellites"
@@ -1922,6 +2142,7 @@ id = 0x0008
 types = ["ascii"]
 count = "any"
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSStatus"
@@ -1930,6 +2151,7 @@ id = 0x0009
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSMeasureMode"
@@ -1938,6 +2160,7 @@ id = 0x000A
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDOP"
@@ -1947,6 +2170,7 @@ id = 0x000B
 types = ["rational"]
 count = 1
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSSpeedRef"
@@ -1955,6 +2179,7 @@ id = 0x000C
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSSpeed"
@@ -1963,6 +2188,7 @@ id = 0x000D
 types = ["rational"]
 count = 1
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSTrackRef"
@@ -1971,6 +2197,7 @@ id = 0x000E
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSTrack"
@@ -1979,6 +2206,8 @@ id = 0x000F
 types = ["rational"]
 count = 1
 category = "location"
+unit = "degrees"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSImgDirectionRef"
@@ -1987,6 +2216,7 @@ id = 0x0010
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSImgDirection"
@@ -1995,6 +2225,8 @@ id = 0x0011
 types = ["rational"]
 count = 1
 category = "location"
+unit = "degrees"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSMapDatum"
@@ -2003,6 +2235,7 @@ id = 0x0012
 types = ["ascii"]
 count = "any"
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestLatitudeRef"
@@ -2011,6 +2244,7 @@ id = 0x0013
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestLatitude"
@@ -2019,6 +2253,7 @@ id = 0x0014
 types = ["rational"]
 count = 3
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestLongitudeRef"
@@ -2027,6 +2262,7 @@ id = 0x0015
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestLongitude"
@@ -2035,6 +2271,7 @@ id = 0x0016
 types = ["rational"]
 count = 3
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestBearingRef"
@@ -2043,6 +2280,7 @@ id = 0x0017
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestBearing"
@@ -2051,6 +2289,8 @@ id = 0x0018
 types = ["rational"]
 count = 1
 category = "location"
+unit = "degrees"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestDistanceRef"
@@ -2059,6 +2299,7 @@ id = 0x0019
 types = ["ascii"]
 count = 2
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDestDistance"
@@ -2067,22 +2308,27 @@ id = 0x001A
 types = ["rational"]
 count = 1
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSProcessingMethod"
 ns = "gps"
 id = 0x001B
 types = ["undefined"]
+layout = "text"
 count = "any"
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSAreaInformation"
 ns = "gps"
 id = 0x001C
 types = ["undefined"]
+layout = "text"
 count = "any"
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDateStamp"
@@ -2091,6 +2337,7 @@ id = 0x001D
 types = ["ascii"]
 count = 11
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSDifferential"
@@ -2099,6 +2346,7 @@ id = 0x001E
 types = ["short"]
 count = 1
 category = "location"
+rank = "freeze-2"
 
 [[tag]]
 name = "GPSHPositioningError"
@@ -2109,6 +2357,8 @@ types = ["rational"]
 count = 1
 since = "2.3"
 category = "location"
+unit = "meters"
+rank = "freeze-2"
 
 # ---------------------------------------------------------------------------
 # Interoperability IFD
@@ -2122,6 +2372,7 @@ id = 0x0001
 types = ["ascii"]
 count = "any"
 category = "structure"
+rank = "update-0"
 
 [[tag]]
 name = "InteroperabilityVersion"

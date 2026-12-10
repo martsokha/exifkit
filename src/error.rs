@@ -54,6 +54,10 @@ pub enum Error {
         /// What is wrong with the value.
         error: crate::value::ValueError,
     },
+    /// A value could not be read as the requested type: the error of a
+    /// typed getter such as [`Exif::get`](crate::Exif::get), converted so
+    /// `?` works in a function returning [`Result`].
+    Value(crate::value::ValueError),
     /// The encoded Exif block does not fit in the target container.
     TooLarge {
         /// Size of the encoded block, in bytes.
@@ -78,6 +82,7 @@ impl fmt::Display for Error {
             Self::LimitExceeded(limit) => write!(f, "limit exceeded: {limit}"),
             Self::InvalidEntry { tag, reason } => write!(f, "invalid entry {tag}: {reason}"),
             Self::InvalidValue { tag, error } => write!(f, "invalid value for {tag}: {error}"),
+            Self::Value(error) => write!(f, "invalid value: {error}"),
             Self::TooLarge { size, max } => {
                 write!(
                     f,
@@ -93,9 +98,15 @@ impl core::error::Error for Error {
         match self {
             #[cfg(feature = "std")]
             Self::Io(err) => Some(err),
-            Self::InvalidValue { error, .. } => Some(error),
+            Self::InvalidValue { error, .. } | Self::Value(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<crate::value::ValueError> for Error {
+    fn from(error: crate::value::ValueError) -> Self {
+        Self::Value(error)
     }
 }
 
@@ -103,5 +114,38 @@ impl core::error::Error for Error {
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use super::*;
+    use crate::Exif;
+    use crate::tag::Tag;
+    use crate::value::ValueError;
+
+    #[test]
+    fn a_getter_error_converts_with_question_mark() {
+        fn orientation(exif: &Exif) -> Result<Option<u16>> {
+            Ok(exif.get::<u16>(Tag::ORIENTATION)?)
+        }
+        let mut exif = Exif::new();
+        exif.set(Tag::ORIENTATION, 6u16).unwrap();
+        assert!(matches!(orientation(&exif), Ok(Some(6))));
+        // Two values, inserted unchecked: the getter refuses them.
+        exif.insert(crate::ifd::Entry::new(
+            Tag::ORIENTATION,
+            crate::value::Value::Short(alloc::vec![1, 2]),
+        ))
+        .unwrap();
+        let err = orientation(&exif).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Value(ValueError::WrongCount { found: 2 })
+        ));
+        assert!(core::error::Error::source(&err).is_some());
+        assert_eq!(err.to_string(), "invalid value: expected 1 value, found 2");
     }
 }

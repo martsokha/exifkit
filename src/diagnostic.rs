@@ -15,6 +15,7 @@ use crate::tiff::Type;
 /// How serious a [`Diagnostic`] is: whether data may be wrong or missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
@@ -58,6 +59,10 @@ pub enum DiagnosticKind {
     DuplicateTag,
     /// A UTF-8 value is not valid UTF-8.
     InvalidUtf8,
+    /// A value breaks a rule of its tag's definition (for example a
+    /// `LearningOptOutIn` whose first set is not for all usages). The value
+    /// is kept as stored.
+    InvalidValue,
     /// An IFD runs past the end of the data. The entries that fit are kept.
     Truncated,
     /// An IFD offset is out of bounds. The IFD is missing.
@@ -109,6 +114,7 @@ impl DiagnosticKind {
             | Self::UnsortedEntries
             | Self::DuplicateTag
             | Self::InvalidUtf8
+            | Self::InvalidValue
             | Self::DuplicateExif
             | Self::NonStandardExifHeader
             | Self::ExifAfterImageData
@@ -149,6 +155,7 @@ impl DiagnosticKind {
             Self::UnsortedEntries => "IFD entries not sorted",
             Self::DuplicateTag => "duplicate tag",
             Self::InvalidUtf8 => "invalid UTF-8",
+            Self::InvalidValue => "value breaks its tag's definition",
             Self::Truncated => "truncated IFD",
             Self::InvalidIfdOffset => "IFD offset out of bounds",
             Self::CorruptIfd => "corrupt IFD",
@@ -224,22 +231,30 @@ impl Diagnostic {
     }
 }
 
+/// The [`reason`](DiagnosticKind::reason), then any detail the kind holds:
+/// `unknown field type (13)`, `tag in unexpected IFD (expected GPS IFD)`.
+impl fmt::Display for DiagnosticKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())?;
+        match *self {
+            Self::UnknownType(id) => write!(f, " ({id})"),
+            Self::TypeMismatch { found } => write!(f, " ({found})"),
+            Self::CountMismatch { found } => write!(f, " ({found})"),
+            Self::MisplacedTag { expected } => write!(f, " (expected {expected})"),
+            Self::LimitExceeded(limit) => write!(f, " ({limit})"),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.kind.reason())?;
-        match self.kind {
-            DiagnosticKind::UnknownType(id) => write!(f, " ({id})")?,
-            DiagnosticKind::TypeMismatch { found } => write!(f, " ({found})")?,
-            DiagnosticKind::CountMismatch { found } => write!(f, " ({found})")?,
-            DiagnosticKind::MisplacedTag { expected } => write!(f, " (expected {expected:?})")?,
-            DiagnosticKind::LimitExceeded(limit) => write!(f, " ({limit})")?,
-            _ => {}
-        }
+        write!(f, "{}", self.kind)?;
         if let Some(tag) = self.tag {
             write!(f, ", tag {tag}")?;
         }
         if let Some(ifd) = self.ifd {
-            write!(f, ", in {ifd:?}")?;
+            write!(f, ", in {ifd}")?;
         }
         if let Some(offset) = self.offset {
             write!(f, ", at offset {offset}")?;
@@ -354,5 +369,51 @@ impl fmt::Display for Limit {
             Self::Alloc => "allocation budget",
             Self::Metadata => "metadata block size",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use super::*;
+
+    #[test]
+    fn ifd_kinds_display_their_names() {
+        for (kind, shown) in [
+            (IfdKind::Primary, "IFD0"),
+            (IfdKind::Thumbnail, "IFD1"),
+            (IfdKind::Chain(2), "IFD2"),
+            (IfdKind::Exif, "Exif IFD"),
+            (IfdKind::Gps, "GPS IFD"),
+            (IfdKind::Interop, "Interoperability IFD"),
+            (IfdKind::SubIfd(0), "SubIFD 0"),
+        ] {
+            assert_eq!(kind.to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn kinds_display_their_reason_and_detail() {
+        assert_eq!(DiagnosticKind::Cycle.to_string(), "IFD cycle");
+        assert_eq!(
+            DiagnosticKind::UnknownType(14).to_string(),
+            "unknown field type (14)"
+        );
+        assert_eq!(
+            DiagnosticKind::MisplacedTag {
+                expected: IfdKind::Gps
+            }
+            .to_string(),
+            "tag in unexpected IFD (expected GPS IFD)"
+        );
+        let diagnostic = Diagnostic::new(DiagnosticKind::TypeMismatch { found: Type::Long })
+            .for_tag(Tag::ORIENTATION)
+            .in_ifd(IfdKind::Exif)
+            .at(8u32);
+        assert_eq!(
+            diagnostic.to_string(),
+            "field type not allowed for tag (LONG), tag Orientation, in Exif IFD, at offset 8"
+        );
     }
 }

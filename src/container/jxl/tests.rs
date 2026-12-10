@@ -31,7 +31,9 @@ fn jxl(boxes: &[Vec<u8>]) -> Vec<u8> {
 
 fn find(data: &[u8]) -> (Located, Diagnostics) {
     let mut diagnostics = Diagnostics::default();
-    let located = locate(&mut Slice(data), &mut diagnostics).unwrap();
+    let located = Jxl::open(&mut Slice(data))
+        .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+        .unwrap();
     (located, diagnostics)
 }
 

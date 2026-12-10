@@ -526,7 +526,7 @@ fn diagnostics_display() {
     let text: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
     assert_eq!(
         text,
-        vec!["value out of bounds, tag Make, in Primary, at offset 10000"]
+        vec!["value out of bounds, tag Make, in IFD0, at offset 10000"]
     );
 }
 
@@ -783,4 +783,21 @@ fn a_repeated_thumbnail_offset_keeps_the_first() {
     assert!(diagnostics.contains(DiagnosticKind::DuplicateTag));
     let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
     assert_eq!(ifd1.duplicates().len(), 1);
+}
+
+#[test]
+fn an_invalid_learning_policy_is_reported_and_kept() {
+    // One set, but for usage 2: the first must be for all usages.
+    let payload = [1, 0, 2, 0, 1, 0];
+    let mut t = Tiff::new();
+    let at = t.blob(&payload);
+    let exif_ifd = t.ifd(&[(0x9287, UNDEFINED, 6, at)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
+    let data = t.root(ifd0);
+    let (exif, diagnostics) = read(&data);
+    assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidValue]);
+    assert_eq!(
+        exif.entry(Tag::LEARNING_OPT_OUT_IN).unwrap().value(),
+        &Value::Undefined(payload.to_vec())
+    );
 }

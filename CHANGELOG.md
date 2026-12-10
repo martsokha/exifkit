@@ -33,9 +33,11 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   of any one metadata block, stored or decoded (`max_metadata`, 64 MiB by
   default), so a hostile file cannot make memory use grow with its size.
 - JPEG: an Exif segment after the scan, or between the scans of a
-  progressive JPEG, is found and reported as `ExifAfterImageData`;
-  `ExifReader::scan_image_data(false)` reads only the headers before the
-  scan instead. (#13)
+  progressive JPEG, is found and reported as `ExifAfterImageData`.
+  `ExifReader::scan_image_data` takes an `ImageDataScan`: by default
+  (`WhenMissing`) the image data is read only when there is no Exif before
+  it, so a typical file is read from its headers alone; `Always` reports
+  every later segment, and `Never` reads only the headers. (#13, #16)
 - PNG: the `eXIf` chunk, and with `png-legacy` the ImageMagick "Raw profile
   type exif" text chunks. JPEG XL: the `Exif` box, and with `jxl-brob`
   Brotli-compressed `brob` boxes.
@@ -54,12 +56,50 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   rights, description, embedded, vendor, structure), and
   `TagInfo::is_personal` marks the tags that can identify a person. `TagInfo`
   is read through methods, so its representation can change. (#14)
+- Standard traits: `Tag` parses from its name (`FromStr`, `UnknownTag`);
+  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`;
+  `3.1`), and diagnostics name IFDs that way; `Type` converts from and to
+  its `u16` id, and `DevelopmentType` from and to its SHORT. `Version`'s
+  minor is in hundredths, as `ExifVersion` writes it (2.3 is
+  `Version::new(2, 30)`), so versions order as decimals.
+  `container::Format::detect` tells a file's format from its first bytes.
+  (#16)
 - Typed access: `Exif::get` through `FromValue`, and `Exif::set` through
   `IntoValue`, which picks the field type from the tag table and checks the
-  value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`.
+  value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`. A
+  getter's `ValueError` converts to `Error::Value`, so `?` works in a
+  function returning `exifkit::Result`. (#16)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude;
   `EncodedText` for `UserComment` and the GPS text tags; `Copyright`.
+  `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher (as
+  Exif 3.0 defines it; UTF-16 written by older tools is still read) and
+  UTF-16 below (`UnicodeForm`). `EncodedText::new` builds a value with
+  non-ASCII text as UTF-8; setting it, or non-ASCII text, on an
+  encoded-text tag with `Exif::set` raises the model to 3.0 (inserting the
+  value with `Exif::insert` does not). Raising a model across 3.0, by
+  `set`, by setting `ExifVersion` or by `merge`, rewrites its UTF-16
+  `UNICODE` text as UTF-8; text a NUL would cut short is refused.
+- Exif 3.1's typed values: `LearningPolicy` for `LearningOptOutIn`
+  (`LearningUsage`, `LearningIntention`), through
+  `Exif::learning_policy` and `set_learning_policy` since its SHORTs are
+  in the block's byte order, and `DevelopmentType`
+  (`DevelopmentCharacteristic`, `DevelopmentDifference`). A
+  `LearningOptOutIn` that breaks the spec's rules is reported as
+  `DiagnosticKind::InvalidValue` and kept. (#16)
+- Units: `TagInfo::unit` gives a tag's `Unit`, and `Entry::display_value`
+  (and so an entry's `Display`) shows its value in it (`ExposureTime: 1/250
+  s`, `FNumber: f/7.1`, `LensSpecification: 24-70 mm f/2.8`), APEX values
+  converted, and the values the spec reserves shown as what they mean
+  (`SubjectDistance: infinity`, `Humidity: unknown`). `value::apex`
+  converts APEX time and aperture values; `Exif::exposure_time` and
+  `Exif::f_number` fall back to them. (#16)
+- Exif Annex H: `TagInfo::rank` gives each tag its post-processing `Rank`
+  (Tables 64-67), and `Exif::prepare_for_metadata_edit` and
+  `prepare_for_image_edit` (with an `ImageEdit`) apply the rules after an
+  edit: the time of the last edit and the editing software are recorded,
+  and an image edit drops what describes the old pixels (dimensions,
+  subject area, thumbnail). (#16)
 - Editing: `Exif::insert`, `remove`, `ifd_mut`, `remove_ifd` and
   `set_thumbnail`; `Ifd::insert`, `remove`, `retain` and `clear_duplicates`.
   Tags the writer computes (pointers, data offsets, `OffsetSchema`) are
@@ -98,6 +138,13 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   an earlier tool unlinked but left behind: for redaction. It also loses
   vendor data that only the MakerNote's own offsets reach, so drop the
   MakerNote when redacting. (#25)
+- Writing in the other byte order (`ExifWriter::byte_order`,
+  `ByteOrder::opposite`), or merging from a model in it, converts the
+  numbers inside UNDEFINED values too: `LearningOptOutIn`, `OECF`,
+  `SpatialFrequencyResponse`, `CFAPattern`, `DeviceSettingDescription`,
+  `SourceExposureTimesOfCompositeImage`, and UCS-2 `UserComment`,
+  `GPSProcessingMethod` and `GPSAreaInformation`. A value that does not
+  follow its tag's layout is kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
 - A TIFF file is rewritten only from metadata read from it: a model from
@@ -113,13 +160,13 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `container::exif`, `xmp` and `icc_profile` return a file's Exif block, XMP
   packet and ICC profile.
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
-  and `container::strip` removes every block a predicate does not keep.
+  and `container::retain_blocks` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF
   without its thumbnail, Adobe, and the PNG color, transparency and animation
   chunks. A JPEG's MPF segments go with the images they index, or are
   updated when they stay; in a TIFF file only the rejected copy of a tag goes. (#14)
 - `container::remove_exif` removes only the Exif data.
-- Each has a stream version (`exif_from`, `blocks_from`, `strip_stream`, …)
+- Each has a stream version (`exif_from`, `blocks_from`, `retain_blocks_stream`, …)
   that reads only what the slice version would.
 
 #### Integrations
@@ -159,4 +206,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   every compared tag, every sample survives a write, bytes outside the Exif
   data are unchanged, and `exiftool -validate` reports no new warnings after
   an edit.
-- The `dump` example.
+- Examples: `dump`, `summary`, `edit`, `redact` and `shift_time`, with
+  `anyhow` for errors. (#16)
+- Benchmarks against kamadak-exif and little_exif (`bench/`): reading,
+  editing, encoding, removing and displaying Exif, on JPEG, TIFF, raw,
+  PNG, WebP and JPEG XL samples. (#16)

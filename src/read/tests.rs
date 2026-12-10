@@ -58,7 +58,7 @@ fn exif_after_the_scan_is_read_and_removed() {
     let (exif, diagnostics) = ExifReader::new().read(&data).unwrap();
     assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
     assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
-    let fast = ExifReader::new().scan_image_data(false);
+    let fast = ExifReader::new().scan_image_data(crate::ImageDataScan::Never);
     assert!(matches!(fast.read(&data), Err(Error::NoExif)));
     #[cfg(feature = "std")]
     {
@@ -497,4 +497,43 @@ fn a_prefixed_bare_block_is_capped_by_max_metadata() {
     assert!(fits.read(&block).is_ok());
     #[cfg(feature = "std")]
     assert!(fits.read_from(std::io::Cursor::new(&block)).is_ok());
+}
+
+#[test]
+#[cfg(all(feature = "jpeg", feature = "std"))]
+fn a_stream_is_measured_once_past_the_walk() {
+    /// A stream that counts the seeks to its end, which measure it.
+    struct Measured<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        ends: usize,
+    }
+    impl std::io::Read for Measured<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl std::io::Seek for Measured<'_> {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.ends += usize::from(matches!(to, std::io::SeekFrom::End(_)));
+            self.inner.seek(to)
+        }
+    }
+    let measured = |data| Measured {
+        inner: std::io::Cursor::new(data),
+        ends: 0,
+    };
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(TIFF);
+    let with = jpeg_with(&app1);
+    let without = jpeg_with(b"other");
+    for (data, budget) in [(&with, 1), (&without, 0)] {
+        // The walk's own, then one to detect the format and one for the
+        // budget of a block to read: none for a file without one.
+        let mut walk = container::Stream(measured(data));
+        let mut diagnostics = Diagnostics::default();
+        container::locate_in(&mut walk, &mut diagnostics, ImageDataScan::WhenMissing).unwrap();
+        let mut stream = measured(data);
+        let _ = ExifReader::new().read_from(&mut stream);
+        assert_eq!(stream.ends, walk.0.ends + 1 + budget, "{budget}");
+    }
 }

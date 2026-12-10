@@ -29,41 +29,45 @@ use crate::error::Error;
 use crate::error::Result;
 #[cfg(feature = "container")]
 use crate::exif::Exif;
-
-/// What every container format does. Each reads the input's length itself
-/// ([`InputExt::known_len`]) where it needs it.
 #[cfg(feature = "container")]
-pub(crate) trait Container {
+use crate::read::ImageDataScan;
+
+/// What every container format does, over the file it holds: built from
+/// the input by [`Container::open`], once per operation. Each reads the
+/// input's length itself ([`InputExt::known_len`]) where it needs it.
+#[cfg(feature = "container")]
+pub(crate) trait Container<'a, I: Input + 'a>: Sized {
+    /// The file behind `input`.
+    fn open(input: &'a mut I) -> Self;
+
+    /// The input the file is read from.
+    fn input(&mut self) -> &mut I;
+
     /// Where the Exif payload is, and how it is stored. Non-fatal problems
-    /// go to `diagnostics`. `scan_image_data` lets a JPEG walk go on past
+    /// go to `diagnostics`. `scan` says whether a JPEG walk goes on past
     /// the scan; other formats ignore it.
-    fn locate(
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-        scan_image_data: bool,
-    ) -> Result<Located>;
+    fn locate(&mut self, diagnostics: &mut Diagnostics, scan: ImageDataScan) -> Result<Located>;
 
     /// Plans the file with its Exif payload replaced by the TIFF block
     /// `tiff`, or removed when `tiff` is `None`.
-    fn plan(input: &mut impl Input, tiff: Option<&[u8]>) -> Result<Pieces>;
+    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces>;
 
     /// Plans the file with `exif` written into it. The default locates the
     /// old payload, builds the new block against it (so it is a minimal
     /// diff), and plans the splice.
-    fn write(exif: &Exif, input: &mut impl Input, options: &ExifWriter<'_>) -> Result<Pieces> {
-        let located = Self::locate(input, &mut Diagnostics::default(), true)?;
-        let tiff = options.block_for(exif, input, &located)?;
-        Self::plan(input, Some(&tiff))
+    fn write(&mut self, exif: &Exif, options: &ExifWriter<'_>) -> Result<Pieces> {
+        let located = self.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
+        let tiff = options.block_for(exif, self.input(), &located)?;
+        self.plan(Some(&tiff))
     }
 
     /// Plans the file without its Exif data.
-    fn remove_exif(input: &mut impl Input) -> Result<Pieces> {
-        Self::plan(input, None)
+    fn remove_exif(&mut self) -> Result<Pieces> {
+        self.plan(None)
     }
 
     /// Every metadata block, in file order.
-    fn blocks(input: &mut impl Input) -> Result<Vec<Block>> {
-        let _ = input;
+    fn blocks(&mut self) -> Result<Vec<Block>> {
         Err(Error::Unsupported {
             what: "listing the metadata blocks of this format (JPEG, PNG and TIFF only)",
         })
@@ -71,56 +75,61 @@ pub(crate) trait Container {
 
     /// Plans the file without the `removed` blocks, out of the `listed` ones
     /// [`Self::blocks`] gave. The default cuts them out byte for byte.
-    fn strip(input: &mut impl Input, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
-        Ok(super::blocks::cut(removed, input.known_len()?, Vec::new()))
+    fn remove_blocks(&mut self, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        Ok(Pieces::cut(removed, self.input().known_len()?, Vec::new()))
     }
 
     /// Where the XMP packet is.
-    fn xmp(input: &mut impl Input) -> Result<Option<Payload>>;
+    fn xmp(&mut self) -> Result<Option<Payload>>;
 
     /// Where the ICC profile is.
-    fn icc(input: &mut impl Input) -> Result<Option<Payload>>;
+    fn icc(&mut self) -> Result<Option<Payload>>;
 }
 
-/// Runs `$body` with `$container` naming the [`Container`] type of
-/// `$format`, or returns the error for a format this build cannot handle.
+/// Runs `$body` with `$container` bound to the [`Container`] of `$format`
+/// opened on `$input` (a `&mut` to an [`Input`]), or returns the error for
+/// a format this build cannot handle.
 macro_rules! dispatch {
-    ($format:expr, $container:ident => $body:expr) => {
+    ($format:expr, $input:expr, $container:ident => $body:expr) => {{
+        let input = $input;
         match $format {
             #[cfg(feature = "jpeg")]
             $crate::container::Format::Jpeg => {
                 use $crate::container::dispatch::Container as _;
-                type $container = $crate::container::jpeg::Jpeg;
+                let mut $container = $crate::container::jpeg::Jpeg::open(input);
                 $body
             }
             #[cfg(feature = "png")]
             $crate::container::Format::Png => {
                 use $crate::container::dispatch::Container as _;
-                type $container = $crate::container::png::Png;
+                let mut $container = $crate::container::png::Png::open(input);
                 $body
             }
             #[cfg(feature = "webp")]
             $crate::container::Format::WebP => {
                 use $crate::container::dispatch::Container as _;
-                type $container = $crate::container::webp::WebP;
+                let mut $container = $crate::container::webp::WebP::open(input);
                 $body
             }
             #[cfg(feature = "jxl")]
             $crate::container::Format::Jxl => {
                 use $crate::container::dispatch::Container as _;
-                type $container = $crate::container::jxl::Jxl;
+                let mut $container = $crate::container::jxl::Jxl::open(input);
                 $body
             }
             #[cfg(feature = "tiff")]
             $crate::container::Format::Tiff => {
                 use $crate::container::dispatch::Container as _;
-                type $container = $crate::container::tiff::Tiff;
+                let mut $container = $crate::container::tiff::Tiff::open(input);
                 $body
             }
             #[allow(unreachable_patterns, reason = "every format may be enabled")]
-            format => Err(format.unsupported()),
+            format => {
+                let _ = input;
+                Err(format.unsupported())
+            }
         }
-    };
+    }};
 }
 pub(crate) use dispatch;
 

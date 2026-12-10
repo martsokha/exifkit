@@ -176,7 +176,7 @@ fn moved_maker_note_records_offset_schema() {
 #[test]
 fn an_offset_schema_that_overflows_fails_encoded_len_too() {
     let (mut exif, _) = with_maker_note();
-    exif.offset_schema = Some(i32::MAX);
+    exif.layout.as_mut().unwrap().offset_schema = Some(i32::MAX);
     // New data before the MakerNote moves it forward, past what the schema
     // can record.
     exif.insert(Entry::new(
@@ -195,7 +195,9 @@ fn an_offset_schema_that_overflows_fails_encoded_len_too() {
 #[test]
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
-    exif.maker_note_offset = Some(4); // inside the header: cannot anchor there
+    // Inside the header: cannot anchor there.
+    let (_, range) = exif.layout.as_mut().unwrap().maker_note.as_mut().unwrap();
+    range.start = 4;
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
@@ -339,7 +341,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 #[test]
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
-    exif.offset_schema = Some(-12);
+    exif.layout.as_mut().unwrap().offset_schema = Some(-12);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
@@ -370,7 +372,7 @@ fn written_camera() -> (Vec<u8>, Exif) {
 fn unchanged_values_keep_their_offsets() {
     let (source, mut exif) = written_camera();
     let before: Vec<(Tag, Option<u32>)> =
-        exif.entries().map(|(_, e)| (e.tag(), e.source)).collect();
+        exif.entries().map(|(_, e)| (e.tag(), e.source())).collect();
     // Change one out-of-line value and add another, forcing new allocations.
     exif.insert(Entry::new(
         Tag::MAKE,
@@ -385,7 +387,7 @@ fn unchanged_values_keep_their_offsets() {
         if tag == Tag::MAKE || offset.is_none() {
             continue;
         }
-        let moved = after.entry(tag).and_then(|e| e.source);
+        let moved = after.entry(tag).and_then(|e| e.source());
         assert_eq!(moved, offset, "{tag} moved");
     }
     assert_eq!(after, exif);
@@ -428,19 +430,29 @@ fn dangling_data_references_are_dropped_with_the_source() {
 /// An Exif block: IFD0 with one inline Orientation, then IFD1 with
 /// `ifd1`'s LONG entries, then `tail`, which starts at [`tail_at`].
 fn block_with_ifd1(ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
-    let mut data = b"II*\0\x08\0\0\0".to_vec();
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&0x0112u16.to_le_bytes());
-    data.extend_from_slice(&3u16.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    data.extend_from_slice(&[1, 0, 0, 0]);
-    data.extend_from_slice(&26u32.to_le_bytes());
-    data.extend_from_slice(&u16::try_from(ifd1.len()).unwrap().to_le_bytes());
+    block_with_ifd1_in(ByteOrder::LittleEndian, ifd1, tail)
+}
+
+/// [`block_with_ifd1`] in `order`.
+fn block_with_ifd1_in(order: ByteOrder, ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
+    let mut data = match order {
+        ByteOrder::LittleEndian => b"II*\0".to_vec(),
+        ByteOrder::BigEndian => b"MM\0*".to_vec(),
+    };
+    order.put_u32(&mut data, 8);
+    order.put_u16(&mut data, 1);
+    order.put_u16(&mut data, 0x0112);
+    order.put_u16(&mut data, 3);
+    order.put_u32(&mut data, 1);
+    order.put_u16(&mut data, 1);
+    data.extend_from_slice(&[0, 0]);
+    order.put_u32(&mut data, 26);
+    order.put_u16(&mut data, u16::try_from(ifd1.len()).unwrap());
     for &(tag, value) in ifd1 {
-        data.extend_from_slice(&tag.to_le_bytes());
-        data.extend_from_slice(&4u16.to_le_bytes());
-        data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&value.to_le_bytes());
+        order.put_u16(&mut data, tag);
+        order.put_u16(&mut data, 4);
+        order.put_u32(&mut data, 1);
+        order.put_u32(&mut data, value);
     }
     data.extend_from_slice(&[0; 4]);
     assert_eq!(data.len(), tail_at(ifd1.len()));
@@ -637,6 +649,28 @@ fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
 }
 
 #[test]
+fn a_clean_write_refuses_a_thumbnail_overlapping_the_header() {
+    // IFD1 references from inside the header to the end. The header is
+    // written anew, so the entry would point into it.
+    let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
+    for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+        let source = block_with_ifd1_in(order, &[(0x0201, 4), (0x0202, len)], THUMB);
+        let (exif, _) = ExifReader::new()
+            .load_thumbnail(false)
+            .read(&source)
+            .unwrap();
+        let clean = ExifWriter::new().preserve_unreferenced(false);
+        assert!(
+            matches!(
+                clean.source(&source).encode(&exif),
+                Err(Error::Malformed { offset: 4, .. })
+            ),
+            "{order:?}"
+        );
+    }
+}
+
+#[test]
 fn a_thumbnail_past_the_end_is_freed_up_to_it() {
     // IFD1 says the thumbnail runs 11 bytes past the end of the block.
     let at = u32::try_from(tail_at(2)).unwrap();
@@ -785,7 +819,7 @@ mod files {
             counter.get()
         );
         counter.set(0);
-        let fast = ExifReader::new().scan_image_data(false);
+        let fast = ExifReader::new().scan_image_data(crate::ImageDataScan::Never);
         fast.read_from(stream()).unwrap();
         assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
 
@@ -926,4 +960,176 @@ mod files {
         let out = ExifWriter::new().source(&tiff).encode(&edited).unwrap();
         assert_eq!(ExifReader::new().read(&out).unwrap().0, edited);
     }
+}
+
+#[test]
+fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
+    use crate::tag::{LearningIntention, LearningUsage};
+    use crate::tiff::ByteOrder;
+    use crate::value::LearningPolicy;
+
+    let policy = LearningPolicy::new(LearningIntention::OptOut)
+        .with(LearningUsage::DataMining, LearningIntention::OptIn)
+        .unwrap();
+    let mut exif = camera();
+    exif.set_learning_policy(&policy).unwrap();
+    let ucs2 = |order: ByteOrder| {
+        let mut bytes = b"UNICODE\0".to_vec();
+        for unit in [u16::from(b'h'), u16::from(b'i')] {
+            order.put_u16(&mut bytes, unit);
+        }
+        Value::Undefined(bytes)
+    };
+    exif.set(Tag::USER_COMMENT, ucs2(exif.byte_order()))
+        .unwrap();
+    let swapped = exif.byte_order().opposite();
+    // Written in the other byte order, its SHORTs are converted (`read`
+    // also checks the reader finds the value valid).
+    let out = ExifWriter::new().byte_order(swapped).encode(&exif).unwrap();
+    let back = read(&out);
+    assert_eq!(back.byte_order(), swapped);
+    assert_eq!(back.learning_policy(), Ok(Some(policy.clone())));
+    // The policy is Exif 3.1, where UTF-16 text left over is rewritten,
+    // here as ASCII, rather than swapped.
+    assert_eq!(
+        back.entry(Tag::USER_COMMENT).unwrap().value(),
+        &Value::Undefined(b"ASCII\0\0\0hi".to_vec())
+    );
+    // Merged into a model of the other byte order, too.
+    let mut target = Exif::new();
+    assert_ne!(target.byte_order(), back.byte_order());
+    target.merge(&back, |_, _| true);
+    assert_eq!(target.learning_policy(), Ok(Some(policy)));
+}
+
+#[test]
+fn unicode_text_is_converted_only_when_it_is_utf16() {
+    use crate::tiff::ByteOrder;
+
+    let le_order = ByteOrder::LittleEndian;
+    let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
+    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    // Exif 3.0's UTF-8 "é" has no byte order; Exif 2.32's UTF-16 has.
+    let utf8 = Value::Undefined(b"UNICODE\0\xC3\xA9".to_vec());
+    let utf16 = |order: ByteOrder| {
+        let mut bytes = b"UNICODE\0".to_vec();
+        order.put_u16(&mut bytes, 0xE9);
+        Value::Undefined(bytes)
+    };
+    for (version, stored, swapped) in [
+        (&b"0300"[..], utf8.clone(), utf8),
+        (b"0232", utf16(le_order), utf16(le_order.opposite())),
+    ] {
+        let exif = exif_with(&[
+            (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
+            (Tag::USER_COMMENT, stored.clone()),
+        ]);
+        assert_eq!(exif.byte_order(), le_order);
+        assert_eq!(text(&exif), "é");
+        // Written in the other byte order.
+        let out = ExifWriter::new()
+            .byte_order(le_order.opposite())
+            .encode(&exif)
+            .unwrap();
+        let back = read(&out);
+        assert_eq!(comment(&back), swapped, "{version:?}");
+        assert_eq!(text(&back), "é", "{version:?}");
+        // Merged into a model of the other byte order.
+        let mut target = Exif::new();
+        assert_eq!(target.byte_order(), le_order);
+        target.merge(&back, |_, _| true);
+        assert_eq!(comment(&target), stored, "{version:?}");
+        assert_eq!(text(&target), "é", "{version:?}");
+    }
+}
+
+#[test]
+fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
+    use crate::tiff::ByteOrder;
+
+    // U+C3A9 as UTF-16 LE, left in a 3.0 model: swapped, its bytes would
+    // be UTF-8 "é".
+    let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".to_vec());
+    let exif = exif_with(&[
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::USER_COMMENT, stored.clone()),
+    ]);
+    assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
+    let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
+    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    assert_eq!(text(&exif), "\u{C3A9}");
+    // In the same order, it is written as it is.
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert_eq!(comment(&back), stored);
+    // In the other, as the UTF-8 it reads as.
+    let out = ExifWriter::new()
+        .byte_order(ByteOrder::BigEndian)
+        .encode(&exif)
+        .unwrap();
+    let back = read(&out);
+    assert_eq!(
+        comment(&back),
+        Value::Undefined("UNICODE\0\u{C3A9}".as_bytes().to_vec())
+    );
+    assert_eq!(text(&back), "\u{C3A9}");
+    // UTF-16 that does not decode whole (an odd byte left over) is written
+    // as it is, rather than lose that byte.
+    let odd = Value::Undefined(b"UNICODE\0\xFF\xFEA\0\xFF".to_vec());
+    let exif = exif_with(&[
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::USER_COMMENT, odd.clone()),
+    ]);
+    let out = ExifWriter::new()
+        .byte_order(ByteOrder::BigEndian)
+        .encode(&exif)
+        .unwrap();
+    assert_eq!(comment(&read(&out)), odd);
+}
+
+#[test]
+fn an_old_style_jpeg_page_keeps_its_jpeg() {
+    // An old-style TIFF page: IFD1's strip and its JPEG are the same bytes,
+    // the page's image data. The reader does not take it for a thumbnail.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap();
+    let ifd1 = [(0x0111, at), (0x0117, len), (0x0201, at), (0x0202, len)];
+    let source = block_with_ifd1(&ifd1, THUMB);
+    let drops: [fn(&mut Exif); 2] = [
+        |exif| {
+            exif.strip(Strip::THUMBNAIL);
+        },
+        |exif| exif.set_thumbnail(None),
+    ];
+    for (i, drop) in drops.into_iter().enumerate() {
+        let (mut exif, diagnostics) = ExifReader::new().read(&source).unwrap();
+        assert!(diagnostics.is_empty(), "{i}: {diagnostics:?}");
+        assert_eq!(exif.thumbnail(), None, "{i}");
+        let has_jpeg = |exif: &Exif| {
+            let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+            ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some()
+                && ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some()
+        };
+        assert!(has_jpeg(&exif), "{i}");
+        // Dropping the thumbnail keeps the page's data and what points at it.
+        drop(&mut exif);
+        assert!(has_jpeg(&exif), "{i}");
+        let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+        let back = read(&out);
+        let ifd1 = back.ifd(IfdKind::Thumbnail).unwrap();
+        let first = |tag| ifd1.entry(tag).unwrap().value().u32s().next().unwrap();
+        let start = first(Tag::STRIP_OFFSETS);
+        assert_eq!(first(Tag::JPEG_INTERCHANGE_FORMAT), start, "{i}");
+        let start = usize::try_from(start).unwrap();
+        assert_eq!(out.get(start..start + THUMB.len()), Some(THUMB), "{i}");
+    }
+    // A JPEG apart from the strip is a thumbnail, still extracted.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let strip = at + len;
+    let ifd1 = [(0x0111, strip), (0x0117, 4), (0x0201, at), (0x0202, len)];
+    let mut tail = THUMB.to_vec();
+    tail.extend_from_slice(b"PAGE");
+    let (exif, _) = ExifReader::new()
+        .read(&block_with_ifd1(&ifd1, &tail))
+        .unwrap();
+    assert_eq!(exif.thumbnail(), Some(THUMB));
 }

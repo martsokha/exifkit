@@ -35,6 +35,65 @@ pub(crate) enum Piece {
 #[cfg(feature = "jpeg")]
 pub(crate) type Patch = alloc::boxed::Box<dyn Fn(&[u8]) -> Option<Vec<u8>>>;
 
+/// The new unit of a rewrite (an Exif segment, chunk or box), held once
+/// and written once: in place of the old unit or before the unit it is
+/// inserted before, at index `at` of the original's units, or after the
+/// last one when `at` is their count. The plan then holds the new bytes
+/// once, never a copy.
+#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+pub(crate) struct Splice {
+    at: Option<usize>,
+    new: Option<Vec<u8>>,
+    /// Whether the unit starts at an even offset, after a zero byte when
+    /// the output so far is of odd length: a RIFF chunk.
+    even: bool,
+}
+
+#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+impl Splice {
+    /// The unit `new`, if there is one, going at index `at`; with no index,
+    /// after the original's last unit, as [`rest`](Self::rest) writes it.
+    pub(crate) const fn new(at: Option<usize>, new: Option<Vec<u8>>) -> Self {
+        Self {
+            at,
+            new,
+            even: false,
+        }
+    }
+
+    /// The same unit, started at an even offset, after a zero byte when the
+    /// output so far is of odd length: a RIFF chunk.
+    #[cfg(feature = "webp")]
+    pub(crate) fn padded(self) -> Self {
+        Self { even: true, ..self }
+    }
+
+    /// Writes the unit to `out` if it goes at `index`: call before writing
+    /// (or skipping) the original's unit at `index`.
+    pub(crate) fn at(&mut self, index: usize, out: &mut Pieces) {
+        if self.at == Some(index)
+            && let Some(new) = self.new.take()
+        {
+            self.put(new, out);
+        }
+    }
+
+    /// Writes the unit to `out` if it is still to be written: it goes after
+    /// the original's last unit. Call after the last unit.
+    pub(crate) fn rest(mut self, out: &mut Pieces) {
+        if let Some(new) = self.new.take() {
+            self.put(new, out);
+        }
+    }
+
+    fn put(&self, new: Vec<u8>, out: &mut Pieces) {
+        if self.even && out.len % 2 == 1 {
+            out.bytes([0]);
+        }
+        out.bytes(new);
+    }
+}
+
 /// Pieces and their total length.
 #[derive(Default)]
 pub(crate) struct Pieces {

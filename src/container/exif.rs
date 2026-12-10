@@ -1,7 +1,6 @@
 //! A file's Exif block: reading its located payload and turning it into a
 //! TIFF block, decoding compressed or hex-encoded payloads under a cap.
 
-#[cfg(feature = "jxl-brob")]
 use core::ops::Range;
 
 #[cfg(feature = "std")]
@@ -9,6 +8,7 @@ use super::Stream;
 use super::{Encoding, Input, Located, Slice, locate_in};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::Result;
+use crate::read::ImageDataScan;
 
 /// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
 /// structure.
@@ -26,26 +26,30 @@ use crate::error::Result;
 /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut Slice(data), &mut diagnostics, true)?;
-    let Some(range) = located.exif else {
+    let located = locate_in(
+        &mut Slice(data),
+        &mut diagnostics,
+        ImageDataScan::WhenMissing,
+    )?;
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    let max = crate::Limits::DEFAULT.max_metadata;
+    // A payload with a fallback is a raw profile, decoded and so owned
+    // anyway: read as streams are, so a malformed one gives way.
+    #[cfg(feature = "png")]
+    if located.fallback.is_some() {
+        let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
+        let mut input = Slice(data);
+        let block = located.read_tiff(&mut input, Some(len), limit, max, &mut diagnostics)?;
+        return Ok(block.map(|block| alloc::borrow::Cow::Owned(block.bytes.into_owned())));
+    }
+    let Some((range, encoding)) = located.payload(Some(len), max, &mut diagnostics)? else {
         return Ok(None);
     };
     let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-    let end = usize::try_from(range.end)
-        .unwrap_or(usize::MAX)
-        .min(data.len());
-    let max = crate::Limits::DEFAULT.max_metadata;
-    if !located.encoding.fits(
-        u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX),
-        max,
-    ) {
-        return Err(crate::error::Error::LimitExceeded(
-            crate::diagnostic::Limit::Metadata,
-        ));
-    }
+    let end = usize::try_from(range.end).unwrap_or(usize::MAX);
     let payload = alloc::borrow::Cow::Borrowed(data.get(start..end).unwrap_or_default());
     let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
-    let (tiff, _) = located.encoding.decode(payload, limit, &mut diagnostics)?;
+    let (tiff, _) = encoding.decode(payload, limit, &mut diagnostics)?;
     Ok(Some(tiff))
 }
 
@@ -63,12 +67,24 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = Stream(reader);
     let mut diagnostics = Diagnostics::default();
-    let located = locate_in(&mut input, &mut diagnostics, true)?;
+    let located = locate_in(&mut input, &mut diagnostics, ImageDataScan::WhenMissing)?;
+    if located.exif.is_none() {
+        return Ok(None);
+    }
     let limits = crate::Limits::DEFAULT;
     // Budget from the file's length, as `exif` does, so both agree.
-    let len = input.len()?.and_then(|len| usize::try_from(len).ok());
-    let limit = limits.metadata_budget(len.unwrap_or(usize::MAX));
-    let read = located.read_tiff(&mut input, limit, limits.max_metadata, &mut diagnostics)?;
+    let len = input.len()?;
+    let limit = limits.metadata_budget(
+        len.and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(usize::MAX),
+    );
+    let read = located.read_tiff(
+        &mut input,
+        len,
+        limit,
+        limits.max_metadata,
+        &mut diagnostics,
+    )?;
     Ok(read.map(|block| block.bytes.into_owned()))
 }
 
@@ -77,18 +93,6 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(
 /// JPEG XL Exif box): [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 #[cfg(feature = "jxl")]
 pub(crate) const METADATA_LIMIT: usize = crate::Limits::DEFAULT.max_metadata;
-
-/// Decodes a Brotli-compressed JPEG XL Exif payload straight from `range` of
-/// `input`: the compressed data is streamed into the decompressor, never held
-/// whole. Returns the TIFF block.
-#[cfg(feature = "jxl-brob")]
-fn decode_brob(
-    input: &mut impl Input,
-    range: Range<u64>,
-    limit: usize,
-) -> Result<alloc::vec::Vec<u8>> {
-    super::jxl::decode_brob(input, range, limit)
-}
 
 /// A file's Exif block, read from its payload.
 pub(crate) struct TiffBlock<'a> {
@@ -99,43 +103,152 @@ pub(crate) struct TiffBlock<'a> {
     pub(crate) start: Option<u64>,
 }
 
+#[cfg(feature = "png")]
+impl TiffBlock<'_> {
+    /// The block, owning its bytes.
+    fn into_owned(self) -> TiffBlock<'static> {
+        TiffBlock {
+            bytes: alloc::borrow::Cow::Owned(self.bytes.into_owned()),
+            start: self.start,
+        }
+    }
+}
+
 impl Located {
-    /// Reads this Exif payload of `input` and turns it into a TIFF block. A
-    /// payload cut short by the end of the file is read as far as it goes.
+    /// Reads this Exif payload of `input`, whose length is `len` (if
+    /// known), and turns it into a TIFF block. A payload cut short by the
+    /// end of the file is read as far as it goes. Without a payload,
+    /// nothing is read.
     ///
     /// Memory stays bounded by the metadata: a payload this build cannot decode
     /// fails before it is read, a compressed one is decompressed as it is read,
     /// its output capped by `limit`, and any other is refused if it is stored
     /// in more bytes than a block of `max` takes (see [`Encoding::fits`]).
+    ///
+    /// A payload that turns out malformed gives way to its
+    /// [`fallback`](Located::fallback), if it has one and that reads, within
+    /// the same limits; the first error stands otherwise.
     pub(crate) fn read_tiff<'a>(
         &self,
         input: &'a mut impl Input,
+        len: Option<u64>,
         limit: usize,
         max: usize,
         diagnostics: &mut Diagnostics,
     ) -> Result<Option<TiffBlock<'a>>> {
-        let located = self;
-        let Some(range) = located.exif.clone() else {
+        #[cfg(feature = "png")]
+        if let Some(fallback) = self.fallback.as_deref() {
+            return self.read_or_fallback(fallback, input, len, limit, max, diagnostics);
+        }
+        self.read_one(input, len, limit, max, diagnostics)
+    }
+
+    /// [`Located::read_tiff`] for a payload with a `fallback`: read if this
+    /// one is malformed and the fallback reads as a TIFF block, its CRC
+    /// then checked; the first error stands otherwise.
+    #[cfg(feature = "png")]
+    fn read_or_fallback<'a>(
+        &self,
+        fallback: &super::png::Fallback,
+        input: &'a mut impl Input,
+        len: Option<u64>,
+        limit: usize,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<TiffBlock<'a>>> {
+        // A raw profile is decoded, so owned: the block borrows nothing,
+        // and the input is free for the fallback.
+        let mut first = Diagnostics::default();
+        let error = match self
+            .read_one(&mut *input, len, limit, max, &mut first)
+            .map(|block| block.map(TiffBlock::into_owned))
+        {
+            Err(error @ crate::error::Error::Malformed { .. }) => error,
+            read => {
+                diagnostics.extend(first);
+                return read;
+            }
+        };
+        let mut second = Diagnostics::default();
+        let block = match fallback
+            .located
+            .read_one(&mut *input, len, limit, max, &mut second)
+            .map(|block| block.map(TiffBlock::into_owned))
+        {
+            // Only a TIFF block stands in: anything else, such as XMP a
+            // profile not told apart holds, leaves the first error.
+            Ok(Some(block)) if crate::tiff::Header::parse(&block.bytes).is_ok() => block,
+            _ => return Err(error),
+        };
+        if let Some(crc) = &fallback.crc {
+            crc.check(input, &mut second)?;
+        }
+        // Two Exif sources, the first unreadable.
+        if let Some(at) = self.exif.as_ref().map(|range| range.start) {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(at));
+        }
+        diagnostics.extend(second);
+        Ok(Some(block))
+    }
+
+    /// [`Located::read_tiff`] for this payload alone.
+    fn read_one<'a>(
+        &self,
+        input: &'a mut impl Input,
+        len: Option<u64>,
+        limit: usize,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<TiffBlock<'a>>> {
+        let Some((range, encoding)) = self.payload(len, max, diagnostics)? else {
             return Ok(None);
         };
-        if !located.encoding.decodable() {
-            // Fails with the reason (a disabled feature), before reading.
-            located
-                .encoding
-                .decode(alloc::borrow::Cow::Borrowed(&[]), 0, diagnostics)?;
-        }
         // Decompressed as it is read, then treated as a raw payload, which may
         // still carry the `Exif\0\0` quirk. A decoded block has no position.
         #[cfg(feature = "jxl-brob")]
-        if located.encoding == Encoding::Brotli {
-            let decoded = alloc::borrow::Cow::Owned(decode_brob(input, range, limit)?);
-            let (bytes, _) = Encoding::Raw.decode(decoded, limit, diagnostics)?;
+        if encoding == Encoding::Brotli {
+            let decoded = super::jxl::decode_brob(input, range, limit)?;
+            let (bytes, _) =
+                Encoding::Raw.decode(alloc::borrow::Cow::Owned(decoded), limit, diagnostics)?;
             return Ok(Some(TiffBlock { bytes, start: None }));
         }
-        let end = input.len()?.map_or(range.end, |len| range.end.min(len));
-        // A raw profile is read from its text on, past the chunk's keyword and
-        // an `iTXt` chunk's language and translated keyword, of any length.
-        let (skip, encoding) = match located.encoding {
+        let from = range.start;
+        let payload = input.bytes(range)?;
+        let (bytes, start) = encoding.decode(payload, limit, diagnostics)?;
+        let start = start.map(|start| from.saturating_add(start));
+        Ok(Some(TiffBlock { bytes, start }))
+    }
+
+    /// What of this Exif payload to read, in a file of `len` bytes if that
+    /// is known, and how those bytes are stored: `None` if there is none.
+    /// The range ends where the file does, and a raw profile's starts at its
+    /// text, past the chunk's keyword and an `iTXt` chunk's language and
+    /// translated keyword, of any length (the encoding then says the text
+    /// starts at once).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`](crate::Error::Unsupported) for a payload this
+    /// build cannot decode, and
+    /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored
+    /// in more bytes than a block of `max` takes (see [`Encoding::fits`]):
+    /// both before anything is read.
+    fn payload(
+        &self,
+        len: Option<u64>,
+        max: usize,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<Option<(Range<u64>, Encoding)>> {
+        let Some(range) = self.exif.clone() else {
+            return Ok(None);
+        };
+        if !self.encoding.decodable() {
+            // Fails with the reason (a disabled feature), before reading.
+            self.encoding
+                .decode(alloc::borrow::Cow::Borrowed(&[]), 0, diagnostics)?;
+        }
+        let end = len.map_or(range.end, |len| range.end.min(len));
+        let (skip, encoding) = match self.encoding {
             #[cfg(feature = "png")]
             Encoding::PngRawProfile {
                 compressed,
@@ -155,10 +268,7 @@ impl Located {
                 crate::diagnostic::Limit::Metadata,
             ));
         }
-        let payload = input.bytes(from..end)?;
-        let (bytes, start) = encoding.decode(payload, limit, diagnostics)?;
-        let start = start.map(|start| from.saturating_add(start));
-        Ok(Some(TiffBlock { bytes, start }))
+        Ok(Some((from..end, encoding)))
     }
 }
 
@@ -212,9 +322,8 @@ impl Encoding {
     ) -> Result<(alloc::borrow::Cow<'a, [u8]>, Option<u64>)> {
         use alloc::borrow::Cow;
 
-        let encoding = self;
-        let decoded = encoding != Encoding::Raw;
-        let payload = match encoding {
+        let decoded = self != Encoding::Raw;
+        let payload = match self {
             Encoding::Raw => payload,
             #[cfg(feature = "jxl")]
             Encoding::Brotli => {

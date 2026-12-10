@@ -17,7 +17,8 @@ documentation = "https://docs.rs/exifkit"
 include = ["src/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [workspace]
-members = ["xtask"]
+# Benchmarks against kamadak-exif and little_exif: see bench/README.md.
+members = ["xtask", "bench"]
 # cargo-fuzz needs nightly and its own lockfile; see fuzz/README.md.
 exclude = ["fuzz"]
 
@@ -36,6 +37,7 @@ jpeg = ["container"]
 tiff = ["container"]
 png = ["container"]
 webp = ["container"]
+# Detected and reported as unsupported for now; reading comes with #15.
 heif = []
 jxl = ["container"]
 # Internal: the machinery the container formats share. Each format above
@@ -56,12 +58,21 @@ serde = ["dep:serde"]
 jiff = ["dep:jiff"]
 
 [dependencies]
-# Optional dependencies, each behind the feature that needs it. The default
-# build stays dependency-free.
+# Floating-point math `core` lacks without `std` (`exp2`, for APEX values).
+libm = "0.2"
+# Optional dependencies, each behind the feature that needs it.
 miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 brotli-decompressor = { version = "6", optional = true }
 serde = { version = "1.0", optional = true, default-features = false, features = ["alloc", "derive"] }
 jiff = { version = "1.1", optional = true, default-features = false, features = ["alloc"] }
+
+[[example]]
+name = "edit"
+required-features = ["std", "jiff"]
+
+[[example]]
+name = "shift_time"
+required-features = ["jiff"]
 
 # The corpus tests read every container, and stream through `Reader::read_from`.
 [[test]]
@@ -77,6 +88,12 @@ name = "exiftool"
 required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
 
 [dev-dependencies]
+# Error handling in the examples.
+anyhow = "1.0"
+# The system time zone, for the `edit` example's time of the edit, with a
+# bundled time-zone database where the platform has none (Windows); the
+# library itself never reads it.
+jiff = { version = "1.1", default-features = false, features = ["alloc", "std", "tz-system", "tzdb-bundle-platform"] }
 serde_json = { version = "1.0" }
 # A binary serde format that cannot describe itself, for the `serde` tests.
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
