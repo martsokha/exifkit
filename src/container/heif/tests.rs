@@ -305,6 +305,24 @@ mod read {
     }
 
     #[test]
+    fn a_meta_box_past_the_end_of_the_file_is_reported() {
+        // Every item in `idat`, so `meta` can end the file: then it claims
+        // 8 bytes more than there are, its children whole.
+        let mut file = heif(vec![Item::exif(2, ORIENTED_TIFF).in_idat()]);
+        file.items[0] = Item::new(1, b"hvc1", PIXELS).in_idat();
+        let data = file.build();
+        let meta = top(&data)[1].clone();
+        let mut cut = data[..meta.end as usize].to_vec();
+        let size = (meta.end - meta.start + 8) as u32;
+        cut[meta.start as usize..meta.start as usize + 4].copy_from_slice(&size.to_be_bytes());
+        let (located, diagnostics) = find(&cut);
+        assert_eq!(kinds(&diagnostics), [DiagnosticKind::TruncatedContainer]);
+        assert_eq!(diagnostics.iter().next().unwrap().offset, Some(meta.start));
+        assert!(located.exif.is_some());
+        assert!(crate::ExifReader::new().strict(true).read(&cut).is_err());
+    }
+
+    #[test]
     fn a_minimized_file_is_unsupported() {
         let mut data = bx(b"ftyp", b"mif3avif");
         data.extend(bx(b"mini", &[0; 16]));

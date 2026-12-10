@@ -373,3 +373,47 @@ fn two_blocks_sub_ifds_stay_apart() {
     assert_eq!(parent(0), Some(Some(IfdKind::Primary)));
     assert_eq!(parent(1), Some(Some(IfdKind::Exif)));
 }
+
+#[test]
+fn gps_text_takes_the_files_unicode_form() {
+    // Exif 3.0 (in CMT2), so `UNICODE` text is UTF-8: a big-endian GPS
+    // block's must not be byte-swapped as UTF-16 would be.
+    let cmt2 = tiff(&[(0x9000, 7, 4, *b"0300")], &[]);
+    let cmt4 = tiff_be(&[(0x001B, 7, 10, [0, 0, 0, 26])], b"UNICODE\0AB");
+    let method = |cmt1: &[u8]| {
+        let data = cr3(&[bx(b"CMT1", cmt1), bx(b"CMT2", &cmt2), bx(b"CMT4", &cmt4)]);
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(exif.exif_version(), Some(crate::tag::Version::new(3, 0)));
+        let gps = exif.ifd(IfdKind::Gps).unwrap();
+        gps.entry(Tag::GPS_PROCESSING_METHOD)
+            .unwrap()
+            .value()
+            .clone()
+    };
+    let text = crate::value::Value::Undefined(b"UNICODE\0AB".to_vec());
+    assert_eq!(method(&cmt1()), text);
+    // IFD0 says 2.3 and the Exif IFD 3.0: the model's version is the Exif
+    // IFD's, and so is the form.
+    assert_eq!(method(&tiff(&[(0x9000, 7, 4, *b"0230")], &[])), text);
+}
+
+#[test]
+fn a_corrupt_ifd_counts_against_the_limit() {
+    // CMT2's first entry has an unknown type: its IFD is dropped, but was
+    // visited, so with two IFDs allowed CMT4 is not read.
+    let corrupt = tiff(&[(0x8827, 99, 1, [100, 0, 0, 0])], &[]);
+    let data = cr3(&[
+        bx(b"CMT1", &cmt1()),
+        bx(b"CMT2", &corrupt),
+        bx(b"CMT4", &cmt4()),
+    ]);
+    let limits = crate::Limits::DEFAULT.max_ifds(2);
+    let (exif, diagnostics) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
+    assert!(exif.ifd(IfdKind::Gps).is_none());
+    let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
+    assert!(kinds.contains(&DiagnosticKind::CorruptIfd), "{kinds:?}");
+    assert!(
+        kinds.contains(&DiagnosticKind::LimitExceeded(Limit::Ifds)),
+        "{kinds:?}"
+    );
+}

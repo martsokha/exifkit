@@ -287,7 +287,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
         }
         let left = Budget {
-            ifds: self.budget.ifds.saturating_sub(exif.ifds.len()),
+            ifds: self.budget.ifds.saturating_sub(self.visited.len()),
             alloc: self.budget.alloc.saturating_sub(self.allocated),
         };
         (exif, self.diagnostics, left)
@@ -441,7 +441,8 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.report_at(DiagnosticKind::Cycle, kind, offset);
             return None;
         }
-        if self.ifds.len() >= self.budget.ifds {
+        // Every IFD visited counts, one later found corrupt and dropped too.
+        if self.visited.len() >= self.budget.ifds {
             self.report(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Ifds)).in_ifd(kind));
             self.stopped = true;
             return None;

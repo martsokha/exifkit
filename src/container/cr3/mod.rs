@@ -177,29 +177,52 @@ pub(crate) fn join(
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     exif.layout = None;
-    let mut parts: Vec<&(Part, Range<u64>)> = parts.iter().collect();
-    parts.sort_by_key(|(part, _)| !matches!(part, Part::Ifd(_)));
+    // The IFD blocks are walked first: the file's Exif version, which says
+    // what form its `UNICODE` text takes, may be in any of them.
+    let mut walked = Vec::new();
     for (part, range) in parts {
-        if *part == Part::Thumbnail && !reader.load_thumbnail {
+        let Part::Ifd(kind) = *part else {
             continue;
+        };
+        reader.check_block_len(range.end.saturating_sub(range.start))?;
+        let bytes = input.bytes(range.clone())?;
+        let Ok((other, mut more)) = reader.walk_within(&mut Slice(&bytes), kind, budget) else {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::CorruptIfd).at(range.start));
+            continue;
+        };
+        more.rebase(Some(range.start));
+        diagnostics.extend(more);
+        walked.push((other, range.start));
+    }
+    // The joined model's version: its Exif IFD's (IFD0's block's if it has
+    // one, else the Exif block's, as joining keeps the first), else IFD0's.
+    let version = match exif.ifd(IfdKind::Exif) {
+        Some(_) => exif.exif_version(),
+        None => walked
+            .iter()
+            .find_map(|(other, _)| other.exif_version())
+            .or_else(|| exif.exif_version()),
+    };
+    let unicode = UnicodeForm::of_version(version);
+    for (other, at) in walked {
+        adopt(exif, other, unicode, || {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(at));
+        });
+    }
+    for (part, range) in parts {
+        // The IFD blocks are joined; a thumbnail not wanted is not read.
+        match part {
+            Part::Ifd(_) => continue,
+            Part::Thumbnail if !reader.load_thumbnail => continue,
+            Part::MakerNote | Part::Thumbnail => {}
         }
         reader.check_block_len(range.end.saturating_sub(range.start))?;
         let bytes = input.bytes(range.clone())?;
         let at = |kind| Diagnostic::new(kind).at(range.start);
         let over_budget = at(DiagnosticKind::LimitExceeded(Limit::Alloc));
         match *part {
-            Part::Ifd(kind) => {
-                let Ok((other, mut more)) = reader.walk_within(&mut Slice(&bytes), kind, budget)
-                else {
-                    diagnostics.push(at(DiagnosticKind::CorruptIfd));
-                    continue;
-                };
-                more.rebase(Some(range.start));
-                diagnostics.extend(more);
-                adopt(exif, other, || {
-                    diagnostics.push(at(DiagnosticKind::DuplicateIfd))
-                });
-            }
+            // Skipped above.
+            Part::Ifd(_) => {}
             Part::MakerNote => match maker_note(&bytes) {
                 None => diagnostics.push(at(DiagnosticKind::CorruptIfd)),
                 Some((order, ..)) if order != exif.byte_order() => {}
@@ -230,9 +253,11 @@ pub(crate) fn join(
 /// SubIFDs are numbered after those `exif` has, the parent links and the
 /// MakerNote's IFD with them, so two blocks' `SubIFD 0`s stay apart. Its
 /// values whose bytes depend on the byte order (a UCS-2 `UserComment`,
-/// say) are converted to `exif`'s, as [`Exif::merge`] converts them. Its
-/// MakerNote keeps its origin, unless `exif` already tracks one.
-fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) {
+/// say) are converted to `exif`'s, as [`Exif::merge`] converts them, their
+/// `UNICODE` text in the file's form `unicode`: a GPS block has no Exif
+/// version of its own. Its MakerNote keeps its origin, unless `exif`
+/// already tracks one.
+fn adopt(exif: &mut Exif, other: Exif, unicode: UnicodeForm, mut duplicate: impl FnMut()) {
     let first_free = exif
         .ifds
         .iter()
@@ -246,7 +271,6 @@ fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) {
         IfdKind::SubIfd(n) => IfdKind::SubIfd(n.saturating_add(first_free)),
         kind => kind,
     };
-    let unicode = UnicodeForm::of_version(other.exif_version());
     let (from, to) = (other.byte_order(), exif.byte_order());
     let origin = other.maker_note_origin.map(|origin| MakerNoteOrigin {
         ifd: renumber(origin.ifd),

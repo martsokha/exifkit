@@ -416,17 +416,25 @@ fn check_freed(
         }
         end = range.end;
     }
+    // `freed` is sorted and its ranges apart: the one a kept extent could
+    // overlap is the first that ends past its start.
+    let shared = |e: &Range<u64>| {
+        let first = freed.partition_point(|f| f.end <= e.start);
+        freed.get(first).is_some_and(|f| overlap(e, f))
+    };
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
     let others = meta
         .iloc
         .iter()
         .flat_map(|iloc| &iloc.items)
-        .filter(|l| !owners.contains(&l.id));
+        .filter(|l| owners.binary_search(&l.id).is_err());
     for location in others {
         // Items in another file or built from other items own no bytes here.
         let Ok(extents) = meta.extents(location, len) else {
             continue;
         };
-        if extents.iter().any(|e| freed.iter().any(|f| overlap(e, f))) {
+        if extents.iter().any(shared) {
             return Err(Error::Unsupported {
                 what: "HEIF Exif data shared with another item",
             });

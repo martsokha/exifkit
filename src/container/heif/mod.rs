@@ -45,8 +45,11 @@ impl<I: Input> Heif<'_, I> {
         let mut walk = Boxes::new(0..len);
         while let Some(b) = walk.next(self.input)? {
             match &b.kind {
+                // The `meta` box itself may run past the end of the file:
+                // the earlier break is reported.
                 b"meta" => {
                     let (meta, broken) = Meta::read(self.input, b)?;
+                    let broken = [broken, walk.broken()].into_iter().flatten().min();
                     return Ok((Some(meta), broken));
                 }
                 b"mini" => {
