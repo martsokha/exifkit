@@ -207,6 +207,16 @@ pub(crate) mod locate {
                 .iter()
                 .any(|d| d.kind == DiagnosticKind::DuplicateExif && d.offset == Some(bad_at))
         );
+        // Extracting the block from a slice gives way too, as from a stream.
+        let block = crate::container::exif(&data).unwrap().unwrap();
+        assert_eq!(&block[..], b"MM\0*\0\0\0\x08");
+        #[cfg(feature = "std")]
+        assert_eq!(
+            crate::container::exif_from(std::io::Cursor::new(&data))
+                .unwrap()
+                .as_deref(),
+            Some(&b"MM\0*\0\0\0\x08"[..])
+        );
         // A good one keeps its place before the APP1 one.
         let good = chunk(
             b"tEXt",
@@ -216,6 +226,70 @@ pub(crate) mod locate {
         assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
         // Alone, its error stands.
         assert!(crate::ExifReader::new().read(&png(&[bad])).is_err());
+    }
+
+    /// An input whose reads in `failing` fail.
+    #[cfg(feature = "png-legacy")]
+    struct Failing<'a> {
+        data: &'a [u8],
+        failing: core::ops::Range<u64>,
+    }
+
+    #[cfg(feature = "png-legacy")]
+    impl crate::container::Input for Failing<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> crate::error::Result<bool> {
+            let end = offset + buf.len() as u64;
+            if offset < self.failing.end && self.failing.start < end {
+                return Err(crate::Error::Unsupported {
+                    what: "a failing read",
+                });
+            }
+            Slice(self.data).read_at(offset, buf)
+        }
+
+        fn len(&mut self) -> crate::error::Result<Option<u64>> {
+            Ok(Some(self.data.len() as u64))
+        }
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
+    fn a_fallback_that_cannot_be_told_does_not_fail_the_read() {
+        // A good named profile, then an APP1 one whose text cannot be read:
+        // it is only the fallback, so the named one is still read.
+        let good = chunk(
+            b"tEXt",
+            b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
+        );
+        let app1 = chunk(
+            b"tEXt",
+            b"Raw profile type APP1\0\nAPP1\n   8\n4d4d002a00000008\n",
+        );
+        let data = png(&[good.clone(), app1.clone()]);
+        // Past the first 32 bytes, which the walk reads for the keyword.
+        let text = (8 + good.len() + 8 + 32) as u64;
+        let end = (8 + good.len() + app1.len() - 4) as u64;
+        let mut input = Failing {
+            data: &data,
+            failing: text..end,
+        };
+        let mut diagnostics = Diagnostics::default();
+        let located = Png::open(&mut input)
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap();
+        assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
+        assert!(located.fallback.is_none());
+        // Alone, its error is the read's.
+        let data = png(core::slice::from_ref(&app1));
+        let mut input = Failing {
+            data: &data,
+            failing: (8 + 8 + 32)..(8 + app1.len() - 4) as u64,
+        };
+        assert!(
+            Png::open(&mut input)
+                .locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)
+                .is_err()
+        );
     }
 
     /// A `Raw profile type APP1` chunk holding `payload`, after `space`

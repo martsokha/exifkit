@@ -33,6 +33,15 @@ pub fn exif(data: &[u8]) -> Result<Option<alloc::borrow::Cow<'_, [u8]>>> {
     )?;
     let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
     let max = crate::Limits::DEFAULT.max_metadata;
+    // A payload with a fallback is a raw profile, decoded and so owned
+    // anyway: read as streams are, so a malformed one gives way.
+    #[cfg(feature = "png")]
+    if located.fallback.is_some() {
+        let limit = crate::Limits::DEFAULT.metadata_budget(data.len());
+        let mut input = Slice(data);
+        let block = located.read_tiff(&mut input, Some(len), limit, max, &mut diagnostics)?;
+        return Ok(block.map(|block| alloc::borrow::Cow::Owned(block.bytes.into_owned())));
+    }
     let Some((range, encoding)) = located.payload(Some(len), max, &mut diagnostics)? else {
         return Ok(None);
     };

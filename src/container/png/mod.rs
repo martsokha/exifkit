@@ -301,6 +301,9 @@ impl<I: Input> Probe<'_, I> {
         for (chunk, crc, encoding) in app1 {
             let exif = match self.app1_is_exif(&chunk, encoding) {
                 Err(Error::LimitExceeded(_)) => true,
+                // Beside a chosen profile, an APP1 one is only a fallback:
+                // failing to tell it does not fail the read.
+                Err(_) if chosen.is_some() => break,
                 exif => exif?,
             };
             if exif {
