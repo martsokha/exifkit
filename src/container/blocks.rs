@@ -184,7 +184,7 @@ pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
 /// As [`blocks`], plus [`Error::Io`](crate::Error::Io).
 #[cfg(feature = "std")]
 pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Block>> {
-    blocks_in(&mut super::Stream(reader))
+    blocks_in(&mut super::Stream::new(reader))
 }
 
 /// [`blocks`] over any [`Input`].
@@ -292,7 +292,7 @@ where
     R: std::io::Read + std::io::Seek,
     W: std::io::Write,
 {
-    let mut input = super::Stream(src);
+    let mut input = super::Stream::new(src);
     let (removed, pieces) = plan_strip(&mut input, keep)?;
     pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))?;
     Ok(removed)

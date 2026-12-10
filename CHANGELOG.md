@@ -41,6 +41,24 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - PNG: the `eXIf` chunk, and with `png-legacy` the ImageMagick "Raw profile
   type exif" text chunks. JPEG XL: the `Exif` box, and with `jxl-brob`
   Brotli-compressed `brob` boxes.
+- Every format, and a bare block, takes the same Exif headers before the
+  TIFF block: `Exif\0\0`, and `Exif\0` with any byte or `Exif` followed
+  directly by a TIFF header, reported as `NonStandardExifHeader`. In a PNG,
+  WebP or JPEG XL payload any of them is reported, as those formats have
+  none. One rule tells TIFF, ORF and RW2 headers apart everywhere: ORF
+  `IIRS` and RW2 only little-endian, as cameras write them.
+- A file cut short is read as far as it goes in every format, a JPEG XL
+  `Exif` box included, and the truncation is reported once. A cut `brob` box
+  cannot be decompressed, so it is reported as truncated and the file has no
+  Exif (or XMP, for one holding XMP); in strict mode the truncation fails the
+  read.
+- Diagnostic offsets follow one rule, which `Diagnostic::offset` states: a
+  container problem is at the start of the segment, chunk or box concerned
+  (where the file ends, if it ends between two), a non-standard Exif header
+  where it starts. Diagnostics inside a decoded block (a `brob` box, a PNG
+  raw profile) have no offset, as those bytes have no place in the file; a
+  strict read failing on one reports the start of the box or chunk it was
+  decoded from.
 
 #### The model
 
@@ -158,7 +176,7 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 #### Containers
 
 - `container::exif`, `xmp` and `icc_profile` return a file's Exif block, XMP
-  packet and ICC profile.
+  packet and ICC profile. All three read a truncated file as far as it goes.
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
   and `container::retain_blocks` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF

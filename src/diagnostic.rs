@@ -134,14 +134,6 @@ impl DiagnosticKind {
         }
     }
 
-    /// Whether this kind means an entry could not be read properly.
-    pub(crate) const fn is_bad_entry(self) -> bool {
-        matches!(
-            self,
-            Self::UnknownType(_) | Self::OutOfBounds | Self::ValueTooLarge | Self::InvalidPointer
-        )
-    }
-
     /// A short, static description, used for [`Error::Malformed`](crate::Error::Malformed).
     #[must_use]
     pub const fn reason(self) -> &'static str {
@@ -185,9 +177,23 @@ pub struct Diagnostic {
     pub ifd: Option<IfdKind>,
     /// The tag it concerns, if any.
     pub tag: Option<Tag>,
-    /// The byte offset involved, if any: relative to the start of the file,
-    /// or of the TIFF structure when reading a bare Exif block or a decoded
-    /// one (a compressed JPEG XL box, a legacy PNG text chunk).
+    /// The byte offset involved, if any, relative to the start of the file.
+    ///
+    /// - Inside the Exif block, where the problem is: an IFD, an entry or
+    ///   its value.
+    /// - In the container, the start of the structure concerned (segment,
+    ///   chunk or box, from its header): the one holding a duplicate Exif
+    ///   payload or one after the image data, or the one the file ends
+    ///   inside, or where the file ends if that is between two of them. A
+    ///   truncation is reported once.
+    /// - For a non-standard Exif header, where the header starts.
+    ///
+    /// Reading a bare Exif block, offsets are relative to its TIFF
+    /// structure, after any Exif header, and that header's diagnostic has
+    /// none. A block the file keeps decoded (a compressed JPEG XL box, a
+    /// legacy PNG text chunk) has no position in the file, so the
+    /// diagnostics inside it have none either; a strict read failing on one
+    /// gives the start of the box or chunk it was decoded from instead.
     pub offset: Option<u64>,
 }
 
@@ -279,16 +285,30 @@ impl Diagnostics {
     }
 
     /// Moves every offset by `base`, turning TIFF-block offsets into file
-    /// offsets.
-    pub(crate) fn rebase(&mut self, base: u64) {
-        for offset in self.0.iter_mut().filter_map(|d| d.offset.as_mut()) {
-            *offset = offset.saturating_add(base);
+    /// offsets, or drops them all without one (a decoded block has no
+    /// position in the file).
+    pub(crate) fn rebase(&mut self, base: Option<u64>) {
+        for diagnostic in &mut self.0 {
+            diagnostic.offset = base
+                .zip(diagnostic.offset)
+                .map(|(b, o)| o.saturating_add(b));
         }
     }
 
-    /// The diagnostics pushed after the first `start`.
-    pub(crate) fn since(&self, start: usize) -> &[Diagnostic] {
-        self.0.get(start..).unwrap_or_default()
+    /// Every diagnostic's kind and offset, in order: what tests compare.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(any(
+            feature = "jpeg",
+            feature = "png",
+            feature = "webp",
+            feature = "jxl",
+            feature = "tiff"
+        )),
+        allow(dead_code, reason = "only the format tests use it")
+    )]
+    pub(crate) fn listed(&self) -> Vec<(DiagnosticKind, Option<u64>)> {
+        self.0.iter().map(|d| (d.kind, d.offset)).collect()
     }
 
     /// Returns the number of diagnostics.

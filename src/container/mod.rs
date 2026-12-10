@@ -38,8 +38,7 @@ pub use self::blocks::{Block, BlockKind, blocks, retain_blocks};
 #[cfg(feature = "std")]
 pub use self::blocks::{blocks_from, retain_blocks_stream};
 use self::dispatch::dispatch;
-#[cfg(feature = "jxl")]
-pub(crate) use self::exif::METADATA_LIMIT;
+pub(crate) use self::exif::TiffBlock;
 pub use self::exif::exif;
 #[cfg(feature = "std")]
 pub use self::exif::exif_from;
@@ -48,9 +47,9 @@ pub use self::extras::{icc_profile, xmp};
 pub use self::extras::{icc_profile_from, xmp_from};
 #[cfg(feature = "container")]
 pub(crate) use self::input::InputExt;
-pub(crate) use self::input::{Input, Slice};
 #[cfg(feature = "std")]
-pub(crate) use self::input::{Skip, Stream};
+pub(crate) use self::input::Stream;
+pub(crate) use self::input::{Input, Skip, Slice};
 pub(crate) use self::pieces::Pieces;
 pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
@@ -63,6 +62,12 @@ pub(crate) use self::remove::splice;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
+
+/// Most bytes a metadata payload may take where no
+/// [`Limits`](crate::Limits) are passed in:
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
+#[cfg(feature = "container")]
+pub(crate) const METADATA_LIMIT: usize = crate::Limits::DEFAULT.max_metadata;
 
 /// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,6 +109,10 @@ pub const DETECT_LEN: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Encoding {
     /// The bytes at [`Located::exif`] are the TIFF block itself.
+    #[cfg_attr(
+        not(feature = "container"),
+        allow(dead_code, reason = "no format locates a payload")
+    )]
     Raw,
     /// JPEG XL `brob` box wrapping an `Exif` box: Brotli-compressed.
     /// [`Located::exif`] is the compressed data (feature `jxl-brob`).
@@ -129,6 +138,9 @@ pub(crate) struct Located {
     pub(crate) exif: Option<Range<u64>>,
     /// How the payload is stored.
     pub(crate) encoding: Encoding,
+    /// Where the chunk or box of a decoded payload starts: where problems
+    /// inside the decoded block are reported. `None` for one stored as is.
+    pub(crate) holder: Option<u64>,
     /// Where else Exif may be, read if this payload turns out malformed: a
     /// PNG's first Exif `Raw profile type APP1` beside the chosen
     /// `Raw profile type exif`, whose header alone was checked.
@@ -136,17 +148,34 @@ pub(crate) struct Located {
     pub(crate) fallback: Option<alloc::boxed::Box<png::Fallback>>,
 }
 
-/// Finds the Exif data in any [`Input`]. `scan` says whether a JPEG walk
-/// goes on past the scan (see [`ImageDataScan`]); other formats ignore it.
+/// Finds the Exif data in any [`Input`] holding a file of `format`. `scan`
+/// says whether a JPEG walk goes on past the scan (see [`ImageDataScan`]);
+/// other formats ignore it.
 pub(crate) fn locate_in(
     input: &mut impl Input,
+    format: Format,
     diagnostics: &mut Diagnostics,
     scan: ImageDataScan,
 ) -> Result<Located> {
-    let format = Format::of(input)?;
     #[cfg(not(feature = "container"))]
     let _ = (diagnostics, scan);
     dispatch!(format, input, c => c.locate(diagnostics, scan))
+}
+
+/// The first [`DETECT_LEN`] bytes of any [`Input`] (fewer if it is
+/// shorter), and how many were read.
+pub(crate) fn head(input: &mut impl Input) -> Result<([u8; DETECT_LEN], usize)> {
+    let mut head = [0u8; DETECT_LEN];
+    if input.read_at(0, &mut head)? {
+        return Ok((head, DETECT_LEN));
+    }
+    // Short input: what there is.
+    let len = input
+        .len()?
+        .map_or(0, |n| usize::try_from(n).unwrap_or(0))
+        .min(DETECT_LEN);
+    let read = input.read_at(0, head.get_mut(..len).unwrap_or_default())?;
+    Ok((head, if read { len } else { 0 }))
 }
 
 impl Format {
@@ -161,11 +190,9 @@ impl Format {
             [0xFF, 0xD8, 0xFF, ..] => Some(Self::Jpeg),
             // TIFF, and raw formats with a TIFF structure under their own magic:
             // Olympus ORF (IIRO, MMOR, IIRS) and Panasonic RW2 (IIU\0).
-            [b'I', b'I', 42, 0, ..]
-            | [b'M', b'M', 0, 42, ..]
-            | [b'I', b'I', b'R', b'O' | b'S', ..]
-            | [b'M', b'M', b'O', b'R', ..]
-            | [b'I', b'I', b'U', 0, ..] => Some(Self::Tiff),
+            [b0, b1, m0, m1, ..] if crate::tiff::Header::sniff([*b0, *b1, *m0, *m1]).is_some() => {
+                Some(Self::Tiff)
+            }
             [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some(Self::Png),
             [
                 b'R',
@@ -207,19 +234,10 @@ impl Format {
         }
     }
 
-    /// Detects the format of any [`Input`] from its first bytes.
+    /// Detects the format of any [`Input`] from its [`head`].
     pub(crate) fn of(input: &mut impl Input) -> Result<Self> {
-        let mut prefix = [0u8; DETECT_LEN];
-        if input.read_at(0, &mut prefix)? {
-            return Self::detect(&prefix).ok_or(Error::UnknownFormat);
-        }
-        // Short file: detect from what there is.
-        let len = input.len()?.map_or(0, |n| usize::try_from(n).unwrap_or(0));
-        let mut short = alloc::vec![0u8; len.min(DETECT_LEN)];
-        if !input.read_at(0, &mut short)? {
-            return Err(Error::UnknownFormat);
-        }
-        Self::detect(&short).ok_or(Error::UnknownFormat)
+        let (head, len) = head(input)?;
+        Self::detect(head.get(..len).unwrap_or_default()).ok_or(Error::UnknownFormat)
     }
 }
 
@@ -232,9 +250,18 @@ impl Located {
             format,
             exif,
             encoding,
+            holder: None,
             #[cfg(feature = "png")]
             fallback: None,
         }
+    }
+
+    /// This payload, decoded from the structure (chunk or box) that starts
+    /// at `at`.
+    #[cfg(any(feature = "jxl", feature = "png"))]
+    const fn held_by(mut self, at: u64) -> Self {
+        self.holder = Some(at);
+        self
     }
 }
 
@@ -279,6 +306,10 @@ mod tests {
         assert_eq!(Format::detect(b"MMOR\0\0\0\x08"), Some(Format::Tiff));
         assert_eq!(Format::detect(b"IIRS\x08\0\0\0"), Some(Format::Tiff));
         assert_eq!(Format::detect(b"IIU\0\x18\0\0\0"), Some(Format::Tiff));
+        // ORF `IIRS` and RW2 exist only little-endian, and BigTIFF is not read.
+        assert_eq!(Format::detect(b"MMRS\0\0\0\x08"), None);
+        assert_eq!(Format::detect(b"MM\0U\0\0\0\x18"), None);
+        assert_eq!(Format::detect(b"II+\0\x08\0\0\0"), None);
         assert_eq!(Format::detect(b"\x89PNG\r\n\x1a\n\0\0"), Some(Format::Png));
         assert_eq!(Format::detect(b"RIFF\0\0\0\0WEBPVP8X"), Some(Format::WebP));
         assert_eq!(

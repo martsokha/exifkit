@@ -86,7 +86,9 @@ fn tiff_of_payload(mut out: Vec<u8>) -> Result<Vec<u8>> {
     let tiff = super::Slice(&out)
         .exif_tiff(0..len)?
         .ok_or(Error::malformed(0, "Exif TIFF header offset out of bounds"))?;
-    Ok(out.split_off(usize::try_from(tiff.start).unwrap_or(out.len())))
+    let skip = usize::try_from(tiff.start).map_or(out.len(), |n| n.min(out.len()));
+    out.drain(..skip);
+    Ok(out)
 }
 
 /// An `Exif` box holding `tiff`, with a zero TIFF header offset.
@@ -220,6 +222,11 @@ fn reconstructable(tiff: Option<&[u8]>, size: u64) -> Result<Vec<u8>> {
     Ok(padded)
 }
 
+/// What a build without the `jxl-brob` feature cannot decode: the
+/// [`Error::Unsupported`] for a `brob` box.
+pub(super) const BROTLI_DISABLED: &str =
+    "Brotli-compressed JPEG XL box (enable the `jxl-brob` feature)";
+
 /// Decompresses the Brotli data in `range` of `input`, failing past `limit`
 /// output bytes. Both sides are streamed: neither the compressed input nor
 /// more than `limit + 1` output bytes are ever held, so the cap holds
@@ -255,7 +262,7 @@ pub(super) fn decompress(
     {
         let _ = (input, range, limit);
         Err(Error::Unsupported {
-            what: "Brotli-compressed JPEG XL box (enable the `jxl-brob` feature)",
+            what: BROTLI_DISABLED,
         })
     }
 }
@@ -297,7 +304,11 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
     }
 
     /// Finds the Exif box. A bare codestream has none. A second Exif box is
-    /// reported as [`DiagnosticKind::DuplicateExif`].
+    /// reported as [`DiagnosticKind::DuplicateExif`]. A box the file ends
+    /// inside is reported as truncated, and read as far as it goes if it
+    /// holds Exif; if it ends before its TIFF block starts, or is a `brob`
+    /// box (cut Brotli data does not decode), the truncation is all that is
+    /// reported, and the file has no Exif.
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(Located::new(Format::Jxl, None, Encoding::Raw));
@@ -320,17 +331,26 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
                 Exif::Plain => match self.input.exif_tiff(b.data.clone())? {
                     Some(tiff) => Located::new(Format::Jxl, Some(tiff), Encoding::Raw),
                     None => {
-                        diagnostics
-                            .push(Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start));
+                        if broken != Some(b.start) {
+                            diagnostics.push(
+                                Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start),
+                            );
+                        }
                         Located::new(Format::Jxl, None, Encoding::Raw)
                     }
                 },
+                // Cut Brotli data does not decode: the truncation, reported,
+                // is all there is.
+                Exif::Brotli if broken == Some(b.start) => {
+                    Located::new(Format::Jxl, None, Encoding::Raw)
+                }
                 // The compressed data after the 4-byte box type.
                 Exif::Brotli => Located::new(
                     Format::Jxl,
                     Some(b.data.start.saturating_add(4)..b.data.end),
                     Encoding::Brotli,
-                ),
+                )
+                .held_by(b.start),
             });
         }
         Ok(found.unwrap_or_else(|| Located::new(Format::Jxl, None, Encoding::Raw)))
@@ -421,15 +441,20 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
 
     /// Where the XMP packet is: the `xml ` box, or a `brob` box whose payload
     /// starts with `xml ` (Brotli-compressed). A bare codestream has no boxes.
+    /// As for Exif, a box the file ends inside is read as far as it goes,
+    /// but for a `brob` box, whose cut data does not decode: then there is
+    /// none.
     fn xmp(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(None);
         }
-        let (boxes, _) = self.input.boxes(0..len)?;
+        let (boxes, broken) = self.input.boxes(0..len)?;
         for b in &boxes {
             match &b.kind {
                 b"xml " => return Ok(Some(Payload::plain(b.data.clone()))),
+                // Cut Brotli data does not decode: none to read.
+                b"brob" if broken == Some(b.start) => {}
                 b"brob" if self.input.array::<4>(b.data.start)? == Some(*b"xml ") => {
                     let start = b.data.start.saturating_add(4);
                     return Ok(Some(Payload::Brotli(start..b.data.end)));

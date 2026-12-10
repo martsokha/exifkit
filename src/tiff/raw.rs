@@ -1,6 +1,6 @@
 //! Zero-copy parsing of one IFD.
 
-use alloc::borrow::Cow;
+use core::ops::Range;
 
 use super::{Type, View};
 
@@ -71,13 +71,15 @@ impl<'a> RawIfd<'a> {
             .offset
             .checked_add(2)?
             .checked_add(u32::from(index).checked_mul(ENTRY_LEN)?)?;
+        let [t0, t1, y0, y1, c0, c1, c2, c3, f0, f1, f2, f3] = self.reader.array(at)?;
+        let order = self.reader.byte_order();
         Some(RawEntry {
             reader: self.reader,
             offset: at,
-            tag: self.reader.u16(at)?,
-            type_id: self.reader.u16(at.checked_add(2)?)?,
-            count: self.reader.u32(at.checked_add(4)?)?,
-            field: self.reader.array(at.checked_add(8)?)?,
+            tag: order.u16([t0, t1]),
+            type_id: order.u16([y0, y1]),
+            count: order.u32([c0, c1, c2, c3]),
+            field: [f0, f1, f2, f3],
         })
     }
 
@@ -117,18 +119,14 @@ pub(crate) struct RawEntry<'a> {
     pub field: [u8; 4],
 }
 
-/// Why an entry's value could not be read: unknown type, size or offset.
+/// Why an entry's value cannot be located: its type is unknown, or its size
+/// overflows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DataError {
     /// The field type is unknown, so the data size cannot be computed.
     UnknownType(u16),
     /// `count × size` overflows.
     TooLarge,
-    /// The data lies outside the TIFF block.
-    OutOfBounds {
-        /// TIFF-relative offset the entry points to.
-        offset: u32,
-    },
 }
 
 impl<'a> RawEntry<'a> {
@@ -156,18 +154,21 @@ impl<'a> RawEntry<'a> {
             .ok_or(DataError::TooLarge)
     }
 
-    /// Returns where the value data lives: inside the entry when it fits in
-    /// 4 bytes, otherwise at the offset stored in the field.
+    /// Returns where the value data lives, as a TIFF-relative range: inside
+    /// the entry when it fits in 4 bytes, otherwise at the offset stored in
+    /// the field. Computed in `u64`, so it cannot overflow.
     ///
     /// # Errors
     ///
     /// Fails like [`RawEntry::byte_len`].
-    pub(crate) fn data_offset(&self) -> Result<u32, DataError> {
-        if self.byte_len()? <= 4 {
-            self.offset.checked_add(8).ok_or(DataError::TooLarge)
+    pub(crate) fn span(&self) -> Result<Range<u64>, DataError> {
+        let len = self.byte_len()?;
+        let start = if len <= 4 {
+            u64::from(self.offset) + 8
         } else {
-            Ok(self.reader.byte_order().u32(self.field))
-        }
+            u64::from(self.reader.byte_order().u32(self.field))
+        };
+        Ok(start..start + u64::from(len))
     }
 
     /// The offset at `index` of an IFD pointer entry, decoded by its type:
@@ -181,15 +182,14 @@ impl<'a> RawEntry<'a> {
         if index >= self.count {
             return None;
         }
-        let start = self.data_offset().ok()?;
+        let start = u32::try_from(self.span().ok()?.start).ok()?;
         match self.ty()? {
             // As the walker reads them: a value a byte, for writers that
             // store pointers as bytes.
             Type::Byte | Type::Undefined => self
                 .reader
-                .bytes(start.checked_add(index)?, 1)
-                .and_then(|byte| byte.first().copied())
-                .map(u32::from),
+                .array(start.checked_add(index)?)
+                .map(|[byte]| u32::from(byte)),
             Type::Short => self
                 .reader
                 .u16(start.checked_add(index.checked_mul(2)?)?)
@@ -197,30 +197,6 @@ impl<'a> RawEntry<'a> {
             Type::Long | Type::Ifd => self.reader.u32(start.checked_add(index.checked_mul(4)?)?),
             _ => None,
         }
-    }
-
-    /// Whether the value lies inside the first `len` bytes of the block.
-    #[cfg(feature = "tiff")]
-    pub(crate) fn in_file(&self, len: u64) -> bool {
-        let (Ok(start), Ok(size)) = (self.data_offset(), self.byte_len()) else {
-            return false;
-        };
-        u64::from(start).saturating_add(u64::from(size)) <= len
-    }
-
-    /// Returns the value data: borrowed from a TIFF block in memory, or read
-    /// from a stream.
-    ///
-    /// # Errors
-    ///
-    /// Fails like [`RawEntry::byte_len`], or with
-    /// [`DataError::OutOfBounds`] when the data is not inside the block.
-    pub(crate) fn data(&self) -> Result<Cow<'a, [u8]>, DataError> {
-        let len = self.byte_len()?;
-        let offset = self.data_offset()?;
-        self.reader
-            .bytes(offset, len)
-            .ok_or(DataError::OutOfBounds { offset })
     }
 }
 
@@ -249,8 +225,9 @@ mod tests {
         assert_eq!(ifd.next(), None);
         let entries: alloc::vec::Vec<_> = ifd.entries().collect();
         assert_eq!(entries[0].tag, 0x0112);
-        assert_eq!(entries[0].data().as_deref(), Ok(&[6, 0][..]));
-        assert_eq!(entries[1].data().as_deref(), Ok(&b"Canon\0"[..]));
+        let data = |entry: &RawEntry<'_>| reader.get(entry.span().unwrap());
+        assert_eq!(data(&entries[0]).as_deref(), Some(&[6, 0][..]));
+        assert_eq!(data(&entries[1]).as_deref(), Some(&b"Canon\0"[..]));
     }
 
     #[test]
@@ -270,6 +247,6 @@ mod tests {
         let ifd = RawIfd::parse(View::new(&data, ByteOrder::LittleEndian), 8).unwrap();
         let entry = ifd.entry(0).unwrap();
         assert_eq!(entry.byte_len(), Err(DataError::TooLarge));
-        assert!(entry.data().is_err());
+        assert_eq!(entry.span(), Err(DataError::TooLarge));
     }
 }

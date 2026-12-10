@@ -663,6 +663,44 @@ fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
 }
 
 #[test]
+fn byte_sub_ifd_pointers_are_read_in_place() {
+    // A SubIFDs value stored as UNDEFINED holds one offset a byte. Only the
+    // first `max_sub_ifds` are followed, read from the value in place: the
+    // value is charged, but a list of its offsets widened to `u32` (four
+    // times its size) never was, so it is never built.
+    let mut t = Tiff::new();
+    let children: Vec<u8> = (1..=5)
+        .map(|w| u8::try_from(t.ifd(&[(0x0100, SHORT, 1, w)], 0)).unwrap())
+        .collect();
+    let mut offsets = children.clone();
+    offsets.resize(64 * 1024, 0);
+    let table = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, UNDEFINED, 64 * 1024, table)], 0);
+    let mut limits = Limits::DEFAULT;
+    limits.max_sub_ifds = 4;
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert_eq!(
+        kinds(&diagnostics),
+        [DiagnosticKind::LimitExceeded(Limit::SubIfds)]
+    );
+    let offsets: Vec<Option<u32>> = exif
+        .ifds()
+        .iter()
+        .filter(|i| matches!(i.kind(), IfdKind::SubIfd(_)))
+        .map(Ifd::offset)
+        .collect();
+    let expected: Vec<Option<u32>> = children
+        .iter()
+        .take(4)
+        .map(|&at| Some(u32::from(at)))
+        .collect();
+    assert_eq!(offsets, expected);
+}
+
+#[test]
 fn duplicate_sub_ifd_pointers_number_by_discovery() {
     // Two SubIFDs tags in IFD0; the second one's children must not tie with
     // the first one's (found by fuzzing: the writer merges both lists).

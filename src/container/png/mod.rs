@@ -26,6 +26,18 @@ use self::crc::{Crc32, crc32};
 pub(super) use self::profile::decode as decode_raw_profile;
 pub(crate) use self::text::raw_profile_text_cap;
 
+/// The [`Error::Unsupported`] for a raw profile without `png-legacy`.
+pub(super) const RAW_PROFILE_DISABLED: &str =
+    "legacy PNG Exif text chunk (enable the `png-legacy` feature)";
+
+/// [`decode_raw_profile`] without `png-legacy`: always unsupported.
+#[cfg(not(feature = "png-legacy"))]
+pub(super) const fn decode_raw_profile(_: &[u8], _: bool, _: usize) -> Result<Vec<u8>> {
+    Err(Error::Unsupported {
+        what: RAW_PROFILE_DISABLED,
+    })
+}
+
 const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 /// Largest chunk length the PNG spec allows.
 const MAX_CHUNK: u32 = 0x7FFF_FFFF;
@@ -35,22 +47,42 @@ pub(crate) struct Png<'a, I> {
     input: &'a mut I,
 }
 
-/// A chunk's type and data (without length, type and CRC): what the
-/// lenient walk of [`Png::locate_with_cap`] and the strict one of
-/// [`Png::spans`] both give, the latter through [`Span::chunk`].
-struct Chunk {
+/// A chunk's type, data (without length, type and CRC), and where it
+/// starts: where its diagnostics are reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chunk {
     kind: [u8; 4],
     data: Range<u64>,
+    start: u64,
 }
 
 impl Chunk {
-    /// The chunk with `stored`, its CRC as the file has it, if it has one.
-    fn crc(&self, stored: Option<u32>) -> Option<ChunkCrc> {
-        Some(ChunkCrc {
-            kind: self.kind,
-            data: self.data.clone(),
-            stored: stored?,
-        })
+    /// Checks the chunk in `input` against `stored`, its CRC as the file
+    /// has it, reporting a mismatch as a warning. The chunk is read in
+    /// fixed steps, so one of any size is checked in bounded memory; one cut
+    /// short (reported by the walk) has no CRC to check.
+    pub(crate) fn check_crc(
+        &self,
+        stored: Option<u32>,
+        input: &mut impl Input,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<()> {
+        const STEP: u64 = 64 * 1024;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        let mut crc = Crc32::new();
+        crc.update(&self.kind);
+        let len = self.data.end.saturating_sub(self.data.start);
+        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
+        let read = input.for_each_step(self.data.clone(), &mut buf, |_, step| {
+            crc.update(step);
+            true
+        })?;
+        if read && crc.finish() != stored {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(self.start));
+        }
+        Ok(())
     }
 }
 
@@ -69,55 +101,18 @@ struct Probe<'a, I> {
     budget: usize,
 }
 
-/// A chunk's stored CRC, to check against its type and data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChunkCrc {
-    kind: [u8; 4],
-    data: Range<u64>,
-    stored: u32,
-}
-
-impl ChunkCrc {
-    /// Checks the chunk in `input` against its stored CRC, reporting a
-    /// mismatch as a warning. The chunk is read in fixed steps, so one of any
-    /// size is checked in bounded memory; one cut short (reported by the
-    /// walk) has no CRC to check.
-    pub(crate) fn check(
-        &self,
-        input: &mut impl Input,
-        diagnostics: &mut Diagnostics,
-    ) -> Result<()> {
-        const STEP: u64 = 64 * 1024;
-        let mut crc = Crc32::new();
-        crc.update(&self.kind);
-        let len = self.data.end.saturating_sub(self.data.start);
-        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
-        let mut at = self.data.start;
-        while at < self.data.end {
-            let n = usize::try_from(self.data.end.saturating_sub(at).min(STEP)).unwrap_or(0);
-            let step = buf.get_mut(..n).unwrap_or_default();
-            if !input.read_at(at, step)? {
-                return Ok(());
-            }
-            crc.update(step);
-            at = at.saturating_add(STEP);
-        }
-        if crc.finish() != self.stored {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::CrcMismatch).at(self.data.start));
-        }
-        Ok(())
-    }
-}
-
-/// Where else a PNG may keep Exif, read if the chosen
-/// `Raw profile type exif` turns out malformed: an Exif
-/// `Raw profile type APP1`, its CRC checked only once it is read.
+/// An Exif `Raw profile type APP1`, read if the chosen
+/// `Raw profile type exif` turns out malformed; its CRC is checked then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fallback {
     /// The profile's payload.
     pub(crate) located: Located,
-    /// Its chunk's stored CRC, if the file has one.
-    pub(crate) crc: Option<ChunkCrc>,
+    /// Its chunk, and the CRC the file stores for it, if any.
+    pub(crate) chunk: Chunk,
+    pub(crate) crc: Option<u32>,
+    /// Where the chunk of the chosen profile starts: where the
+    /// [`DiagnosticKind::DuplicateExif`] is reported if this one is read.
+    pub(crate) chosen_at: u64,
 }
 
 /// A raw profile noted by [`Png::locate_with_cap`]'s walk: the chunk, its
@@ -125,20 +120,6 @@ pub(crate) struct Fallback {
 type Noted = (Chunk, Option<u32>, Encoding);
 
 impl<I: Input> Png<'_, I> {
-    /// Verifies `chunk`'s CRC against `crc`, the one the file stores, if it
-    /// has one, reporting a mismatch as a warning.
-    fn check_crc(
-        &mut self,
-        chunk: &Chunk,
-        crc: Option<u32>,
-        diagnostics: &mut Diagnostics,
-    ) -> Result<()> {
-        match chunk.crc(crc) {
-            Some(crc) => crc.check(self.input, diagnostics),
-            None => Ok(()),
-        }
-    }
-
     /// Finds the Exif payload. `eXIf` wins over a legacy raw profile, and a
     /// `Raw profile type exif` over a `Raw profile type APP1` one. Further
     /// sources known to be Exif without decoding them, `eXIf` chunks and
@@ -168,45 +149,61 @@ impl<I: Input> Png<'_, I> {
         let mut named: Vec<Noted> = Vec::new();
         let mut app1: Vec<Noted> = Vec::new();
         let mut seen_idat = false;
-        let mut at: u64 = 8;
         if self.input.array::<8>(0)? != Some(SIGNATURE) {
             return Ok(Located::new(Format::Png, None, Encoding::Raw));
         }
-        while let Some((chunk, crc)) = self.next_chunk(&mut at, diagnostics)? {
+        let mut chunks = Chunks::new(self.input.len()?);
+        while let Some(span) = chunks.next(self.input)? {
+            let crc = self
+                .input
+                .array::<4>(span.crc_at())?
+                .map(u32::from_be_bytes);
+            if crc.is_none() {
+                diagnostics.truncated(span.start);
+            }
+            // The data as far as the file goes.
+            let mut chunk = span.chunk();
+            if let Some(len) = chunks.len {
+                chunk.data.end = chunk.data.end.min(len);
+            }
             match &chunk.kind {
                 b"IDAT" => seen_idat = true,
-                b"IEND" => break,
                 b"eXIf" => {
-                    self.check_crc(&chunk, crc, diagnostics)?;
+                    chunk.check_crc(crc, self.input, diagnostics)?;
                     if found.is_some() {
-                        diagnostics.push(
-                            Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start),
-                        );
+                        diagnostics
+                            .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.start));
                         continue;
                     }
                     if seen_idat {
                         // **quirk:** allowed since PNG 3rd edition, but some readers miss it.
                         diagnostics.push(
-                            Diagnostic::new(DiagnosticKind::ExifAfterImageData)
-                                .at(chunk.data.start),
+                            Diagnostic::new(DiagnosticKind::ExifAfterImageData).at(chunk.start),
                         );
                     }
                     found = Some(chunk.data);
                 }
                 b"tEXt" | b"zTXt" | b"iTXt" => {
-                    if let Some(encoding) = self.exif_profile(&chunk)? {
+                    if let Some(encoding) = self.raw_profile(&chunk, &[text::EXIF_KEYWORD])? {
                         named.push((chunk, crc, encoding));
-                    } else if let Some(encoding) = self.app1_profile(&chunk)? {
+                    } else if let Some(encoding) =
+                        self.raw_profile(&chunk, &[text::APP1_KEYWORD])?
+                    {
                         app1.push((chunk, crc, encoding));
                     }
                 }
                 _ => {}
             }
         }
+        // A clean end of file (no IEND) is common enough to not report; a
+        // partial header, or a length the spec does not allow, is a
+        // truncation.
+        if let Some(End::Broken { at, .. }) = chunks.end {
+            diagnostics.truncated(at);
+        }
         if let Some(range) = found {
             for (chunk, ..) in &named {
-                diagnostics
-                    .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
+                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.start));
             }
             return Ok(Located::new(Format::Png, Some(range), Encoding::Raw));
         }
@@ -214,51 +211,6 @@ impl<I: Input> Png<'_, I> {
             .probe(cap)
             .choose_profile(diagnostics, named, app1)?
             .unwrap_or(Located::new(Format::Png, None, Encoding::Raw)))
-    }
-
-    /// The header of the chunk at `at`: its type and its data length. `None`
-    /// if the file ends first.
-    fn chunk_header(&mut self, at: u64) -> Result<Option<([u8; 4], u32)>> {
-        let Some([l0, l1, l2, l3, k0, k1, k2, k3]) = self.input.array::<8>(at)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            [k0, k1, k2, k3],
-            u32::from_be_bytes([l0, l1, l2, l3]),
-        )))
-    }
-
-    /// Reads the chunk header at `*at` and advances past the chunk. Returns
-    /// the chunk and its stored CRC, `None` if the file ends before it.
-    fn next_chunk(
-        &mut self,
-        at: &mut u64,
-        diagnostics: &mut Diagnostics,
-    ) -> Result<Option<(Chunk, Option<u32>)>> {
-        let Some((kind, len)) = self.chunk_header(*at)? else {
-            // A clean end of file (no IEND) is common enough to not report;
-            // a partial header is a truncation.
-            if self.input.array::<1>(*at)?.is_some() {
-                diagnostics.truncated(*at);
-            }
-            return Ok(None);
-        };
-        if len > MAX_CHUNK {
-            diagnostics.truncated(*at);
-            return Ok(None);
-        }
-        let start = at.saturating_add(8);
-        let end = start.saturating_add(u64::from(len));
-        let crc = self.input.array::<4>(end)?.map(u32::from_be_bytes);
-        if crc.is_none() {
-            diagnostics.truncated(*at);
-        }
-        let mut data = start..end;
-        if let Some(file_len) = self.input.len()? {
-            data.end = data.end.min(file_len);
-        }
-        *at = end.saturating_add(4);
-        Ok(Some((Chunk { kind, data }, crc)))
     }
 }
 
@@ -291,30 +243,34 @@ impl<I: Input> Probe<'_, I> {
         }
         if chosen.is_some() {
             for (chunk, ..) in named {
-                diagnostics
-                    .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.data.start));
+                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.start));
             }
         }
         // The first APP1 profile told Exif: the choice without a named one,
         // else the fallback should the named one turn out malformed.
         let mut exif_app1 = None;
         for (chunk, crc, encoding) in app1 {
-            let exif = match self.app1_is_exif(&chunk, encoding) {
+            let exif = match self.is_exif_payload(&chunk, encoding) {
                 Err(Error::LimitExceeded(_)) => true,
                 // Beside a chosen profile, an APP1 one is only a fallback:
                 // failing to tell it does not fail the read.
                 Err(_) if chosen.is_some() => break,
-                exif => exif?,
+                // Without `png-legacy` it cannot be decoded, and counts as
+                // Exif, as it always has.
+                exif => exif?.unwrap_or(!cfg!(feature = "png-legacy")),
             };
             if exif {
                 exif_app1 = Some((chunk, crc, encoding));
                 break;
             }
         }
-        let fallback = if chosen.is_some() {
+        let fallback = if let Some((chosen, ..)) = &chosen {
             exif_app1.map(|(chunk, crc, encoding)| Fallback {
-                crc: chunk.crc(crc),
-                located: Located::new(Format::Png, Some(chunk.data), encoding),
+                located: Located::new(Format::Png, Some(chunk.data.clone()), encoding)
+                    .held_by(chunk.start),
+                chunk,
+                crc,
+                chosen_at: chosen.start,
             })
         } else {
             chosen = exif_app1;
@@ -323,10 +279,10 @@ impl<I: Input> Probe<'_, I> {
         let Some((chunk, crc, encoding)) = chosen.or(malformed) else {
             return Ok(None);
         };
-        self.png.check_crc(&chunk, crc, diagnostics)?;
+        chunk.check_crc(crc, self.png.input, diagnostics)?;
         Ok(Some(Located {
             fallback: fallback.map(alloc::boxed::Box::new),
-            ..Located::new(Format::Png, Some(chunk.data), encoding)
+            ..Located::new(Format::Png, Some(chunk.data), encoding).held_by(chunk.start)
         }))
     }
 }
@@ -365,7 +321,84 @@ impl Span {
         Chunk {
             kind: self.kind,
             data: self.data(),
+            start: self.start,
         }
+    }
+
+    /// Where the chunk's CRC is.
+    const fn crc_at(&self) -> u64 {
+        self.end.saturating_sub(4)
+    }
+}
+
+/// Why a [`Chunks`] walk stopped.
+#[derive(Clone, Copy)]
+enum End {
+    /// After IEND, or where the file ends between two chunks.
+    Done,
+    /// At a chunk header the file ends inside, or with a length the spec
+    /// does not allow.
+    Broken { at: u64, reason: &'static str },
+}
+
+/// The chunks of a PNG after its signature, through IEND, one header at a
+/// time, for the lenient and the strict walks alike. A chunk may end past
+/// the end of the file.
+struct Chunks {
+    /// Where the next chunk starts.
+    at: u64,
+    /// The input's length, if known.
+    len: Option<u64>,
+    end: Option<End>,
+}
+
+impl Chunks {
+    /// A walk of an input of `len` bytes, if known.
+    const fn new(len: Option<u64>) -> Self {
+        Self {
+            at: 8,
+            len,
+            end: None,
+        }
+    }
+
+    /// The next chunk of `input`, or `None` once the walk has ended.
+    fn next(&mut self, input: &mut impl Input) -> Result<Option<Span>> {
+        if self.end.is_some() {
+            return Ok(None);
+        }
+        let at = self.at;
+        let end = if self.len.is_some_and(|len| at >= len) {
+            End::Done
+        } else if let Some([l0, l1, l2, l3, k0, k1, k2, k3]) = input.array::<8>(at)? {
+            match u32::from_be_bytes([l0, l1, l2, l3]) {
+                length if length > MAX_CHUNK => End::Broken {
+                    at,
+                    reason: "invalid PNG chunk length",
+                },
+                length => {
+                    let span = Span {
+                        kind: [k0, k1, k2, k3],
+                        start: at,
+                        end: at.saturating_add(12).saturating_add(u64::from(length)),
+                    };
+                    self.at = span.end;
+                    if &span.kind == b"IEND" {
+                        self.end = Some(End::Done);
+                    }
+                    return Ok(Some(span));
+                }
+            }
+        } else if input.array::<1>(at)?.is_some() {
+            End::Broken {
+                at,
+                reason: "truncated PNG chunk",
+            }
+        } else {
+            End::Done
+        };
+        self.end = Some(end);
+        Ok(None)
     }
 }
 
@@ -395,29 +428,33 @@ impl<I: Input> Png<'_, I> {
             return Err(Error::malformed(0, "not a PNG"));
         }
         let mut spans = Vec::new();
-        let mut at = 8u64;
-        while at < len {
-            let Some((kind, length)) = self.chunk_header(at)? else {
-                return Err(Error::malformed(at, "truncated PNG chunk"));
-            };
-            if length > MAX_CHUNK {
-                return Err(Error::malformed(at, "invalid PNG chunk length"));
+        let mut chunks = Chunks::new(Some(len));
+        while let Some(span) = chunks.next(self.input)? {
+            if span.end > len {
+                return Err(Error::malformed(span.start, "truncated PNG chunk"));
             }
-            let end = at.saturating_add(12).saturating_add(u64::from(length));
-            if end > len {
-                return Err(Error::malformed(at, "truncated PNG chunk"));
-            }
-            spans.push(Span {
-                kind,
-                start: at,
-                end,
-            });
-            at = end;
-            if &kind == b"IEND" {
-                break;
-            }
+            spans.push(span);
         }
-        Ok((spans, at))
+        match chunks.end {
+            Some(End::Broken { at, reason }) => Err(Error::malformed(at, reason)),
+            _ => Ok((spans, chunks.at)),
+        }
+    }
+
+    /// The chunks of a PNG of `len` bytes, read leniently, as Exif is: data
+    /// cut at the end of the file, and the walk stopped at a broken header.
+    fn readable_chunks(&mut self, len: u64) -> Result<Vec<Chunk>> {
+        if self.input.array::<8>(0)? != Some(SIGNATURE) {
+            return Err(Error::malformed(0, "not a PNG"));
+        }
+        let mut found = Vec::new();
+        let mut chunks = Chunks::new(Some(len));
+        while let Some(span) = chunks.next(self.input)? {
+            let mut chunk = span.chunk();
+            chunk.data.end = chunk.data.end.min(len);
+            found.push(chunk);
+        }
+        Ok(found)
     }
 
     /// [`Png::plan`](Container::plan), reading at most `cap` bytes of raw
@@ -518,20 +555,24 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
 
     /// Where the XMP packet is: the `iTXt` chunk with keyword
     /// `XML:com.adobe.xmp`, or with `png-legacy` an ImageMagick
-    /// `Raw profile type xmp` text chunk when there is none.
+    /// `Raw profile type xmp` text chunk when there is none. As for Exif, a
+    /// truncated file is read as far as it goes.
     fn xmp(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
         const KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
-        let (spans, _) = self.spans(len)?;
-        for span in spans.iter().filter(|s| &s.kind == b"iTXt") {
+        let chunks = self.readable_chunks(len)?;
+        for chunk in chunks.iter().filter(|c| &c.kind == b"iTXt") {
             // Keyword, NUL, compression flag and method, language, NUL,
             // translated keyword, NUL, then the text.
             let mut buf = [0u8; KEYWORD.len() + 2];
-            let head = self.input.head(span.data(), &mut buf)?.unwrap_or_default();
+            let head = self
+                .input
+                .head(chunk.data.clone(), &mut buf)?
+                .unwrap_or_default();
             let Some(&[flag, _method]) = head.strip_prefix(KEYWORD) else {
                 continue;
             };
-            let data = span.data();
+            let data = chunk.data.clone();
             let fields = data.start.saturating_add(KEYWORD.len() as u64 + 2);
             let Some(start) = self.text_start(fields, data.end)? else {
                 continue;
@@ -548,15 +589,14 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
         // **quirk:** ImageMagick stores XMP as a hex raw profile, like its
         // legacy Exif profiles.
         #[cfg(feature = "png-legacy")]
-        for span in spans
+        for chunk in chunks
             .iter()
-            .filter(|s| matches!(&s.kind, b"tEXt" | b"zTXt" | b"iTXt"))
+            .filter(|c| matches!(&c.kind, b"tEXt" | b"zTXt" | b"iTXt"))
         {
-            let chunk = span.chunk();
             if let Some(Encoding::PngRawProfile {
                 compressed,
                 text_offset,
-            }) = self.raw_profile_with(&chunk, &[b"Raw profile type xmp"])?
+            }) = self.raw_profile(chunk, &[b"Raw profile type xmp"])?
             {
                 let start = chunk.data.start.saturating_add(u64::from(text_offset));
                 return Ok(Some(Payload::RawProfile {
@@ -568,30 +608,34 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
         Ok(None)
     }
 
-    /// Where the ICC profile is: the `iCCP` chunk, zlib-compressed.
+    /// Where the ICC profile is: the `iCCP` chunk, zlib-compressed. As for
+    /// Exif, a truncated file is read as far as it goes.
     fn icc(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
-        let (spans, _) = self.spans(len)?;
-        let Some(span) = spans.iter().find(|s| &s.kind == b"iCCP") else {
+        let chunks = self.readable_chunks(len)?;
+        let Some(chunk) = chunks.iter().find(|c| &c.kind == b"iCCP") else {
             return Ok(None);
         };
         // Profile name (1 to 79 bytes), NUL, compression method (0 = zlib),
         // then the data.
         let mut buf = [0u8; 81];
-        let head = self.input.head(span.data(), &mut buf)?.unwrap_or_default();
+        let head = self
+            .input
+            .head(chunk.data.clone(), &mut buf)?
+            .unwrap_or_default();
         let Some(name) = head
             .iter()
             .position(|&b| b == 0)
             .filter(|&nul| head.get(nul.saturating_add(1)) == Some(&0))
         else {
-            return Err(Error::malformed(span.start, "invalid iCCP chunk"));
+            return Err(Error::malformed(chunk.start, "invalid iCCP chunk"));
         };
-        let start = span
-            .data()
+        let start = chunk
+            .data
             .start
             .saturating_add(u64::try_from(name.saturating_add(2)).unwrap_or(u64::MAX));
         Ok(Some(Payload::Zlib {
-            range: start..span.data().end,
+            range: start..chunk.data.end,
             what: "PNG ICC profile (enable the `inflate` feature)",
         }))
     }

@@ -55,7 +55,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn xmp_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = super::Stream(reader);
+    let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
     dispatch!(format, &mut input, c => {
         let found = c.xmp()?;
@@ -99,7 +99,7 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = super::Stream(reader);
+    let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
     dispatch!(format, &mut input, c => {
         let found = c.icc()?;
@@ -211,8 +211,10 @@ mod tests {
     #[test]
     #[cfg(all(feature = "tiff", feature = "std"))]
     fn tiff_read_errors_are_not_absent_metadata() {
-        // The format is detected from the first read; the header read fails.
-        let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        // The format is detected from the first read; reading IFD0, far
+        // past what that read holds, fails.
+        let mut tiff = b"II*\0\0\0\x10\0".to_vec();
+        tiff.resize((1 << 20) + 18, 0);
         let failing = || Failing {
             inner: std::io::Cursor::new(&tiff[..]),
             reads: 0,

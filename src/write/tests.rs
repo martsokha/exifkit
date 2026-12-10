@@ -99,12 +99,7 @@ fn tables_are_sorted_aligned_and_padded() {
     for entry in ifd0.entries() {
         let len = entry.byte_len().unwrap();
         if len > 4 {
-            assert_eq!(
-                entry.data_offset().unwrap() % 2,
-                0,
-                "tag {:#06x}",
-                entry.tag
-            );
+            assert_eq!(entry.span().unwrap().start % 2, 0, "tag {:#06x}", entry.tag);
         } else {
             let padding = &entry.field[usize::try_from(len).unwrap()..];
             assert!(padding.iter().all(|&b| b == 0), "tag {:#06x}", entry.tag);

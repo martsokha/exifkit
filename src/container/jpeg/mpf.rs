@@ -92,7 +92,7 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
     let reader = View::new(mp, order);
     let ifd = RawIfd::parse(reader, header.ifd0_offset)?;
     let entry = ifd.entries().find(|e| e.tag == MP_ENTRY)?;
-    let at = usize::try_from(entry.data_offset().ok()?).ok()?;
+    let at = usize::try_from(entry.span().ok()?.start).ok()?;
     let len = usize::try_from(entry.byte_len().ok()?).ok()?;
     let mut out = segment.to_vec();
     // Adds `delta` to the u32 at `field`.

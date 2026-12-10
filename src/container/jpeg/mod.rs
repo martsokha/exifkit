@@ -85,11 +85,19 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
     /// [`DiagnosticKind::ExifAfterImageData`] and used only if there is no Exif
     /// before the scan. Every Exif APP1 after the first is reported as
     /// [`DiagnosticKind::DuplicateExif`].
+    ///
+    /// A segment the file ends inside is reported as truncated, once: one
+    /// before the scan, or an Exif one after it (past the scan, the walk is
+    /// lenient and other segments are not checked).
     fn locate(&mut self, diagnostics: &mut Diagnostics, scan: ImageDataScan) -> Result<Located> {
         let file_len = self.input.len()?;
         let mut found: Option<Range<u64>> = None;
         let mut walk = Walk::new(self.input, scan != ImageDataScan::Never);
         while let Some(segment) = walk.next().transpose()? {
+            let cut = file_len.is_some_and(|len| segment.end > len);
+            if cut && (!segment.after_scan || segment.exif.is_some()) {
+                diagnostics.truncated(segment.start);
+            }
             let Some(exif) = segment.exif else {
                 continue;
             };
@@ -103,9 +111,8 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
             }
             let mut range = exif.tiff..segment.end;
             if let Some(file_len) = file_len
-                && segment.end > file_len
+                && cut
             {
-                diagnostics.truncated(segment.start);
                 range.end = file_len.max(range.start);
             }
             if found.is_none() {
@@ -118,23 +125,25 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
                 diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(segment.start));
             }
         }
-        if let Some(
-            End::Eof {
+        match walk.end() {
+            // Past the end of the file, the last segment ran past it, and
+            // was reported.
+            Some(End::Eof {
                 at,
                 after_scan: false,
-            }
-            | End::Broken {
-                at,
-                truncated: true,
-                ..
-            }
-            | End::Scan {
-                at,
-                truncated: true,
-            },
-        ) = walk.end()
-        {
-            diagnostics.truncated(at);
+            }) if file_len.is_none_or(|len| at <= len) => diagnostics.truncated(at),
+            Some(
+                End::Broken {
+                    at,
+                    truncated: true,
+                    ..
+                }
+                | End::Scan {
+                    at,
+                    truncated: true,
+                },
+            ) => diagnostics.truncated(at),
+            _ => {}
         }
         Ok(Located::new(Format::Jpeg, found, Encoding::Raw))
     }
@@ -237,10 +246,10 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
 
     /// Where the standard XMP packet is: the first APP1 segment with the XMP
     /// signature. Extended XMP (`http://ns.adobe.com/xmp/extension/`) is not
-    /// merged in.
+    /// merged in. As for Exif, a truncated file is read as far as it goes.
     fn xmp(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
-        let (segments, _) = self.segments(len, false)?;
+        let segments = self.readable_segments(len)?;
         for segment in &segments {
             if self.segment_kind(segment)? == Some(BlockKind::Xmp) {
                 let start = segment.payload().saturating_add(XMP_SIGNATURE.len() as u64);
@@ -252,9 +261,10 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
 
     /// Where the ICC profile is: APP2 `ICC_PROFILE` segments, each with a
     /// 1-based sequence number and the total count, joined in sequence order.
+    /// As for Exif, a truncated file is read as far as it goes.
     fn icc(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
-        let (segments, _) = self.segments(len, false)?;
+        let segments = self.readable_segments(len)?;
         let mut chunks: Vec<IccChunk> = Vec::new();
         for segment in &segments {
             if self.segment_kind(segment)? != Some(BlockKind::Icc) {

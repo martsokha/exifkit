@@ -62,9 +62,13 @@ fn locates_exif_after_its_offset() {
     let (located, diagnostics) = find(&data);
     assert_eq!(located.exif, None);
     assert!(diagnostics.contains(DiagnosticKind::InvalidExifOffset));
-    // A second Exif box is reported.
+    // A second Exif box is reported, at its start.
+    let second = (SIGNATURE.len() + ftyp().len() + exif(0, TIFF).len()) as u64;
     let data = jxl(&[exif(0, TIFF), exif(0, TIFF), codestream]);
-    assert!(find(&data).1.contains(DiagnosticKind::DuplicateExif));
+    assert_eq!(
+        find(&data).1.listed(),
+        [(DiagnosticKind::DuplicateExif, Some(second))]
+    );
     // A bare codestream has no Exif.
     assert_eq!(find(&[0xFF, 0x0A, 0, 0]).0.exif, None);
 }
@@ -283,6 +287,112 @@ fn broken_files_are_refused() {
         Err(Error::Malformed { .. })
     ));
     assert!(find(&data).1.contains(DiagnosticKind::TruncatedContainer));
+}
+
+#[test]
+fn a_cut_exif_box_is_read_as_far_as_it_goes() {
+    // IFD0 with one SHORT entry, then the next-IFD offset, cut inside it.
+    const FULL: &[u8] = &[
+        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let data = jxl(&[exif(0, FULL)]);
+    let at = (SIGNATURE.len() + ftyp().len()) as u64;
+    let cut = &data[..data.len() - 2];
+    let (located, diagnostics) = find(cut);
+    assert_eq!(tiff_at(cut, &located), &FULL[..FULL.len() - 2]);
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::TruncatedContainer, Some(at))]
+    );
+    let (exif, diagnostics) = crate::ExifReader::new().read(cut).unwrap();
+    assert_eq!(
+        exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+        Some(6)
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.kind == DiagnosticKind::TruncatedContainer)
+            .count(),
+        1
+    );
+    // The strict walk still refuses it.
+    assert!(matches!(
+        splice(cut, Some(TIFF)),
+        Err(Error::Malformed { .. })
+    ));
+    // Cut before its TIFF block starts, the truncation is all there is.
+    let cut = &data[..at as usize + 10];
+    let (located, diagnostics) = find(cut);
+    assert_eq!(located.exif, None);
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::TruncatedContainer, Some(at))]
+    );
+    assert!(matches!(
+        crate::ExifReader::new().read(cut),
+        Err(Error::NoExif)
+    ));
+}
+
+#[test]
+fn a_cut_brob_box_is_truncation_and_no_exif() {
+    let data = jxl(&[bx(b"brob", &[b"Exif", BROTLI_EXIF].concat())]);
+    let at = (SIGNATURE.len() + ftyp().len()) as u64;
+    let cut = &data[..data.len() - 4];
+    // Cut Brotli data does not decode: the truncation is all there is.
+    let (located, diagnostics) = find(cut);
+    assert_eq!(located.exif, None);
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::TruncatedContainer, Some(at))]
+    );
+    assert!(matches!(
+        crate::ExifReader::new().read(cut),
+        Err(Error::NoExif)
+    ));
+    // A strict read fails on the truncation.
+    assert!(matches!(
+        crate::ExifReader::new().strict(true).read(cut),
+        Err(Error::Malformed { offset, .. }) if offset == at
+    ));
+    assert_eq!(crate::container::exif(cut).unwrap(), None);
+    #[cfg(feature = "std")]
+    assert_eq!(
+        crate::container::exif_from(std::io::Cursor::new(cut)).unwrap(),
+        None
+    );
+}
+
+#[test]
+#[cfg(feature = "jxl-brob")]
+fn a_whole_brob_box_with_bad_data_is_malformed() {
+    let data = jxl(&[bx(b"brob", b"Exif\xFF\xFF\xFF\xFF")]);
+    assert!(find(&data).1.is_empty());
+    assert!(matches!(
+        crate::ExifReader::new().read(&data),
+        Err(Error::Malformed { .. })
+    ));
+}
+
+#[test]
+fn a_cut_brob_xml_box_is_no_xmp() {
+    let data = jxl(&[bx(b"brob", b"xml \x01\x02\x03\x04\x05")]);
+    assert_eq!(
+        crate::container::xmp(&data[..data.len() - 2]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_cut_xml_box_is_read_as_far_as_it_goes() {
+    let data = jxl(&[bx(b"xml ", b"<x/>")]);
+    assert_eq!(
+        crate::container::xmp(&data[..data.len() - 1])
+            .unwrap()
+            .as_deref(),
+        Some(&b"<x/"[..])
+    );
 }
 
 #[test]

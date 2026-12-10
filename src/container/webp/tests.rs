@@ -54,7 +54,91 @@ mod locate {
         data[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         let (found, diagnostics) = find(&data);
         assert!(found.is_some());
-        assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+        // Between two chunks: where the file ends.
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(data.len() as u64))]
+        );
+    }
+
+    #[test]
+    fn a_cut_chunk_is_reported_once_and_read_as_far_as_it_goes() {
+        // IFD0 with one SHORT entry, then the next-IFD offset.
+        const FULL: &[u8] = &[
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ];
+        let vp8x = chunk(b"VP8X", &[0; 10]);
+        let at = 12 + vp8x.len() as u64;
+        let mut data = webp(&[vp8x, chunk(b"EXIF", FULL)]);
+        data.truncate(data.len() - 2);
+        let (found, diagnostics) = find(&data);
+        assert_eq!(found, Some(at + 8..data.len() as u64));
+        // Once, at the chunk the file ends inside, not also for the RIFF size.
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(at))]
+        );
+        let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(
+            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            Some(6)
+        );
+        assert_eq!(
+            diagnostics.listed()[0],
+            (DiagnosticKind::TruncatedContainer, Some(at))
+        );
+        // A chunk header the file ends inside, likewise.
+        let mut data = webp(&[chunk(b"EXIF", FULL), chunk(b"XMP ", b"<x/>")]);
+        let at = 12 + 8 + FULL.len() as u64;
+        data.truncate(at as usize + 5);
+        assert_eq!(
+            find(&data).1.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(at))]
+        );
+    }
+
+    #[test]
+    fn duplicates_are_reported_at_their_chunk() {
+        let first = chunk(b"EXIF", b"II*\0\x08\0\0\0");
+        let at = 12 + first.len() as u64;
+        let data = webp(&[first, chunk(b"EXIF", b"II*\0\x08\0\0\0")]);
+        assert_eq!(
+            find(&data).1.listed(),
+            [(DiagnosticKind::DuplicateExif, Some(at))]
+        );
+    }
+
+    #[test]
+    fn exif_headers_are_skipped_and_reported_at_the_payload() {
+        // An empty IFD0.
+        const EMPTY: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        // Every form a JPEG accepts.
+        for header in [&b"Exif\0\0"[..], b"Exif\0\x01", b"Exif"] {
+            let data = webp(&[chunk(b"EXIF", &[header, EMPTY].concat())]);
+            let block = crate::container::exif(&data).unwrap().unwrap();
+            assert_eq!(&*block, EMPTY);
+            let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+            assert_eq!(
+                diagnostics.listed(),
+                [(DiagnosticKind::NonStandardExifHeader, Some(20))],
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xmp_and_icc_are_read_from_a_truncated_file() {
+        let mut data = webp(&[chunk(b"ICCP", b"icc!"), chunk(b"XMP ", b"<x:xmpmeta/>")]);
+        data.truncate(data.len() - 1);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/"[..])
+        );
+        assert_eq!(
+            crate::container::icc_profile(&data).unwrap().as_deref(),
+            Some(&b"icc!"[..])
+        );
     }
 
     #[test]

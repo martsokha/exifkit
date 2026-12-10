@@ -71,7 +71,7 @@ mod tests {
                 let (ty, count, bytes) = value.encode(order).unwrap();
                 assert_eq!(usize::try_from(count).unwrap(), value.count());
                 assert_eq!(bytes.len(), value.count() * usize::from(ty.size()));
-                assert_eq!(&Value::decode(ty, &bytes, order), value);
+                assert_eq!(&Value::decode(ty, bytes.into(), order), value);
             }
         }
         let unknown = Value::Unknown {

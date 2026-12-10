@@ -55,11 +55,98 @@ pub(crate) mod locate {
         let mut exif = chunk(b"eXIf", TIFF);
         let last = exif.len() - 1;
         exif[last] ^= 0xFF;
-        let data = png(&[chunk(b"IDAT", b"x"), exif]);
+        let idat = chunk(b"IDAT", b"x");
+        let at = (SIGNATURE.len() + idat.len()) as u64;
+        let data = png(&[idat, exif]);
         let (located, diagnostics) = find(&data);
         assert!(located.exif.is_some());
-        assert!(diagnostics.contains(DiagnosticKind::ExifAfterImageData));
-        assert!(diagnostics.contains(DiagnosticKind::CrcMismatch));
+        // Both at the chunk's start.
+        assert_eq!(
+            diagnostics.listed(),
+            [
+                (DiagnosticKind::CrcMismatch, Some(at)),
+                (DiagnosticKind::ExifAfterImageData, Some(at)),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicates_are_reported_at_their_chunk() {
+        let first = chunk(b"eXIf", TIFF);
+        let at = (SIGNATURE.len() + first.len()) as u64;
+        let data = png(&[first, chunk(b"eXIf", TIFF)]);
+        assert_eq!(
+            find(&data).1.listed(),
+            [(DiagnosticKind::DuplicateExif, Some(at))]
+        );
+    }
+
+    #[test]
+    fn a_truncated_file_is_reported_once_and_read_as_far_as_it_goes() {
+        // IFD0 with one SHORT entry, then the next-IFD offset.
+        const FULL: &[u8] = &[
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ];
+        let ihdr = chunk(b"IHDR", &[0; 13]);
+        let at = (SIGNATURE.len() + ihdr.len()) as u64;
+        let mut data = png(&[ihdr, chunk(b"eXIf", FULL)]);
+        // Cut inside the TIFF block's next-IFD offset.
+        data.truncate(at as usize + 8 + FULL.len() - 2);
+        let (located, diagnostics) = find(&data);
+        assert_eq!(located.exif, Some(at + 8..data.len() as u64));
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(at))]
+        );
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        assert_eq!(
+            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            Some(6)
+        );
+        // A chunk header the file ends inside, likewise.
+        let mut data = png(&[chunk(b"eXIf", TIFF)]);
+        let iend = data.len() - 12;
+        data.truncate(iend + 5);
+        assert_eq!(
+            find(&data).1.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(iend as u64))]
+        );
+    }
+
+    #[test]
+    fn exif_headers_are_skipped_and_reported_at_the_payload() {
+        // An empty IFD0.
+        const EMPTY: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        // Every form a JPEG accepts.
+        for header in [&b"Exif\0\0"[..], b"Exif\0\x01", b"Exif"] {
+            let ihdr = chunk(b"IHDR", &[0; 13]);
+            let at = (SIGNATURE.len() + ihdr.len() + 8) as u64;
+            let data = png(&[ihdr, chunk(b"eXIf", &[header, EMPTY].concat())]);
+            let block = crate::container::exif(&data).unwrap().unwrap();
+            assert_eq!(&*block, EMPTY);
+            let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+            assert_eq!(
+                diagnostics.listed(),
+                [(DiagnosticKind::NonStandardExifHeader, Some(at))],
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xmp_and_icc_are_read_from_a_truncated_file() {
+        let xmp = chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0<x:xmpmeta/>");
+        let mut data = SIGNATURE.to_vec();
+        data.extend(chunk(b"IHDR", &[0; 13]));
+        data.extend(xmp);
+        // Cut inside the CRC and the last byte of the packet.
+        data.truncate(data.len() - 5);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/"[..])
+        );
+        assert_eq!(crate::container::icc_profile(&data).unwrap(), None);
     }
 
     #[test]
@@ -198,10 +285,14 @@ pub(crate) mod locate {
         let data = png(&[app1.clone(), bad.clone()]);
         // `Raw profile type exif` comes first, its header alone checked.
         let (located, _) = find(&data);
-        let bad_at = (8 + app1.len() + 8) as u64;
-        assert_eq!(located.exif.as_ref().map(|range| range.start), Some(bad_at));
+        let bad_at = (8 + app1.len()) as u64;
+        assert_eq!(
+            located.exif.as_ref().map(|range| range.start),
+            Some(bad_at + 8)
+        );
         let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
         assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        // Reported at its chunk.
         assert!(
             diagnostics
                 .iter()
@@ -339,6 +430,42 @@ pub(crate) mod locate {
 
     #[cfg(feature = "png-legacy")]
     #[test]
+    fn every_entry_point_reads_the_fallback_alike() {
+        const TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
+        let app1 = app1_profile(TIFF, 0);
+        let data = png(&[app1.clone(), bad_exif_profile()]);
+        // The malformed profile, reported as a second Exif source at its
+        // chunk.
+        let primary = Some((8 + app1.len()) as u64);
+        let duplicate = |diagnostics: &Diagnostics| {
+            diagnostics
+                .iter()
+                .filter(|d| d.kind == DiagnosticKind::DuplicateExif)
+                .map(|d| d.offset)
+                .collect::<Vec<_>>()
+        };
+        let block = crate::container::exif(&data).unwrap().unwrap();
+        assert_eq!(&*block, TIFF);
+        let reader = crate::ExifReader::new();
+        let (exif, diagnostics) = reader.read(&data).unwrap();
+        assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::BigEndian);
+        assert_eq!(duplicate(&diagnostics), [primary]);
+        #[cfg(feature = "std")]
+        {
+            let stream = || std::io::Cursor::new(&data);
+            let from = crate::container::exif_from(stream()).unwrap();
+            assert_eq!(from.as_deref(), Some(TIFF));
+            let (_, streamed) = reader.read_from(stream()).unwrap();
+            assert_eq!(streamed, diagnostics);
+        }
+        // The writer builds against the same block.
+        let written = crate::ExifWriter::new().write(&exif, &data).unwrap();
+        let (again, _) = reader.read(&written).unwrap();
+        assert_eq!(again.byte_order(), crate::tiff::ByteOrder::BigEndian);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
     fn a_fallback_not_told_apart_stands_in_only_as_tiff() {
         // Past a small budget, the APP1 profile is not told apart: it is
         // the fallback, but its XMP is not TIFF, so the first error stands.
@@ -349,13 +476,7 @@ pub(crate) mod locate {
             .unwrap();
         assert!(located.fallback.is_some());
         let mut input = Slice(&data);
-        let read = located.read_tiff(
-            &mut input,
-            Some(data.len() as u64),
-            1 << 20,
-            1 << 20,
-            &mut diagnostics,
-        );
+        let read = located.read_block(&mut input, &crate::Limits::DEFAULT, &mut diagnostics);
         assert!(matches!(read, Err(crate::Error::Malformed { .. })));
     }
 
@@ -370,7 +491,7 @@ pub(crate) mod locate {
         assert!(
             diagnostics
                 .iter()
-                .any(|d| d.kind == DiagnosticKind::CrcMismatch && d.offset == Some(8 + 8))
+                .any(|d| d.kind == DiagnosticKind::CrcMismatch && d.offset == Some(8))
         );
         // Not read, it is not checked.
         let good = chunk(
@@ -561,9 +682,14 @@ pub(crate) mod locate {
             b"tEXt",
             b"Raw profile type exif\0\nexif\n   8\n49492a0008000000\n",
         );
+        let at = SIGNATURE.len() as u64;
         let (located, diagnostics) = find(&png(&[text, chunk(b"eXIf", TIFF)]));
         assert_eq!(located.encoding, Encoding::Raw);
-        assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+        // At the profile's chunk.
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::DuplicateExif, Some(at))]
+        );
     }
 
     #[test]

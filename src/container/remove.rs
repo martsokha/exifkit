@@ -52,7 +52,7 @@ where
     R: std::io::Read + std::io::Seek,
     W: std::io::Write,
 {
-    let mut input = super::Stream(src);
+    let mut input = super::Stream::new(src);
     let format = Format::of(&mut input)?;
     let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
     pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))

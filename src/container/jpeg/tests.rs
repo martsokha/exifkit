@@ -60,16 +60,28 @@ mod locate {
         ]);
         let (found, diagnostics) = find(&data);
         assert_eq!(found.map(|r| r.start), Some(12));
-        assert!(diagnostics.contains(DiagnosticKind::DuplicateExif));
+        // At the second segment's start.
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::DuplicateExif, Some(20))]
+        );
     }
 
     #[test]
     fn quirky_headers() {
+        // Reported at the header, the payload's start.
         let (found, d) = find(&jpeg(&[segment(APP1, b"ExifII*\0\x08\0\0\0")]));
         assert_eq!(found.map(|r| r.start), Some(10));
-        assert!(d.contains(DiagnosticKind::NonStandardExifHeader));
-        let (found, _) = find(&jpeg(&[segment(APP1, b"Exif\0\xFFII*\0\x08\0\0\0")]));
+        assert_eq!(
+            d.listed(),
+            [(DiagnosticKind::NonStandardExifHeader, Some(6))]
+        );
+        let (found, d) = find(&jpeg(&[segment(APP1, b"Exif\0\xFFII*\0\x08\0\0\0")]));
         assert_eq!(found.map(|r| r.start), Some(12));
+        assert_eq!(
+            d.listed(),
+            [(DiagnosticKind::NonStandardExifHeader, Some(6))]
+        );
     }
 
     #[test]
@@ -200,13 +212,14 @@ mod locate {
             reader.read_from(&mut input).unwrap();
             input.read
         };
+        // Past the segments, only what the stream reads ahead.
         let default = read(ExifReader::new());
-        assert!(default < 1024, "{default} bytes read");
+        assert!(default < 64 * 1024, "{default} bytes read");
         let always = read(ExifReader::new().scan_image_data(ImageDataScan::Always));
         assert!(always > 1 << 20, "{always} bytes read");
     }
 
-    /// [`Walk::next_marker`] over `data` from `from`, with a fresh block.
+    /// [`Walk::next_marker`] over `data` from `from`.
     fn search(data: &[u8], from: usize) -> Option<u64> {
         Walk::new(&mut Slice(data), true)
             .next_marker(from as u64, data.len() as u64)
@@ -232,8 +245,8 @@ mod locate {
 
     #[test]
     fn segments_between_scans_do_not_reread_the_scan() {
-        // 16,384 empty COM segments between two scans, then a block of scan
-        // data: each search for a marker must reuse the block already read.
+        // 16,384 empty COM segments between two scans, then a step of scan
+        // data: each search for a marker must read little past it.
         let com = [0xFF, 0xFE, 0, 2];
         let mut data = SOI.to_vec();
         data.extend_from_slice(&[0xFF, SOS, 0, 2, 0x11]);
@@ -241,7 +254,7 @@ mod locate {
             data.extend_from_slice(&com);
         }
         data.extend_from_slice(&[0xFF, SOS, 0, 2]);
-        data.resize(data.len() + SCAN_BLOCK, 0x11);
+        data.resize(data.len() + SCAN_STEP, 0x11);
         data.extend(segment(APP1, EXIF));
         data.extend_from_slice(&[0xFF, EOI]);
         let mut input = Counting {
@@ -256,7 +269,7 @@ mod locate {
                 .exif
                 .is_some()
         );
-        // The scan blocks cover the file about once; marker and length
+        // The scan steps cover the file about once; marker and length
         // headers add a few bytes per segment.
         assert!(
             input.read < 2 * data.len() + 16 * 16_384,
@@ -267,10 +280,12 @@ mod locate {
     }
 
     #[test]
-    fn markers_are_found_across_scan_blocks() {
-        // Entropy data longer than a block, with an `FF 00` and a run of
-        // fill bytes straddling each block boundary.
-        for split in [SCAN_BLOCK - 1, SCAN_BLOCK, SCAN_BLOCK + 1] {
+    fn markers_are_found_across_scan_steps() {
+        // Entropy data longer than a step, with an `FF 00` and a run of fill
+        // bytes straddling each step boundary: the small first steps, and
+        // the full ones.
+        let full = [SCAN_STEP - 1, SCAN_STEP, SCAN_STEP + 1, 3 * SCAN_STEP + 7];
+        for split in (1..300).chain(full) {
             let mut data = SOI.to_vec();
             data.extend_from_slice(&[0xFF, SOS, 0, 2]);
             let start = data.len();
@@ -290,7 +305,7 @@ mod locate {
         assert_eq!(search(&[1, 2, 0xFF], 0), None);
         assert_eq!(search(&[0xFF; 3], 0), None);
         assert_eq!(search(&[0xFF, 0x00], 0), None);
-        let all_ff = vec![0xFF; 2 * SCAN_BLOCK + 3];
+        let all_ff = vec![0xFF; 2 * SCAN_STEP + 3];
         assert_eq!(search(&all_ff, 0), None);
     }
 
@@ -311,7 +326,31 @@ mod locate {
         let (found, diagnostics) = find(&cut);
         let found = found.unwrap();
         assert_eq!(found.end, cut.len() as u64);
-        assert!(diagnostics.contains(DiagnosticKind::TruncatedContainer));
+        // Once, at the segment the file ends inside.
+        assert_eq!(
+            diagnostics.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(2))]
+        );
+
+        // Any segment before the scan, not only an Exif one.
+        let mut cut = SOI.to_vec();
+        cut.extend(segment(APP1, b"Exif\0\0II*\0\x08\0\0\0"));
+        let at = cut.len() as u64;
+        cut.extend(segment(APP2, b"ICC_PROFILE\0\x01\x01abc"));
+        cut.truncate(cut.len() - 2);
+        assert_eq!(
+            find(&cut).1.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(at))]
+        );
+        // A file that ends between two segments, before the scan: where it
+        // ends.
+        let mut cut = SOI.to_vec();
+        cut.extend(segment(APP1, b"Exif\0\0II*\0\x08\0\0\0"));
+        let len = cut.len() as u64;
+        assert_eq!(
+            find(&cut).1.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(len))]
+        );
     }
 
     #[test]
@@ -336,11 +375,13 @@ mod locate {
             &[0xFF, SOS, 0, 12, 1, 2],
         ] {
             let data = with(tail);
+            let at = (SOI.len() + exif.len()) as u64;
             for scan in scans {
                 let (found, diagnostics) = find_with(&data, scan);
                 assert!(found.is_some(), "{tail:?} {scan:?}");
-                assert!(
-                    diagnostics.contains(DiagnosticKind::TruncatedContainer),
+                assert_eq!(
+                    diagnostics.listed(),
+                    [(DiagnosticKind::TruncatedContainer, Some(at))],
                     "{tail:?} {scan:?}"
                 );
             }
@@ -607,6 +648,23 @@ mod splice {
         assert_eq!(
             mpf_fields(&splice(&tiny, None).unwrap()),
             (1, 1000 - exif_len)
+        );
+    }
+
+    #[test]
+    fn xmp_and_icc_are_read_from_a_truncated_file() {
+        let xmp_segment = segment(APP1, &[XMP_SIGNATURE, b"<x:xmpmeta/>"].concat());
+        let mut data = SOI.to_vec();
+        data.extend(icc(1, 1, b"icc!"));
+        data.extend(xmp_segment);
+        data.truncate(data.len() - 1);
+        assert_eq!(
+            crate::container::xmp(&data).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/"[..])
+        );
+        assert_eq!(
+            crate::container::icc_profile(&data).unwrap().as_deref(),
+            Some(&b"icc!"[..])
         );
     }
 

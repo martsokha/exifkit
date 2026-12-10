@@ -111,7 +111,7 @@ impl ExifWriter<'_> {
         R: std::io::Read + std::io::Seek,
         W: std::io::Write,
     {
-        let mut input = crate::container::Stream(src);
+        let mut input = crate::container::Stream::new(src);
         let format = Format::of(&mut input)?;
         let pieces: Pieces = dispatch!(format, &mut input, c => c.write(exif, self))?;
         let mut sink = |bytes: &[u8]| Ok(dst.write_all(bytes)?);

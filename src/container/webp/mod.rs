@@ -45,18 +45,6 @@ impl<I: Input> WebP<'_, I> {
             u64::from(u32::from_le_bytes([s0, s1, s2, s3])).saturating_add(8),
         ))
     }
-
-    /// The header of the chunk at `at`: its FourCC and its data length
-    /// (without the padding byte). `None` if the file ends first.
-    fn chunk_header(&mut self, at: u64) -> Result<Option<([u8; 4], u64)>> {
-        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = self.input.array::<8>(at)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            [f0, f1, f2, f3],
-            u64::from(u32::from_le_bytes([l0, l1, l2, l3])),
-        )))
-    }
 }
 
 /// `VP8X` flag bits.
@@ -70,6 +58,51 @@ struct Span {
     start: u64,
     data: Range<u64>,
     end: u64,
+}
+
+/// The chunks of a WebP's RIFF payload up to `end`, one header at a time,
+/// for the lenient and the strict walks alike. A chunk's data may end past
+/// `end`.
+struct Chunks {
+    /// Where the next chunk starts.
+    at: u64,
+    end: u64,
+    /// Where the walk stopped at a header the file ends inside.
+    cut: Option<u64>,
+}
+
+impl Chunks {
+    /// A walk from the first chunk, up to `end`.
+    const fn new(end: u64) -> Self {
+        Self {
+            at: 12,
+            end,
+            cut: None,
+        }
+    }
+
+    /// The next chunk of `input`, its span cut at `end`, or `None` once the
+    /// walk has ended.
+    fn next(&mut self, input: &mut impl Input) -> Result<Option<Span>> {
+        let at = self.at;
+        if self.cut.is_some() || at >= self.end {
+            return Ok(None);
+        }
+        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
+            self.cut = Some(at);
+            return Ok(None);
+        };
+        let length = u64::from(u32::from_le_bytes([l0, l1, l2, l3]));
+        let data = at.saturating_add(8)..at.saturating_add(8).saturating_add(length);
+        // Chunks are padded to an even length.
+        self.at = data.end.saturating_add(length & 1);
+        Ok(Some(Span {
+            fourcc: [f0, f1, f2, f3],
+            start: at,
+            end: self.at.min(self.end),
+            data,
+        }))
+    }
 }
 
 impl<I: Input> WebP<'_, I> {
@@ -117,36 +150,34 @@ impl<I: Input> WebP<'_, I> {
             return Err(Error::malformed(4, "truncated WebP"));
         }
         let mut spans = Vec::new();
-        let mut at = 12u64;
-        while at < riff_end {
-            let Some((fourcc, length)) = self.chunk_header(at)? else {
-                return Err(Error::malformed(at, "truncated WebP chunk"));
-            };
-            let data_start = at.saturating_add(8);
-            let data_end = data_start.saturating_add(length);
-            let end = data_end.saturating_add(length & 1).min(riff_end);
-            if data_end > riff_end {
-                return Err(Error::malformed(at, "truncated WebP chunk"));
+        let mut chunks = Chunks::new(riff_end);
+        while let Some(span) = chunks.next(self.input)? {
+            if span.data.end > riff_end {
+                return Err(Error::malformed(span.start, "truncated WebP chunk"));
             }
-            spans.push(Span {
-                fourcc,
-                start: at,
-                data: data_start..data_end,
-                end,
-            });
-            at = end.max(data_end);
+            spans.push(span);
+        }
+        if let Some(at) = chunks.cut {
+            return Err(Error::malformed(at, "truncated WebP chunk"));
         }
         Ok((spans, riff_end))
     }
 
     /// Where the data of the first chunk with this FourCC (`XMP `, `ICCP`) is.
+    /// As for Exif, a truncated file is read as far as it goes.
     fn chunk_range(&mut self, fourcc: &[u8; 4]) -> Result<Option<Range<u64>>> {
         let len = self.input.known_len()?;
-        let (spans, _) = self.spans(len)?;
-        Ok(spans
-            .iter()
-            .find(|s| &s.fourcc == fourcc)
-            .map(|s| s.data.clone()))
+        let Some(riff_end) = self.riff_end()? else {
+            return Err(Error::malformed(0, "not a WebP"));
+        };
+        let end = riff_end.min(len);
+        let mut chunks = Chunks::new(end);
+        while let Some(span) = chunks.next(self.input)? {
+            if &span.fourcc == fourcc {
+                return Ok(Some(span.data.start.min(end)..span.data.end.min(end)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -175,39 +206,40 @@ impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
     }
 
     /// Finds the payload of the first `EXIF` chunk.
+    ///
+    /// A file shorter than its RIFF size, or a chunk running past the RIFF
+    /// payload, is reported as truncated once: at the chunk the payload
+    /// ends inside, or where the file ends if that is between two chunks.
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         let Some(mut end) = self.riff_end()? else {
             return Ok(Located::new(Format::WebP, None, Encoding::Raw));
         };
         // The RIFF size counts from offset 8. Trust the smaller of it and the file.
+        let mut short = None;
         if let Some(len) = self.input.len()?
             && len < end
         {
-            diagnostics.truncated(len);
+            short = Some(len);
             end = len;
         }
-        let mut at: u64 = 12;
         let mut found: Option<Range<u64>> = None;
-        while at < end {
-            let Some((fourcc, len)) = self.chunk_header(at)? else {
-                diagnostics.truncated(at);
-                break;
-            };
-            let data = at.saturating_add(8);
-            let data_end = data.saturating_add(len);
-            if &fourcc == b"EXIF" {
-                let range = data..data_end.min(end);
-                if data_end > end {
-                    diagnostics.truncated(at);
-                }
-                if found.is_none() {
-                    found = Some(range);
-                } else {
-                    diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(at));
-                }
+        let mut cut = None;
+        let mut chunks = Chunks::new(end);
+        while let Some(span) = chunks.next(self.input)? {
+            if span.data.end > end {
+                cut = Some(span.start);
             }
-            // Chunks are padded to an even length.
-            at = data_end.saturating_add(len & 1);
+            if &span.fourcc != b"EXIF" {
+                continue;
+            }
+            if found.is_none() {
+                found = Some(span.data.start..span.data.end.min(end));
+            } else {
+                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(span.start));
+            }
+        }
+        if let Some(at) = cut.or(chunks.cut).or(short) {
+            diagnostics.truncated(at);
         }
         Ok(Located::new(Format::WebP, found, Encoding::Raw))
     }

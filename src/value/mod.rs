@@ -9,6 +9,7 @@
 //! [`Gps`] reads coordinates and altitude from the GPS IFD, and
 //! [`EncodedText`] decodes `UserComment` and the other character-coded tags.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -260,46 +261,47 @@ impl Value {
     }
 
     /// Decodes `data` as `count` values of type `ty`. `data` must be exactly
-    /// `ty.size() * count` bytes; trailing partial values are ignored.
-    pub(crate) fn decode(ty: Type, data: &[u8], order: ByteOrder) -> Self {
+    /// `ty.size() * count` bytes; trailing partial values are ignored. Bytes
+    /// already owned become a byte value as they are, without a copy.
+    pub(crate) fn decode(ty: Type, data: Cow<'_, [u8]>, order: ByteOrder) -> Self {
         fn chunks<const N: usize>(data: &[u8]) -> &[[u8; N]] {
             data.as_chunks::<N>().0
         }
         match ty {
-            Type::Byte => Self::Byte(data.to_vec()),
-            Type::Ascii => Self::Ascii(data.to_vec()),
-            Type::Undefined => Self::Undefined(data.to_vec()),
-            Type::Utf8 => Self::Utf8(data.to_vec()),
+            Type::Byte => Self::Byte(data.into_owned()),
+            Type::Ascii => Self::Ascii(data.into_owned()),
+            Type::Undefined => Self::Undefined(data.into_owned()),
+            Type::Utf8 => Self::Utf8(data.into_owned()),
             Type::SByte => Self::SByte(data.iter().map(|&b| b.cast_signed()).collect()),
-            Type::Short => Self::Short(chunks(data).iter().map(|&c| order.u16(c)).collect()),
+            Type::Short => Self::Short(chunks(&data).iter().map(|&c| order.u16(c)).collect()),
             Type::SShort => Self::SShort(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| order.u16(c).cast_signed())
                     .collect(),
             ),
-            Type::Long => Self::Long(chunks(data).iter().map(|&c| order.u32(c)).collect()),
-            Type::Ifd => Self::Ifd(chunks(data).iter().map(|&c| order.u32(c)).collect()),
+            Type::Long => Self::Long(chunks(&data).iter().map(|&c| order.u32(c)).collect()),
+            Type::Ifd => Self::Ifd(chunks(&data).iter().map(|&c| order.u32(c)).collect()),
             Type::SLong => Self::SLong(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| order.u32(c).cast_signed())
                     .collect(),
             ),
             Type::Float => Self::Float(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| f32::from_bits(order.u32(c)))
                     .collect(),
             ),
             Type::Double => Self::Double(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| f64::from_bits(order.u64(c)))
                     .collect(),
             ),
             Type::Rational => Self::Rational(
-                chunks::<8>(data)
+                chunks::<8>(&data)
                     .iter()
                     .map(|&[a, b, c, d, e, f, g, h]| {
                         Rational::new(order.u32([a, b, c, d]), order.u32([e, f, g, h]))
@@ -307,7 +309,7 @@ impl Value {
                     .collect(),
             ),
             Type::SRational => Self::SRational(
-                chunks::<8>(data)
+                chunks::<8>(&data)
                     .iter()
                     .map(|&[a, b, c, d, e, f, g, h]| {
                         SRational::new(
@@ -626,13 +628,21 @@ mod tests {
 
     #[test]
     fn decodes_both_byte_orders() {
-        let le = Value::decode(Type::Short, &[1, 0, 0, 1], ByteOrder::LittleEndian);
-        let be = Value::decode(Type::Short, &[0, 1, 1, 0], ByteOrder::BigEndian);
+        let le = Value::decode(
+            Type::Short,
+            Cow::Borrowed(&[1, 0, 0, 1]),
+            ByteOrder::LittleEndian,
+        );
+        let be = Value::decode(
+            Type::Short,
+            Cow::Borrowed(&[0, 1, 1, 0]),
+            ByteOrder::BigEndian,
+        );
         assert_eq!(le, Value::Short(vec![1, 256]));
         assert_eq!(le, be);
         let r = Value::decode(
             Type::SRational,
-            &[0xFF, 0xFF, 0xFF, 0xFF, 3, 0, 0, 0],
+            Cow::Borrowed(&[0xFF, 0xFF, 0xFF, 0xFF, 3, 0, 0, 0]),
             ByteOrder::LittleEndian,
         );
         assert_eq!(r, Value::SRational(vec![SRational::new(-1, 3)]));

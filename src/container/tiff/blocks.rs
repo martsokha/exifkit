@@ -9,7 +9,7 @@ use super::{PHOTOSHOP, Tiff, is_exif_or_gps_pointer};
 use crate::container::{Block, BlockKind, Input};
 use crate::error::{Error, Result};
 use crate::tag::Tag;
-use crate::tiff::{Header, Paged, RawEntry, RawIfd, Type, View};
+use crate::tiff::{Header, RawEntry, RawIfd, Type, View};
 
 /// Most IFDs [`Tiff::metadata_blocks`] visits: a cap against offset loops.
 pub(super) const MAX_IFDS: usize = 1024;
@@ -30,7 +30,7 @@ impl<I: Input> Tiff<'_, I> {
     /// and ICC tags of every IFD that can hold them (the IFD0 chain, so
     /// every page, the Exif IFD and SubIFDs), and the Exif and GPS IFDs.
     pub(super) fn metadata_blocks(&mut self, len: u64) -> Result<Vec<Block>> {
-        let mut blocks = Paged::with(self.input, len, |paged| blocks_in(paged, len))?;
+        let mut blocks = View::with(self.input, len, |view, header| blocks_in(view, header, len))?;
         // In file order, each block once: the same block may be listed from
         // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
         // so blocks are sorted by kind too, which makes repeats adjacent.
@@ -50,7 +50,7 @@ struct IfdQueue {
     /// Every offset ever queued.
     seen: BTreeSet<u32>,
     /// The SubIFDs tables read (range and value width).
-    tables: BTreeSet<(u32, u32, u8)>,
+    tables: BTreeSet<(u64, u64, u8)>,
     /// The total size of the tables read.
     table_bytes: u64,
 }
@@ -99,16 +99,16 @@ impl IfdQueue {
         // Read one offset at a time, so memory stays constant however long
         // the table; a table that does not fit in the file is dropped by the
         // model too, so it is skipped.
-        if !entry.in_file(len) {
+        let Ok(span) = entry.span() else {
+            return Ok(());
+        };
+        if span.end > len {
             return Ok(());
         }
         // Each table is read once, however many IFDs share it, and the
         // tables read add up to at most the file: in a well-formed file they
         // do not overlap. Tables that overlap past that make the file
         // malformed, so the work stays bounded by the file's size.
-        let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
-            return Ok(());
-        };
         // The same bytes read as SHORT and as LONG offsets are two tables;
         // LONG and IFD read alike.
         let width = match entry.ty() {
@@ -117,12 +117,12 @@ impl IfdQueue {
             Some(Type::Long | Type::Ifd) => 4,
             _ => return Ok(()),
         };
-        if !self.tables.insert((start, size, width)) {
+        if !self.tables.insert((span.start, span.end, width)) {
             return Ok(());
         }
-        self.table_bytes = self.table_bytes.saturating_add(u64::from(size));
+        self.table_bytes = self.table_bytes.saturating_add(span.end - span.start);
         if self.table_bytes > len {
-            return Err(Error::malformed(u64::from(start), "SubIFD tables overlap"));
+            return Err(Error::malformed(span.start, "SubIFD tables overlap"));
         }
         // The table is in the file, so every offset in it is read; one that
         // cannot be (past 4 GiB, where a TIFF offset cannot reach) is an
@@ -130,7 +130,7 @@ impl IfdQueue {
         for index in 0..entry.count {
             let Some(offset) = entry.pointer(index) else {
                 return Err(Error::malformed(
-                    u64::from(start),
+                    span.start,
                     "SubIFD table cannot be read whole",
                 ));
             };
@@ -140,11 +140,10 @@ impl IfdQueue {
     }
 }
 
-/// [`Tiff::metadata_blocks`], over the file read on demand, in the order found. A read
-/// that fails ends the walk; [`Paged::with`] then returns its error.
-fn blocks_in<'a>(paged: &'a Paged<'a>, len: u64) -> Result<Vec<Block>> {
-    let header = Header::parse(&paged.header()?)?;
-    let reader = View::paged(paged, header.byte_order);
+/// [`Tiff::metadata_blocks`], over the file behind `reader`, in the order
+/// found. A read that fails ends the walk; [`View::with`] then returns its
+/// error.
+fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
     if RawIfd::parse(reader, header.ifd0_offset).is_none() {
         return Err(Error::malformed(
             u64::from(header.ifd0_offset),
@@ -194,17 +193,11 @@ fn blocks_in<'a>(paged: &'a Paged<'a>, len: u64) -> Result<Vec<Block>> {
                 _ => continue,
             };
             // A value outside the file is not there; the model drops it too.
-            let (Ok(start), Ok(size)) = (entry.data_offset(), entry.byte_len()) else {
-                continue;
-            };
-            if !entry.in_file(len) {
-                continue;
+            if let Ok(range) = entry.span()
+                && range.end <= len
+            {
+                blocks.push(Block { kind, range });
             }
-            let start = u64::from(start);
-            blocks.push(Block {
-                kind,
-                range: start..start.saturating_add(u64::from(size)),
-            });
         }
     }
     Ok(blocks)

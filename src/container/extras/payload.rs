@@ -5,13 +5,9 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::Limits;
-use crate::container::{Input, InputExt, Slice};
+use crate::container::{Input, InputExt, METADATA_LIMIT, Slice};
 use crate::error::Result;
 use crate::limits::check_metadata_len;
-
-/// Most bytes a payload may decode to: [`Limits::max_metadata`](field@Limits::max_metadata)'s default.
-const LIMIT: usize = Limits::DEFAULT.max_metadata;
 
 /// Where a metadata payload is stored, and how.
 pub(crate) enum Payload {
@@ -41,10 +37,9 @@ impl Payload {
 
     /// The bytes, if they are one range of `data` stored as is.
     fn stored_as_is<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
-        let index = |o: u64| usize::try_from(o).unwrap_or(usize::MAX);
         match self {
             Self::Plain(ranges) => match ranges.as_slice() {
-                [range] => data.get(index(range.start)..index(range.end)),
+                [range] => Slice(data).get(range.clone()).ok(),
                 _ => None,
             },
             #[cfg(feature = "png")]
@@ -57,7 +52,7 @@ impl Payload {
     }
 
     /// The payload's bytes in `data`: borrowed if they are stored as is,
-    /// else decoded, up to [`LIMIT`] bytes.
+    /// else decoded, up to [`METADATA_LIMIT`] bytes.
     pub(crate) fn read_slice(self, data: &[u8]) -> Result<Cow<'_, [u8]>> {
         if let Some(bytes) = self.stored_as_is(data) {
             return Ok(Cow::Borrowed(bytes));
@@ -65,14 +60,14 @@ impl Payload {
         self.decode(&mut Slice(data)).map(Cow::Owned)
     }
 
-    /// Reads and decodes the payload, up to [`LIMIT`] bytes.
+    /// Reads and decodes the payload, up to [`METADATA_LIMIT`] bytes.
     pub(crate) fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
         match self {
             Self::Plain(ranges) => {
                 let total = ranges.iter().fold(0u64, |sum, r| {
                     sum.saturating_add(r.end.saturating_sub(r.start))
                 });
-                check_metadata_len(total, LIMIT)?;
+                check_metadata_len(total, METADATA_LIMIT)?;
                 let mut out = Vec::new();
                 for range in ranges {
                     out.extend(input.read_range(range)?);
@@ -85,7 +80,10 @@ impl Payload {
                 #[cfg(feature = "inflate")]
                 {
                     let _ = what;
-                    crate::container::png::inflate(&read(input, range, LIMIT)?, LIMIT)
+                    crate::container::png::inflate(
+                        &read(input, range, METADATA_LIMIT)?,
+                        METADATA_LIMIT,
+                    )
                 }
                 #[cfg(not(feature = "inflate"))]
                 {
@@ -93,15 +91,15 @@ impl Payload {
                     Err(crate::error::Error::Unsupported { what })
                 }
             }
-            // Decompressed as it is read, output capped at LIMIT.
+            // Decompressed as it is read, output capped at METADATA_LIMIT.
             #[cfg(feature = "jxl")]
-            Self::Brotli(range) => crate::container::jxl::decompress(input, range, LIMIT),
+            Self::Brotli(range) => crate::container::jxl::decompress(input, range, METADATA_LIMIT),
             #[cfg(feature = "png-legacy")]
             // The text, hex, takes more than the packet it holds.
             Self::RawProfile { range, compressed } => {
-                let cap = crate::container::png::raw_profile_text_cap(LIMIT);
+                let cap = crate::container::png::raw_profile_text_cap(METADATA_LIMIT);
                 let text = read(input, range, cap)?;
-                crate::container::png::decode_raw_profile(&text, compressed, LIMIT)
+                crate::container::png::decode_raw_profile(&text, compressed, METADATA_LIMIT)
             }
         }
     }

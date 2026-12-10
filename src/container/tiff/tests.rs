@@ -978,7 +978,8 @@ mod large {
         assert!(unsupported(write));
     }
 
-    /// A stream whose reads past `fail_from` fail.
+    /// A stream whose reads at or past `fail_from` fail, and whose reads
+    /// before it stop there.
     struct Failing<'a> {
         inner: std::io::Cursor<&'a [u8]>,
         fail_from: u64,
@@ -986,10 +987,12 @@ mod large {
 
     impl std::io::Read for Failing<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.inner.position() >= self.fail_from {
+            let left = self.fail_from.saturating_sub(self.inner.position());
+            if left == 0 {
                 return Err(std::io::Error::other("disk gone"));
             }
-            self.inner.read(buf)
+            let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            self.inner.read(&mut buf[..n])
         }
     }
 

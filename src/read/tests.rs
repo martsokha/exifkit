@@ -2,10 +2,12 @@
 use alloc::vec::Vec;
 
 use super::*;
-#[cfg(feature = "jpeg")]
+#[cfg(any(feature = "jpeg", feature = "tiff"))]
 use crate::diagnostic::DiagnosticKind;
 #[cfg(all(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff"))]
 use crate::tag::Tag;
+#[cfg(any(feature = "jpeg", feature = "tiff", feature = "jxl-brob"))]
+use crate::tiff::EXIF_HEADER;
 
 /// A TIFF block with IFD0 = { Orientation = 6 }.
 #[cfg(any(feature = "jpeg", feature = "tiff"))]
@@ -108,6 +110,102 @@ fn reads_a_bare_block_with_or_without_its_jpeg_header() {
     assert!(matches!(
         ExifReader::new().read(b"Exif\0\0junk"),
         Err(Error::InvalidHeader)
+    ));
+}
+
+#[test]
+#[cfg(feature = "tiff")]
+fn a_bare_block_takes_every_exif_header_a_jpeg_does() {
+    let (exif, _) = ExifReader::new().read(TIFF).unwrap();
+    // Standard: nothing to report.
+    let (read, diagnostics) = ExifReader::new()
+        .read(&[EXIF_HEADER, TIFF].concat())
+        .unwrap();
+    assert_eq!((&read, diagnostics.listed()), (&exif, alloc::vec![]));
+    // Non-standard: reported, without an offset, as the block's offsets
+    // start after the header.
+    for header in [&b"Exif\0\x01"[..], b"Exif"] {
+        let block = [header, TIFF].concat();
+        let expected = (
+            exif.clone(),
+            alloc::vec![(DiagnosticKind::NonStandardExifHeader, None)],
+        );
+        let (read, diagnostics) = ExifReader::new().read(&block).unwrap();
+        assert_eq!((read, diagnostics.listed()), expected, "{header:?}");
+        #[cfg(feature = "std")]
+        {
+            let (read, diagnostics) = ExifReader::new()
+                .read_from(std::io::Cursor::new(&block))
+                .unwrap();
+            assert_eq!((read, diagnostics.listed()), expected, "{header:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(feature = "png-legacy", feature = "tiff"))]
+fn a_decoded_block_has_no_offsets() {
+    use core::fmt::Write;
+
+    use crate::container::png::tests::locate::chunk;
+
+    // An entry whose value lies outside the block.
+    let mut broken = TIFF.to_vec();
+    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let png = |chunk: Vec<u8>| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(chunk);
+        data
+    };
+    // Stored as is, the offset is in the file.
+    let stored = png(chunk(b"eXIf", &broken));
+    let (_, diagnostics) = ExifReader::new().read(&stored).unwrap();
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::OutOfBounds, Some(8 + 8 + 10_000))]
+    );
+    // Decoded from hex text, it has none.
+    let mut text = alloc::format!("Raw profile type exif\0\nexif\n{:8}\n", broken.len());
+    for byte in &broken {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    let decoded = png(chunk(b"tEXt", text.as_bytes()));
+    let (_, diagnostics) = ExifReader::new().read(&decoded).unwrap();
+    assert_eq!(diagnostics.listed(), [(DiagnosticKind::OutOfBounds, None)]);
+    // A strict read fails at the chunk it was decoded from, not at 0.
+    assert!(matches!(
+        ExifReader::new().strict(true).read(&decoded),
+        Err(Error::Malformed { offset: 8, .. })
+    ));
+    #[cfg(feature = "std")]
+    assert!(matches!(
+        ExifReader::new()
+            .strict(true)
+            .read_from(std::io::Cursor::new(&decoded)),
+        Err(Error::Malformed { offset: 8, .. })
+    ));
+}
+
+#[test]
+#[cfg(all(feature = "jxl-brob", feature = "std", feature = "tiff"))]
+fn a_strict_error_in_a_brob_block_is_at_its_box() {
+    // An entry whose value lies outside the block.
+    let mut broken = TIFF.to_vec();
+    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let (data, _) = jxl_with_prefixed_brob(&broken);
+    // The signature and `ftyp` boxes come first.
+    let at = 12 + 20;
+    let (_, diagnostics) = ExifReader::new().read(&data).unwrap();
+    assert_eq!(
+        diagnostics.listed(),
+        [
+            (DiagnosticKind::NonStandardExifHeader, None),
+            (DiagnosticKind::OutOfBounds, None)
+        ]
+    );
+    assert!(matches!(
+        ExifReader::new().strict(true).read(&data),
+        Err(Error::Malformed { offset, .. }) if offset == at
     ));
 }
 
@@ -292,7 +390,11 @@ fn brotli_exif_with_a_jpeg_header_reads_on_every_path() {
     let (data, payload) = jxl_with_prefixed_brob(b"II*\0\x08\0\0\0\0\0\0\0\0\0");
 
     let (exif, diagnostics) = ExifReader::new().read(&data).unwrap();
-    assert!(diagnostics.contains(DiagnosticKind::NonStandardExifHeader));
+    // Decoded, the header has no position in the file.
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::NonStandardExifHeader, None)]
+    );
     let streamed = ExifReader::new()
         .read_from(std::io::Cursor::new(&data))
         .unwrap();
@@ -501,7 +603,7 @@ fn a_prefixed_bare_block_is_capped_by_max_metadata() {
 
 #[test]
 #[cfg(all(feature = "jpeg", feature = "std"))]
-fn a_stream_is_measured_once_past_the_walk() {
+fn a_stream_is_measured_once() {
     /// A stream that counts the seeks to its end, which measure it.
     struct Measured<'a> {
         inner: std::io::Cursor<&'a [u8]>,
@@ -518,22 +620,14 @@ fn a_stream_is_measured_once_past_the_walk() {
             self.inner.seek(to)
         }
     }
-    let measured = |data| Measured {
-        inner: std::io::Cursor::new(data),
-        ends: 0,
-    };
     let mut app1 = b"Exif\0\0".to_vec();
     app1.extend_from_slice(TIFF);
-    let with = jpeg_with(&app1);
-    let without = jpeg_with(b"other");
-    for (data, budget) in [(&with, 1), (&without, 0)] {
-        // The walk's own, then one to detect the format and one for the
-        // budget of a block to read: none for a file without one.
-        let mut walk = container::Stream(measured(data));
-        let mut diagnostics = Diagnostics::default();
-        container::locate_in(&mut walk, &mut diagnostics, ImageDataScan::WhenMissing).unwrap();
-        let mut stream = measured(data);
+    for data in [jpeg_with(&app1), jpeg_with(b"other")] {
+        let mut stream = Measured {
+            inner: std::io::Cursor::new(&data),
+            ends: 0,
+        };
         let _ = ExifReader::new().read_from(&mut stream);
-        assert_eq!(stream.ends, walk.0.ends + 1 + budget, "{budget}");
+        assert_eq!(stream.ends, 1);
     }
 }

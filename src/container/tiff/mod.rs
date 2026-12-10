@@ -2,8 +2,8 @@
 //! data lives in, so the Exif data is not a block but most of the tags.
 //!
 //! Reading, writing and stripping go through the model: the IFDs and values
-//! are read on demand through a page cache ([`Paged`]), and the image data
-//! (strips and tiles) is copied through by range, never held.
+//! of a stream are read on demand through a page cache ([`View::with`]), and
+//! the image data (strips and tiles) is copied through by range, never held.
 
 use alloc::vec::Vec;
 
@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::read::ImageDataScan;
 use crate::tag::Tag;
-use crate::tiff::{Header, Paged, RawIfd, View};
+use crate::tiff::{Header, RawIfd, View};
 
 mod blocks;
 mod strip;
@@ -38,9 +38,7 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
 
     /// The whole file is the TIFF block.
     fn locate(&mut self, _: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
-        let len = self.input.len()?.ok_or(Error::Unsupported {
-            what: "TIFF stream of unknown length",
-        })?;
+        let len = self.input.known_len()?;
         Ok(Located::new(Format::Tiff, Some(0..len), Encoding::Raw))
     }
 
@@ -74,11 +72,9 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         }
         let len = self.input.known_len()?;
         addressable(len)?;
-        Paged::with(self.input, len, |paged| {
-            let header = Header::parse(&paged.header()?)?;
-            let view = View::paged(paged, header.byte_order);
+        View::with(self.input, len, |view, header| {
             check_own_file(view, header.ifd0_offset, exif, &options.limits)?;
-            exif.tiff_pieces(options, paged, magic)
+            exif.tiff_pieces(options, &view, magic)
         })
     }
 
@@ -93,12 +89,10 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
     fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
         addressable(len)?;
-        Paged::with(self.input, len, |paged| {
-            let header = Header::parse(&paged.header()?)?;
-            let reader = View::paged(paged, header.byte_order);
-            strip::stripped(reader, header.ifd0_offset, listed, removed)?.tiff_pieces(
+        View::with(self.input, len, |view, header| {
+            strip::stripped(view, header.ifd0_offset, listed, removed)?.tiff_pieces(
                 &ExifWriter::new(),
-                paged,
+                &view,
                 header.magic,
             )
         })
@@ -145,23 +139,19 @@ impl<I: Input> Tiff<'_, I> {
     /// tag, or its header or IFD0 is malformed; an I/O error fails.
     fn tag(&mut self, tag: u16) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
-        Paged::with(self.input, len, |paged| {
-            let header = match paged.header() {
-                Ok(header) => header,
-                Err(Error::InvalidHeader) => return Ok(None),
-                Err(err) => return Err(err),
-            };
+        let found = View::with(self.input, len, |view, header| {
             Ok((|| {
-                let header = Header::parse(&header).ok()?;
-                let reader = View::paged(paged, header.byte_order);
-                let entry = RawIfd::parse(reader, header.ifd0_offset)?
+                let entry = RawIfd::parse(view, header.ifd0_offset)?
                     .entries()
                     .find(|e| e.tag == tag)?;
-                let start = u64::from(entry.data_offset().ok()?);
-                let end = start.checked_add(u64::from(entry.byte_len().ok()?))?;
-                (end <= len).then_some(Payload::plain(start..end))
+                let span = entry.span().ok()?;
+                (span.end <= len).then_some(Payload::plain(span))
             })())
-        })
+        });
+        match found {
+            Err(Error::InvalidHeader) => Ok(None),
+            found => found,
+        }
     }
 }
 
@@ -217,8 +207,10 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
             {
                 return Err(Error::LimitExceeded(Limit::Metadata));
             }
-            if let (Some(ty), Ok(data)) = (entry.ty(), entry.data()) {
-                refs.push((entry.tag, Value::decode(ty, &data, view.byte_order())));
+            if let (Some(ty), Ok(span)) = (entry.ty(), entry.span())
+                && let Some(data) = view.get(span)
+            {
+                refs.push((entry.tag, Value::decode(ty, data, view.byte_order())));
             }
         }
         refs.sort_by_key(|(tag, _)| *tag);
