@@ -6,8 +6,11 @@
 //!
 //! Some values span several tags or need decoding, and have a type of their
 //! own: [`DateTime`] joins a date with its sub-seconds and UTC offset,
-//! [`Gps`] reads coordinates and altitude from the GPS IFD, and
-//! [`EncodedText`] decodes `UserComment` and the other character-coded tags.
+//! [`Gps`] reads coordinates, altitude, speed and directions from the GPS
+//! IFD with their references, [`EncodedText`] decodes `UserComment` and the
+//! other character-coded tags, and [`Flash`], [`ComponentsConfiguration`],
+//! [`YCbCrSubSampling`] and [`CfaPattern`] split values packed into bits,
+//! bytes or SHORTs.
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -17,8 +20,11 @@ use core::fmt;
 use crate::tiff::{ByteOrder, Type};
 
 pub mod apex;
+mod cfa;
+mod components;
 mod datetime;
 mod development;
+mod flash;
 #[cfg(feature = "serde")]
 mod floats;
 mod gps;
@@ -30,9 +36,15 @@ mod reorder;
 mod text;
 mod units;
 
+pub use self::cfa::CfaPattern;
+pub use self::components::{ComponentsConfiguration, YCbCrSubSampling};
 pub use self::datetime::{DateTime, Offset, SubSec};
 pub use self::development::DevelopmentType;
-pub use self::gps::{Altitude, AltitudeDatum, Gps};
+pub use self::flash::{Flash, FlashMode, FlashReturn};
+pub use self::gps::{
+    Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, Gps, GpsMeasureMode, GpsStatus,
+    NorthReference, Speed, SpeedUnit,
+};
 pub use self::into::IntoValue;
 pub use self::learning::LearningPolicy;
 pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};

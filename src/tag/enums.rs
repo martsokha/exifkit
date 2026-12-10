@@ -370,6 +370,16 @@ tag_enum! {
     }
 }
 
+tag_enum! {
+    /// Typed values of the `GPSDifferential` tag, undefined ones included.
+    ///
+    /// The values of [`Tag::GPS_DIFFERENTIAL`](crate::tag::Tag::GPS_DIFFERENTIAL).
+    pub enum GpsDifferential {
+        Uncorrected = 0 => "Measurement without differential correction",
+        Corrected = 1 => "Differential correction applied",
+    }
+}
+
 field_enum! {
     /// Values of the usage in a `LearningOptOutIn` value, undefined ones included.
     ///
@@ -413,5 +423,35 @@ field_enum! {
         FactoryDefault = 1 => "Not different from the factory default",
         Different = 2 => "Different from the factory default",
         Unknown = 4 => "Unknown",
+    }
+}
+
+field_enum! {
+    /// Values of the component (each byte) in a `ComponentsConfiguration` value, undefined ones included.
+    ///
+    /// Part of [`Tag::COMPONENTS_CONFIGURATION`](crate::tag::Tag::COMPONENTS_CONFIGURATION).
+    pub enum ColorComponent: u8 {
+        Absent = 0 => "Does not exist",
+        Y = 1 => "Y",
+        Cb = 2 => "Cb",
+        Cr = 3 => "Cr",
+        R = 4 => "R",
+        G = 5 => "G",
+        B = 6 => "B",
+    }
+}
+
+field_enum! {
+    /// Values of the filter color (each byte after the two SHORTs) in a `CFAPattern` value, undefined ones included.
+    ///
+    /// Part of [`Tag::CFA_PATTERN`](crate::tag::Tag::CFA_PATTERN).
+    pub enum CfaColor: u8 {
+        Red = 0 => "Red",
+        Green = 1 => "Green",
+        Blue = 2 => "Blue",
+        Cyan = 3 => "Cyan",
+        Magenta = 4 => "Magenta",
+        Yellow = 5 => "Yellow",
+        White = 6 => "White",
     }
 }

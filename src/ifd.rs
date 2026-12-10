@@ -10,7 +10,7 @@ use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::tag::{Namespace, Role, Tag};
-use crate::value::{FromValue, Value};
+use crate::value::{Flash, FromValue, Value};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -107,7 +107,8 @@ impl Entry {
     }
 
     /// The value for people to read: an enumerated value described
-    /// (`Rotate 90 CW`), a number in its [`Unit`](crate::tag::Unit)
+    /// (`Rotate 90 CW`), a `Flash` value decoded ([`Flash`]'s `Display`),
+    /// a number in its [`Unit`](crate::tag::Unit)
     /// (`1/250 s`, `f/7.1`, APEX values converted), anything else as
     /// [`Value`] shows it.
     ///
@@ -147,6 +148,13 @@ pub struct DisplayValue<'a>(&'a Entry);
 impl fmt::Display for DisplayValue<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Entry { tag, value, .. } = self.0;
+        // `Flash` packs several fields into its bits, which no single
+        // description covers.
+        if *tag == Tag::FLASH
+            && let Ok(flash) = Flash::from_value(value)
+        {
+            return write!(f, "{flash}");
+        }
         let info = tag.info();
         if let Some(info) = info
             && let Ok(raw) = u16::from_value(value)

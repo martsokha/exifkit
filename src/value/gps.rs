@@ -1,11 +1,14 @@
-//! Typed GPS access: coordinates in decimal degrees, altitude with its datum.
+//! Typed GPS access: coordinates in decimal degrees, altitude with its datum,
+//! and the other measurements with the unit or reference their tags give.
 //!
 //! [`Exif::gps`](crate::Exif::gps) gives a [`Gps`] view of the GPS IFD:
-//! latitude and longitude signed by hemisphere, and the altitude with the
-//! surface it is measured from.
+//! latitude and longitude signed by hemisphere, the altitude with the
+//! surface it is measured from, speed and distance with their units,
+//! directions with the north they are measured from, and the receiver's
+//! status, measurement mode and differential correction.
 
 use crate::exif::Exif;
-use crate::tag::{Tag, Version};
+use crate::tag::{GpsDifferential, Tag, Version};
 use crate::value::{Rational, Value, ValueError};
 
 /// Which surface an altitude is measured from: sea level or the ellipsoid.
@@ -28,6 +31,107 @@ pub struct Altitude {
     pub meters: f64,
     /// The surface the altitude is measured from.
     pub datum: AltitudeDatum,
+}
+
+/// The unit of a GPS speed: `GPSSpeedRef` (section 4.6.7.1.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum SpeedUnit {
+    /// Kilometers per hour (`K`).
+    KilometersPerHour,
+    /// Miles per hour (`M`).
+    MilesPerHour,
+    /// Knots (`N`).
+    Knots,
+}
+
+/// The speed of the GPS receiver, in its unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Speed {
+    /// The speed, in `unit`.
+    #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
+    pub value: f64,
+    /// The unit `value` is in.
+    pub unit: SpeedUnit,
+}
+
+/// The north a direction is measured from: `GPSTrackRef`,
+/// `GPSImgDirectionRef` and `GPSDestBearingRef` (sections 4.6.7.1.15,
+/// 4.6.7.1.17 and 4.6.7.1.24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum NorthReference {
+    /// True north (`T`).
+    True,
+    /// Magnetic north (`M`).
+    Magnetic,
+}
+
+/// A direction in degrees, with the north it is measured from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Direction {
+    /// Degrees from `reference`, which the spec gives as 0.00 to 359.99.
+    /// The range is not checked, as for [`Gps::latitude`].
+    #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
+    pub degrees: f64,
+    /// The north the direction is measured from.
+    pub reference: NorthReference,
+}
+
+/// The unit of a distance: `GPSDestDistanceRef` (section 4.6.7.1.26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum DistanceUnit {
+    /// Kilometers (`K`).
+    Kilometers,
+    /// Miles (`M`).
+    Miles,
+    /// Nautical miles (`N`).
+    NauticalMiles,
+}
+
+/// A distance, in its unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Distance {
+    /// The distance, in `unit`.
+    #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
+    pub value: f64,
+    /// The unit `value` is in.
+    pub unit: DistanceUnit,
+}
+
+/// The status of the GPS receiver when the image was recorded:
+/// `GPSStatus` (section 4.6.7.1.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum GpsStatus {
+    /// Measurement in progress (`A`).
+    InProgress,
+    /// Measurement interrupted (`V`).
+    Interrupted,
+    /// A letter the spec reserves, as stored.
+    Other(u8),
+}
+
+/// The GPS measurement mode: `GPSMeasureMode` (section 4.6.7.1.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum GpsMeasureMode {
+    /// Two-dimensional measurement: latitude and longitude (`2`).
+    TwoDimensional,
+    /// Three-dimensional measurement: latitude, longitude and altitude
+    /// (`3`).
+    ThreeDimensional,
+    /// A code the spec reserves, as stored.
+    Other(u8),
 }
 
 /// A read-only view of the GPS IFD. Get one with [`Exif::gps`].
@@ -77,6 +181,198 @@ impl Gps<'_> {
         Ok(self.latitude()?.zip(self.longitude()?))
     }
 
+    /// Latitude of the destination point in decimal degrees, negative for
+    /// south.
+    ///
+    /// A missing `GPSDestLatitudeRef` is treated as north, as for
+    /// [`Gps::latitude`].
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Gps::latitude`].
+    pub fn destination_latitude(self) -> Result<Option<f64>, ValueError> {
+        self.coordinate(
+            Tag::GPS_DEST_LATITUDE,
+            Tag::GPS_DEST_LATITUDE_REF,
+            b'N',
+            b'S',
+        )
+    }
+
+    /// Longitude of the destination point in decimal degrees, negative for
+    /// west.
+    ///
+    /// A missing `GPSDestLongitudeRef` is treated as east, as for
+    /// [`Gps::longitude`].
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Gps::longitude`].
+    pub fn destination_longitude(self) -> Result<Option<f64>, ValueError> {
+        self.coordinate(
+            Tag::GPS_DEST_LONGITUDE,
+            Tag::GPS_DEST_LONGITUDE_REF,
+            b'E',
+            b'W',
+        )
+    }
+
+    /// Latitude and longitude of the destination point, if both are
+    /// present.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gps::destination_latitude`] and [`Gps::destination_longitude`].
+    pub fn destination_coordinates(self) -> Result<Option<(f64, f64)>, ValueError> {
+        Ok(self
+            .destination_latitude()?
+            .zip(self.destination_longitude()?))
+    }
+
+    /// The speed of the GPS receiver: `GPSSpeed` in the unit
+    /// `GPSSpeedRef` gives.
+    ///
+    /// A missing `GPSSpeedRef` is treated as kilometers per hour (the
+    /// spec's default).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `GPSSpeed` is not one rational with a non-zero denominator,
+    /// or `GPSSpeedRef` is not text or not one of the letters `K`, `M` and
+    /// `N`.
+    pub fn speed(self) -> Result<Option<Speed>, ValueError> {
+        let Some(value) = self.real(Tag::GPS_SPEED)? else {
+            return Ok(None);
+        };
+        let unit = self
+            .unit_reference(
+                Tag::GPS_SPEED_REF,
+                &[
+                    (b'K', SpeedUnit::KilometersPerHour),
+                    (b'M', SpeedUnit::MilesPerHour),
+                    (b'N', SpeedUnit::Knots),
+                ],
+            )?
+            .unwrap_or(SpeedUnit::KilometersPerHour);
+        Ok(Some(Speed { value, unit }))
+    }
+
+    /// The direction the GPS receiver moves in: `GPSTrack` from the north
+    /// `GPSTrackRef` gives.
+    ///
+    /// A missing `GPSTrackRef` is treated as true north (the spec's
+    /// default).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `GPSTrack` is not one rational with a non-zero
+    /// denominator, or `GPSTrackRef` is not text or not one of the letters
+    /// `T` and `M`.
+    pub fn track(self) -> Result<Option<Direction>, ValueError> {
+        self.direction(Tag::GPS_TRACK, Tag::GPS_TRACK_REF)
+    }
+
+    /// The direction the image was captured in: `GPSImgDirection` from the
+    /// north `GPSImgDirectionRef` gives.
+    ///
+    /// A missing `GPSImgDirectionRef` is treated as true north (the spec's
+    /// default).
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Gps::track`].
+    pub fn image_direction(self) -> Result<Option<Direction>, ValueError> {
+        self.direction(Tag::GPS_IMG_DIRECTION, Tag::GPS_IMG_DIRECTION_REF)
+    }
+
+    /// The bearing to the destination point: `GPSDestBearing` from the
+    /// north `GPSDestBearingRef` gives.
+    ///
+    /// A missing `GPSDestBearingRef` is treated as true north (the spec's
+    /// default).
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Gps::track`].
+    pub fn destination_bearing(self) -> Result<Option<Direction>, ValueError> {
+        self.direction(Tag::GPS_DEST_BEARING, Tag::GPS_DEST_BEARING_REF)
+    }
+
+    /// The distance to the destination point: `GPSDestDistance` in the
+    /// unit `GPSDestDistanceRef` gives.
+    ///
+    /// A missing `GPSDestDistanceRef` is treated as kilometers (the spec's
+    /// default).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `GPSDestDistance` is not one rational with a non-zero
+    /// denominator, or `GPSDestDistanceRef` is not text or not one of the
+    /// letters `K`, `M` and `N`.
+    pub fn destination_distance(self) -> Result<Option<Distance>, ValueError> {
+        let Some(value) = self.real(Tag::GPS_DEST_DISTANCE)? else {
+            return Ok(None);
+        };
+        let unit = self
+            .unit_reference(
+                Tag::GPS_DEST_DISTANCE_REF,
+                &[
+                    (b'K', DistanceUnit::Kilometers),
+                    (b'M', DistanceUnit::Miles),
+                    (b'N', DistanceUnit::NauticalMiles),
+                ],
+            )?
+            .unwrap_or(DistanceUnit::Kilometers);
+        Ok(Some(Distance { value, unit }))
+    }
+
+    /// The status of the GPS receiver: `GPSStatus`. Empty text counts as
+    /// none, and a letter the spec reserves is kept as
+    /// [`GpsStatus::Other`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the value is not text, or is more than one letter.
+    pub fn status(self) -> Result<Option<GpsStatus>, ValueError> {
+        self.code(
+            Tag::GPS_STATUS,
+            &[
+                (b'A', GpsStatus::InProgress),
+                (b'V', GpsStatus::Interrupted),
+            ],
+            GpsStatus::Other,
+        )
+    }
+
+    /// The GPS measurement mode: `GPSMeasureMode`. Empty text counts as
+    /// none, and a code the spec reserves is kept as
+    /// [`GpsMeasureMode::Other`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the value is not text, or is more than one character.
+    pub fn measure_mode(self) -> Result<Option<GpsMeasureMode>, ValueError> {
+        self.code(
+            Tag::GPS_MEASURE_MODE,
+            &[
+                (b'2', GpsMeasureMode::TwoDimensional),
+                (b'3', GpsMeasureMode::ThreeDimensional),
+            ],
+            GpsMeasureMode::Other,
+        )
+    }
+
+    /// Whether differential correction was applied: `GPSDifferential`.
+    /// Values the spec does not define are kept as
+    /// [`GpsDifferential::Other`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the value is not one unsigned integer that fits a SHORT.
+    pub fn differential(self) -> Result<Option<GpsDifferential>, ValueError> {
+        self.exif.get(Tag::GPS_DIFFERENTIAL)
+    }
+
     /// Altitude and the datum it is measured from.
     ///
     /// Exif 3.0 redefined `GPSAltitudeRef` 0 and 1 from sea level to
@@ -88,10 +384,9 @@ impl Gps<'_> {
     /// Fails if `GPSAltitude` is not one rational with a non-zero denominator,
     /// or `GPSAltitudeRef` is not 0–3.
     pub fn altitude(self) -> Result<Option<Altitude>, ValueError> {
-        let Some(meters) = self.exif.get::<Rational>(Tag::GPS_ALTITUDE)? else {
+        let Some(meters) = self.real(Tag::GPS_ALTITUDE)? else {
             return Ok(None);
         };
-        let meters = meters.to_f64().ok_or(ValueError::Invalid)?;
         let reference = self.altitude_ref()?;
         let modern = self
             .exif
@@ -150,18 +445,103 @@ impl Gps<'_> {
         };
         let part = |r: &Rational| r.to_f64().ok_or(ValueError::Invalid);
         let degrees = part(d)? + part(m)? / 60.0 + part(s)? / 3600.0;
-        let sign = match self
-            .exif
-            .entry(reference)
-            .and_then(|e| e.value().text_bytes())
-        {
-            None | Some([]) => 1.0,
-            Some([r, ..]) if r.eq_ignore_ascii_case(&positive) => 1.0,
-            Some([r, ..]) if r.eq_ignore_ascii_case(&negative) => -1.0,
-            Some(_) => return Err(ValueError::Invalid),
-        };
+        let sign = self
+            .reference(reference, &[(positive, 1.0), (negative, -1.0)])?
+            .unwrap_or(1.0);
         Ok(Some(sign * degrees))
     }
+
+    /// A direction tag with its north reference, true north if there is
+    /// none.
+    fn direction(self, tag: Tag, reference: Tag) -> Result<Option<Direction>, ValueError> {
+        let Some(degrees) = self.real(tag)? else {
+            return Ok(None);
+        };
+        let reference = self
+            .unit_reference(
+                reference,
+                &[
+                    (b'T', NorthReference::True),
+                    (b'M', NorthReference::Magnetic),
+                ],
+            )?
+            .unwrap_or(NorthReference::True);
+        Ok(Some(Direction { degrees, reference }))
+    }
+
+    /// A single rational tag as `f64`; [`ValueError::Invalid`] for a zero
+    /// denominator.
+    fn real(self, tag: Tag) -> Result<Option<f64>, ValueError> {
+        self.exif
+            .get::<Rational>(tag)?
+            .map(|r| r.to_f64().ok_or(ValueError::Invalid))
+            .transpose()
+    }
+
+    /// What a coordinate reference's first letter stands for, among
+    /// `choices` (matched ignoring case). `None` if the tag is missing,
+    /// empty or not text, so the caller applies its default;
+    /// [`ValueError::Invalid`] for another letter.
+    fn reference<T: Copy>(self, tag: Tag, choices: &[(u8, T)]) -> Result<Option<T>, ValueError> {
+        match self.exif.entry(tag).and_then(|e| e.value().text_bytes()) {
+            None | Some([]) => Ok(None),
+            Some([letter, ..]) => pick(*letter, choices).map(Some).ok_or(ValueError::Invalid),
+        }
+    }
+
+    /// What a unit or north reference stands for, among `choices`
+    /// (matched ignoring case). `None` if the tag is missing or empty, so
+    /// the caller applies the spec's default; [`ValueError::WrongType`] if
+    /// it is not text, and [`ValueError::Invalid`] for more than one
+    /// letter or another letter.
+    fn unit_reference<T: Copy>(
+        self,
+        tag: Tag,
+        choices: &[(u8, T)],
+    ) -> Result<Option<T>, ValueError> {
+        match self.letter(tag)? {
+            None => Ok(None),
+            Some(letter) => pick(letter, choices).map(Some).ok_or(ValueError::Invalid),
+        }
+    }
+
+    /// What a one-letter text tag stands for, among `choices` (matched
+    /// ignoring case), else `other` with the letter as stored; `None` if
+    /// the tag is missing or empty.
+    fn code<T: Copy>(
+        self,
+        tag: Tag,
+        choices: &[(u8, T)],
+        other: fn(u8) -> T,
+    ) -> Result<Option<T>, ValueError> {
+        Ok(self
+            .letter(tag)?
+            .map(|letter| pick(letter, choices).unwrap_or(other(letter))))
+    }
+
+    /// The one letter of a text tag: `None` if the tag is missing or
+    /// empty, [`ValueError::WrongType`] if it is not text, and
+    /// [`ValueError::Invalid`] for more than one letter.
+    fn letter(self, tag: Tag) -> Result<Option<u8>, ValueError> {
+        let Some(entry) = self.exif.entry(tag) else {
+            return Ok(None);
+        };
+        let value = entry.value();
+        match value.text_bytes() {
+            None => Err(ValueError::WrongType { found: value.ty() }),
+            Some([]) => Ok(None),
+            Some(&[letter]) => Ok(Some(letter)),
+            Some(_) => Err(ValueError::Invalid),
+        }
+    }
+}
+
+/// The choice `letter` names, ignoring case.
+fn pick<T: Copy>(letter: u8, choices: &[(u8, T)]) -> Option<T> {
+    choices
+        .iter()
+        .find(|(choice, _)| choice.eq_ignore_ascii_case(&letter))
+        .map(|&(_, value)| value)
 }
 
 #[cfg(test)]
@@ -238,5 +618,314 @@ mod tests {
         ]);
         let alt = exif.gps().altitude().unwrap().unwrap();
         assert_eq!((alt.meters, alt.datum), (-10.0, AltitudeDatum::SeaLevel));
+    }
+
+    #[test]
+    fn destination_coordinates() {
+        let exif = exif_with(&[
+            (Tag::GPS_DEST_LATITUDE_REF, Value::ascii("S")),
+            (
+                Tag::GPS_DEST_LATITUDE,
+                Value::Rational(vec![r(33, 1), r(30, 1), r(0, 1)]),
+            ),
+            (Tag::GPS_DEST_LONGITUDE_REF, Value::ascii("W")),
+            (
+                Tag::GPS_DEST_LONGITUDE,
+                Value::Rational(vec![r(70, 1), r(3, 2), r(0, 1)]),
+            ),
+        ]);
+        let gps = exif.gps();
+        assert_eq!(gps.destination_coordinates(), Ok(Some((-33.5, -70.025))));
+        // The main coordinates are separate tags.
+        assert_eq!(gps.coordinates(), Ok(None));
+        // A missing reference is north or east; another letter fails.
+        let unsigned = exif_with(&[(
+            Tag::GPS_DEST_LATITUDE,
+            Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+        )]);
+        assert_eq!(unsigned.gps().destination_latitude(), Ok(Some(10.0)));
+        // Coordinate references stay lenient: the first letter counts, and
+        // an empty or non-text one is the default.
+        for reference in [Value::ascii("South"), Value::ascii("s")] {
+            let exif = exif_with(&[
+                (Tag::GPS_DEST_LATITUDE_REF, reference),
+                (
+                    Tag::GPS_DEST_LATITUDE,
+                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                ),
+            ]);
+            assert_eq!(exif.gps().destination_latitude(), Ok(Some(-10.0)));
+        }
+        for reference in [Value::ascii(""), Value::Byte(vec![b'S'])] {
+            let exif = exif_with(&[
+                (Tag::GPS_LATITUDE_REF, reference),
+                (
+                    Tag::GPS_LATITUDE,
+                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                ),
+            ]);
+            assert_eq!(exif.gps().latitude(), Ok(Some(10.0)));
+        }
+        let bad = exif_with(&[
+            (Tag::GPS_DEST_LONGITUDE_REF, Value::ascii("N")),
+            (
+                Tag::GPS_DEST_LONGITUDE,
+                Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+            ),
+        ]);
+        assert_eq!(bad.gps().destination_longitude(), Err(ValueError::Invalid));
+        let two = exif_with(&[(
+            Tag::GPS_DEST_LATITUDE,
+            Value::Rational(vec![r(1, 1), r(0, 1)]),
+        )]);
+        assert_eq!(
+            two.gps().destination_latitude(),
+            Err(ValueError::WrongCount { found: 2 })
+        );
+    }
+
+    #[test]
+    fn speed_and_distance_take_their_units() {
+        let speeds = [
+            ("K", SpeedUnit::KilometersPerHour),
+            ("M", SpeedUnit::MilesPerHour),
+            ("N", SpeedUnit::Knots),
+            ("n", SpeedUnit::Knots),
+        ];
+        for (letter, unit) in speeds {
+            let exif = exif_with(&[
+                (Tag::GPS_SPEED_REF, Value::ascii(letter)),
+                (Tag::GPS_SPEED, Value::Rational(vec![r(25, 2)])),
+            ]);
+            assert_eq!(
+                exif.gps().speed(),
+                Ok(Some(Speed { value: 12.5, unit })),
+                "{letter}"
+            );
+        }
+        let distances = [
+            ("K", DistanceUnit::Kilometers),
+            ("M", DistanceUnit::Miles),
+            ("N", DistanceUnit::NauticalMiles),
+        ];
+        for (letter, unit) in distances {
+            let exif = exif_with(&[
+                (Tag::GPS_DEST_DISTANCE_REF, Value::ascii(letter)),
+                (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(3, 1)])),
+            ]);
+            assert_eq!(
+                exif.gps().destination_distance(),
+                Ok(Some(Distance { value: 3.0, unit })),
+                "{letter}"
+            );
+        }
+        // Without a reference, the spec's default: kilometers (per hour).
+        let bare = exif_with(&[
+            (Tag::GPS_SPEED, Value::Rational(vec![r(5, 1)])),
+            (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(7, 1)])),
+            (Tag::GPS_DEST_DISTANCE_REF, Value::ascii("")),
+        ]);
+        let gps = bare.gps();
+        assert_eq!(
+            gps.speed(),
+            Ok(Some(Speed {
+                value: 5.0,
+                unit: SpeedUnit::KilometersPerHour
+            }))
+        );
+        assert_eq!(
+            gps.destination_distance(),
+            Ok(Some(Distance {
+                value: 7.0,
+                unit: DistanceUnit::Kilometers
+            }))
+        );
+        // Exactly one letter: longer text is malformed, whatever it starts
+        // with.
+        for reference in ["knots", "Kn", "km"] {
+            let exif = exif_with(&[
+                (Tag::GPS_SPEED_REF, Value::ascii(reference)),
+                (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+                (Tag::GPS_DEST_DISTANCE_REF, Value::ascii(reference)),
+                (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(1, 1)])),
+            ]);
+            assert_eq!(exif.gps().speed(), Err(ValueError::Invalid), "{reference}");
+            assert_eq!(
+                exif.gps().destination_distance(),
+                Err(ValueError::Invalid),
+                "{reference}"
+            );
+        }
+        // A reference that is not text is the wrong type, not the default.
+        let byte = exif_with(&[
+            (Tag::GPS_SPEED_REF, Value::Byte(vec![b'K'])),
+            (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+        ]);
+        assert!(matches!(
+            byte.gps().speed(),
+            Err(ValueError::WrongType { .. })
+        ));
+        // A reference alone is no value.
+        let reference_only = exif_with(&[(Tag::GPS_SPEED_REF, Value::ascii("X"))]);
+        assert_eq!(reference_only.gps().speed(), Ok(None));
+        // Malformed: an undefined unit, a zero denominator, two values.
+        let malformed = [
+            (Value::ascii("X"), Value::Rational(vec![r(1, 1)])),
+            (Value::ascii("K"), Value::Rational(vec![r(1, 0)])),
+        ];
+        for (reference, speed) in malformed {
+            let exif = exif_with(&[(Tag::GPS_SPEED_REF, reference), (Tag::GPS_SPEED, speed)]);
+            assert_eq!(exif.gps().speed(), Err(ValueError::Invalid));
+        }
+        let two = exif_with(&[(
+            Tag::GPS_DEST_DISTANCE,
+            Value::Rational(vec![r(1, 1), r(2, 1)]),
+        )]);
+        assert_eq!(
+            two.gps().destination_distance(),
+            Err(ValueError::WrongCount { found: 2 })
+        );
+    }
+
+    #[test]
+    fn directions_take_their_north() {
+        type Getter = fn(Gps<'_>) -> Result<Option<Direction>, ValueError>;
+        let getters: [(Tag, Tag, Getter); 3] = [
+            (Tag::GPS_TRACK, Tag::GPS_TRACK_REF, |g| g.track()),
+            (Tag::GPS_IMG_DIRECTION, Tag::GPS_IMG_DIRECTION_REF, |g| {
+                g.image_direction()
+            }),
+            (Tag::GPS_DEST_BEARING, Tag::GPS_DEST_BEARING_REF, |g| {
+                g.destination_bearing()
+            }),
+        ];
+        for (tag, reference, get) in getters {
+            let with = |letter: Option<&str>, value: Rational| {
+                let mut values = vec![(tag, Value::Rational(vec![value]))];
+                values.extend(letter.map(|l| (reference, Value::ascii(l))));
+                exif_with(&values)
+            };
+            let direction = |degrees, reference| Ok(Some(Direction { degrees, reference }));
+            let half = r(1801, 10);
+            assert_eq!(
+                get(with(Some("T"), half).gps()),
+                direction(180.1, NorthReference::True)
+            );
+            assert_eq!(
+                get(with(Some("M"), half).gps()),
+                direction(180.1, NorthReference::Magnetic)
+            );
+            // Missing or empty: true north, the spec's default.
+            assert_eq!(
+                get(with(None, half).gps()),
+                direction(180.1, NorthReference::True)
+            );
+            assert_eq!(
+                get(with(Some(""), half).gps()),
+                direction(180.1, NorthReference::True)
+            );
+            assert_eq!(get(with(Some("X"), half).gps()), Err(ValueError::Invalid));
+            assert_eq!(
+                get(with(Some("True"), half).gps()),
+                Err(ValueError::Invalid)
+            );
+            let byte = exif_with(&[
+                (tag, Value::Rational(vec![half])),
+                (reference, Value::Byte(vec![b'T'])),
+            ]);
+            assert!(matches!(get(byte.gps()), Err(ValueError::WrongType { .. })));
+            assert_eq!(
+                get(with(Some("T"), r(0, 0)).gps()),
+                Err(ValueError::Invalid)
+            );
+            assert_eq!(get(Exif::new().gps()), Ok(None));
+        }
+    }
+
+    #[test]
+    fn status_measure_mode_and_differential() {
+        let exif = exif_with(&[
+            (Tag::GPS_STATUS, Value::ascii("A")),
+            (Tag::GPS_MEASURE_MODE, Value::ascii("3")),
+            (Tag::GPS_DIFFERENTIAL, Value::Short(vec![1])),
+        ]);
+        let gps = exif.gps();
+        assert_eq!(gps.status(), Ok(Some(GpsStatus::InProgress)));
+        assert_eq!(
+            gps.measure_mode(),
+            Ok(Some(GpsMeasureMode::ThreeDimensional))
+        );
+        assert_eq!(gps.differential(), Ok(Some(GpsDifferential::Corrected)));
+
+        let other = exif_with(&[
+            (Tag::GPS_STATUS, Value::ascii("V")),
+            (Tag::GPS_MEASURE_MODE, Value::ascii("2")),
+            (Tag::GPS_DIFFERENTIAL, Value::Short(vec![0])),
+        ]);
+        let gps = other.gps();
+        assert_eq!(gps.status(), Ok(Some(GpsStatus::Interrupted)));
+        assert_eq!(gps.measure_mode(), Ok(Some(GpsMeasureMode::TwoDimensional)));
+        assert_eq!(gps.differential(), Ok(Some(GpsDifferential::Uncorrected)));
+
+        let none = Exif::new();
+        assert_eq!(none.gps().status(), Ok(None));
+        assert_eq!(none.gps().measure_mode(), Ok(None));
+        assert_eq!(none.gps().differential(), Ok(None));
+        let empty = exif_with(&[(Tag::GPS_STATUS, Value::ascii(""))]);
+        assert_eq!(empty.gps().status(), Ok(None));
+
+        // Reserved values are kept, as stored.
+        let reserved = exif_with(&[
+            (Tag::GPS_STATUS, Value::ascii("x")),
+            (Tag::GPS_MEASURE_MODE, Value::ascii("4")),
+            (Tag::GPS_DIFFERENTIAL, Value::Short(vec![2])),
+        ]);
+        let gps = reserved.gps();
+        assert_eq!(gps.status(), Ok(Some(GpsStatus::Other(b'x'))));
+        assert_eq!(gps.measure_mode(), Ok(Some(GpsMeasureMode::Other(b'4'))));
+        assert_eq!(gps.differential(), Ok(Some(GpsDifferential::Other(2))));
+        // Letters match ignoring case.
+        let lower = exif_with(&[(Tag::GPS_STATUS, Value::ascii("v"))]);
+        assert_eq!(lower.gps().status(), Ok(Some(GpsStatus::Interrupted)));
+        // More than one letter is malformed.
+        let long = exif_with(&[
+            (Tag::GPS_STATUS, Value::ascii("AV")),
+            (Tag::GPS_MEASURE_MODE, Value::ascii("3D")),
+        ]);
+        assert_eq!(long.gps().status(), Err(ValueError::Invalid));
+        assert_eq!(long.gps().measure_mode(), Err(ValueError::Invalid));
+        let wrong_type = exif_with(&[
+            (Tag::GPS_STATUS, Value::Byte(vec![b'A'])),
+            (Tag::GPS_DIFFERENTIAL, Value::ascii("1")),
+        ]);
+        assert!(matches!(
+            wrong_type.gps().status(),
+            Err(ValueError::WrongType { .. })
+        ));
+        assert!(matches!(
+            wrong_type.gps().differential(),
+            Err(ValueError::WrongType { .. })
+        ));
+    }
+
+    #[test]
+    fn differential_is_set_and_shown_as_the_spec_names_it() {
+        use alloc::string::ToString;
+
+        let mut exif = Exif::new();
+        exif.set(Tag::GPS_DIFFERENTIAL, GpsDifferential::Corrected)
+            .unwrap();
+        let entry = exif.entry(Tag::GPS_DIFFERENTIAL).unwrap();
+        assert_eq!(entry.value(), &Value::Short(vec![1]));
+        assert_eq!(
+            entry.to_string(),
+            "GPSDifferential: Differential correction applied"
+        );
+        // As for every tag with an enum, reserved values are refused.
+        assert!(exif.set(Tag::GPS_DIFFERENTIAL, 2u16).is_err());
+        assert!(
+            exif.set(Tag::GPS_DIFFERENTIAL, GpsDifferential::Other(2))
+                .is_err()
+        );
     }
 }

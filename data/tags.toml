@@ -46,7 +46,10 @@
 #   verified  false while a row still has to be checked against the CIPA PDF.  [true]
 #
 # Exif rows are checked against CIPA DC-008-2026 (Exif 3.1): types and counts
-# against Tables 17-20, values against the tag definitions in section 4.6.
+# against Table 6 (TIFF tags), Tables 8 and 9 (Exif IFD), Table 14 (GPS) and
+# Table 16 (Interoperability IFD) and the tag definitions in sections
+# 4.6.5-4.6.8, values against those definitions. (Tables 17-20 give support
+# levels, not types.)
 # "ASCII or UTF-8" in the spec is written as ["ascii", "utf8"].
 
 # ---------------------------------------------------------------------------
@@ -338,8 +341,17 @@ values = [
     { value = 3, variant = "CapturedWhenShooting", desc = "Composite image captured when shooting" },
 ]
 
-# The fields of LearningOptOutIn's sets (section 4.6.6.4.3) and of
-# DevelopmentType's two bytes (section 4.6.6.7.47, Figure 26).
+[[enum]]
+name = "GpsDifferential"
+values = [
+    { value = 0, variant = "Uncorrected", desc = "Measurement without differential correction" },
+    { value = 1, variant = "Corrected", desc = "Differential correction applied" },
+]
+
+# The fields of LearningOptOutIn's sets (section 4.6.6.4.3), of
+# DevelopmentType's two bytes (section 4.6.6.7.47, Figure 26), of each byte
+# of ComponentsConfiguration (section 4.6.6.3.3) and of CFAPattern's colors
+# (section 4.6.6.7.34, Table 13).
 
 [[enum]]
 name = "LearningUsage"
@@ -377,6 +389,32 @@ values = [
     { value = 1, variant = "FactoryDefault", desc = "Not different from the factory default" },
     { value = 2, variant = "Different", desc = "Different from the factory default" },
     { value = 4, variant = "Unknown", desc = "Unknown" },
+]
+
+[[enum]]
+name = "ColorComponent"
+part_of = { tag = "ComponentsConfiguration", field = "component (each byte)", bits = 8 }
+values = [
+    { value = 0, variant = "Absent", desc = "Does not exist" },
+    { value = 1, variant = "Y", desc = "Y" },
+    { value = 2, variant = "Cb", desc = "Cb" },
+    { value = 3, variant = "Cr", desc = "Cr" },
+    { value = 4, variant = "R", desc = "R" },
+    { value = 5, variant = "G", desc = "G" },
+    { value = 6, variant = "B", desc = "B" },
+]
+
+[[enum]]
+name = "CfaColor"
+part_of = { tag = "CFAPattern", field = "filter color (each byte after the two SHORTs)", bits = 8 }
+values = [
+    { value = 0, variant = "Red", desc = "Red" },
+    { value = 1, variant = "Green", desc = "Green" },
+    { value = 2, variant = "Blue", desc = "Blue" },
+    { value = 3, variant = "Cyan", desc = "Cyan" },
+    { value = 4, variant = "Magenta", desc = "Magenta" },
+    { value = 5, variant = "Yellow", desc = "Yellow" },
+    { value = 6, variant = "White", desc = "White" },
 ]
 
 # ---------------------------------------------------------------------------
@@ -2354,6 +2392,7 @@ ns = "gps"
 id = 0x001E
 types = ["short"]
 count = 1
+enum = "GpsDifferential"
 category = "location"
 rank = "freeze-2"
 
@@ -2383,6 +2422,8 @@ count = "any"
 category = "structure"
 rank = "update-0"
 
+# InteroperabilityVersion and the related-image tags come from DCF, not Exif
+# (Annex K.2.13.1).
 [[tag]]
 name = "InteroperabilityVersion"
 alias = "InteropVersion"
@@ -2390,6 +2431,7 @@ ns = "interop"
 id = 0x0002
 types = ["undefined"]
 count = 4
+origin = "other"
 category = "structure"
 
 [[tag]]

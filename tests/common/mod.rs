@@ -15,6 +15,7 @@ pub(crate) fn root() -> PathBuf {
 /// Collects every golden (`*.json`) under `dir`. The goldens are
 /// committed, so any I/O error fails the test rather than leaving part of
 /// the corpus unchecked.
+#[allow(dead_code, reason = "not every corpus test uses it")]
 pub(crate) fn goldens(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries =
         std::fs::read_dir(dir).unwrap_or_else(|err| panic!("reading {}: {err}", dir.display()));

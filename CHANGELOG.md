@@ -91,7 +91,21 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   getter's `ValueError` converts to `Error::Value`, so `?` works in a
   function returning `exifkit::Result`. (#16)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
-  sub-second and offset tags; `Gps` with latitude, longitude and altitude;
+  sub-second and offset tags; `Gps` with latitude, longitude and altitude,
+  and the measurements their ASCII references qualify: `speed` (`Speed`,
+  `SpeedUnit`), `track`, `image_direction` and `destination_bearing`
+  (`Direction`, `NorthReference`), `destination_distance` (`Distance`,
+  `DistanceUnit`), `destination_latitude`, `destination_longitude` and
+  `destination_coordinates`, `status` (`GpsStatus`), `measure_mode`
+  (`GpsMeasureMode`) and `differential`. A coordinate reference is read by
+  its first letter, and a missing, empty or non-text one is taken as north
+  or east; the destination's references have no default in the spec, so
+  they are taken the same way. A unit or north reference must be one
+  letter: missing or empty, it is the spec's default (kilometers, true
+  north); not text, a `ValueError::WrongType`; another letter or longer
+  text (`"km"`), `ValueError::Invalid`. A status or measurement mode the
+  spec reserves is kept as `Other`. Types whose name alone would be vague
+  take a `Gps` prefix (`GpsStatus`, `GpsMeasureMode`, `GpsDifferential`);
   `EncodedText` for `UserComment` and the GPS text tags; `Copyright`.
   `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher (as
   Exif 3.0 defines it; UTF-16 written by older tools is still read) and
@@ -108,6 +122,21 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   (`DevelopmentCharacteristic`, `DevelopmentDifference`). A
   `LearningOptOutIn` that breaks the spec's rules is reported as
   `DiagnosticKind::InvalidValue` and kept. (#16)
+- Typed values for tags packed into bits, bytes or SHORTs, each keeping
+  the values the spec does not define so it writes back as read: `Flash`
+  (whether it fired, `FlashReturn`, `FlashMode`, no flash function,
+  red-eye reduction, and the reserved bits), `ComponentsConfiguration`
+  (`ColorComponent` per byte), `YCbCrSubSampling` (4:2:2, 4:2:0 or the
+  two numbers) and `CfaPattern` (`CfaColor` per filter), the last through
+  `Exif::cfa_pattern` and `set_cfa_pattern` since its sizes are in the
+  block's byte order (sizes written in the other byte order, as Nikon
+  does, are read too, and setting the pattern again writes them in the
+  block's order). A `Flash` entry displays decoded (`Flash: Flash fired;
+  Auto mode`).
+- `GPSDifferential` has the value enum `GpsDifferential`, so, as for every
+  tag with one (`GPSAltitudeRef`, say), `Exif::set` refuses the values the
+  spec reserves and its entries display decoded (`GPSDifferential:
+  Differential correction applied`).
 - Units: `TagInfo::unit` gives a tag's `Unit`, and `Entry::display_value`
   (and so an entry's `Display`) shows its value in it (`ExposureTime: 1/250
   s`, `FNumber: f/7.1`, `LensSpecification: 24-70 mm f/2.8`), APEX values
@@ -196,8 +225,11 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 
 - `serde`: `Serialize` and `Deserialize` for the model (`Exif`, `Ifd`,
   `Entry`, `IfdKind`), values (`Value`, rationals, `DateTime`, `Altitude`,
-  `EncodedText`, `Copyright` and the value enums such as `Orientation`, as
-  the numbers the tags hold),
+  the other GPS measurements (their unit, north, status and mode enums as
+  variant names, not the letters the tags hold), `EncodedText`,
+  `Copyright`, `Flash` (as its SHORT), `ComponentsConfiguration`,
+  `YCbCrSubSampling` (as its two SHORTs), `CfaPattern` (checked) and the
+  value enums such as `Orientation`, as the numbers the tags hold),
   tags (`Tag`, `Namespace`, `Category`), diagnostics and container blocks.
   A model serializes its content, not where things sat in the source. One
   deserialized is refused if a read could not give it and the writer could

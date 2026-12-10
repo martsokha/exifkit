@@ -379,3 +379,63 @@ fn other_with_a_named_number_reads_back_named() {
         Orientation::Rotate90
     );
 }
+
+#[test]
+fn packed_values_round_trip() {
+    use crate::tag::{CfaColor, ColorComponent};
+    use crate::value::{CfaPattern, ComponentsConfiguration, Flash, YCbCrSubSampling};
+
+    // As the stored SHORT: reserved flash bits survive, and only bits 7
+    // to 15 of `reserved` are carried.
+    let flash = Flash::from_u16(0x26F1);
+    let json = serde_json::to_string(&flash).unwrap();
+    assert_eq!(json, "9969");
+    assert_eq!(serde_json::from_str::<Flash>(&json).unwrap(), flash);
+    let stray = Flash {
+        reserved: 0xFFFF,
+        ..Flash::default()
+    };
+    assert_eq!(serde_json::to_string(&stray).unwrap(), "65408");
+
+    let components = ComponentsConfiguration::from_bytes([1, 2, 3, 9]);
+    let json = serde_json::to_string(&components).unwrap();
+    assert_eq!(json, "[1,2,3,9]");
+    assert_eq!(
+        serde_json::from_str::<ComponentsConfiguration>(&json).unwrap(),
+        components
+    );
+    assert_eq!(components.0[3], ColorComponent::Other(9));
+
+    // As the two SHORTs, so a defined pair reads back named.
+    let subsampling = YCbCrSubSampling::YCbCr422;
+    assert_eq!(serde_json::to_string(&subsampling).unwrap(), "[2,1]");
+    assert_eq!(
+        serde_json::from_str::<YCbCrSubSampling>("[1,1]").unwrap(),
+        YCbCrSubSampling::from_shorts([1, 1])
+    );
+
+    let pattern = CfaPattern::new(2, 1, alloc::vec![CfaColor::Red, CfaColor::Other(9)]).unwrap();
+    let json = serde_json::to_string(&pattern).unwrap();
+    assert_eq!(json, r#"{"columns":2,"rows":1,"colors":[0,9]}"#);
+    assert_eq!(serde_json::from_str::<CfaPattern>(&json).unwrap(), pattern);
+    // Sizes that do not match the colors are refused.
+    assert!(serde_json::from_str::<CfaPattern>(r#"{"columns":2,"rows":2,"colors":[0]}"#).is_err());
+}
+
+#[test]
+fn gps_measurements_round_trip() {
+    use crate::value::{Direction, NorthReference, Speed, SpeedUnit};
+
+    let speed = Speed {
+        value: 12.5,
+        unit: SpeedUnit::Knots,
+    };
+    let json = serde_json::to_string(&speed).unwrap();
+    assert_eq!(serde_json::from_str::<Speed>(&json).unwrap(), speed);
+    let direction = Direction {
+        degrees: 180.25,
+        reference: NorthReference::Magnetic,
+    };
+    let json = serde_json::to_string(&direction).unwrap();
+    assert_eq!(serde_json::from_str::<Direction>(&json).unwrap(), direction);
+}

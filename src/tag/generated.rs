@@ -3921,7 +3921,7 @@ pub(super) static TAGS: &[TagInfo] = &[
         rank: Some(Rank::Freeze2),
         unit: None,
         layout: None,
-        values: &[],
+        values: super::GpsDifferential::VALUES,
     },
     TagInfo {
         tag: Tag::GPS_H_POSITIONING_ERROR,
@@ -3965,7 +3965,7 @@ pub(super) static TAGS: &[TagInfo] = &[
         types: &[Type::Undefined],
         count: Count::Fixed(4),
         role: Role::Value,
-        origin: Origin::Exif,
+        origin: Origin::Other,
         since: None,
         category: Category::Structure,
         personal: false,
