@@ -5,10 +5,7 @@ mod blocks {
     use crate::container::{Block, BlockKind, blocks, retain_blocks};
     use crate::error::Error;
     use crate::tag::Tag;
-
-    fn has(data: &[u8], bytes: &[u8]) -> bool {
-        data.windows(bytes.len()).any(|w| w == bytes)
-    }
+    use crate::test_util::files::contains;
 
     /// Strips `data` with `keep`, as a slice and (with `std`) as a stream,
     /// which must give the same file and removed list. A TIFF strip rewrites
@@ -35,11 +32,11 @@ mod blocks {
             assert_eq!(removed_streamed, removed);
         }
         for bytes in gone {
-            assert!(has(data, bytes), "{bytes:?} is not in the input");
-            assert!(!has(&out, bytes), "{bytes:?} was left in the file");
+            assert!(contains(data, bytes), "{bytes:?} is not in the input");
+            assert!(!contains(&out, bytes), "{bytes:?} was left in the file");
         }
         for bytes in kept {
-            assert!(has(&out, bytes), "{bytes:?} was lost");
+            assert!(contains(&out, bytes), "{bytes:?} was lost");
         }
         (out, removed)
     }
@@ -882,8 +879,7 @@ mod extras {
 
     #[test]
     fn an_input_of_unknown_length_is_an_error() {
-        let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
-        let mut input = Unmeasured(Slice(tiff));
+        let mut input = Unmeasured(Slice(crate::test_util::files::EMPTY_TIFF));
         let mut tiff = super::super::Tiff::open(&mut input);
         assert!(tiff.xmp().is_err());
         assert!(tiff.icc().is_err());
@@ -896,47 +892,8 @@ mod large {
 
     use crate::container::blocks_from;
     use crate::error::Error;
-
-    /// A stream of `len` bytes, zeros but for `head` at the start and
-    /// `tail` at the end.
-    struct Sparse {
-        head: Vec<u8>,
-        tail: Vec<u8>,
-        len: u64,
-        at: u64,
-    }
-
-    impl std::io::Read for Sparse {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf
-                .len()
-                .min(usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX));
-            let tail_at = self.len - self.tail.len() as u64;
-            for (i, byte) in buf[..n].iter_mut().enumerate() {
-                let at = self.at + i as u64;
-                *byte = if at < self.head.len() as u64 {
-                    self.head[at as usize]
-                } else if at >= tail_at {
-                    self.tail[(at - tail_at) as usize]
-                } else {
-                    0
-                };
-            }
-            self.at += n as u64;
-            Ok(n)
-        }
-    }
-
-    impl std::io::Seek for Sparse {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.at = match to {
-                std::io::SeekFrom::Start(at) => at,
-                std::io::SeekFrom::End(back) => self.len.saturating_add_signed(back),
-                std::io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
-            };
-            Ok(self.at)
-        }
-    }
+    use crate::test_util::files::EMPTY_TIFF;
+    use crate::test_util::streams::{FailingStream, Sparse};
 
     #[test]
     fn a_subifd_table_crossing_4_gib_is_an_error() {
@@ -945,12 +902,7 @@ mod large {
         let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
         head.extend_from_slice(&[0x4A, 0x01, 4, 0, 4, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
         head.extend_from_slice(&[0, 0, 0, 0]);
-        let stream = Sparse {
-            head,
-            tail: Vec::new(),
-            len: (1 << 32) + 8,
-            at: 0,
-        };
+        let stream = Sparse::new(head, Vec::new(), (1 << 32) + 8);
         assert!(matches!(blocks_from(stream), Err(Error::Malformed { .. })));
     }
 
@@ -961,12 +913,7 @@ mod large {
         let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
         head.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
         head.extend_from_slice(&[0, 0, 0, 0]);
-        let stream = || Sparse {
-            head: head.clone(),
-            tail: Vec::new(),
-            len: 1 << 32,
-            at: 0,
-        };
+        let stream = || Sparse::new(head.clone(), Vec::new(), 1 << 32);
         assert_eq!(blocks_from(stream()).unwrap().len(), 1);
         let unsupported =
             |result: crate::error::Result<()>| matches!(result, Err(Error::Unsupported { .. }));
@@ -978,27 +925,6 @@ mod large {
         assert!(unsupported(write));
     }
 
-    /// A stream whose reads past `fail_from` fail.
-    struct Failing<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        fail_from: u64,
-    }
-
-    impl std::io::Read for Failing<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.inner.position() >= self.fail_from {
-                return Err(std::io::Error::other("disk gone"));
-            }
-            self.inner.read(buf)
-        }
-    }
-
-    impl std::io::Seek for Failing<'_> {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
-
     #[test]
     fn a_failed_read_in_a_subifd_table_is_an_io_error() {
         // IFD0's SubIFDs: 2 LONGs at 8192, a page the stream cannot read.
@@ -1006,10 +932,7 @@ mod large {
         data.extend_from_slice(&[0x4A, 0x01, 4, 0, 2, 0, 0, 0, 0, 0x20, 0, 0]);
         data.extend_from_slice(&[0, 0, 0, 0]);
         data.resize(8192 + 8, 0);
-        let stream = Failing {
-            inner: std::io::Cursor::new(&data),
-            fail_from: 4096,
-        };
+        let stream = FailingStream::new(&data, 4096);
         let result = blocks_from(stream);
         assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
     }
@@ -1018,13 +941,8 @@ mod large {
     fn a_large_file_written_from_a_small_source_is_not_refused() {
         // The file is 4 GiB, but the caller's source is what the write
         // copies from, and it is small.
-        let source: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
-        let stream = Sparse {
-            head: source.to_vec(),
-            tail: Vec::new(),
-            len: 1 << 32,
-            at: 0,
-        };
+        let source = EMPTY_TIFF;
+        let stream = Sparse::new(source.to_vec(), Vec::new(), 1 << 32);
         let (exif, _) = crate::ExifReader::new().read(source).unwrap();
         let mut out = Vec::new();
         crate::ExifWriter::new()
@@ -1042,6 +960,7 @@ mod own_file {
     use crate::error::Error;
     use crate::ifd::{Entry, IfdKind};
     use crate::tag::Tag;
+    use crate::test_util::files::contains;
     use crate::value::Value;
     use crate::{Exif, ExifReader, ExifWriter};
 
@@ -1138,7 +1057,7 @@ mod own_file {
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
         assert_eq!(read(&out).thumbnail(), None);
-        assert!(!out.windows(4).any(|w| w == b"\xFF\xD8\xFF\xD9"));
+        assert!(!contains(&out, b"\xFF\xD8\xFF\xD9"));
         assert_eq!(strip_of(&out), [7, 8, 9]);
     }
 
@@ -1181,10 +1100,7 @@ mod own_file {
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
         for payload in [b"\xFF\xD8\x01\xD9", b"\xFF\xD8\x02\xD9"] {
-            assert!(
-                !out.windows(4).any(|w| w == payload),
-                "{payload:?} was left"
-            );
+            assert!(!contains(&out, payload), "{payload:?} was left");
         }
         assert_eq!(strip_of(&out), [7, 8, 9]);
     }
@@ -1215,10 +1131,9 @@ mod own_file {
         let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
-        let left = |payload: &[u8]| out.windows(4).any(|w| w == payload);
-        assert!(!left(b"\xFF\xD8\x01\xD9"));
-        assert!(left(b"\xFF\xD8\x02\xD9"));
-        assert!(left(b"\xFF\xD8\x03\xD9"));
+        assert!(!contains(&out, b"\xFF\xD8\x01\xD9"));
+        assert!(contains(&out, b"\xFF\xD8\x02\xD9"));
+        assert!(contains(&out, b"\xFF\xD8\x03\xD9"));
         assert_eq!(strip_of(&out), [7, 8, 9]);
     }
 
@@ -1227,7 +1142,7 @@ mod own_file {
         let mut data = tiff(&[7, 8, 9]);
         data.extend_from_slice(b"ORPHANSECRET");
         let exif = read(&data);
-        let has = |out: &[u8]| out.windows(12).any(|w| w == b"ORPHANSECRET");
+        let has = |out: &[u8]| contains(out, b"ORPHANSECRET");
         assert!(has(&ExifWriter::new().write(&exif, &data).unwrap()));
         let out = ExifWriter::new()
             .preserve_unreferenced(false)

@@ -28,8 +28,8 @@ const COM: u8 = 0xFE;
 pub(super) const SOS: u8 = 0xDA;
 /// End of image.
 pub(super) const EOI: u8 = 0xD9;
-/// How much of the entropy-coded data [`Walk::next_marker`] reads at a time.
-pub(super) const SCAN_BLOCK: usize = 64 * 1024;
+/// Most of the entropy-coded data [`Walk::next_marker`] reads at a time.
+pub(super) const SCAN_STEP: usize = 4096;
 
 /// One marker segment: `start` includes any fill bytes before the marker,
 /// `marker_at` is the marker's 0xFF, and `end` is one past the payload as
@@ -123,6 +123,22 @@ impl<I: Input> Jpeg<'_, I> {
     }
 }
 
+impl<I: Input> Jpeg<'_, I> {
+    /// The segments of the `len`-byte JPEG before the first SOS, for reading
+    /// the metadata they hold: leniently, as Exif is read. A segment that
+    /// runs past the end of the file is cut there, and the walk stops at a
+    /// broken structure, keeping the segments before it.
+    pub(super) fn readable_segments(&mut self, len: u64) -> Result<Vec<Segment>> {
+        Walk::new(self.input, false)
+            .map(|segment| {
+                let mut segment = segment?;
+                segment.end = segment.end.min(len);
+                Ok(segment)
+            })
+            .collect()
+    }
+}
+
 /// The Exif header at the start of an APP1 payload.
 #[derive(Clone, Copy)]
 pub(super) struct ExifHeader {
@@ -135,20 +151,12 @@ pub(super) struct ExifHeader {
 
 impl ExifHeader {
     /// Recognizes the header of the APP1 payload at `payload` from its
-    /// first 8 bytes, `head`.
-    ///
-    /// Standard is `Exif\0\0`. **quirk:** `Exif\0` + any byte, and `Exif`
-    /// followed directly by a TIFF header, are accepted too.
-    const fn parse(payload: u64, head: [u8; 8]) -> Option<Self> {
-        let (header_len, non_standard) = match head {
-            [b'E', b'x', b'i', b'f', 0, 0, ..] => (6, false),
-            [b'E', b'x', b'i', b'f', b'I', b'I', 42, 0]
-            | [b'E', b'x', b'i', b'f', b'M', b'M', 0, 42] => (4, true),
-            [b'E', b'x', b'i', b'f', 0, _, ..] => (6, true),
-            _ => return None,
-        };
+    /// first 8 bytes, `head`, as [`exif_prefix`](crate::tiff::exif_prefix)
+    /// does for every format.
+    fn parse(payload: u64, head: [u8; 8]) -> Option<Self> {
+        let (header_len, non_standard) = crate::tiff::exif_prefix(&head)?;
         Some(Self {
-            tiff: payload.saturating_add(header_len),
+            tiff: payload.saturating_add(u64::try_from(header_len).unwrap_or(u64::MAX)),
             non_standard,
         })
     }
@@ -198,9 +206,8 @@ pub(super) struct Walk<'a, I> {
     after_scan: bool,
     /// Why the walk ended, once it has.
     end: Option<End>,
-    /// The input's length, read once at SOI (`Stream::len` seeks).
+    /// The input's length, read once at SOI.
     len: Option<u64>,
-    block: ScanBlock,
 }
 
 impl<'a, I: Input> Walk<'a, I> {
@@ -213,10 +220,6 @@ impl<'a, I: Input> Walk<'a, I> {
             after_scan: false,
             end: None,
             len: None,
-            block: ScanBlock {
-                data: Vec::new(),
-                at: 0,
-            },
         }
     }
 
@@ -311,11 +314,12 @@ impl<'a, I: Input> Walk<'a, I> {
             }
             // Fill bytes: any number of 0xFF before a marker.
             let mut marker_at = start;
-            while self.byte(marker_at.saturating_add(1))? == Some(0xFF) {
-                marker_at = marker_at.saturating_add(1);
-            }
-            let Some(marker) = self.byte(marker_at.saturating_add(1))? else {
-                return Ok(broken(start, "truncated JPEG marker", true));
+            let marker = loop {
+                match self.byte(marker_at.saturating_add(1))? {
+                    Some(0xFF) => marker_at = marker_at.saturating_add(1),
+                    Some(marker) => break marker,
+                    None => return Ok(broken(start, "truncated JPEG marker", true)),
+                }
             };
             match marker {
                 EOI => {
@@ -396,60 +400,28 @@ const fn is_standalone(marker: u8) -> bool {
     matches!(marker, 0x01 | 0xD0..=0xD8)
 }
 
-/// The scan data a [`Walk`] read last. A search for the next marker starts
-/// where the previous segment ended, usually inside this block, so keeping
-/// it means each byte of the scan is read once, however many segments sit
-/// between the scans.
-struct ScanBlock {
-    /// The bytes read.
-    data: Vec<u8>,
-    /// Where `data` starts in the file.
-    at: u64,
-}
-
 impl<I: Input> Walk<'_, I> {
-    /// The scan data from `from` on: the bytes the block already holds, or
-    /// a new block read there. `None` at the end of the `len`-byte input.
-    fn scan_from(&mut self, from: u64, len: u64) -> Result<Option<&[u8]>> {
-        let block = &mut self.block;
-        let held = from
-            .checked_sub(block.at)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|&offset| offset < block.data.len());
-        let offset = match held {
-            Some(offset) => offset,
-            None => {
-                let left = len.saturating_sub(from);
-                if left == 0 {
-                    return Ok(None);
-                }
-                let n = usize::try_from(left).map_or(SCAN_BLOCK, |n| n.min(SCAN_BLOCK));
-                block.data.resize(n, 0);
-                block.at = from;
-                if !self.input.read_at(from, &mut block.data)? {
-                    block.data.clear();
-                    return Ok(None);
-                }
-                0
-            }
-        };
-        Ok(block.data.get(offset..))
-    }
-
     /// Finds the next marker at or after `from` in entropy-coded data: the
     /// first `FF` (or run of `FF` fill bytes) followed by a byte that is not
     /// `00` (a stuffed `FF` data byte) or RST0-7 (which belong to the scan).
     /// Returns where the `FF` run starts, or `None` if the `len`-byte input
     /// ends first.
     ///
-    /// Reads the data through the walk's [`ScanBlock`], in blocks, so a
-    /// stream is read sequentially and only once. A run of `FF` bytes may
-    /// straddle two blocks.
+    /// The data is read in steps that start small, as the next marker is
+    /// often close (between the scans of a progressive JPEG, say), and grow
+    /// to [`SCAN_STEP`]. A run of `FF` bytes may straddle two steps.
     pub(super) fn next_marker(&mut self, from: u64, len: u64) -> Result<Option<u64>> {
+        let mut buf = [0u8; SCAN_STEP];
         // Where the current run of `FF` bytes started, if we are in one.
         let mut run: Option<u64> = None;
+        let mut step = 16;
         let mut at = from;
-        while let Some(bytes) = self.scan_from(at, len)? {
+        while at < len {
+            let n = usize::try_from(len.saturating_sub(at)).map_or(step, |left| left.min(step));
+            let bytes = buf.get_mut(..n).unwrap_or_default();
+            if !self.input.read_at(at, bytes)? {
+                return Ok(None);
+            }
             let offset = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
             let mut i = 0;
             while let Some(rest) = bytes.get(i..).filter(|rest| !rest.is_empty()) {
@@ -475,7 +447,8 @@ impl<I: Input> Walk<'_, I> {
                     }
                 }
             }
-            at = offset(bytes.len());
+            at = offset(n);
+            step = step.saturating_mul(2).min(SCAN_STEP);
         }
         Ok(None)
     }

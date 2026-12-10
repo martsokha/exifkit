@@ -2,18 +2,14 @@
 //! from a stream.
 
 use alloc::borrow::Cow;
-#[cfg(any(feature = "std", feature = "tiff"))]
 use alloc::collections::BTreeMap;
-#[cfg(any(feature = "std", feature = "tiff"))]
 use alloc::vec::Vec;
-#[cfg(any(feature = "std", feature = "tiff"))]
 use core::cell::RefCell;
 use core::fmt;
+use core::ops::Range;
 
-use super::ByteOrder;
-#[cfg(any(feature = "std", feature = "tiff"))]
+use super::{ByteOrder, Header};
 use crate::container::Input;
-#[cfg(any(feature = "std", feature = "tiff"))]
 use crate::error::{Error, Result};
 
 /// Bounds-checked access to a TIFF block, in memory or read from a stream.
@@ -32,7 +28,6 @@ pub(crate) struct View<'a> {
 enum Data<'a> {
     Slice(&'a [u8]),
     /// Read on demand: streams, and the TIFF block walks.
-    #[cfg(any(feature = "std", feature = "tiff"))]
     Paged(&'a Paged<'a>),
 }
 
@@ -56,7 +51,6 @@ impl<'a> View<'a> {
     }
 
     /// Creates a reader over a TIFF block read on demand from a stream.
-    #[cfg(any(feature = "std", feature = "tiff"))]
     pub(crate) const fn paged(source: &'a Paged<'a>, order: ByteOrder) -> Self {
         Self {
             data: Data::Paged(source),
@@ -75,23 +69,29 @@ impl<'a> View<'a> {
     pub(crate) fn len(&self) -> usize {
         match self.data {
             Data::Slice(data) => data.len(),
-            #[cfg(any(feature = "std", feature = "tiff"))]
             Data::Paged(paged) => usize::try_from(paged.len()).unwrap_or(usize::MAX),
         }
     }
 
-    /// Returns `len` bytes at `offset`, or `None` if they are out of bounds
-    /// (or, for a stream, cannot be read: the caller then gets the I/O error).
+    /// Returns whether `span` lies within the block.
     #[must_use]
-    pub(crate) fn bytes(&self, offset: u32, len: u32) -> Option<Cow<'a, [u8]>> {
+    pub(crate) fn contains(&self, span: &Range<u64>) -> bool {
+        span.start <= span.end && span.end <= u64::try_from(self.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns the bytes in `span`, or `None` if they are out of bounds (or,
+    /// for a stream, cannot be read: the caller then gets the I/O error).
+    #[must_use]
+    pub(crate) fn get(&self, span: Range<u64>) -> Option<Cow<'a, [u8]>> {
         match self.data {
             Data::Slice(data) => {
-                let start = usize::try_from(offset).ok()?;
-                let end = start.checked_add(usize::try_from(len).ok()?)?;
+                let start = usize::try_from(span.start).ok()?;
+                let end = usize::try_from(span.end).ok()?;
                 data.get(start..end).map(Cow::Borrowed)
             }
-            #[cfg(any(feature = "std", feature = "tiff"))]
-            Data::Paged(paged) => paged.get(u64::from(offset), u64::from(len)).map(Cow::Owned),
+            Data::Paged(paged) => paged
+                .get(span.start, span.end.checked_sub(span.start)?)
+                .map(Cow::Owned),
         }
     }
 
@@ -103,7 +103,6 @@ impl<'a> View<'a> {
                 let start = usize::try_from(offset).ok()?;
                 data.get(start..start.checked_add(N)?)?.try_into().ok()
             }
-            #[cfg(any(feature = "std", feature = "tiff"))]
             Data::Paged(paged) => {
                 let mut out = [0u8; N];
                 paged.read_into(u64::from(offset), &mut out).then_some(out)
@@ -125,9 +124,7 @@ impl<'a> View<'a> {
 }
 
 /// Size of a cached page.
-#[cfg(any(feature = "std", feature = "tiff"))]
 const PAGE: u64 = 4096;
-#[cfg(any(feature = "std", feature = "tiff"))]
 /// Most pages cached at once (1 MiB). The cache is dropped when full: IFD
 /// walks read in clusters, so a simple reset is enough.
 const MAX_PAGES: usize = 256;
@@ -138,7 +135,6 @@ const MAX_PAGES: usize = 256;
 /// the thumbnail, never the image data in between. Reads larger than a page
 /// bypass the cache. The first I/O error is kept for [`Paged::take_error`],
 /// and the failed read reports out of bounds, so parsing stops cleanly.
-#[cfg(any(feature = "std", feature = "tiff"))]
 pub(crate) struct Paged<'a> {
     len: u64,
     state: RefCell<State<'a>>,
@@ -146,14 +142,12 @@ pub(crate) struct Paged<'a> {
 
 /// The mutable part of a [`Paged`]: the input, the page cache and the first
 /// error.
-#[cfg(any(feature = "std", feature = "tiff"))]
 struct State<'a> {
     input: &'a mut dyn Input,
     pages: BTreeMap<u64, Vec<u8>>,
     error: Option<Error>,
 }
 
-#[cfg(any(feature = "std", feature = "tiff"))]
 impl<'a> Paged<'a> {
     /// Wraps the first `len` bytes of `input`.
     fn new(input: &'a mut dyn Input, len: u64) -> Self {
@@ -253,19 +247,33 @@ impl<'a> Paged<'a> {
     }
 }
 
-#[cfg(any(feature = "std", feature = "tiff"))]
-impl Paged<'_> {
-    /// Runs `f` over the first `len` bytes of `input`, read on demand. An
-    /// I/O error a read hit wins over `f`'s result, whatever it is: a read
-    /// that failed reports out of bounds, which `f` may have taken for a
-    /// malformed file.
+impl View<'_> {
+    /// Runs `f` over the TIFF block that is the first `len` bytes of
+    /// `input`, with its header: borrowed if `input` is in memory, else read
+    /// on demand through a [`Paged`] cache. An I/O error a read hit wins over
+    /// `f`'s result, whatever it is: a failed read looks out of bounds, which
+    /// `f` may have taken for a malformed file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] if the block does not start with a TIFF
+    /// header, an I/O error a read hit, or `f`'s error.
     pub(crate) fn with<T>(
         input: &mut dyn Input,
         len: u64,
-        f: impl for<'p> FnOnce(&'p Paged<'p>) -> Result<T>,
+        f: impl for<'v> FnOnce(View<'v>, Header) -> Result<T>,
     ) -> Result<T> {
+        if let Some(data) = input.as_slice() {
+            let data = usize::try_from(len)
+                .ok()
+                .and_then(|len| data.get(..len))
+                .unwrap_or(data);
+            let header = Header::parse(data)?;
+            return f(View::new(data, header.byte_order), header);
+        }
         let paged = Paged::new(input, len);
-        let result = f(&paged);
+        let result = Header::parse(&paged.header()?)
+            .and_then(|header| f(View::paged(&paged, header.byte_order), header));
         match paged.take_error() {
             Some(err) => Err(err),
             None => result,
@@ -273,7 +281,6 @@ impl Paged<'_> {
     }
 }
 
-#[cfg(any(feature = "std", feature = "tiff"))]
 impl State<'_> {
     /// Reads `buf` at `offset` from the input, keeping the first error.
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> bool {
@@ -305,6 +312,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "std")]
     use crate::container::Slice;
+    #[cfg(feature = "std")]
+    use crate::test_util::internal::FailingInput;
 
     #[test]
     fn reads_are_bounds_checked() {
@@ -313,32 +322,20 @@ mod tests {
         assert_eq!(r.u16(2), Some(2));
         assert_eq!(r.u16(3), None);
         assert_eq!(r.u32(1), None);
-        assert_eq!(r.bytes(u32::MAX, u32::MAX), None);
-        assert_eq!(r.bytes(4, 0).as_deref(), Some(&[][..]));
-    }
-
-    #[cfg(feature = "std")]
-    /// An input whose reads fail.
-    struct Broken;
-
-    #[cfg(feature = "std")]
-    impl Input for Broken {
-        fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<bool> {
-            Err(Error::Unsupported {
-                what: "broken input",
-            })
-        }
-
-        fn len(&mut self) -> Result<Option<u64>> {
-            Ok(Some(100))
-        }
+        assert_eq!(r.get(u64::MAX - 1..u64::MAX), None);
+        assert_eq!(r.get(4..4).as_deref(), Some(&[][..]));
+        assert!(r.contains(&(0..4)));
+        assert!(!r.contains(&(2..5)));
     }
 
     #[test]
     #[cfg(feature = "std")]
     fn a_failed_header_read_reports_the_failure() {
         // Found in review: not `InvalidHeader`, which would hide it.
-        let mut input = Broken;
+        let mut input = FailingInput {
+            data: &[0; 100],
+            failing: 0..u64::MAX,
+        };
         let paged = Paged::new(&mut input, 100);
         assert!(matches!(paged.header(), Err(Error::Unsupported { .. })));
         // A block shorter than a header is still `InvalidHeader`.
@@ -364,7 +361,8 @@ mod tests {
             (19_995, 10),
             (0, 0),
         ] {
-            assert_eq!(a.bytes(offset, len), b.bytes(offset, len), "{offset}+{len}");
+            let span = offset..offset + len;
+            assert_eq!(a.get(span.clone()), b.get(span), "{offset}+{len}");
         }
         assert_eq!(a.u32(4094), b.u32(4094));
         assert_eq!(b.len(), data.len());

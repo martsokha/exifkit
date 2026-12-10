@@ -2,9 +2,11 @@
 //!
 //! Planning decides where every IFD table and value goes before anything is
 //! written, so serialization is a single forward pass and the exact output
-//! size is known up front. The allocator places blocks in write order and
-//! steps over reserved ranges: the anchored MakerNote, and (with a source)
-//! the image data the model references by offset, which is copied verbatim.
+//! size is known up front. What keeps its source offset is copied from the
+//! source: (with a source) the image data the model references by offset,
+//! unchanged values and an unchanged thumbnail. The allocator places the
+//! rest in write order, stepping over those ranges and the anchored
+//! MakerNote.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -13,13 +15,13 @@ use core::ops::Range;
 
 use super::source::Source;
 use super::{ExifWriter, MakerNotePolicy};
-use crate::container::Pieces;
+use crate::container::{Piece, Pieces};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::ranges::{merge_ranges, overlaps, subtract};
+use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
 use crate::tag::{Role, Tag, TagInfo};
-use crate::tiff::{ByteOrder, Header, Type};
+use crate::tiff::{ByteOrder, Header, Type, table_len};
 use crate::value::UnicodeForm;
 
 /// Where an entry's value comes from.
@@ -27,12 +29,16 @@ use crate::value::UnicodeForm;
 enum Data {
     /// Encoded bytes.
     Bytes(Vec<u8>),
+    /// Encoded bytes kept at the given offset: the anchored MakerNote's.
+    Anchored(Vec<u8>, u64),
+    /// The source's bytes at the given offset, unchanged: copied from the
+    /// source, not written.
+    Copied(u64),
     /// Offsets of child IFD tables, known after layout.
     Tables(Vec<IfdKind>),
     /// Offset of the thumbnail blob, known after layout.
     ThumbnailOffset,
     /// `OffsetSchema` for a moved MakerNote: `base + (new - original)`.
-    /// Resolved into bytes as soon as the layout places the MakerNote.
     Schema { base: i32, original: u32 },
 }
 
@@ -44,15 +50,10 @@ struct Out {
     data: Data,
     /// Offset of out-of-line data; unused when the value fits inline.
     at: u64,
-    /// Whether this is the anchored MakerNote.
-    anchored: bool,
-    /// The value's source offset, when it is unchanged and stays there.
-    pin: Option<u64>,
 }
 
 impl Out {
-    /// An entry of `count` values of `ty`, placed by the layout: not the
-    /// anchored MakerNote, and not kept at a source offset.
+    /// An entry of `count` values of `ty`, placed by the layout.
     const fn new(id: u16, ty: Type, count: u32, data: Data) -> Self {
         Self {
             id,
@@ -60,8 +61,6 @@ impl Out {
             count,
             data,
             at: 0,
-            anchored: false,
-            pin: None,
         }
     }
 
@@ -81,8 +80,13 @@ struct Node {
 pub(super) struct Plan<'a> {
     order: ByteOrder,
     nodes: Vec<Node>,
-    thumbnail: Option<(&'a [u8], u64)>,
-    /// Source ranges copied to the same offsets in the output.
+    /// The offset of each IFD's table.
+    tables: BTreeMap<IfdKind, u32>,
+    /// The thumbnail's offset and bytes, when it is written; one kept at
+    /// its source offset is copied.
+    thumbnail: Option<(u64, &'a [u8])>,
+    /// Source ranges copied to the same offsets in the output, sorted and
+    /// merged.
     copies: Vec<Range<u64>>,
     len: u64,
     magic: u16,
@@ -90,13 +94,6 @@ pub(super) struct Plan<'a> {
 
 /// A pointer tag to write in a parent IFD: its id and the IFDs it lists.
 type PointerTag = (u16, Vec<IfdKind>);
-
-/// `value` as the four bytes of a LONG in `order`.
-fn long_bytes(order: ByteOrder, value: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(4);
-    order.put_u32(&mut bytes, value);
-    bytes
-}
 
 impl Exif {
     /// The IFD whose pointer tag leads to `kind` in the written block.
@@ -114,34 +111,11 @@ impl Exif {
     }
 }
 
-/// The parts of `[Header::LEN, len)` not covered by `free` (sorted, merged)
-/// or `also_free`: the source bytes the writer must keep in place.
-fn kept_ranges(free: &[Range<u32>], also_free: Option<&Range<u32>>, len: u32) -> Vec<Range<u64>> {
-    let mut covered: Vec<Range<u64>> = free
-        .iter()
-        .chain(also_free)
-        .map(|r| u64::from(r.start)..u64::from(r.end))
-        .collect();
-    covered.sort_by_key(|r| r.start);
-    let mut kept = Vec::new();
-    let mut at = Header::LEN as u64;
-    for range in covered {
-        if range.start > at {
-            kept.push(at..range.start);
-        }
-        at = at.max(range.end);
-    }
-    if at < u64::from(len) {
-        kept.push(at..u64::from(len));
-    }
-    kept
-}
-
 /// `at` if the source holds exactly `bytes` there (past the header) and
 /// they do not overlap `anchor`, the anchored MakerNote's range: the value
-/// is unchanged and can stay where it was. Pinned values agree where they
-/// overlap, as each matches the source; the anchored MakerNote need not,
-/// so a value in its range moves instead.
+/// is unchanged and can stay where it was. A value in the anchor's range
+/// moves instead, as the MakerNote written there need not match the
+/// source.
 fn pinned_at(
     source: Option<&dyn Source>,
     at: Option<u32>,
@@ -163,24 +137,43 @@ fn pinned_at(
 /// Places blocks in order, stepping over reserved ranges.
 struct Allocator {
     pos: u64,
+    /// Sorted and merged.
     reserved: Vec<Range<u64>>,
+    /// The first reserved range not yet passed: `pos` only grows, so a
+    /// range ending at or before it is passed for good.
+    next: usize,
 }
 
 impl Allocator {
+    fn new(reserved: Vec<Range<u64>>) -> Self {
+        Self {
+            pos: Header::LEN as u64,
+            reserved: merge_ranges(reserved),
+            next: 0,
+        }
+    }
+
+    /// The offset of `len` bytes: the first even one past the last block
+    /// that overlaps no reserved range.
     fn alloc(&mut self, len: u64) -> u64 {
         let mut at = self.pos.saturating_add(self.pos & 1);
-        // Reserved ranges are sorted; one pass suffices because `at` only grows.
-        for range in &self.reserved {
-            if overlaps(&(at..at.saturating_add(len.max(1))), range) {
+        while let Some(range) = self.reserved.get(self.next) {
+            if range.start >= at.saturating_add(len.max(1)) {
+                break;
+            }
+            if range.end > at {
                 at = range.end.saturating_add(range.end & 1);
             }
+            self.next += 1;
         }
         self.pos = at.saturating_add(len);
         at
     }
 
     fn end(&self) -> u64 {
-        self.reserved.iter().map(|r| r.end).fold(self.pos, u64::max)
+        self.reserved
+            .last()
+            .map_or(self.pos, |r| r.end.max(self.pos))
     }
 }
 
@@ -193,34 +186,39 @@ struct Context<'s> {
     /// The output's byte order.
     order: ByteOrder,
     source: Option<&'s dyn Source>,
-    /// The model's layout, when `source` is the block it was read from.
-    layout: Option<&'s SourceLayout>,
+    /// The model's layout as read. Its offsets are relative to the TIFF
+    /// start, so the MakerNote can keep its offset, and `OffsetSchema` its
+    /// meaning, whatever the source.
+    read_layout: Option<&'s SourceLayout>,
+    /// The model's layout when `source` is the block it was read from: only
+    /// then do the source's bytes match it, so values can keep their
+    /// offsets and unreferenced bytes stay. `None` for a clean write.
+    source_layout: Option<&'s SourceLayout>,
 }
 
 impl<'s> Context<'s> {
     fn new(exif: &'s Exif, options: &'s ExifWriter<'s>, source: Option<&'s dyn Source>) -> Self {
-        let layout = source.and_then(|source| {
-            exif.layout
-                .as_ref()
-                .filter(|l| u64::from(l.len) == source.len())
-        });
+        let read_layout = exif.layout.as_ref();
+        let source_layout =
+            source.and_then(|source| read_layout.filter(|l| u64::from(l.len) == source.len()));
         Self {
             exif,
             options,
             order: options.byte_order.unwrap_or(exif.byte_order()),
             source,
-            layout,
+            read_layout,
+            source_layout,
         }
     }
 
     /// The source, when the model was read from it: only there can a value
     /// stay at its source offset.
     fn layout_source(&self) -> Option<&'s dyn Source> {
-        self.layout.and(self.source)
+        self.source_layout.and(self.source)
     }
 }
 
-/// The source ranges the output keeps in place, unsorted.
+/// The source ranges the output keeps in place, sorted and merged.
 ///
 /// With the source this model was read from, every byte the model does not
 /// account for (MakerNote data, image strips, vendor data referenced by
@@ -234,27 +232,28 @@ impl<'s> Context<'s> {
 /// there is no source to copy it from.
 fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
     let exif = cx.exif;
-    Ok(match (cx.source, cx.layout) {
+    Ok(match (cx.source, cx.source_layout) {
         // Data a removed reference pointed at is freed too, however the
         // reference was removed. Without the references read, what was
         // removed is unknown: only what the model references is kept.
         // Nothing the model still references is freed, even what the
         // layout freed (an extracted thumbnail whose bytes a strip shares).
+        // The MakerNote is written anew, anchored or moved.
         (Some(_), Some(layout))
             if let Some(referenced) = &layout.referenced
                 && cx.options.preserve_unreferenced =>
         {
-            let still = exif.referenced(layout.len);
             let mut free = layout.free.clone();
-            free.extend(subtract(referenced, &still));
-            let free = subtract(&merge_ranges(free), &still);
-            kept_ranges(
-                &free,
-                layout.maker_note.as_ref().map(|(_, range)| range),
-                layout.len,
-            )
+            free.extend_from_slice(referenced);
+            let mut free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
+            free.extend(layout.maker_note.as_ref().map(|(_, range)| range.clone()));
+            let block = Header::LEN as u32..layout.len;
+            subtract(core::slice::from_ref(&block), &merge_ranges(free))
+                .iter()
+                .map(widen)
+                .collect()
         }
-        (Some(source), _) => exif.data_ranges(source.len())?,
+        (Some(source), _) => merge_ranges(exif.data_ranges(source.len())?),
         (None, _) if references_data(exif) => {
             return Err(Error::Unsupported {
                 what: "image data referenced by offset (strips, tiles or an unextracted \
@@ -266,28 +265,12 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
 }
 
 /// Whether the model references image data by offset, which only a source
-/// can supply. An extracted thumbnail's IFD1 does not count: the writer
-/// writes the thumbnail itself.
+/// can supply. An extracted thumbnail's offset and length do not count: the
+/// writer writes the thumbnail itself.
 fn references_data(exif: &Exif) -> bool {
-    exif.ifds().iter().any(|ifd| {
-        !(exif.thumbnail().is_some() && ifd.kind() == IfdKind::Thumbnail)
-            && ifd.entries().iter().any(|e| e.tag().is_data_reference())
+    exif.entries().any(|(kind, entry)| {
+        entry.tag().is_data_reference() && !exif.is_managed_thumbnail(kind, entry.tag())
     })
-}
-
-/// What is copied from the source as is: the `reserved` ranges within it,
-/// merged, since references may overlap.
-fn copied_ranges(source: Option<&dyn Source>, reserved: &[Range<u64>]) -> Vec<Range<u64>> {
-    match source {
-        Some(source) => merge_ranges(
-            reserved
-                .iter()
-                .filter(|r| r.end <= source.len())
-                .cloned()
-                .collect(),
-        ),
-        None => Vec::new(),
-    }
 }
 
 /// The MakerNote the writer tracks, and what happens to it: whether it
@@ -307,7 +290,7 @@ struct MakerNotePlan {
 impl MakerNotePlan {
     /// Decides where the MakerNote goes, as the writer's
     /// [`MakerNotePolicy`] says. It can keep its offset only past the
-    /// header and clear of `reserved`.
+    /// header and clear of `reserved` (sorted and merged).
     ///
     /// # Errors
     ///
@@ -318,16 +301,14 @@ impl MakerNotePlan {
             exif,
             options,
             order,
+            read_layout,
             ..
         } = cx;
         // The MakerNote the reader tracked, in the IFD it came from. Other
         // MakerNote entries (duplicates elsewhere) are ordinary values.
-        let tracked = exif
-            .layout
-            .as_ref()
-            .and_then(|l| l.maker_note.as_ref())
-            .map(|&(kind, _)| kind);
+        let tracked = read_layout.and_then(|l| l.maker_note.as_ref());
         let maker_note = tracked
+            .map(|&(kind, _)| kind)
             .or_else(|| {
                 // A model built by hand: its MakerNote has no original offset,
                 // so it is only located, never anchored.
@@ -339,11 +320,10 @@ impl MakerNotePlan {
             .and_then(|kind| Some((kind, exif.ifd(kind)?.entry(Tag::MAKER_NOTE)?)));
         let maker_note = maker_note.filter(|_| options.maker_note != MakerNotePolicy::Drop);
         let maker_note_len = maker_note
-            .and_then(|(_, e)| e.value().encode(order))
-            .map_or(0, |(ty, count, _)| {
-                u64::from(count).saturating_mul(u64::from(ty.size()))
-            });
-        let original = exif.maker_note_offset();
+            .and_then(|(_, e)| e.value().encoded_len())
+            .unwrap_or(0);
+        let original = tracked.map(|(_, range)| range.start);
+        let offset_schema = read_layout.and_then(|l| l.offset_schema);
         let anchor_range =
             original.map(|m| u64::from(m)..u64::from(m).saturating_add(maker_note_len));
         let can_anchor = maker_note.is_some()
@@ -351,7 +331,7 @@ impl MakerNotePlan {
             && anchor_range.as_ref().is_some_and(|r| {
                 r.start >= Header::LEN as u64
                     && r.end <= u64::from(u32::MAX)
-                    && !reserved.iter().any(|res| overlaps(r, res))
+                    && !any_overlap(reserved, r)
             });
         let anchored = match options.maker_note {
             MakerNotePolicy::Anchor => can_anchor,
@@ -370,11 +350,10 @@ impl MakerNotePlan {
         // dropped when there is no MakerNote it could describe.
         let schema = match (maker_note, original, anchored) {
             _ if maker_note_len <= 4 => None,
-            (Some(_), Some(_), true) => exif
-                .offset_schema()
-                .map(|value| Data::Bytes(long_bytes(order, value.cast_unsigned()))),
+            (Some(_), Some(_), true) => offset_schema
+                .map(|value| Data::Bytes(order.u32_bytes(value.cast_unsigned()).to_vec())),
             (Some(_), Some(m), false) => Some(Data::Schema {
-                base: exif.offset_schema().unwrap_or(0),
+                base: offset_schema.unwrap_or(0),
                 original: m,
             }),
             _ => None,
@@ -466,10 +445,7 @@ fn node(
     if kind == IfdKind::Thumbnail
         && let Some(jpeg) = cx.exif.thumbnail()
     {
-        let len = u32::try_from(jpeg.len()).map_err(|_| Error::TooLarge {
-            size: jpeg.len(),
-            max: u32::MAX as usize,
-        })?;
+        let len = u32::try_from(jpeg.len()).map_err(|_| Error::too_large(jpeg.len(), u32::MAX))?;
         entries.push(Out::new(
             Tag::JPEG_INTERCHANGE_FORMAT.id(),
             Type::Long,
@@ -480,7 +456,7 @@ fn node(
             Tag::JPEG_INTERCHANGE_FORMAT_LENGTH.id(),
             Type::Long,
             1,
-            Data::Bytes(long_bytes(cx.order, len)),
+            Data::Bytes(cx.order.u32_bytes(len).to_vec()),
         ));
     }
     if kind == IfdKind::Exif
@@ -514,13 +490,11 @@ fn written_value(
     let kind = ifd.kind();
     let tag = entry.tag();
     let role = tag.info().map_or(Role::Value, |i| i.role());
-    let managed_thumbnail = cx.exif.thumbnail().is_some()
-        && kind == IfdKind::Thumbnail
-        && (tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH);
-    if matches!(role, Role::Pointer(_) | Role::Computed) || managed_thumbnail {
+    if matches!(role, Role::Pointer(_) | Role::Computed) || cx.exif.is_managed_thumbnail(kind, tag)
+    {
         return None;
     }
-    // A data reference that already pointed outside the source
+    // A data reference whose data runs past the end of the source
     // would point at unrelated bytes in the output: drop it.
     if let Some(source) = cx.source
         && tag.is_data_reference()
@@ -528,7 +502,6 @@ fn written_value(
     {
         return None;
     }
-    let is_maker_note = maker_note.ifd == Some(kind) && tag == Tag::MAKER_NOTE;
     if tag == Tag::MAKER_NOTE && cx.options.maker_note == MakerNotePolicy::Drop {
         return None;
     }
@@ -542,47 +515,31 @@ fn written_value(
         // Text rewritten as UTF-8 may have changed length.
         count = u32::try_from(bytes.len()).ok()?;
     }
+    if maker_note.ifd == Some(kind)
+        && tag == Tag::MAKER_NOTE
+        && let Some(anchor) = &maker_note.anchor
+    {
+        return Some(Out::new(
+            tag.id(),
+            ty,
+            count,
+            Data::Anchored(bytes, anchor.start),
+        ));
+    }
     // An unchanged value keeps its source offset, so anything
     // that points into it (an embedded MakerNote, vendor data)
     // stays valid.
-    let pin = pinned_at(
+    let pinned = pinned_at(
         cx.layout_source(),
         entry.source(),
         &bytes,
         maker_note.anchor.as_ref(),
     );
-    Some(Out {
-        anchored: is_maker_note && maker_note.anchor.is_some(),
-        pin,
-        ..Out::new(tag.id(), ty, count, Data::Bytes(bytes))
-    })
-}
-
-/// The ranges written at their source offsets, merged: pinned values, and
-/// an unchanged thumbnail, whose offset is returned too. They are written,
-/// so they are not copied too.
-fn held_ranges(
-    cx: Context<'_>,
-    nodes: &[Node],
-    anchor: Option<&Range<u64>>,
-) -> (Vec<Range<u64>>, Option<u64>) {
-    let mut held = Vec::new();
-    for node in nodes {
-        for entry in &node.entries {
-            if let Some(at) = entry.pin {
-                held.push(at..at.saturating_add(entry.byte_len()));
-            }
-        }
-    }
-    let thumbnail = cx.exif.thumbnail();
-    let thumbnail_pin = thumbnail.and_then(|jpeg| {
-        let at = cx.layout.and_then(|l| l.thumbnail)?;
-        pinned_at(cx.layout_source(), Some(at), jpeg, anchor)
-    });
-    if let (Some(at), Some(jpeg)) = (thumbnail_pin, thumbnail) {
-        held.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
-    }
-    (merge_ranges(held), thumbnail_pin)
+    let data = match pinned {
+        Some(at) => Data::Copied(at),
+        None => Data::Bytes(bytes),
+    };
+    Some(Out::new(tag.id(), ty, count, data))
 }
 
 impl<'a> Plan<'a> {
@@ -596,17 +553,19 @@ impl<'a> Plan<'a> {
 
     /// Plans with `source` instead of [`ExifWriter::source`], which may be
     /// a stream. The plan keeps no reference to it: copies are ranges.
+    ///
+    /// A value kept at its source offset is read twice from the source:
+    /// once here, to compare it with the value written, and again when the
+    /// pieces copy it. For a stream the page cache usually absorbs the
+    /// second read.
     fn with_source(
         exif: &'a Exif,
         options: &ExifWriter<'_>,
         source: Option<&dyn Source>,
     ) -> Result<Self> {
         let cx = Context::new(exif, options, source);
-        let mut reserved = reserved_ranges(cx)?;
-        let copies = copied_ranges(source, &reserved);
+        let reserved = reserved_ranges(cx)?;
         let maker_note = MakerNotePlan::new(cx, &reserved)?;
-        reserved.extend(maker_note.anchor.clone());
-        reserved.sort_by_key(|r| r.start);
 
         let written = written_ifds(exif, maker_note.schema.is_some());
         let mut pointers = pointer_tags(exif, &written);
@@ -617,91 +576,112 @@ impl<'a> Plan<'a> {
                 node(cx, kind, &maker_note, children)
             })
             .collect::<Result<Vec<_>>>()?;
+        let thumbnail = exif.thumbnail().map(|jpeg| {
+            let at = cx.source_layout.and_then(|l| l.thumbnail);
+            let pinned = pinned_at(cx.layout_source(), at, jpeg, maker_note.anchor.as_ref());
+            (pinned, jpeg)
+        });
 
-        // Pinned values and an unchanged thumbnail keep their offsets.
-        let (held, thumbnail_pin) = held_ranges(cx, &nodes, maker_note.anchor.as_ref());
-        let copies = subtract(&copies, &held);
-        reserved.extend(held);
-        reserved.sort_by_key(|r| r.start);
-
+        // Unchanged values and an unchanged thumbnail are copied with the
+        // reserved ranges.
+        let mut copies = reserved;
+        for entry in nodes.iter().flat_map(|node| &node.entries) {
+            if let Data::Copied(at) = entry.data {
+                copies.push(at..at.saturating_add(entry.byte_len()));
+            }
+        }
+        if let Some((Some(at), jpeg)) = thumbnail {
+            copies.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
+        }
         let mut plan = Self {
             order: cx.order,
             nodes,
+            tables: BTreeMap::new(),
             thumbnail: None,
-            copies,
+            copies: merge_ranges(copies),
             len: 0,
             magic: Header::TIFF,
         };
-        let thumbnail = exif.thumbnail().map(|jpeg| (jpeg, thumbnail_pin));
-        plan.place(reserved, &maker_note, thumbnail)?;
+        plan.place(&maker_note, thumbnail)?;
         Ok(plan)
     }
 
     /// Lays out the tables, their out-of-line values and the thumbnail
-    /// (kept at its source offset when given one), stepping over
-    /// `reserved`; then gives a moved MakerNote's `OffsetSchema` its value.
+    /// (kept at its source offset when pinned there), stepping over the
+    /// copies and the anchored MakerNote; then gives the values that hold
+    /// offsets their bytes.
     ///
     /// # Errors
     ///
-    /// [`Error::TooLarge`] if the block, or `OffsetSchema`, does not fit.
+    /// [`Error::TooLarge`] if the block, or `OffsetSchema`, does not fit;
+    /// [`Error::internal`] if the layout is inconsistent.
     fn place(
         &mut self,
-        reserved: Vec<Range<u64>>,
         maker_note: &MakerNotePlan,
-        thumbnail: Option<(&'a [u8], Option<u64>)>,
+        thumbnail: Option<(Option<u64>, &'a [u8])>,
     ) -> Result<()> {
-        let mut allocator = Allocator {
-            pos: Header::LEN as u64,
-            reserved,
-        };
+        let mut reserved = self.copies.clone();
+        reserved.extend(maker_note.anchor.clone());
+        let mut allocator = Allocator::new(reserved);
+        let mut tables = BTreeMap::new();
         let mut maker_note_at = None;
         for node in &mut self.nodes {
-            let count = u64::try_from(node.entries.len()).unwrap_or(u64::MAX);
-            node.at = allocator.alloc(count.saturating_mul(12).saturating_add(6));
-            let holds_maker_note = maker_note.ifd == Some(node.kind);
-            for (index, entry) in node.entries.iter_mut().enumerate() {
+            node.at = allocator.alloc(table_len(node.entries.len() as u64));
+            tables.insert(node.kind, node.at);
+            for entry in &mut node.entries {
                 let len = entry.byte_len();
                 if len > 4 {
-                    entry.at = match (entry.anchored, &maker_note.anchor, entry.pin) {
-                        (true, Some(range), _) => range.start,
-                        (_, _, Some(at)) => at,
+                    entry.at = match entry.data {
+                        Data::Anchored(_, at) | Data::Copied(at) => at,
                         _ => allocator.alloc(len),
                     };
-                }
-                if holds_maker_note && entry.id == Tag::MAKER_NOTE.id() {
-                    // A MakerNote of 4 bytes or less sits in its entry's field.
-                    let field = node
-                        .at
-                        .saturating_add(2)
-                        .saturating_add(12u64.saturating_mul(index as u64))
-                        .saturating_add(8);
-                    maker_note_at = Some(if len > 4 { entry.at } else { field });
+                    if maker_note.ifd == Some(node.kind) && entry.id == Tag::MAKER_NOTE.id() {
+                        maker_note_at = Some(entry.at);
+                    }
                 }
             }
         }
-        self.thumbnail = thumbnail.map(|(jpeg, pin)| {
-            let at = pin
-                .unwrap_or_else(|| allocator.alloc(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
-            (jpeg, at)
+        let thumbnail_at = thumbnail.map(|(pinned, jpeg)| {
+            pinned.unwrap_or_else(|| allocator.alloc(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)))
         });
-        // The moved MakerNote's place is known now: `OffsetSchema` gets its
-        // value here, so a value that does not fit fails `encoded_len` as
-        // it fails `encode`.
-        for entry in self.nodes.iter_mut().flat_map(|node| &mut node.entries) {
-            if let Data::Schema { base, original } = entry.data {
-                let new = maker_note_at.ok_or(layout_error())?;
-                let value = schema_value(base, original, new)?;
-                entry.data = Data::Bytes(long_bytes(self.order, value.cast_unsigned()));
-            }
+        if let (Some((None, jpeg)), Some(at)) = (thumbnail, thumbnail_at) {
+            self.thumbnail = Some((at, jpeg));
         }
         let len = allocator.end();
         if len > u64::from(u32::MAX) {
-            return Err(Error::TooLarge {
-                size: usize::try_from(len).unwrap_or(usize::MAX),
-                max: u32::MAX as usize,
-            });
+            return Err(Error::too_large(len, u32::MAX));
         }
         self.len = len;
+
+        // Everything is placed within the block, so every offset fits.
+        let offset = |at: u64| u32::try_from(at).map_err(|_| Error::internal());
+        self.tables = tables
+            .into_iter()
+            .map(|(kind, at)| Ok((kind, offset(at)?)))
+            .collect::<Result<_>>()?;
+        for entry in self.nodes.iter_mut().flat_map(|node| &mut node.entries) {
+            let values = match &entry.data {
+                Data::Tables(children) => children
+                    .iter()
+                    .map(|child| self.tables.get(child).copied().ok_or(Error::internal()))
+                    .collect::<Result<Vec<_>>>()?,
+                Data::ThumbnailOffset => vec![offset(thumbnail_at.unwrap_or(0))?],
+                // `OffsetSchema` gets its value now that the moved
+                // MakerNote's place is known, so a value that does not fit
+                // fails `encoded_len` as it fails `encode`.
+                &Data::Schema { base, original } => {
+                    let new = maker_note_at.ok_or(Error::internal())?;
+                    vec![schema_value(base, original, new)?.cast_unsigned()]
+                }
+                Data::Bytes(_) | Data::Anchored(..) | Data::Copied(_) => continue,
+            };
+            entry.data = Data::Bytes(
+                values
+                    .into_iter()
+                    .flat_map(|v| self.order.u32_bytes(v))
+                    .collect(),
+            );
+        }
         Ok(())
     }
 
@@ -740,145 +720,85 @@ impl<'a> Plan<'a> {
     /// can be rewritten without holding its image data, and the slice and
     /// stream writers share one path. Consumes the plan, so encoded values
     /// move into the pieces instead of being copied.
-    pub(crate) fn into_pieces(mut self) -> Result<Pieces> {
-        let order = self.order;
-        let mut items: Vec<(u64, Item)> = Vec::new();
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] for an IFD of more than 65535 entries;
+    /// [`Error::internal`] if the layout is inconsistent.
+    pub(crate) fn into_pieces(self) -> Result<Pieces> {
+        let Self {
+            order,
+            nodes,
+            tables,
+            thumbnail,
+            copies,
+            len,
+            magic,
+        } = self;
+        let ifd0 = tables.get(&IfdKind::Primary).copied();
         let header = Header {
-            magic: self.magic,
-            ..Header::new(
-                order,
-                self.table(IfdKind::Primary).unwrap_or(Header::LEN as u32),
-            )
+            magic,
+            ..Header::new(order, ifd0.unwrap_or(Header::LEN as u32))
         };
-        items.push((0, Item::Bytes(header.to_bytes().to_vec())));
-        for range in &self.copies {
-            items.push((range.start, Item::Copy(range.clone())));
-        }
-        for index in 0..self.nodes.len() {
-            // Take the entries out, leaving the node's kind and offset for
-            // the table lookups below.
-            let Some(node) = self.nodes.get_mut(index) else {
-                break;
-            };
-            let (kind, node_at) = (node.kind, node.at);
-            let entries = core::mem::take(&mut node.entries);
-            let mut table = Vec::with_capacity(entries.len().saturating_mul(12).saturating_add(6));
-            let count = u16::try_from(entries.len()).map_err(|_| Error::TooLarge {
-                size: entries.len(),
-                max: usize::from(u16::MAX),
-            })?;
-            order.put_u16(&mut table, count);
-            for entry in entries {
-                let bytes = self.bytes(entry.data)?;
+        let mut items = vec![(0, Piece::Bytes(header.to_bytes().to_vec()))];
+        items.extend(
+            copies
+                .into_iter()
+                .map(|range| (range.start, Piece::Copy(range))),
+        );
+        for node in nodes {
+            let count = node.entries.len();
+            let mut table =
+                Vec::with_capacity(usize::try_from(table_len(count as u64)).unwrap_or(0));
+            order.put_u16(
+                &mut table,
+                u16::try_from(count).map_err(|_| Error::too_large(count, u16::MAX))?,
+            );
+            for entry in node.entries {
                 order.put_u16(&mut table, entry.id);
                 order.put_u16(&mut table, entry.ty.to_u16());
                 order.put_u32(&mut table, entry.count);
-                if bytes.len() <= 4 {
-                    let mut field = [0u8; 4];
-                    field
-                        .get_mut(..bytes.len())
-                        .ok_or(layout_error())?
-                        .copy_from_slice(&bytes);
-                    table.extend_from_slice(&field);
-                } else {
-                    order.put_u32(
-                        &mut table,
-                        u32::try_from(entry.at).map_err(|_| layout_error())?,
-                    );
-                    items.push((entry.at, Item::Bytes(bytes)));
-                }
-            }
-            order.put_u32(&mut table, self.next_of(kind).unwrap_or(0));
-            items.push((node_at, Item::Bytes(table)));
-        }
-        if let Some((jpeg, at)) = self.thumbnail {
-            items.push((at, Item::Bytes(jpeg.to_vec())));
-        }
-        // Lay the items out in order, with zeros in the gaps. New blocks never
-        // overlap (the allocator steps over reserved ranges), but values kept
-        // at their source offsets may: two tags can share one value, or one
-        // can start inside another. They were kept because they equal the
-        // source bytes there, so they agree where they overlap; merge them,
-        // and treat any disagreement as the layout error it would be.
-        items.sort_by_key(|(at, _)| *at);
-        let mut merged: Vec<(u64, Item)> = Vec::with_capacity(items.len());
-        for (at, item) in items {
-            if let (Some((last_at, Item::Bytes(last))), Item::Bytes(bytes)) =
-                (merged.last_mut(), &item)
-            {
-                let last_end =
-                    last_at.saturating_add(u64::try_from(last.len()).unwrap_or(u64::MAX));
-                if at < last_end {
-                    let offset = usize::try_from(at - *last_at).map_err(|_| layout_error())?;
-                    let shared = last.len().saturating_sub(offset).min(bytes.len());
-                    let end = offset.checked_add(shared).ok_or(layout_error())?;
-                    if last.get(offset..end) != bytes.get(..shared) {
-                        return Err(layout_error());
+                let inline = entry.byte_len() <= 4;
+                let at = || u32::try_from(entry.at).map_err(|_| Error::internal());
+                match (entry.data, inline) {
+                    (Data::Bytes(bytes), true) => {
+                        let mut field = [0u8; 4];
+                        field
+                            .iter_mut()
+                            .zip(bytes)
+                            .for_each(|(to, from)| *to = from);
+                        table.extend_from_slice(&field);
                     }
-                    last.extend_from_slice(bytes.get(shared..).unwrap_or_default());
-                    continue;
+                    (Data::Bytes(bytes) | Data::Anchored(bytes, _), false) => {
+                        order.put_u32(&mut table, at()?);
+                        items.push((entry.at, Piece::Bytes(bytes)));
+                    }
+                    (Data::Copied(_), false) => order.put_u32(&mut table, at()?),
+                    // Placeholders are resolved by `place`; only values past
+                    // 4 bytes are anchored or copied.
+                    _ => return Err(Error::internal()),
                 }
             }
-            merged.push((at, item));
+            let next = node.kind.next_in_chain().and_then(|next| tables.get(&next));
+            order.put_u32(&mut table, next.copied().unwrap_or(0));
+            items.push((node.at, Piece::Bytes(table)));
         }
-        let items = merged;
+        if let Some((at, jpeg)) = thumbnail {
+            items.push((at, Piece::Bytes(jpeg.to_vec())));
+        }
+        // Lay the items out in order, with zeros in the gaps. Nothing
+        // overlaps: the allocator steps over the copies and the anchored
+        // MakerNote, which is not copied.
+        items.sort_by_key(|(at, _)| *at);
         let mut out = Pieces::default();
-        let mut pos = 0u64;
-        for (at, item) in items {
-            let len = match &item {
-                Item::Bytes(bytes) => u64::try_from(bytes.len()).map_err(|_| layout_error())?,
-                Item::Copy(range) => range.end.saturating_sub(range.start),
-            };
-            if len == 0 {
-                continue;
-            }
-            if at < pos {
-                return Err(layout_error());
-            }
-            out.zeros(at - pos);
-            match item {
-                Item::Bytes(bytes) => out.bytes(bytes),
-                Item::Copy(range) => out.copy(range),
-            }
-            pos = at.saturating_add(len);
+        for (at, piece) in items {
+            let gap = at.checked_sub(out.len()).ok_or(Error::internal())?;
+            out.zeros(gap);
+            out.push(piece);
         }
-        if pos > self.len {
-            return Err(layout_error());
-        }
-        out.zeros(self.len - pos);
+        let tail = len.checked_sub(out.len()).ok_or(Error::internal())?;
+        out.zeros(tail);
         Ok(out)
-    }
-
-    fn table(&self, kind: IfdKind) -> Option<u32> {
-        let node = self.nodes.iter().find(|n| n.kind == kind)?;
-        u32::try_from(node.at).ok()
-    }
-
-    /// The next IFD in the IFD0 chain.
-    fn next_of(&self, kind: IfdKind) -> Option<u32> {
-        self.table(kind.next_in_chain()?)
-    }
-
-    /// An entry's encoded value. Encoded bytes are moved, not copied.
-    fn bytes(&self, data: Data) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        match data {
-            Data::Bytes(raw) => return Ok(raw),
-            Data::Tables(children) => {
-                for child in children {
-                    self.order
-                        .put_u32(&mut bytes, self.table(child).ok_or(layout_error())?);
-                }
-            }
-            Data::ThumbnailOffset => {
-                let at = self.thumbnail.map_or(0, |(_, at)| at);
-                self.order
-                    .put_u32(&mut bytes, u32::try_from(at).map_err(|_| layout_error())?);
-            }
-            // Resolved into bytes by the layout.
-            Data::Schema { .. } => return Err(layout_error()),
-        }
-        Ok(bytes)
     }
 }
 
@@ -891,23 +811,7 @@ impl<'a> Plan<'a> {
 fn schema_value(base: i32, original: u32, new: u64) -> Result<i32> {
     let moved = i64::try_from(new).unwrap_or(i64::MAX) - i64::from(original);
     let value = i64::from(base).saturating_add(moved);
-    i32::try_from(value).map_err(|_| Error::TooLarge {
-        size: usize::try_from(new).unwrap_or(usize::MAX),
-        max: i32::MAX as usize,
-    })
-}
-
-const fn layout_error() -> Error {
-    Error::Malformed {
-        offset: 0,
-        reason: "internal layout error",
-    }
-}
-
-/// One placed item of the output.
-enum Item {
-    Bytes(Vec<u8>),
-    Copy(Range<u64>),
+    i32::try_from(value).map_err(|_| Error::too_large(new, i32::MAX))
 }
 
 /// Rewriting a TIFF file, whose Exif data is its own structure: the model is

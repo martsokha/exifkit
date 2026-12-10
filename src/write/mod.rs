@@ -165,8 +165,10 @@ impl<'a> ExifWriter<'a> {
     /// The block the model was read from, for [`ExifWriter::encode`]. With
     /// it, image data the model only references by offset (strips, tiles, an
     /// unextracted thumbnail) is kept at its original offsets and copied
-    /// over; without it, such references cannot be written. Writing into a
-    /// file uses the file's own block unless this is set. Default: none.
+    /// over; without it, such references cannot be written. A reference
+    /// whose data runs past the end of the source is dropped; one without a
+    /// length is kept as stored. Writing into a file uses the file's own
+    /// block unless this is set. Default: none.
     #[must_use]
     pub const fn source(mut self, source: &'a [u8]) -> Self {
         self.source = Some(source);

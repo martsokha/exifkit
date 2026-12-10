@@ -24,7 +24,11 @@ Read, edit and write Exif metadata in pure Rust.
   picks the field type from the tag table and rejects values the spec does
   not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed. Exif 3.1's
   `LearningOptOutIn` and `DevelopmentType` have types of their own
-  (`LearningPolicy`, `DevelopmentType`), checked against the spec's rules.
+  (`LearningPolicy`, `DevelopmentType`), checked against the spec's rules,
+  and so do the packed values `Flash`, `ComponentsConfiguration`,
+  `YCbCrSubSampling` and `CfaPattern`. `exif.gps()` gives
+  coordinates, altitude, speed, directions and distances with the units
+  and references their tags give.
 - **Readable**: an entry prints with its unit, as `ExposureTime: 1/250 s`,
   `FNumber: f/7.1` or `LensSpecification: 24-70 mm f/2.8`, and APEX values
   are converted: `exif.exposure_time()` and `exif.f_number()` fall back to

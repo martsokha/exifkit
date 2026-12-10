@@ -5,7 +5,8 @@ use alloc::borrow::Cow;
 use core::ops::Range;
 
 /// The TIFF block the model was read from, as the writer reads it: a slice
-/// in memory, or a stream read on demand ([`Paged`](crate::tiff::Paged)).
+/// in memory, or a [`View`](crate::tiff::View) of a file, which may be read
+/// on demand.
 /// The writer only needs its length and a few small reads; image data is
 /// copied by range, never read into the plan.
 pub(crate) trait Source {
@@ -27,14 +28,12 @@ impl Source for &[u8] {
     }
 }
 
-#[cfg(any(feature = "std", feature = "tiff"))]
-impl Source for crate::tiff::Paged<'_> {
+impl Source for crate::tiff::View<'_> {
     fn len(&self) -> u64 {
-        crate::tiff::Paged::len(self)
+        u64::try_from(crate::tiff::View::len(self)).unwrap_or(u64::MAX)
     }
 
     fn get(&self, range: Range<u64>) -> Option<Cow<'_, [u8]>> {
-        crate::tiff::Paged::get(self, range.start, range.end.saturating_sub(range.start))
-            .map(Cow::Owned)
+        crate::tiff::View::get(self, range)
     }
 }

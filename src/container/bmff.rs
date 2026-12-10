@@ -34,7 +34,10 @@ impl BmffBox {
 /// helpers, not meant to be overridden.
 pub(super) trait BmffInput: Input {
     /// The boxes in `range`, in order, and the offset of the first box that is
-    /// malformed or runs past `range` (walking stops there), if any.
+    /// malformed or runs past `range` (walking stops there), if any. A box
+    /// whose header is whole but which runs past `range` is listed too, last,
+    /// cut at the end of `range`, for a lenient reader to read as far as it
+    /// goes; a strict one refuses the file on the offset.
     ///
     /// Size 1 means a 64-bit size follows the type; size 0 means the box runs to
     /// the end of `range`. A `uuid` box's 16-byte extended type is part of its
@@ -65,7 +68,17 @@ pub(super) trait BmffInput: Input {
                 header = header.saturating_add(16);
             }
             let end = at.saturating_add(size);
-            if size < header || end > range.end {
+            if size < header {
+                return Ok((boxes, Some(at)));
+            }
+            if end > range.end {
+                let data = at.saturating_add(header).min(range.end)..range.end;
+                boxes.push(BmffBox {
+                    kind,
+                    start: at,
+                    data,
+                    end: range.end,
+                });
                 return Ok((boxes, Some(at)));
             }
             boxes.push(BmffBox {
@@ -162,8 +175,12 @@ mod tests {
         data.extend_from_slice(&100u32.to_be_bytes());
         data.extend_from_slice(b"Exif\0\0");
         let (found, broken) = Slice(&data).boxes(0..data.len() as u64).unwrap();
-        assert_eq!(found.len(), 1);
         assert_eq!(broken, Some(good));
+        // The cut box is listed, its payload as far as the range goes.
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].kind, *b"Exif");
+        assert_eq!(found[1].data, good + 8..data.len() as u64);
+        assert_eq!(found[1].end, data.len() as u64);
         // A size smaller than the header.
         let data = [0, 0, 0, 4, b'b', b'a', b'd', b'!'];
         assert_eq!(Slice(&data).boxes(0..8).unwrap().1, Some(0));

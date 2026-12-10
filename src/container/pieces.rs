@@ -1,15 +1,15 @@
 //! A rewritten file as a list of pieces: byte ranges copied from the
-//! original and new bytes. The container writers build one by walking the
-//! structure through [`Input`], reading only headers and the small chunks
-//! they must inspect, so the same plan serves an in-memory file and a
-//! stream, and image data is never held in memory when streaming.
+//! original and new bytes. The container writers build one as [`Edits`] to
+//! the original, found by walking the structure through [`Input`], reading
+//! only headers and the small chunks they must inspect, so the same plan
+//! serves an in-memory file and a stream, and image data is never held in
+//! memory when streaming.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::Input;
-#[cfg(feature = "jpeg")]
-use super::InputExt;
+use super::input::STEP;
+use super::{Input, Slice};
 use crate::error::{Error, Result};
 
 /// One piece of the output.
@@ -20,77 +20,82 @@ pub(crate) enum Piece {
     Zeros(u64),
     /// New bytes.
     Bytes(Vec<u8>),
-    /// Bytes copied from the original with `patch` applied as they are
-    /// written: a plan then holds the patch, never the patched bytes, so
-    /// many patched ranges cost no memory until each is written, one at a
-    /// time. The range keeps its length; a patch that gives `None` (bytes
-    /// it cannot parse) leaves them as they are. Only JPEG patches pieces
-    /// today, its MPF segments.
+    /// A JPEG's MPF segment from its marker, copied with the offsets of the
+    /// images it indexes moved by `moved` and the primary image's size
+    /// grown by `grown` as it is written (see
+    /// [`patch_mpf`](super::jpeg::patch_mpf)): a plan then holds the
+    /// change, never the patched bytes, so many patched segments cost no
+    /// memory until each is written, one at a time. The segment keeps its
+    /// length; one that cannot be parsed is copied as it is.
     #[cfg(feature = "jpeg")]
-    Patched { range: Range<u64>, patch: Patch },
+    Mpf {
+        range: Range<u64>,
+        moved: i64,
+        grown: i64,
+    },
 }
 
-/// A patch to bytes copied from the original: the patched bytes, of the
-/// same length, or `None` to keep them.
-#[cfg(feature = "jpeg")]
-pub(crate) type Patch = alloc::boxed::Box<dyn Fn(&[u8]) -> Option<Vec<u8>>>;
+/// Changes to the original, each the bytes of a range replaced by pieces:
+/// a removal replaces them with none, an insertion replaces an empty range,
+/// and a patch replaces bytes with as many. Every byte no change covers is
+/// copied.
+#[cfg(feature = "container")]
+#[derive(Default)]
+pub(crate) struct Edits(Vec<(Range<u64>, Pieces)>);
 
-/// The new unit of a rewrite (an Exif segment, chunk or box), held once
-/// and written once: in place of the old unit or before the unit it is
-/// inserted before, at index `at` of the original's units, or after the
-/// last one when `at` is their count. The plan then holds the new bytes
-/// once, never a copy.
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
-pub(crate) struct Splice {
-    at: Option<usize>,
-    new: Option<Vec<u8>>,
-    /// Whether the unit starts at an even offset, after a zero byte when
-    /// the output so far is of odd length: a RIFF chunk.
-    even: bool,
-}
-
-#[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
-impl Splice {
-    /// The unit `new`, if there is one, going at index `at`; with no index,
-    /// after the original's last unit, as [`rest`](Self::rest) writes it.
-    pub(crate) const fn new(at: Option<usize>, new: Option<Vec<u8>>) -> Self {
-        Self {
-            at,
-            new,
-            even: false,
-        }
+#[cfg(feature = "container")]
+impl Edits {
+    /// Replaces the bytes at `range` with `with`.
+    pub(crate) fn push(&mut self, range: Range<u64>, with: Pieces) {
+        self.0.push((range, with));
     }
 
-    /// The same unit, started at an even offset, after a zero byte when the
-    /// output so far is of odd length: a RIFF chunk.
+    /// Removes the bytes at `range`.
+    pub(crate) fn remove(&mut self, range: Range<u64>) {
+        self.push(range, Pieces::default());
+    }
+
+    /// Where each change starts and how much it changes the length.
+    #[cfg(any(feature = "jpeg", feature = "webp"))]
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (u64, i64)> {
+        let size = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.0.iter().map(move |(range, with)| {
+            let old = range.end.saturating_sub(range.start);
+            (range.start, size(with.len).saturating_sub(size(old)))
+        })
+    }
+
+    /// How much the changes starting before `at` change the length,
+    /// counting only the changes pushed so far: a change that depends on
+    /// the shift (WebP's RIFF header) is pushed after it is taken.
     #[cfg(feature = "webp")]
-    pub(crate) fn padded(self) -> Self {
-        Self { even: true, ..self }
+    pub(crate) fn shift(&self, at: u64) -> i64 {
+        self.changes()
+            .filter(|&(start, _)| start < at)
+            .fold(0, |sum, (_, delta)| sum.saturating_add(delta))
     }
 
-    /// Writes the unit to `out` if it goes at `index`: call before writing
-    /// (or skipping) the original's unit at `index`.
-    pub(crate) fn at(&mut self, index: usize, out: &mut Pieces) {
-        if self.at == Some(index)
-            && let Some(new) = self.new.take()
-        {
-            self.put(new, out);
+    /// The pieces of the `len`-byte original with the changes made. The
+    /// changes must not overlap, but for a removal inside another, which
+    /// adds nothing. They are made in order of where they start, an
+    /// insertion before a change that starts where it goes, and two
+    /// insertions at one place in the order they were added.
+    pub(crate) fn apply(mut self, len: u64) -> Pieces {
+        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut out = Pieces::default();
+        let mut copied_to = 0u64;
+        for (range, with) in self.0 {
+            debug_assert!(range.end <= len, "a change past the end");
+            debug_assert!(
+                range.start >= copied_to || (with.len == 0 && range.end <= copied_to),
+                "changes that overlap, but for a removal inside another"
+            );
+            out.copy(copied_to..range.start);
+            out.extend(with);
+            copied_to = copied_to.max(range.end);
         }
-    }
-
-    /// Writes the unit to `out` if it is still to be written: it goes after
-    /// the original's last unit. Call after the last unit.
-    pub(crate) fn rest(mut self, out: &mut Pieces) {
-        if let Some(new) = self.new.take() {
-            self.put(new, out);
-        }
-    }
-
-    fn put(&self, new: Vec<u8>, out: &mut Pieces) {
-        if self.even && out.len % 2 == 1 {
-            out.bytes([0]);
-        }
-        out.bytes(new);
+        out.copy(copied_to..len);
+        out
     }
 }
 
@@ -99,26 +104,25 @@ impl Splice {
 pub(crate) struct Pieces {
     list: Vec<Piece>,
     len: u64,
-    /// Whether the copied ranges are of the writer's source rather than the
-    /// file: a TIFF file rewritten against a caller's source.
-    #[cfg(feature = "tiff")]
-    reads_source: bool,
+}
+
+impl From<Vec<u8>> for Pieces {
+    fn from(bytes: Vec<u8>) -> Self {
+        let mut out = Self::default();
+        out.bytes(bytes);
+        out
+    }
+}
+
+impl From<Piece> for Pieces {
+    fn from(piece: Piece) -> Self {
+        let mut out = Self::default();
+        out.push(piece);
+        out
+    }
 }
 
 impl Pieces {
-    /// Marks the copied ranges as ranges of the writer's source.
-    #[cfg(feature = "tiff")]
-    pub(crate) fn reading_source(mut self) -> Self {
-        self.reads_source = true;
-        self
-    }
-
-    /// Whether the copied ranges are of the writer's source.
-    #[cfg(feature = "tiff")]
-    pub(crate) const fn reads_source(&self) -> bool {
-        self.reads_source
-    }
-
     pub(crate) fn bytes(&mut self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         self.len = self
@@ -152,32 +156,39 @@ impl Pieces {
         }
     }
 
-    /// Bytes at `range` of the original, copied with `patch` applied as
-    /// they are written. Their length does not change.
-    #[cfg(feature = "jpeg")]
-    pub(crate) fn patched(&mut self, range: Range<u64>, patch: Patch) {
-        self.len = self
-            .len
-            .saturating_add(range.end.saturating_sub(range.start));
-        self.list.push(Piece::Patched { range, patch });
+    /// Appends `piece`.
+    pub(crate) fn push(&mut self, piece: Piece) {
+        match piece {
+            Piece::Copy(range) => self.copy(range),
+            Piece::Bytes(bytes) => self.bytes(bytes),
+            Piece::Zeros(len) => self.zeros(len),
+            #[cfg(feature = "jpeg")]
+            Piece::Mpf {
+                range,
+                moved,
+                grown,
+            } => {
+                self.len = self
+                    .len
+                    .saturating_add(range.end.saturating_sub(range.start));
+                self.list.push(Piece::Mpf {
+                    range,
+                    moved,
+                    grown,
+                });
+            }
+        }
     }
 
     /// Appends another list.
     #[cfg(feature = "container")]
     pub(crate) fn extend(&mut self, other: Self) {
         for piece in other.list {
-            match piece {
-                Piece::Copy(range) => self.copy(range),
-                Piece::Bytes(bytes) => self.bytes(bytes),
-                Piece::Zeros(len) => self.zeros(len),
-                #[cfg(feature = "jpeg")]
-                Piece::Patched { range, patch } => self.patched(range, patch),
-            }
+            self.push(piece);
         }
     }
 
     /// The total output length.
-    #[cfg(feature = "webp")]
     pub(crate) const fn len(&self) -> u64 {
         self.len
     }
@@ -194,14 +205,16 @@ impl Pieces {
             .sum()
     }
 
-    /// Writes the pieces to `sink`, reading copied ranges from `input` in
-    /// blocks of at most 64 KiB.
+    /// Writes the pieces to `sink`, taking copied ranges from `input`: a
+    /// slice's are passed on as they are, a stream's read in steps of at
+    /// most [`STEP`] bytes.
     pub(crate) fn emit(
         &self,
         input: &mut impl Input,
         sink: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut buf = alloc::vec![0u8; 64 * 1024];
+        // The step buffer for reads, allocated at the first.
+        let mut buf = Vec::new();
         for piece in &self.list {
             match piece {
                 Piece::Bytes(bytes) => sink(bytes)?,
@@ -214,28 +227,16 @@ impl Pieces {
                         left = left.saturating_sub(n as u64);
                     }
                 }
-                Piece::Copy(range) => {
-                    let mut at = range.start;
-                    while at < range.end {
-                        let n = usize::try_from(range.end.saturating_sub(at))
-                            .unwrap_or(usize::MAX)
-                            .min(buf.len());
-                        let chunk = buf.get_mut(..n).unwrap_or_default();
-                        if !input.read_at(at, chunk)? {
-                            return Err(Error::Malformed {
-                                offset: at,
-                                reason: "the file changed or ended while it was copied",
-                            });
-                        }
-                        sink(chunk)?;
-                        at = at.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                    }
-                }
+                Piece::Copy(range) => copy(input, range.clone(), &mut buf, sink)?,
                 #[cfg(feature = "jpeg")]
-                Piece::Patched { range, patch } => {
-                    // One patched range held at a time.
-                    let bytes = input.read_range(range.clone())?;
-                    match patch(&bytes) {
+                Piece::Mpf {
+                    range,
+                    moved,
+                    grown,
+                } => {
+                    // One segment held at a time.
+                    let bytes = input.bytes(range.clone())?;
+                    match super::jpeg::patch_mpf(&bytes, *moved, *grown) {
                         Some(patched) => sink(&patched)?,
                         None => sink(&bytes)?,
                     }
@@ -253,5 +254,108 @@ impl Pieces {
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+/// Writes the bytes in `range` of `input` to `sink`: at once if `input` is
+/// a slice that holds them, else read through `buf` in [`STEP`]s.
+fn copy(
+    input: &mut impl Input,
+    range: Range<u64>,
+    buf: &mut Vec<u8>,
+    sink: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if let Some(data) = input.as_slice()
+        && let Ok(bytes) = Slice(data).get(range.clone())
+    {
+        return sink(bytes);
+    }
+    buf.resize(STEP, 0);
+    let mut at = range.start;
+    while at < range.end {
+        let n = usize::try_from(range.end.saturating_sub(at))
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let chunk = buf.get_mut(..n).unwrap_or_default();
+        if !input.read_at(at, chunk)? {
+            return Err(Error::Malformed {
+                offset: at,
+                reason: "the file changed or ended while it was copied",
+            });
+        }
+        sink(chunk)?;
+        at = at.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "container")]
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::ops::Range;
+
+    use super::{Edits, Pieces};
+    use crate::container::Slice;
+
+    const ORIGINAL: &[u8] = b"0123456789";
+
+    /// `ORIGINAL` with `edits`, each a range and the bytes put there.
+    fn edited(edits: &[(Range<u64>, &[u8])]) -> Vec<u8> {
+        let mut list = Edits::default();
+        for (range, with) in edits {
+            list.push(range.clone(), Pieces::from(with.to_vec()));
+        }
+        let pieces = list.apply(ORIGINAL.len() as u64);
+        let out = pieces.to_vec(&mut Slice(ORIGINAL)).unwrap();
+        assert_eq!(pieces.len(), out.len() as u64);
+        out
+    }
+
+    #[test]
+    fn an_insertion_at_either_end_of_a_removal_is_made_once() {
+        // In either order: the removal must not be copied back.
+        assert_eq!(edited(&[(2..5, b""), (2..2, b"ab")]), b"01ab56789");
+        assert_eq!(edited(&[(2..2, b"ab"), (2..5, b"")]), b"01ab56789");
+        assert_eq!(edited(&[(5..5, b"ab"), (2..5, b"")]), b"01ab56789");
+    }
+
+    #[test]
+    fn insertions_at_the_ends_of_the_file() {
+        assert_eq!(edited(&[(0..0, b"ab")]), b"ab0123456789");
+        assert_eq!(edited(&[(10..10, b"ab")]), b"0123456789ab");
+        assert_eq!(edited(&[(0..0, b"a"), (0..2, b"")]), b"a23456789");
+    }
+
+    #[test]
+    fn two_insertions_at_one_place_keep_their_order() {
+        assert_eq!(edited(&[(4..4, b"a"), (4..4, b"b")]), b"0123ab456789");
+    }
+
+    #[test]
+    fn adjacent_edits_and_patches() {
+        assert_eq!(
+            edited(&[(6..8, b"x"), (2..4, b""), (4..6, b"yz")]),
+            b"01yzx89"
+        );
+        assert_eq!(edited(&[(9..10, b"!"), (0..1, b"?")]), b"?12345678!");
+    }
+
+    #[test]
+    fn a_removal_inside_another_adds_nothing() {
+        assert_eq!(edited(&[(2..8, b""), (4..6, b"")]), b"0189");
+        assert_eq!(edited(&[(2..8, b""), (4..8, b"")]), b"0189");
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn a_shift_counts_the_changes_before_it() {
+        let mut edits = Edits::default();
+        edits.remove(2..5);
+        edits.push(7..7, Pieces::from(b"ab".to_vec()));
+        assert_eq!(edits.shift(2), 0);
+        assert_eq!(edits.shift(3), -3);
+        assert_eq!(edits.shift(7), -3);
+        assert_eq!(edits.shift(u64::MAX), -1);
     }
 }

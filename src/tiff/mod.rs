@@ -11,9 +11,7 @@ mod view;
 
 use core::fmt;
 
-pub(crate) use self::raw::{DataError, RawEntry, RawIfd};
-#[cfg(any(feature = "std", feature = "tiff"))]
-pub(crate) use self::view::Paged;
+pub(crate) use self::raw::{RawEntry, RawIfd, table_len};
 pub(crate) use self::view::View;
 use crate::error::{Error, Result};
 
@@ -61,20 +59,30 @@ impl ByteOrder {
         }
     }
 
-    /// Appends `v` in this byte order.
-    pub(crate) fn put_u16(self, out: &mut alloc::vec::Vec<u8>, v: u16) {
-        out.extend_from_slice(&match self {
+    /// Encodes `v` in this byte order.
+    pub(crate) const fn u16_bytes(self, v: u16) -> [u8; 2] {
+        match self {
             Self::LittleEndian => v.to_le_bytes(),
             Self::BigEndian => v.to_be_bytes(),
-        });
+        }
+    }
+
+    /// Encodes `v` in this byte order.
+    pub(crate) const fn u32_bytes(self, v: u32) -> [u8; 4] {
+        match self {
+            Self::LittleEndian => v.to_le_bytes(),
+            Self::BigEndian => v.to_be_bytes(),
+        }
+    }
+
+    /// Appends `v` in this byte order.
+    pub(crate) fn put_u16(self, out: &mut alloc::vec::Vec<u8>, v: u16) {
+        out.extend_from_slice(&self.u16_bytes(v));
     }
 
     /// Appends `v` in this byte order.
     pub(crate) fn put_u32(self, out: &mut alloc::vec::Vec<u8>, v: u32) {
-        out.extend_from_slice(&match self {
-            Self::LittleEndian => v.to_le_bytes(),
-            Self::BigEndian => v.to_be_bytes(),
-        });
+        out.extend_from_slice(&self.u32_bytes(v));
     }
 
     /// Appends `v` in this byte order.
@@ -250,14 +258,32 @@ impl Header {
 
     /// Whether a header with this byte order and magic is one readers
     /// recognize: TIFF in either order, ORF as `IIRO` or `MMOR`, and ORF
-    /// `IIRS` and RW2 (`IIU\0`) little-endian only.
+    /// `IIRS` and RW2 (`IIU\0`) little-endian only, the only forms those
+    /// cameras write.
     #[must_use]
-    #[cfg(feature = "tiff")]
     pub(crate) const fn is_known(byte_order: ByteOrder, magic: u16) -> bool {
         matches!(
             (byte_order, magic),
             (_, Self::TIFF | Self::ORF) | (ByteOrder::LittleEndian, Self::ORF_RS | Self::RW2)
         )
+    }
+
+    /// The byte order and magic number of a header that starts with
+    /// `head`, if it is one readers recognize ([`Header::is_known`]).
+    #[must_use]
+    pub(crate) const fn sniff(head: [u8; 4]) -> Option<(ByteOrder, u16)> {
+        let [b0, b1, m0, m1] = head;
+        let byte_order = match [b0, b1] {
+            [b'I', b'I'] => ByteOrder::LittleEndian,
+            [b'M', b'M'] => ByteOrder::BigEndian,
+            _ => return None,
+        };
+        let magic = byte_order.u16([m0, m1]);
+        if Self::is_known(byte_order, magic) {
+            Some((byte_order, magic))
+        } else {
+            None
+        }
     }
 
     /// Creates a standard TIFF header.
@@ -278,22 +304,17 @@ impl Header {
     /// - [`Error::InvalidHeader`] if `data` is shorter than 8 bytes, the
     ///   byte-order mark or magic number is wrong, or IFD0 would overlap
     ///   the header. Besides 42, the ORF and RW2 magic numbers are accepted
-    ///   (their structure is TIFF).
+    ///   (their structure is TIFF), as [`Header::sniff`] does.
     pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         let Some(&[b0, b1, m0, m1, o0, o1, o2, o3]) = data.first_chunk::<8>() else {
             return Err(Error::InvalidHeader);
         };
-        let byte_order = match [b0, b1] {
-            [b'I', b'I'] => ByteOrder::LittleEndian,
-            [b'M', b'M'] => ByteOrder::BigEndian,
-            _ => return Err(Error::InvalidHeader),
+        let Some((byte_order, magic)) = Self::sniff([b0, b1, m0, m1]) else {
+            return Err(match [b0, b1, m0, m1] {
+                [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43] => Error::Unsupported { what: "BigTIFF" },
+                _ => Error::InvalidHeader,
+            });
         };
-        let magic = byte_order.u16([m0, m1]);
-        match magic {
-            Self::TIFF | Self::ORF | Self::ORF_RS | Self::RW2 => {}
-            43 => return Err(Error::Unsupported { what: "BigTIFF" }),
-            _ => return Err(Error::InvalidHeader),
-        }
         let ifd0_offset = byte_order.u32([o0, o1, o2, o3]);
         if (ifd0_offset as usize) < Self::LEN {
             return Err(Error::InvalidHeader);
@@ -308,21 +329,35 @@ impl Header {
     /// Encodes the header.
     #[must_use]
     pub(crate) const fn to_bytes(self) -> [u8; 8] {
-        let (mark, magic, offset) = match self.byte_order {
-            ByteOrder::LittleEndian => (
-                *b"II",
-                self.magic.to_le_bytes(),
-                self.ifd0_offset.to_le_bytes(),
-            ),
-            ByteOrder::BigEndian => (
-                *b"MM",
-                self.magic.to_be_bytes(),
-                self.ifd0_offset.to_be_bytes(),
-            ),
+        let order = self.byte_order;
+        let [b0, b1] = match order {
+            ByteOrder::LittleEndian => *b"II",
+            ByteOrder::BigEndian => *b"MM",
         };
-        [
-            mark[0], mark[1], magic[0], magic[1], offset[0], offset[1], offset[2], offset[3],
-        ]
+        let [m0, m1] = order.u16_bytes(self.magic);
+        let [o0, o1, o2, o3] = order.u32_bytes(self.ifd0_offset);
+        [b0, b1, m0, m1, o0, o1, o2, o3]
+    }
+}
+
+/// What some writers put before a TIFF block: JPEG's APP1 header, kept by
+/// other formats too.
+pub(crate) const EXIF_HEADER: &[u8; 6] = b"Exif\0\0";
+
+/// The Exif header at the start of `head`, if there is one: its length,
+/// and whether it is non-standard (**quirk**): `Exif\0` and any byte, or
+/// `Exif` followed directly by a TIFF header. Eight bytes are enough.
+#[must_use]
+pub(crate) const fn exif_prefix(head: &[u8]) -> Option<(usize, bool)> {
+    match head {
+        [b'E', b'x', b'i', b'f', 0, 0, ..] => Some((EXIF_HEADER.len(), false)),
+        [b'E', b'x', b'i', b'f', b0, b1, m0, m1, ..]
+            if Header::sniff([*b0, *b1, *m0, *m1]).is_some() =>
+        {
+            Some((4, true))
+        }
+        [b'E', b'x', b'i', b'f', 0, _, ..] => Some((EXIF_HEADER.len(), true)),
+        _ => None,
     }
 }
 
@@ -338,7 +373,12 @@ mod tests {
                     magic,
                     ..Header::new(byte_order, 8)
                 };
-                assert_eq!(Header::parse(&header.to_bytes()).ok(), Some(header));
+                // ORF `IIRS` and RW2 exist only little-endian.
+                let known = Header::is_known(byte_order, magic);
+                assert_eq!(
+                    Header::parse(&header.to_bytes()).ok(),
+                    known.then_some(header)
+                );
             }
         }
     }
@@ -369,6 +409,21 @@ mod tests {
             Header::parse(b"II+\0\x08\0\0\0"),
             Err(Error::Unsupported { .. })
         ));
+        // ORF `IIRS` and RW2 exist only little-endian.
+        assert!(Header::parse(b"MMRS\0\0\0\x08").is_err());
+        assert!(Header::parse(b"MM\0U\0\0\0\x08").is_err());
+    }
+
+    #[test]
+    fn exif_prefixes() {
+        assert_eq!(exif_prefix(b"Exif\0\0II*\0"), Some((6, false)));
+        assert_eq!(exif_prefix(b"Exif\0\0"), Some((6, false)));
+        assert_eq!(exif_prefix(b"Exif\0\x01II*\0"), Some((6, true)));
+        assert_eq!(exif_prefix(b"ExifMM\0*\0\0\0\x08"), Some((4, true)));
+        assert_eq!(exif_prefix(b"ExifIIRO"), Some((4, true)));
+        assert_eq!(exif_prefix(b"ExifXX*\0"), None);
+        assert_eq!(exif_prefix(b"Exif\0"), None);
+        assert_eq!(exif_prefix(b"II*\0\x08\0\0\0"), None);
     }
 
     #[test]

@@ -3,8 +3,7 @@
 use alloc::vec::Vec;
 
 use super::ExifWriter;
-use crate::container::dispatch::dispatch;
-use crate::container::{Format, Pieces, Slice};
+use crate::container::dispatch::{Op, rewrite};
 use crate::error::Result;
 use crate::exif::Exif;
 
@@ -35,22 +34,8 @@ impl ExifWriter<'_> {
     ///   [`container::blocks`](crate::container::blocks()) for a PNG raw
     ///   profile that cannot be told Exif or not.
     /// - Any error of [`ExifWriter::encode`].
-    #[cfg_attr(
-        not(feature = "container"),
-        allow(
-            unused_variables,
-            reason = "without a container every format is unsupported"
-        )
-    )]
     pub fn write(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>> {
-        let mut input = Slice(original);
-        let format = Format::of(&mut input)?;
-        let pieces: Pieces = dispatch!(format, &mut input, c => c.write(exif, self))?;
-        #[cfg(feature = "tiff")]
-        if pieces.reads_source() {
-            return pieces.to_vec(&mut Slice(self.source.unwrap_or_default()));
-        }
-        pieces.to_vec(&mut input)
+        rewrite(original, Op::Write(exif, self)).map(|(out, _)| out)
     }
 
     /// Writes `exif` into the file read from `src`, writing the new file to
@@ -99,26 +84,11 @@ impl ExifWriter<'_> {
     /// As [`ExifWriter::write`], plus [`Error::Io`](crate::Error::Io) from either
     /// stream. On an error, `dst` may hold a partial file.
     #[cfg(feature = "std")]
-    #[cfg_attr(
-        not(feature = "container"),
-        allow(
-            unused_variables,
-            reason = "without a container every format is unsupported"
-        )
-    )]
-    pub fn write_stream<R, W>(&self, exif: &Exif, src: R, mut dst: W) -> Result<()>
+    pub fn write_stream<R, W>(&self, exif: &Exif, src: R, dst: W) -> Result<()>
     where
         R: std::io::Read + std::io::Seek,
         W: std::io::Write,
     {
-        let mut input = crate::container::Stream(src);
-        let format = Format::of(&mut input)?;
-        let pieces: Pieces = dispatch!(format, &mut input, c => c.write(exif, self))?;
-        let mut sink = |bytes: &[u8]| Ok(dst.write_all(bytes)?);
-        #[cfg(feature = "tiff")]
-        if pieces.reads_source() {
-            return pieces.emit(&mut Slice(self.source.unwrap_or_default()), &mut sink);
-        }
-        pieces.emit(&mut input, &mut sink)
+        crate::container::dispatch::rewrite_stream(src, dst, Op::Write(exif, self)).map(drop)
     }
 }

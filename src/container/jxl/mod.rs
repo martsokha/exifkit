@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::bmff::{self, BmffBox, BmffInput};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::pieces::{Pieces, Splice};
+use super::pieces::{Edits, Pieces};
 use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -61,7 +61,7 @@ impl<I: Input> Jxl<'_, I> {
             // is ever held.
             Exif::Brotli => {
                 let range = b.data.start.saturating_add(4)..b.data.end;
-                let payload = decompress(self.input, range, super::METADATA_LIMIT)?;
+                let payload = decompress(self.input, range, crate::Limits::DEFAULT.max_metadata)?;
                 Ok(u64::try_from(payload.len()).unwrap_or(u64::MAX))
             }
         }
@@ -86,17 +86,23 @@ fn tiff_of_payload(mut out: Vec<u8>) -> Result<Vec<u8>> {
     let tiff = super::Slice(&out)
         .exif_tiff(0..len)?
         .ok_or(Error::malformed(0, "Exif TIFF header offset out of bounds"))?;
-    Ok(out.split_off(usize::try_from(tiff.start).unwrap_or(out.len())))
+    let skip = usize::try_from(tiff.start).map_or(out.len(), |n| n.min(out.len()));
+    out.drain(..skip);
+    Ok(out)
 }
 
-/// An `Exif` box holding `tiff`, with a zero TIFF header offset.
-fn exif_box(tiff: &[u8]) -> Vec<u8> {
+/// An `Exif` box holding `tiff`, with a zero TIFF header offset, then
+/// `pad` zeros.
+fn exif_box(tiff: Vec<u8>, pad: u64) -> Pieces {
     let len = u64::try_from(tiff.len())
         .unwrap_or(u64::MAX)
+        .saturating_add(pad)
         .saturating_add(4);
-    let mut out = bmff::header(*b"Exif", len);
-    out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(tiff);
+    let mut header = bmff::header(*b"Exif", len);
+    header.extend_from_slice(&0u32.to_be_bytes());
+    let mut out = Pieces::from(header);
+    out.bytes(tiff);
+    out.zeros(pad);
     out
 }
 
@@ -191,7 +197,7 @@ impl Bits<'_> {
 }
 
 /// The TIFF block to store in a file with JPEG reconstruction data (`jbrd`),
-/// whose Exif payload was `size` bytes.
+/// whose Exif payload was `size` bytes, and how many zeros pad it.
 ///
 /// `djxl` rebuilds the original JPEG only if the Exif payload has exactly
 /// the size the reconstruction data records (checked with libjxl: one byte
@@ -204,20 +210,23 @@ impl Bits<'_> {
 ///
 /// [`Error::TooLarge`] if the new block is bigger: storing it would lose
 /// the lossless JPEG reconstruction.
-fn reconstructable(tiff: Option<&[u8]>, size: u64) -> Result<Vec<u8>> {
+fn reconstructable(tiff: Option<Vec<u8>>, size: u64) -> Result<(Vec<u8>, u64)> {
     /// A little-endian TIFF header and an empty IFD0.
     const EMPTY: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
     let max = usize::try_from(size.saturating_sub(4)).unwrap_or(usize::MAX);
-    let tiff = tiff.unwrap_or(EMPTY);
+    let tiff = tiff.unwrap_or_else(|| EMPTY.to_vec());
     if tiff.len() > max {
-        return Err(Error::TooLarge {
-            size: tiff.len(),
-            max,
-        });
+        return Err(Error::too_large(tiff.len(), max));
     }
-    let mut padded = tiff.to_vec();
-    padded.resize(max, 0);
-    Ok(padded)
+    let pad = u64::try_from(max.saturating_sub(tiff.len())).unwrap_or(u64::MAX);
+    Ok((tiff, pad))
+}
+
+/// The error for a `brob` box in a build without the `jxl-brob` feature.
+pub(super) const fn brotli_unsupported() -> Error {
+    Error::Unsupported {
+        what: "Brotli-compressed JPEG XL box (enable the `jxl-brob` feature)",
+    }
 }
 
 /// Decompresses the Brotli data in `range` of `input`, failing past `limit`
@@ -254,9 +263,7 @@ pub(super) fn decompress(
     #[cfg(not(feature = "jxl-brob"))]
     {
         let _ = (input, range, limit);
-        Err(Error::Unsupported {
-            what: "Brotli-compressed JPEG XL box (enable the `jxl-brob` feature)",
-        })
+        Err(brotli_unsupported())
     }
 }
 
@@ -297,7 +304,11 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
     }
 
     /// Finds the Exif box. A bare codestream has none. A second Exif box is
-    /// reported as [`DiagnosticKind::DuplicateExif`].
+    /// reported as [`DiagnosticKind::DuplicateExif`]. A box the file ends
+    /// inside is reported as truncated, and read as far as it goes if it
+    /// holds Exif; if it ends before its TIFF block starts, or is a `brob`
+    /// box (cut Brotli data does not decode), the truncation is all that is
+    /// reported, and the file has no Exif.
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(Located::new(Format::Jxl, None, Encoding::Raw));
@@ -320,17 +331,26 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
                 Exif::Plain => match self.input.exif_tiff(b.data.clone())? {
                     Some(tiff) => Located::new(Format::Jxl, Some(tiff), Encoding::Raw),
                     None => {
-                        diagnostics
-                            .push(Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start));
+                        if broken != Some(b.start) {
+                            diagnostics.push(
+                                Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start),
+                            );
+                        }
                         Located::new(Format::Jxl, None, Encoding::Raw)
                     }
                 },
+                // Cut Brotli data does not decode: the truncation, reported,
+                // is all there is.
+                Exif::Brotli if broken == Some(b.start) => {
+                    Located::new(Format::Jxl, None, Encoding::Raw)
+                }
                 // The compressed data after the 4-byte box type.
                 Exif::Brotli => Located::new(
                     Format::Jxl,
                     Some(b.data.start.saturating_add(4)..b.data.end),
                     Encoding::Brotli,
-                ),
+                )
+                .held_by(b.start),
             });
         }
         Ok(found.unwrap_or_else(|| Located::new(Format::Jxl, None, Encoding::Raw)))
@@ -343,18 +363,18 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
     /// Exif, as the format requires. Boxes do not reference each other, so
     /// nothing else changes, except that a file with JPEG reconstruction data
     /// keeps its Exif payload size (see [`reconstructable`]).
-    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces> {
+    fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
         let len = self.input.known_len()?;
-        let mut out = Pieces::default();
+        let mut edits = Edits::default();
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             if let Some(tiff) = tiff {
-                out.bytes(SIGNATURE);
-                out.bytes(ftyp());
-                out.bytes(exif_box(tiff));
-                out.bytes(bmff::header(*b"jxlc", len));
+                let mut head = Pieces::from(SIGNATURE.to_vec());
+                head.bytes(ftyp());
+                head.extend(exif_box(tiff, 0));
+                head.bytes(bmff::header(*b"jxlc", len));
+                edits.push(0..0, head);
             }
-            out.copy(0..len);
-            return Ok(out);
+            return Ok(edits.apply(len));
         }
         if self.input.array::<12>(0)? != Some(SIGNATURE) {
             return Err(Error::malformed(0, "not a JPEG XL file"));
@@ -393,43 +413,43 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
             // Even with no Exif box left (another tool dropped it), padding a
             // new one to the recorded size makes the reconstruction work again.
             Some(size) if tiff.is_some() || existing.is_some() => {
-                Some(exif_box(&reconstructable(tiff, size)?))
+                let (tiff, pad) = reconstructable(tiff, size)?;
+                Some(exif_box(tiff, pad))
             }
-            _ => tiff.map(exif_box),
+            _ => tiff.map(|tiff| exif_box(tiff, 0)),
         };
-        let insert_at = match (target, &new_box) {
-            (None, Some(_)) => Some(
-                boxes
-                    .iter()
-                    .position(BmffBox::is_codestream)
-                    .unwrap_or(boxes.len()),
-            ),
-            _ => None,
-        };
-        let mut splice = Splice::new(target.or(insert_at), new_box);
-        for (index, b) in boxes.iter().enumerate() {
-            splice.at(index, &mut out);
-            // The target holds Exif too.
-            if exif.get(index).is_some_and(Option::is_some) {
-                continue;
+        for (b, kind) in boxes.iter().zip(&exif) {
+            if kind.is_some() {
+                edits.remove(b.start..b.end);
             }
-            out.copy(b.start..b.end);
         }
-        splice.rest(&mut out);
-        Ok(out)
+        if let Some(new_box) = new_box {
+            // Where the old box was, or else before the codestream, or last.
+            let at = target
+                .and_then(|t| boxes.get(t))
+                .or_else(|| boxes.iter().find(|b| b.is_codestream()))
+                .map_or(len, |b| b.start);
+            edits.push(at..at, new_box);
+        }
+        Ok(edits.apply(len))
     }
 
     /// Where the XMP packet is: the `xml ` box, or a `brob` box whose payload
     /// starts with `xml ` (Brotli-compressed). A bare codestream has no boxes.
+    /// As for Exif, a box the file ends inside is read as far as it goes,
+    /// but for a `brob` box, whose cut data does not decode: then there is
+    /// none.
     fn xmp(&mut self) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(None);
         }
-        let (boxes, _) = self.input.boxes(0..len)?;
+        let (boxes, broken) = self.input.boxes(0..len)?;
         for b in &boxes {
             match &b.kind {
                 b"xml " => return Ok(Some(Payload::plain(b.data.clone()))),
+                // Cut Brotli data does not decode: none to read.
+                b"brob" if broken == Some(b.start) => {}
                 b"brob" if self.input.array::<4>(b.data.start)? == Some(*b"xml ") => {
                     let start = b.data.start.saturating_add(4);
                     return Ok(Some(Payload::Brotli(start..b.data.end)));

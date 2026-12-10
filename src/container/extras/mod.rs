@@ -55,7 +55,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn xmp_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = super::Stream(reader);
+    let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
     dispatch!(format, &mut input, c => {
         let found = c.xmp()?;
@@ -99,7 +99,7 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = super::Stream(reader);
+    let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
     dispatch!(format, &mut input, c => {
         let found = c.icc()?;
@@ -137,86 +137,34 @@ mod tests {
         assert!(matches!(xmp(b"GIF89a"), Err(Error::UnknownFormat)));
     }
 
-    /// A stream that counts the bytes read from it.
-    #[cfg(all(feature = "png", feature = "std", not(feature = "inflate")))]
-    struct Counted<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        read: std::rc::Rc<core::cell::Cell<usize>>,
-    }
-
-    #[cfg(all(feature = "png", feature = "std", not(feature = "inflate")))]
-    impl std::io::Read for Counted<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.read.set(self.read.get() + n);
-            Ok(n)
-        }
-    }
-
-    #[cfg(all(feature = "png", feature = "std", not(feature = "inflate")))]
-    impl std::io::Seek for Counted<'_> {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
-
     #[test]
     #[cfg(all(feature = "png", feature = "std", not(feature = "inflate")))]
     fn compressed_png_xmp_is_unsupported_before_it_is_read() {
-        use crate::container::png::tests::locate::chunk;
+        use crate::test_util::files::png::{chunk, png};
+        use crate::test_util::streams::CountedStream;
 
         // A compressed XMP iTXt chunk of 1 MiB.
         let mut text = b"XML:com.adobe.xmp\0\x01\0\0\0".to_vec();
         text.resize(1 << 20, 0x55);
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        data.extend(chunk(b"IHDR", &[0; 13]));
-        data.extend(chunk(b"iTXt", &text));
-        data.extend(chunk(b"IEND", b""));
+        let data = png(&[chunk(b"IHDR", &[0; 13]), chunk(b"iTXt", &text)]);
         let read = std::rc::Rc::new(core::cell::Cell::new(0));
-        let stream = Counted {
-            inner: std::io::Cursor::new(&data),
-            read: read.clone(),
-        };
+        let stream = CountedStream::sharing(&data, &read);
         assert!(matches!(xmp_from(stream), Err(Error::Unsupported { .. })));
         // The walk reads chunk headers and the iTXt header; the payload is
         // never read.
         assert!(read.get() < text.len() / 4, "read {} bytes", read.get());
     }
 
-    /// A stream whose reads fail after the first.
-    #[cfg(all(feature = "tiff", feature = "std"))]
-    struct Failing<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        reads: usize,
-    }
-
-    #[cfg(all(feature = "tiff", feature = "std"))]
-    impl std::io::Read for Failing<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.reads += 1;
-            if self.reads > 1 {
-                return Err(std::io::Error::other("disk gone"));
-            }
-            self.inner.read(buf)
-        }
-    }
-
-    #[cfg(all(feature = "tiff", feature = "std"))]
-    impl std::io::Seek for Failing<'_> {
-        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
-
     #[test]
     #[cfg(all(feature = "tiff", feature = "std"))]
     fn tiff_read_errors_are_not_absent_metadata() {
-        // The format is detected from the first read; the header read fails.
-        let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0\0\0\0\0";
-        let failing = || Failing {
-            inner: std::io::Cursor::new(&tiff[..]),
-            reads: 0,
-        };
+        use crate::test_util::streams::FailingStream;
+
+        // The format is detected from the first page; reading IFD0, far
+        // past where the stream fails, fails.
+        let mut tiff = b"II*\0\0\0\x10\0".to_vec();
+        tiff.resize((1 << 20) + 18, 0);
+        let failing = || FailingStream::new(&tiff, 4096);
         assert!(matches!(xmp_from(failing()), Err(Error::Io(_))));
         assert!(matches!(icc_profile_from(failing()), Err(Error::Io(_))));
         // A malformed header is no tag, not an error.

@@ -21,9 +21,9 @@ fn main() -> Result<()> {
     let (mut exif, _) = ExifReader::new()
         .read(&data)
         .with_context(|| format!("reading Exif from {input}"))?;
-    // `EMBEDDED`: XMP and IPTC stored in Exif tags, which can hold their
-    // own GPS fields and names. `UNKNOWN`: tags the table does not know,
-    // such as Photoshop's, unless the file is a TIFF, where one may be
+    // `EMBEDDED`: XMP, IPTC and Photoshop image resources stored in Exif
+    // tags, which can hold their own GPS fields and names. `UNKNOWN`: tags
+    // the table does not know, unless the file is a TIFF, where one may be
     // needed to decode the image.
     let mut what = Strip::LOCATION | Strip::PERSONAL | Strip::THUMBNAIL | Strip::EMBEDDED;
     if container::Format::detect(&data) != Some(container::Format::Tiff) {

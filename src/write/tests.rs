@@ -6,9 +6,10 @@ use alloc::{format, vec};
 
 use super::*;
 use crate::error::Error;
-use crate::exif::tests_support::exif_with;
 use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Namespace, Tag};
+use crate::test_util::files::contains;
+use crate::test_util::internal::exif_with;
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};
 use crate::{ExifReader, ExifWriter, Strip};
@@ -99,12 +100,7 @@ fn tables_are_sorted_aligned_and_padded() {
     for entry in ifd0.entries() {
         let len = entry.byte_len().unwrap();
         if len > 4 {
-            assert_eq!(
-                entry.data_offset().unwrap() % 2,
-                0,
-                "tag {:#06x}",
-                entry.tag
-            );
+            assert_eq!(entry.span().unwrap().start % 2, 0, "tag {:#06x}", entry.tag);
         } else {
             let padding = &entry.field[usize::try_from(len).unwrap()..];
             assert!(padding.iter().all(|&b| b == 0), "tag {:#06x}", entry.tag);
@@ -396,19 +392,13 @@ fn unchanged_values_keep_their_offsets() {
 #[test]
 fn removed_values_do_not_leak_into_the_output() {
     let (source, mut exif) = written_camera();
-    assert!(source.windows(6).any(|w| w == b"SECRET"));
+    assert!(contains(&source, b"SECRET"));
     exif.remove(Tag::IMAGE_DESCRIPTION);
     exif.remove_ifd(IfdKind::Gps);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(
-        !out.windows(6).any(|w| w == b"SECRET"),
-        "removed text survived"
-    );
+    assert!(!contains(&out, b"SECRET"), "removed text survived");
     let latitude = 1234u32.to_le_bytes();
-    assert!(
-        !out.windows(4).any(|w| w == latitude),
-        "removed GPS survived"
-    );
+    assert!(!contains(&out, &latitude), "removed GPS survived");
     assert_eq!(read(&out), exif);
 }
 
@@ -465,10 +455,6 @@ const fn tail_at(n: usize) -> usize {
     26 + 2 + 12 * n + 4
 }
 
-fn has(data: &[u8], bytes: &[u8]) -> bool {
-    data.windows(bytes.len()).any(|w| w == bytes)
-}
-
 const THUMB: &[u8] = b"\xFF\xD8THUMB\xFF\xD9";
 const ORPHAN: &[u8] = b"ORPHANSECRET";
 
@@ -507,14 +493,14 @@ fn the_data_of_a_removed_reference_is_freed_however_it_was_removed() {
         // Unchanged, the thumbnail stays.
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(
-            has(&out, THUMB),
+            contains(&out, THUMB),
             "{i}: an unchanged reference lost its data"
         );
         remove(&mut exif);
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-        assert!(!has(&out, THUMB), "{i}: the thumbnail survived");
+        assert!(!contains(&out, THUMB), "{i}: the thumbnail survived");
         // Bytes nothing referenced stay, by default.
-        assert!(has(&out, ORPHAN), "{i}: unreferenced bytes went");
+        assert!(contains(&out, ORPHAN), "{i}: unreferenced bytes went");
         assert_eq!(read(&out), exif);
     }
 }
@@ -526,10 +512,10 @@ fn removed_strips_are_freed() {
     let source = block_with_ifd1(&[(0x0111, at), (0x0117, 6)], b"PIXELS");
     let (mut exif, _) = ExifReader::new().read(&source).unwrap();
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(has(&out, b"PIXELS"));
+    assert!(contains(&out, b"PIXELS"));
     exif.remove_ifd(IfdKind::Thumbnail);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(!has(&out, b"PIXELS"), "the removed strip survived");
+    assert!(!contains(&out, b"PIXELS"), "the removed strip survived");
 }
 
 #[test]
@@ -556,7 +542,7 @@ fn removed_data_goes_when_the_references_were_not_recorded() {
     assert!(exif.layout.as_ref().unwrap().referenced.is_none());
     exif.strip(Strip::THUMBNAIL);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(!has(&out, THUMB), "a removed thumbnail stayed");
+    assert!(!contains(&out, THUMB), "a removed thumbnail stayed");
 }
 
 #[test]
@@ -590,7 +576,7 @@ fn data_another_reference_shares_stays() {
         exif.remove_ifd(IfdKind::Thumbnail);
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(
-            has(&out, THUMB),
+            contains(&out, THUMB),
             "data the {what} strip still references went"
         );
     }
@@ -617,7 +603,7 @@ fn a_clean_write_copies_overlapping_data_once() {
     let (source, exif) = with_ifd0_strip(&[(0x0111, at), (0x0117, 8)], b"PIXELSXY", at + 2, 4);
     let clean = ExifWriter::new().preserve_unreferenced(false);
     let out = clean.source(&source).encode(&exif).unwrap();
-    assert!(has(&out, b"PIXELSXY"));
+    assert!(contains(&out, b"PIXELSXY"));
 }
 
 #[test]
@@ -630,7 +616,7 @@ fn a_clean_write_does_not_copy_what_it_writes() {
     assert!(exif.thumbnail().is_some());
     let clean = ExifWriter::new().preserve_unreferenced(false);
     let out = clean.source(&source).encode(&exif).unwrap();
-    assert!(has(&out, THUMB));
+    assert!(contains(&out, THUMB));
 }
 
 #[test]
@@ -645,7 +631,7 @@ fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
         .unwrap();
     exif.strip(Strip::THUMBNAIL);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(!has(&out, THUMB), "a removed thumbnail stayed");
+    assert!(!contains(&out, THUMB), "a removed thumbnail stayed");
 }
 
 #[test]
@@ -686,7 +672,7 @@ fn a_thumbnail_past_the_end_is_freed_up_to_it() {
     );
     exif.remove_ifd(IfdKind::Thumbnail);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert!(!has(&out, THUMB), "the thumbnail's bytes survived");
+    assert!(!contains(&out, THUMB), "the thumbnail's bytes survived");
 }
 
 #[test]
@@ -694,9 +680,9 @@ fn unreferenced_bytes_can_be_left_out() {
     let (source, exif) = unextracted_thumbnail();
     let clean = ExifWriter::new().preserve_unreferenced(false);
     let out = clean.source(&source).encode(&exif).unwrap();
-    assert!(!has(&out, ORPHAN), "unreferenced bytes survived");
+    assert!(!contains(&out, ORPHAN), "unreferenced bytes survived");
     // What the model references stays, and reads back the same.
-    assert!(has(&out, THUMB));
+    assert!(contains(&out, THUMB));
     let (back, _) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
     assert_eq!(back, exif);
 }
@@ -708,41 +694,24 @@ fn unreferenced_bytes_can_be_left_out() {
 ))]
 mod files {
     use super::*;
+    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
+    use crate::test_util::streams::CountedStream;
     use crate::{ExifReader, ExifWriter};
 
     #[test]
     #[cfg(all(feature = "png", feature = "std"))]
     fn an_oversized_source_block_fails_on_both_paths() {
+        use crate::test_util::files::EMPTY_TIFF;
+        use crate::test_util::files::png::{chunk, png};
+
         // A PNG whose eXIf chunk holds a TIFF block bigger than `max_metadata`.
-        let crc = |kind: &[u8], data: &[u8]| {
-            // CRC-32 (ISO 3309), bitwise.
-            let mut c = 0xFFFF_FFFFu32;
-            for &b in kind.iter().chain(data) {
-                c ^= u32::from(b);
-                for _ in 0..8 {
-                    c = if c & 1 == 1 {
-                        0xEDB8_8320 ^ (c >> 1)
-                    } else {
-                        c >> 1
-                    };
-                }
-            }
-            !c
-        };
-        let chunk = |kind: &[u8; 4], data: &[u8]| {
-            let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
-            out.extend_from_slice(kind);
-            out.extend_from_slice(data);
-            out.extend_from_slice(&crc(kind, data).to_be_bytes());
-            out
-        };
-        let mut tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+        let mut tiff = EMPTY_TIFF.to_vec();
         tiff.resize(4096, 0);
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]));
-        png.extend(chunk(b"eXIf", &tiff));
-        png.extend(chunk(b"IDAT", b"x"));
-        png.extend(chunk(b"IEND", b""));
+        let png = png(&[
+            chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]),
+            chunk(b"eXIf", &tiff),
+            chunk(b"IDAT", b"x"),
+        ]);
         let (exif, _) = ExifReader::new().read(&png).unwrap();
         let tight = ExifWriter::new().limits(crate::Limits {
             max_metadata: 1024,
@@ -770,29 +739,6 @@ mod files {
         assert_eq!(streamed, ExifWriter::new().write(&exif, &png).unwrap());
     }
 
-    /// A `Read + Seek` that counts the bytes read through it.
-    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-    struct Counting<'a> {
-        inner: std::io::Cursor<&'a [u8]>,
-        read: std::rc::Rc<core::cell::Cell<u64>>,
-    }
-
-    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-    impl std::io::Read for Counting<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = std::io::Read::read(&mut self.inner, buf)?;
-            self.read.set(self.read.get() + n as u64);
-            Ok(n)
-        }
-    }
-
-    #[cfg(all(feature = "std", any(feature = "tiff", feature = "jpeg")))]
-    impl std::io::Seek for Counting<'_> {
-        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-            std::io::Seek::seek(&mut self.inner, pos)
-        }
-    }
-
     #[test]
     #[cfg(all(feature = "jpeg", feature = "std"))]
     fn jpeg_streams_walk_the_scan_once() {
@@ -807,14 +753,11 @@ mod files {
         jpeg.resize(jpeg.len() + SCAN, 0x5A);
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         let counter = std::rc::Rc::new(core::cell::Cell::new(0));
-        let stream = || Counting {
-            inner: std::io::Cursor::new(&jpeg),
-            read: counter.clone(),
-        };
+        let stream = || CountedStream::sharing(&jpeg, &counter);
 
         let (mut exif, _) = ExifReader::new().read_from(stream()).unwrap();
         assert!(
-            counter.get() < SCAN as u64 + 64 * 1024,
+            counter.get() < SCAN + 64 * 1024,
             "read_from read {} bytes",
             counter.get()
         );
@@ -832,7 +775,7 @@ mod files {
         // The scan is read twice: once for the walk (source block and plan
         // together), once to copy it through.
         assert!(
-            counter.get() < 2 * SCAN as u64 + 128 * 1024,
+            counter.get() < 2 * SCAN + 128 * 1024,
             "write_stream read {} bytes",
             counter.get()
         );
@@ -863,10 +806,7 @@ mod files {
         tiff.extend_from_slice(b"Canon\0\0\0");
         tiff.extend((0..STRIP).map(|i| i as u8));
         let counter = std::rc::Rc::new(core::cell::Cell::new(0));
-        let stream = || Counting {
-            inner: std::io::Cursor::new(&tiff),
-            read: counter.clone(),
-        };
+        let stream = || CountedStream::sharing(&tiff, &counter);
 
         let (exif, _) = ExifReader::new().read_from(stream()).unwrap();
         assert!(
@@ -886,7 +826,7 @@ mod files {
         // The strip is read once, to copy it through; the plan reads only
         // metadata.
         assert!(
-            counter.get() < u64::from(STRIP) + 128 * 1024,
+            counter.get() < STRIP as usize + 128 * 1024,
             "write_stream read {} bytes",
             counter.get()
         );
@@ -1132,4 +1072,71 @@ fn an_old_style_jpeg_page_keeps_its_jpeg() {
         .read(&block_with_ifd1(&ifd1, &tail))
         .unwrap();
     assert_eq!(exif.thumbnail(), Some(THUMB));
+}
+
+#[test]
+fn a_reference_without_a_length_is_kept_however_long_the_source() {
+    // StripOffsets at 200, with no StripByteCounts, then with a count of 0:
+    // nothing to copy. Written against a 256-byte source without its
+    // unreferenced bytes, the output is shorter than 200 bytes, so if
+    // keeping the entry depended on where the offset falls, writing the
+    // output again would drop it.
+    for counts in [None, Some(0u32)] {
+        let mut block = b"II*\0\x08\0\0\0".to_vec();
+        let entries: u16 = if counts.is_some() { 2 } else { 1 };
+        block.extend(entries.to_le_bytes());
+        block.extend([0x11, 0x01, 4, 0, 1, 0, 0, 0, 200, 0, 0, 0]);
+        if let Some(count) = counts {
+            block.extend([0x17, 0x01, 4, 0, 1, 0, 0, 0]);
+            block.extend(count.to_le_bytes());
+        }
+        block.extend([0; 4]);
+        block.resize(256, 0);
+        let (exif, _) = ExifReader::new().read(&block).unwrap();
+        let writer = |source| {
+            ExifWriter::new()
+                .preserve_unreferenced(false)
+                .source(source)
+        };
+        let out = writer(&block).encode(&exif).unwrap();
+        assert!(out.len() < 200);
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(
+            back.entry(Tag::STRIP_OFFSETS).map(|e| e.value().clone()),
+            Some(Value::Long(vec![200]))
+        );
+        let again = writer(&out).encode(&back).unwrap();
+        assert_eq!(again, out, "{counts:?}");
+    }
+}
+
+#[test]
+fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
+    // IFD1 holds a thumbnail, extracted, and a strip of its own apart from
+    // it: the writer writes the thumbnail, but only a source has the strip.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap();
+    let ifd1 = [(0x0111, at + len), (0x0117, 4), (0x0201, at), (0x0202, len)];
+    let mut tail = THUMB.to_vec();
+    tail.extend_from_slice(b"PAGE");
+    let source = block_with_ifd1(&ifd1, &tail);
+    let (exif, _) = ExifReader::new().read(&source).unwrap();
+    assert_eq!(exif.thumbnail(), Some(THUMB));
+    assert!(matches!(
+        ExifWriter::new().encode(&exif),
+        Err(Error::Unsupported { .. })
+    ));
+    // With the source, the strip is copied and still found.
+    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+    let back = read(&out);
+    let ifd1 = back.ifd(IfdKind::Thumbnail).unwrap();
+    let strip = ifd1
+        .entry(Tag::STRIP_OFFSETS)
+        .unwrap()
+        .value()
+        .u32s()
+        .next();
+    let strip = usize::try_from(strip.unwrap()).unwrap();
+    assert_eq!(out.get(strip..strip + 4), Some(&b"PAGE"[..]));
+    assert_eq!(back.thumbnail(), Some(THUMB));
 }

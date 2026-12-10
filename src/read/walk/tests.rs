@@ -175,7 +175,12 @@ fn deep_sub_ifd_nesting_is_capped() {
         child = t.ifd(&[(0x014A, LONG, 1, child)], 0);
     }
     let (exif, diagnostics) = read(&t.root(child));
-    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Depth)));
+    // At the first SubIFD past the limit, nine below IFD0. The innermost
+    // (6 bytes) follows the header, then each parent (18 bytes), IFD0 last.
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::LimitExceeded(Limit::Depth), Some(194))]
+    );
     assert_eq!(
         exif.ifds().len(),
         usize::from(Limits::DEFAULT.max_depth) + 1
@@ -264,7 +269,13 @@ fn too_many_bad_entries_stop_the_ifd() {
     entries.extend((1..=20).map(|i| (0xC000 + i, 99, 1, 0)));
     let ifd0 = t.ifd(&entries, 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
-    assert!(diagnostics.contains(DiagnosticKind::CorruptIfd));
+    // Each bad entry up to the cap, at its 12 bytes after IFD0's count and
+    // the good entry; then the IFD itself.
+    let expected: Vec<_> = (0..=MAX_BAD_ENTRIES as u64)
+        .map(|i| (DiagnosticKind::UnknownType(99), Some(8 + 2 + 12 + 12 * i)))
+        .chain([(DiagnosticKind::CorruptIfd, Some(8))])
+        .collect();
+    assert_eq!(diagnostics.listed(), expected);
     let read = exif.ifd(IfdKind::Primary).unwrap().len();
     assert_eq!(read, 1 + MAX_BAD_ENTRIES + 1);
 }
@@ -302,19 +313,26 @@ fn thumbnail_over_a_limit_keeps_its_tags() {
     let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, 8)], 0);
     let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1)], ifd1);
     let data = t.root(ifd0);
-    for limits in [
+    for (limits, over) in [
         // Enough for IFD0 and IFD1's entries, not the 4-byte thumbnail.
-        Limits {
-            // Three entries (each charged its size) and their values
-            // (Orientation 2, the two references 4 + 4): nothing left over.
-            max_alloc: Some(3 * core::mem::size_of::<Entry>() + 2 + 4 + 4),
-            ..Limits::DEFAULT
-        },
-        // The references (4 bytes each) fit, the 8-byte thumbnail does not.
-        Limits {
-            max_metadata: 4,
-            ..Limits::DEFAULT
-        },
+        (
+            Limits {
+                // Three entries (each charged its size) and their values
+                // (Orientation 2, the two references 4 + 4): nothing left over.
+                max_alloc: Some(3 * core::mem::size_of::<Entry>() + 2 + 4 + 4),
+                ..Limits::DEFAULT
+            },
+            (DiagnosticKind::LimitExceeded(Limit::Alloc), None),
+        ),
+        // The references (4 bytes each) fit, the 8-byte thumbnail (at 8)
+        // does not.
+        (
+            Limits {
+                max_metadata: 4,
+                ..Limits::DEFAULT
+            },
+            (DiagnosticKind::LimitExceeded(Limit::Metadata), Some(8)),
+        ),
     ] {
         let options = ExifReader::new().limits(limits);
         let (exif, diagnostics) = options.read(&data).unwrap();
@@ -325,7 +343,7 @@ fn thumbnail_over_a_limit_keeps_its_tags() {
             "{limits:?}"
         );
         assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).is_some());
-        assert!(!diagnostics.contains(DiagnosticKind::InvalidThumbnail));
+        assert_eq!(diagnostics.listed(), [over], "{limits:?}");
     }
 }
 
@@ -344,7 +362,15 @@ fn a_value_over_max_metadata_is_skipped_before_it_is_read() {
         exif.entry(Tag::ORIENTATION).is_some(),
         "the rest is still read"
     );
-    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Metadata)));
+    // At the skipped entry, after IFD0's count; the entries are out of order
+    // too.
+    assert_eq!(
+        diagnostics.listed(),
+        [
+            (DiagnosticKind::LimitExceeded(Limit::Metadata), Some(74)),
+            (DiagnosticKind::UnsortedEntries, Some(72))
+        ]
+    );
 }
 
 #[test]
@@ -446,7 +472,10 @@ fn allocation_budget_stops_the_walk() {
     limits.max_alloc = Some(256);
     let options = ExifReader::new().limits(limits);
     let (_, diagnostics) = options.read(&t.root(ifd0)).unwrap();
-    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::LimitExceeded(Limit::Alloc), None)]
+    );
     let strict = options.strict(true).read(&camera());
     assert!(matches!(strict, Err(Error::LimitExceeded(Limit::Alloc))));
 }
@@ -649,7 +678,11 @@ fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
     limits.max_sub_ifds = 2;
     let options = ExifReader::new().limits(limits);
     let (exif, diagnostics) = options.read(&t.root(ifd0)).unwrap();
-    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::SubIfds)));
+    // Reported for the tag, without an offset.
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::LimitExceeded(Limit::SubIfds), None)]
+    );
     let subs = exif
         .ifds()
         .iter()
@@ -660,6 +693,44 @@ fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
         .read(&ExifWriter::new().encode(&exif).unwrap())
         .unwrap();
     assert_eq!(back, exif);
+}
+
+#[test]
+fn byte_sub_ifd_pointers_are_read_in_place() {
+    // A SubIFDs value stored as UNDEFINED holds one offset a byte. Only the
+    // first `max_sub_ifds` are followed, read from the value in place: the
+    // value is charged, but a list of its offsets widened to `u32` (four
+    // times its size) never was, so it is never built.
+    let mut t = Tiff::new();
+    let children: Vec<u8> = (1..=5)
+        .map(|w| u8::try_from(t.ifd(&[(0x0100, SHORT, 1, w)], 0)).unwrap())
+        .collect();
+    let mut offsets = children.clone();
+    offsets.resize(64 * 1024, 0);
+    let table = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, UNDEFINED, 64 * 1024, table)], 0);
+    let mut limits = Limits::DEFAULT;
+    limits.max_sub_ifds = 4;
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert_eq!(
+        kinds(&diagnostics),
+        [DiagnosticKind::LimitExceeded(Limit::SubIfds)]
+    );
+    let offsets: Vec<Option<u32>> = exif
+        .ifds()
+        .iter()
+        .filter(|i| matches!(i.kind(), IfdKind::SubIfd(_)))
+        .map(Ifd::offset)
+        .collect();
+    let expected: Vec<Option<u32>> = children
+        .iter()
+        .take(4)
+        .map(|&at| Some(u32::from(at)))
+        .collect();
+    assert_eq!(offsets, expected);
 }
 
 #[test]
@@ -697,56 +768,13 @@ fn malformed_offset_schema_is_dropped() {
     let exif_ifd = t.ifd(&[(0xEA1D, 9, 2, values)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
-    assert!(diagnostics.contains(DiagnosticKind::CountMismatch { found: 2 }));
+    // Reported for the tag, without an offset.
+    assert_eq!(
+        diagnostics.listed(),
+        [(DiagnosticKind::CountMismatch { found: 2 }, None)]
+    );
     assert_eq!(exif.offset_schema(), None);
     assert!(exif.ifd(IfdKind::Exif).unwrap().is_empty());
-}
-
-/// A 4 GiB stream that is zeros but for `head` at its start and `tail` at
-/// its end, so a value ending at 4 GiB can be read without storing it.
-#[cfg(feature = "std")]
-struct Sparse {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    at: u64,
-}
-
-#[cfg(feature = "std")]
-impl Sparse {
-    const LEN: u64 = 1 << 32;
-}
-
-#[cfg(feature = "std")]
-impl std::io::Read for Sparse {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = Self::LEN.saturating_sub(self.at);
-        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let tail_at = Self::LEN - self.tail.len() as u64;
-        for (i, byte) in buf[..n].iter_mut().enumerate() {
-            let at = self.at + i as u64;
-            *byte = if at < self.head.len() as u64 {
-                self.head[at as usize]
-            } else if at >= tail_at {
-                self.tail[(at - tail_at) as usize]
-            } else {
-                0
-            };
-        }
-        self.at += n as u64;
-        Ok(n)
-    }
-}
-
-#[cfg(feature = "std")]
-impl std::io::Seek for Sparse {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.at = match to {
-            std::io::SeekFrom::Start(at) => at,
-            std::io::SeekFrom::End(back) => Self::LEN.saturating_add_signed(back),
-            std::io::SeekFrom::Current(by) => self.at.saturating_add_signed(by),
-        };
-        Ok(self.at)
-    }
 }
 
 #[test]
@@ -756,11 +784,7 @@ fn a_value_ending_past_4_gib_records_its_range() {
     let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
     head.extend_from_slice(&[0xBC, 0x02, 1, 0, 8, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
     head.extend_from_slice(&[0, 0, 0, 0]);
-    let stream = Sparse {
-        head,
-        tail: b"<x:x/>!!".to_vec(),
-        at: 0,
-    };
+    let stream = crate::test_util::streams::Sparse::new(head, b"<x:x/>!!".to_vec(), 1 << 32);
     let (exif, _) = ExifReader::new().read_from(stream).unwrap();
     let entry = exif.entry(Tag::XML_PACKET).unwrap();
     assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
@@ -780,7 +804,8 @@ fn a_repeated_thumbnail_offset_keeps_the_first() {
     data.extend_from_slice(&[0, 0, 0, 0]);
     let (exif, diagnostics) = read(&data);
     assert_eq!(exif.thumbnail(), Some(&data[8..12]));
-    assert!(diagnostics.contains(DiagnosticKind::DuplicateTag));
+    // Reported for the tag, without an offset.
+    assert_eq!(diagnostics.listed(), [(DiagnosticKind::DuplicateTag, None)]);
     let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
     assert_eq!(ifd1.duplicates().len(), 1);
 }

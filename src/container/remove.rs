@@ -1,8 +1,9 @@
 //! Removing the Exif data from a file, and the test helper that writes a raw
 //! TIFF block into one: each format's plan, run over a slice or a stream.
 
-use super::dispatch::dispatch;
-use super::{Format, Slice};
+#[cfg(feature = "std")]
+use super::dispatch::rewrite_stream;
+use super::dispatch::{Op, rewrite};
 use crate::error::Result;
 
 /// Removes the Exif data from a JPEG, PNG, WebP or JPEG XL file.
@@ -26,10 +27,7 @@ use crate::error::Result;
 /// the file's structure) and HEIF, or [`Error::Malformed`](crate::Error::Malformed) if the
 /// file is too broken to rewrite safely.
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
-    let mut input = Slice(original);
-    let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
-    pieces.to_vec(&mut input)
+    rewrite(original, Op::RemoveExif).map(|(out, _)| out)
 }
 
 /// Removes the Exif data from a file read from a stream, as [`remove_exif`].
@@ -47,15 +45,12 @@ pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
 /// As [`remove_exif`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error,
 /// `dst` may hold a partial file.
 #[cfg(feature = "std")]
-pub fn remove_exif_stream<R, W>(src: R, mut dst: W) -> Result<()>
+pub fn remove_exif_stream<R, W>(src: R, dst: W) -> Result<()>
 where
     R: std::io::Read + std::io::Seek,
     W: std::io::Write,
 {
-    let mut input = super::Stream(src);
-    let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.remove_exif())?;
-    pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))
+    rewrite_stream(src, dst, Op::RemoveExif).map(drop)
 }
 
 /// Writes the raw TIFF block `tiff` into a file held in memory, or removes
@@ -66,8 +61,9 @@ where
     any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
 ))]
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
-    let mut input = Slice(data);
-    let format = Format::of(&mut input)?;
-    let pieces: super::Pieces = dispatch!(format, &mut input, c => c.plan(tiff))?;
-    pieces.to_vec(&mut input)
+    let op = match tiff {
+        Some(tiff) => Op::Splice(tiff.to_vec()),
+        None => Op::RemoveExif,
+    };
+    rewrite(data, op).map(|(out, _)| out)
 }

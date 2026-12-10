@@ -6,9 +6,13 @@
 //!
 //! Some values span several tags or need decoding, and have a type of their
 //! own: [`DateTime`] joins a date with its sub-seconds and UTC offset,
-//! [`Gps`] reads coordinates and altitude from the GPS IFD, and
-//! [`EncodedText`] decodes `UserComment` and the other character-coded tags.
+//! [`Gps`] reads coordinates, altitude, speed and directions from the GPS
+//! IFD with their references, [`EncodedText`] decodes `UserComment` and the
+//! other character-coded tags, and [`Flash`], [`ComponentsConfiguration`],
+//! [`YCbCrSubSampling`] and [`CfaPattern`] split values packed into bits,
+//! bytes or SHORTs.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -16,8 +20,11 @@ use core::fmt;
 use crate::tiff::{ByteOrder, Type};
 
 pub mod apex;
+mod cfa;
+mod components;
 mod datetime;
 mod development;
+mod flash;
 #[cfg(feature = "serde")]
 mod floats;
 mod gps;
@@ -29,9 +36,15 @@ mod reorder;
 mod text;
 mod units;
 
+pub use self::cfa::CfaPattern;
+pub use self::components::{ComponentsConfiguration, YCbCrSubSampling};
 pub use self::datetime::{DateTime, Offset, SubSec};
 pub use self::development::DevelopmentType;
-pub use self::gps::{Altitude, AltitudeDatum, Gps};
+pub use self::flash::{Flash, FlashMode, FlashReturn};
+pub use self::gps::{
+    Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, Gps, GpsMeasureMode, GpsStatus,
+    NorthReference, Speed, SpeedUnit,
+};
 pub use self::into::IntoValue;
 pub use self::learning::LearningPolicy;
 pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};
@@ -260,46 +273,47 @@ impl Value {
     }
 
     /// Decodes `data` as `count` values of type `ty`. `data` must be exactly
-    /// `ty.size() * count` bytes; trailing partial values are ignored.
-    pub(crate) fn decode(ty: Type, data: &[u8], order: ByteOrder) -> Self {
+    /// `ty.size() * count` bytes; trailing partial values are ignored. Bytes
+    /// already owned become a byte value as they are, without a copy.
+    pub(crate) fn decode(ty: Type, data: Cow<'_, [u8]>, order: ByteOrder) -> Self {
         fn chunks<const N: usize>(data: &[u8]) -> &[[u8; N]] {
             data.as_chunks::<N>().0
         }
         match ty {
-            Type::Byte => Self::Byte(data.to_vec()),
-            Type::Ascii => Self::Ascii(data.to_vec()),
-            Type::Undefined => Self::Undefined(data.to_vec()),
-            Type::Utf8 => Self::Utf8(data.to_vec()),
+            Type::Byte => Self::Byte(data.into_owned()),
+            Type::Ascii => Self::Ascii(data.into_owned()),
+            Type::Undefined => Self::Undefined(data.into_owned()),
+            Type::Utf8 => Self::Utf8(data.into_owned()),
             Type::SByte => Self::SByte(data.iter().map(|&b| b.cast_signed()).collect()),
-            Type::Short => Self::Short(chunks(data).iter().map(|&c| order.u16(c)).collect()),
+            Type::Short => Self::Short(chunks(&data).iter().map(|&c| order.u16(c)).collect()),
             Type::SShort => Self::SShort(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| order.u16(c).cast_signed())
                     .collect(),
             ),
-            Type::Long => Self::Long(chunks(data).iter().map(|&c| order.u32(c)).collect()),
-            Type::Ifd => Self::Ifd(chunks(data).iter().map(|&c| order.u32(c)).collect()),
+            Type::Long => Self::Long(chunks(&data).iter().map(|&c| order.u32(c)).collect()),
+            Type::Ifd => Self::Ifd(chunks(&data).iter().map(|&c| order.u32(c)).collect()),
             Type::SLong => Self::SLong(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| order.u32(c).cast_signed())
                     .collect(),
             ),
             Type::Float => Self::Float(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| f32::from_bits(order.u32(c)))
                     .collect(),
             ),
             Type::Double => Self::Double(
-                chunks(data)
+                chunks(&data)
                     .iter()
                     .map(|&c| f64::from_bits(order.u64(c)))
                     .collect(),
             ),
             Type::Rational => Self::Rational(
-                chunks::<8>(data)
+                chunks::<8>(&data)
                     .iter()
                     .map(|&[a, b, c, d, e, f, g, h]| {
                         Rational::new(order.u32([a, b, c, d]), order.u32([e, f, g, h]))
@@ -307,7 +321,7 @@ impl Value {
                     .collect(),
             ),
             Type::SRational => Self::SRational(
-                chunks::<8>(data)
+                chunks::<8>(&data)
                     .iter()
                     .map(|&[a, b, c, d, e, f, g, h]| {
                         SRational::new(
@@ -618,99 +632,4 @@ impl FromValue for Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-    use alloc::vec;
-
-    use super::*;
-
-    #[test]
-    fn decodes_both_byte_orders() {
-        let le = Value::decode(Type::Short, &[1, 0, 0, 1], ByteOrder::LittleEndian);
-        let be = Value::decode(Type::Short, &[0, 1, 1, 0], ByteOrder::BigEndian);
-        assert_eq!(le, Value::Short(vec![1, 256]));
-        assert_eq!(le, be);
-        let r = Value::decode(
-            Type::SRational,
-            &[0xFF, 0xFF, 0xFF, 0xFF, 3, 0, 0, 0],
-            ByteOrder::LittleEndian,
-        );
-        assert_eq!(r, Value::SRational(vec![SRational::new(-1, 3)]));
-    }
-
-    #[test]
-    fn conversions_are_lossless() {
-        assert_eq!(u32::from_value(&Value::Short(vec![7])), Ok(7));
-        assert_eq!(
-            u16::from_value(&Value::Long(vec![70_000])),
-            Err(ValueError::OutOfRange)
-        );
-        assert_eq!(
-            u16::from_value(&Value::Short(vec![1, 2])),
-            Err(ValueError::WrongCount { found: 2 })
-        );
-        assert_eq!(
-            u32::from_value(&Value::Rational(vec![Rational::new(1, 2)])),
-            Err(ValueError::WrongType {
-                found: Some(Type::Rational)
-            })
-        );
-    }
-
-    #[test]
-    fn scalars_read_one_value_of_any_width() {
-        assert_eq!(u8::from_value(&Value::Long(vec![200])), Ok(200));
-        assert_eq!(u16::from_value(&Value::Byte(vec![7])), Ok(7));
-        assert_eq!(
-            u8::from_value(&Value::Short(vec![256])),
-            Err(ValueError::OutOfRange)
-        );
-        assert_eq!(
-            u32::from_value(&Value::Long(vec![])),
-            Err(ValueError::WrongCount { found: 0 })
-        );
-        assert_eq!(i32::from_value(&Value::SByte(vec![-3])), Ok(-3));
-        assert_eq!(i32::from_value(&Value::SShort(vec![-300])), Ok(-300));
-        assert_eq!(i32::from_value(&Value::SLong(vec![i32::MIN])), Ok(i32::MIN));
-        assert_eq!(
-            i32::from_value(&Value::SLong(vec![1, 2, 3])),
-            Err(ValueError::WrongCount { found: 3 })
-        );
-        assert_eq!(
-            i32::from_value(&Value::Long(vec![1])),
-            Err(ValueError::WrongType {
-                found: Some(Type::Long)
-            })
-        );
-    }
-
-    #[test]
-    fn text_stops_at_nul() {
-        let v = Value::Ascii(b"Canon\0\0\0".to_vec());
-        assert_eq!(v.text(), Some("Canon"));
-        assert_eq!(v.to_string(), "Canon");
-        assert_eq!(Value::ascii("x"), Value::Ascii(b"x\0".to_vec()));
-        assert_eq!(Value::Ascii(b"\xFF\0".to_vec()).text(), None);
-    }
-
-    #[test]
-    fn equality_is_bitwise_for_floats() {
-        // Found by fuzzing: a NaN made a model unequal to itself.
-        let nan = Value::Float(vec![f32::NAN]);
-        assert_eq!(nan, nan.clone());
-        assert_eq!(Value::Double(vec![f64::NAN]), Value::Double(vec![f64::NAN]));
-        assert_ne!(Value::Float(vec![0.0]), Value::Float(vec![-0.0]));
-        assert_ne!(Value::Long(vec![1]), Value::Ifd(vec![1]));
-    }
-
-    #[test]
-    fn display() {
-        assert_eq!(Value::Undefined(b"0300".to_vec()).to_string(), "0300");
-        assert_eq!(Value::Undefined(vec![1, 2, 3]).to_string(), "01 02 03");
-        assert_eq!(
-            Value::Rational(vec![Rational::new(1, 250)]).to_string(),
-            "1/250"
-        );
-        assert_eq!(Value::Short(vec![1, 2]).to_string(), "1, 2");
-    }
-}
+mod tests;

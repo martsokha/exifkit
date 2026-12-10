@@ -39,6 +39,13 @@ impl Value {
         }
         Some((ty, count, out))
     }
+
+    /// The length of the bytes [`Value::encode`] gives, without encoding;
+    /// `None` where it gives `None`.
+    pub(crate) fn encoded_len(&self) -> Option<u64> {
+        let count = u32::try_from(self.count()).ok()?;
+        Some(u64::from(self.ty()?.size()) * u64::from(count))
+    }
 }
 
 #[cfg(test)]
@@ -71,7 +78,11 @@ mod tests {
                 let (ty, count, bytes) = value.encode(order).unwrap();
                 assert_eq!(usize::try_from(count).unwrap(), value.count());
                 assert_eq!(bytes.len(), value.count() * usize::from(ty.size()));
-                assert_eq!(&Value::decode(ty, &bytes, order), value);
+                assert_eq!(
+                    value.encoded_len(),
+                    Some(u64::try_from(bytes.len()).unwrap())
+                );
+                assert_eq!(&Value::decode(ty, bytes.into(), order), value);
             }
         }
         let unknown = Value::Unknown {
@@ -80,5 +91,6 @@ mod tests {
             field: [0; 4],
         };
         assert!(unknown.encode(ByteOrder::LittleEndian).is_none());
+        assert!(unknown.encoded_len().is_none());
     }
 }

@@ -2,8 +2,10 @@
 //! pointers with an explicit stack, a visited set and resource limits, so it
 //! always terminates and memory stays linear in the input.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, SourceLayout};
@@ -11,7 +13,7 @@ use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::merge_ranges;
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
-use crate::tiff::{DataError, Header, RawEntry, RawIfd, View};
+use crate::tiff::{Header, RawEntry, RawIfd, View, table_len};
 use crate::value::{FromValue, Value};
 
 /// Bad entries after which the rest of an IFD is treated as garbage.
@@ -26,19 +28,23 @@ struct Task {
     depth: u8,
 }
 
-/// The allocation budget: what the walk may decode, and what it has.
-struct Budget {
-    limit: usize,
-    used: usize,
+/// Why an entry's value was not read. Either way it was reported.
+#[derive(Debug, Clone, Copy)]
+enum Unread {
+    /// The entry is bad: its value lies out of bounds, or its size
+    /// overflows.
+    Bad,
+    /// A limit refused the value: the metadata cap or the allocation budget.
+    Limit,
 }
 
-impl Budget {
-    /// Charges `bytes` against the budget. Returns `false` once it is
-    /// exhausted.
-    fn charge(&mut self, bytes: usize) -> bool {
-        self.used = self.used.saturating_add(bytes);
-        self.used <= self.limit
-    }
+/// What [`Walker::admit`] reads, which decides how a refusal is reported.
+#[derive(Debug, Clone, Copy)]
+enum Owner {
+    /// The value of `tag`, in the entry at offset `at`.
+    Entry { tag: Tag, at: u32 },
+    /// The IFD1 JPEG thumbnail.
+    Thumbnail,
 }
 
 /// The SubIFD numbers handed out, in visit order, and where each hangs.
@@ -86,7 +92,7 @@ impl SubIfdSlots {
 struct LayoutTracker {
     /// The block's length, as a TIFF offset (saturated at `u32::MAX`).
     len: u32,
-    free: Vec<core::ops::Range<u32>>,
+    free: Vec<Range<u32>>,
     /// Each IFD's first out-of-line MakerNote: `(offset, length)`.
     maker_note_candidates: BTreeMap<IfdKind, (u32, u32)>,
     offset_schema: Option<i32>,
@@ -105,9 +111,11 @@ impl LayoutTracker {
         }
     }
 
-    /// Records a source range the model fully accounts for.
-    fn account(&mut self, start: u32, len: u32) {
-        let end = start.saturating_add(len);
+    /// Records a source range the model fully accounts for. Its ends are
+    /// saturated at `u32::MAX`, as TIFF offsets.
+    fn account(&mut self, span: Range<u64>) {
+        let clamp = |at: u64| u32::try_from(at).unwrap_or(u32::MAX);
+        let (start, end) = (clamp(span.start), clamp(span.end));
         if start < end && end <= self.len {
             self.free.push(start..end);
         }
@@ -139,7 +147,7 @@ impl LayoutTracker {
     fn choose_maker_note(
         candidates: &BTreeMap<IfdKind, (u32, u32)>,
         ifds: &BTreeMap<IfdKind, Ifd>,
-    ) -> Option<(IfdKind, core::ops::Range<u32>)> {
+    ) -> Option<(IfdKind, Range<u32>)> {
         let order = |kind: &IfdKind| {
             let inner = match *kind {
                 IfdKind::Chain(n) | IfdKind::SubIfd(n) => n,
@@ -164,7 +172,10 @@ pub(super) struct Walker<'a, 'o> {
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
     stack: Vec<Task>,
-    budget: Budget,
+    /// The allocation budget: how many bytes the walk may decode.
+    budget: usize,
+    /// How many bytes the walk has decoded, as charged against the budget.
+    allocated: usize,
     /// Set once a limit stops the walk: the allocation budget runs out, or
     /// the IFD count reaches its limit.
     stopped: bool,
@@ -182,21 +193,13 @@ impl<'a, 'o> Walker<'a, 'o> {
             visited: BTreeMap::new(),
             ifds: BTreeMap::new(),
             stack: Vec::new(),
-            budget: Budget {
-                limit: options.limits.alloc_budget(reader.len()),
-                used: 0,
-            },
+            budget: options.limits.alloc_budget(reader.len()),
+            allocated: 0,
             stopped: false,
             sub_ifds: SubIfdSlots::default(),
             thumbnail: None,
             layout: LayoutTracker::new(reader.len()),
         }
-    }
-
-    /// Whether `len` bytes at `at` lie within the block.
-    fn in_bounds(&self, at: u32, len: u32) -> bool {
-        u64::from(at).saturating_add(u64::from(len))
-            <= u64::try_from(self.reader.len()).unwrap_or(u64::MAX)
     }
 
     pub(super) fn run(mut self, ifd0: u32) -> (Exif, Diagnostics) {
@@ -218,7 +221,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         // what the model references.
         let count = self.ifds.values().map(Ifd::reference_count).sum::<usize>();
         let track = self.charge(
-            count.saturating_mul(core::mem::size_of::<core::ops::Range<u32>>()),
+            count.saturating_mul(core::mem::size_of::<Range<u32>>()),
             IfdKind::Primary,
         );
         let len = self.layout.len;
@@ -299,10 +302,18 @@ impl<'a, 'o> Walker<'a, 'o> {
         self.report(Diagnostic::new(kind).in_ifd(ifd).at(at));
     }
 
+    /// Reports `kind` for `tag` in IFD `ifd`, at offset `at` if one is given.
+    fn report_tag(&mut self, kind: DiagnosticKind, ifd: IfdKind, tag: Tag, at: Option<u64>) {
+        let mut diagnostic = Diagnostic::new(kind).in_ifd(ifd).for_tag(tag);
+        diagnostic.offset = at;
+        self.report(diagnostic);
+    }
+
     /// Charges `bytes` against the allocation budget. Once the budget is
     /// exhausted the walk stops.
     fn charge(&mut self, bytes: usize, kind: IfdKind) -> bool {
-        if self.budget.charge(bytes) {
+        self.allocated = self.allocated.saturating_add(bytes);
+        if self.allocated <= self.budget {
             return true;
         }
         if !self.stopped {
@@ -391,10 +402,9 @@ impl<'a, 'o> Walker<'a, 'o> {
             return None;
         };
         self.visited.insert(offset, kind);
-        let table = 2u32
-            .saturating_add(12u32.saturating_mul(u32::from(raw.len())))
-            .saturating_add(4);
-        self.layout.account(offset, table);
+        let table = table_len(u64::from(raw.len()));
+        self.layout
+            .account(u64::from(offset)..u64::from(offset) + table);
         if raw.is_truncated() {
             self.report_at(DiagnosticKind::Truncated, kind, offset);
         }
@@ -448,14 +458,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
             unsorted |= previous.is_some_and(|p| p > entry.tag);
             previous = Some(entry.tag);
-            let before = self.diagnostics.len();
-            self.entry(ifd, &mut thumbnail, entry, depth);
-            if self
-                .diagnostics
-                .since(before)
-                .iter()
-                .any(|d| d.kind.is_bad_entry())
-            {
+            if self.entry(ifd, &mut thumbnail, entry, depth) {
                 bad_entries = bad_entries.saturating_add(1);
             }
             // **quirk** (as ExifTool): this many bad entries means the rest
@@ -482,27 +485,31 @@ impl<'a, 'o> Walker<'a, 'o> {
     }
 
     /// Handles one raw entry: follows pointers, sets aside thumbnail
-    /// references, and decodes and checks everything else.
+    /// references, and decodes and checks everything else. Returns whether
+    /// the entry is bad: its type is unknown, its value cannot be read, or
+    /// its pointer is invalid.
     fn entry(
         &mut self,
         ifd: &mut Ifd,
         thumbnail: &mut ThumbnailRefs,
         raw: RawEntry<'a>,
         depth: u8,
-    ) {
+    ) -> bool {
         let kind = ifd.kind;
         let tag = Tag::new(ifd.namespace(), raw.tag);
 
         if let Some(info) = tag.info()
             && let Role::Pointer(target) = info.role()
         {
-            self.pointer(kind, tag, raw, target, depth);
-            return;
+            return self.pointer(kind, tag, raw, target, depth);
         }
 
-        let Some(value) = self.decode(kind, tag, raw) else {
-            return;
+        let (value, span) = match self.decode(kind, tag, raw) {
+            Ok(decoded) => decoded,
+            Err(unread) => return matches!(unread, Unread::Bad),
         };
+        // Only a value of an unknown type has no span.
+        let bad = span.is_none();
 
         if kind == IfdKind::Thumbnail && self.options.load_thumbnail {
             let slot = match tag {
@@ -514,16 +521,12 @@ impl<'a, 'o> Walker<'a, 'o> {
                 // As for any repeated tag, the first is used and the others
                 // are kept as duplicates.
                 if slot.is_some() {
-                    self.report(
-                        Diagnostic::new(DiagnosticKind::DuplicateTag)
-                            .in_ifd(kind)
-                            .for_tag(tag),
-                    );
+                    self.report_tag(DiagnosticKind::DuplicateTag, kind, tag, None);
                     ifd.duplicates.push(Entry::new(tag, value));
                 } else {
                     *slot = Some((u32::from_value(&value).ok(), Entry::new(tag, value)));
                 }
-                return;
+                return bad;
             }
         }
         // OffsetSchema is layout (how far the MakerNote moved), kept apart
@@ -536,15 +539,16 @@ impl<'a, 'o> Walker<'a, 'o> {
                 Ok(schema) => self.layout.offset_schema = Some(schema),
                 Err(_) => self.check(kind, tag, &value, raw.count),
             }
-            return;
+            return bad;
         }
         // Each IFD's first out-of-line MakerNote (the one a duplicate check
         // keeps) is a candidate; `choose_maker_note` picks one after the walk.
         if tag == Tag::MAKER_NOTE
             && !ifd.entries.iter().any(|e| e.tag == Tag::MAKER_NOTE)
-            && let Ok(len) = raw.byte_len()
+            && let Some(span) = &span
+            && let Ok(at) = u32::try_from(span.start)
+            && let Ok(len) = u32::try_from(span.end - span.start)
             && len > 4
-            && let Ok(at) = raw.data_offset()
         {
             self.layout
                 .maker_note_candidates
@@ -553,77 +557,101 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.check(kind, tag, &value, raw.count);
         let mut entry = Entry::new(tag, value);
-        let len = raw.byte_len().ok();
-        let start = raw.data_offset().ok();
         // In 64 bits: a value may end past 4 GiB in a large TIFF file.
-        entry.at = start
-            .zip(len)
-            .map(|(start, len)| u64::from(start)..u64::from(start) + u64::from(len));
+        entry.at = span;
         ifd.entries.push(entry);
+        bad
     }
 
-    /// Decodes an entry's value, reporting why when it cannot.
-    fn decode(&mut self, kind: IfdKind, tag: Tag, raw: RawEntry<'a>) -> Option<Value> {
+    /// Decodes an entry's value, reporting why when it cannot. Returns the
+    /// value and the range it was read from; a value of an unknown type is
+    /// kept undecoded, with no range, and reported.
+    fn decode(
+        &mut self,
+        kind: IfdKind,
+        tag: Tag,
+        raw: RawEntry<'a>,
+    ) -> Result<(Value, Option<Range<u64>>), Unread> {
+        let at = u64::from(raw.offset());
         let Some(ty) = raw.ty() else {
-            self.report(
-                Diagnostic::new(DiagnosticKind::UnknownType(raw.type_id))
-                    .in_ifd(kind)
-                    .for_tag(tag)
-                    .at(raw.offset()),
-            );
-            return Some(Value::Unknown {
+            let unknown = DiagnosticKind::UnknownType(raw.type_id);
+            self.report_tag(unknown, kind, tag, Some(at));
+            let value = Value::Unknown {
                 type_id: raw.type_id,
                 count: raw.count,
                 field: raw.field,
-            });
+            };
+            return Ok((value, None));
         };
-        // Bounds and budget come first: from a stream, the bytes are only
-        // read once they are known to fit.
-        if let (Ok(len), Ok(at)) = (raw.byte_len(), raw.data_offset())
-            && self.in_bounds(at, len)
-        {
+        let Ok(span) = raw.span() else {
+            self.report_tag(DiagnosticKind::ValueTooLarge, kind, tag, Some(at));
+            return Err(Unread::Bad);
+        };
+        let owner = Owner::Entry {
+            tag,
+            at: raw.offset(),
+        };
+        let data = self.admit(kind, span.clone(), owner)?;
+        let value = Value::decode(ty, data, self.reader.byte_order());
+        Ok((value, Some(span)))
+    }
+
+    /// Reads the bytes in `span` for `owner`, in IFD `kind`, once they are
+    /// known to fit: inside the block, within the metadata cap and within
+    /// the allocation budget, in that order, so a stream reads only what
+    /// fits. Every refusal is reported.
+    fn admit(
+        &mut self,
+        kind: IfdKind,
+        span: Range<u64>,
+        owner: Owner,
+    ) -> Result<Cow<'a, [u8]>, Unread> {
+        if self.reader.contains(&span) {
+            let len = span.end - span.start;
             // One value is never bigger than a metadata block may be, however
             // large the file (and so the budget) is.
             let size = usize::try_from(len).unwrap_or(usize::MAX);
             if size > self.options.limits.max_metadata {
-                self.report(
-                    Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Metadata))
-                        .in_ifd(kind)
-                        .for_tag(tag)
-                        .at(raw.offset()),
-                );
-                return None;
+                let limit = DiagnosticKind::LimitExceeded(Limit::Metadata);
+                match owner {
+                    Owner::Entry { tag, at } => {
+                        self.report_tag(limit, kind, tag, Some(u64::from(at)));
+                    }
+                    Owner::Thumbnail => {
+                        self.report(Diagnostic::new(limit).in_ifd(kind).at(span.start));
+                    }
+                }
+                return Err(Unread::Limit);
             }
             // Out-of-line value data is rewritten from the model, so its
-            // source range may be reused. The MakerNote is the exception.
-            if tag != Tag::MAKER_NOTE && len > 4 {
-                self.layout.account(at, len);
+            // source range may be reused. The MakerNote is the exception, and
+            // the thumbnail is accounted for once it is read.
+            if let Owner::Entry { tag, .. } = owner
+                && tag != Tag::MAKER_NOTE
+                && len > 4
+            {
+                self.layout.account(span.clone());
             }
             if !self.charge(size, kind) {
-                return None;
+                return Err(Unread::Limit);
+            }
+            if let Some(data) = self.reader.get(span.clone()) {
+                return Ok(data);
             }
         }
-        match raw.data() {
-            Ok(data) => Some(Value::decode(ty, &data, self.reader.byte_order())),
-            Err(DataError::OutOfBounds { offset }) => {
-                self.report(
-                    Diagnostic::new(DiagnosticKind::OutOfBounds)
-                        .in_ifd(kind)
-                        .for_tag(tag)
-                        .at(offset),
-                );
-                None
+        match owner {
+            Owner::Entry { tag, .. } => {
+                self.report_tag(DiagnosticKind::OutOfBounds, kind, tag, Some(span.start));
             }
-            Err(DataError::TooLarge | DataError::UnknownType(_)) => {
+            Owner::Thumbnail => {
                 self.report(
-                    Diagnostic::new(DiagnosticKind::ValueTooLarge)
+                    Diagnostic::new(DiagnosticKind::InvalidThumbnail)
                         .in_ifd(kind)
-                        .for_tag(tag)
-                        .at(raw.offset()),
+                        .at(span.start),
                 );
-                None
             }
         }
+        Err(Unread::Bad)
     }
 
     /// Reports spec deviations of a decoded value. The value is kept as is.
@@ -661,24 +689,27 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
     }
 
-    /// Follows a pointer tag. Pointers are structure, not entries.
-    fn pointer(&mut self, kind: IfdKind, tag: Tag, raw: RawEntry<'a>, target: IfdKind, depth: u8) {
-        let invalid = |at| {
-            Diagnostic::new(DiagnosticKind::InvalidPointer)
-                .in_ifd(kind)
-                .for_tag(tag)
-                .at(at)
+    /// Follows a pointer tag. Pointers are structure, not entries. Returns
+    /// whether the entry is bad, as [`Walker::entry`] does.
+    fn pointer(
+        &mut self,
+        kind: IfdKind,
+        tag: Tag,
+        raw: RawEntry<'a>,
+        target: IfdKind,
+        depth: u8,
+    ) -> bool {
+        let value = match self.decode(kind, tag, raw) {
+            Ok((value, _)) => value,
+            Err(unread) => return matches!(unread, Unread::Bad),
         };
-        let Some(value) = self.decode(kind, tag, raw) else {
-            return;
-        };
-        // **quirk:** some writers store pointers as SHORT.
-        let offsets: Vec<u32> = match Vec::<u32>::from_value(&value) {
-            Ok(offsets) if !offsets.is_empty() => offsets,
-            _ => {
-                self.report(invalid(raw.offset()));
-                return;
-            }
+        // **quirk:** some writers store pointers as SHORT. The offsets are
+        // read in place, never widened into a list of their own.
+        let count = value.count();
+        let Some(mut offsets) = value.unsigned_iter().filter(|_| count > 0) else {
+            let at = Some(u64::from(raw.offset()));
+            self.report_tag(DiagnosticKind::InvalidPointer, kind, tag, at);
+            return true;
         };
         let depth = depth.saturating_add(1);
         if let IfdKind::SubIfd(_) = target {
@@ -686,14 +717,11 @@ impl<'a, 'o> Walker<'a, 'o> {
             // tags into one, which must read back with the same children.
             let existing = self.sub_ifds.count(kind);
             let max = usize::from(self.options.limits.max_sub_ifds).saturating_sub(existing);
-            if offsets.len() > max {
-                self.report(
-                    Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::SubIfds))
-                        .in_ifd(kind)
-                        .for_tag(tag),
-                );
+            if count > max {
+                let limit = DiagnosticKind::LimitExceeded(Limit::SubIfds);
+                self.report_tag(limit, kind, tag, None);
             }
-            for offset in offsets.into_iter().take(max) {
+            for offset in offsets.take(max) {
                 let Some(number) = self.sub_ifds.assign(kind) else {
                     break;
                 };
@@ -705,14 +733,11 @@ impl<'a, 'o> Walker<'a, 'o> {
                 });
             }
         } else {
-            if offsets.len() != 1 {
-                self.report(
-                    Diagnostic::new(DiagnosticKind::CountMismatch { found: raw.count })
-                        .in_ifd(kind)
-                        .for_tag(tag),
-                );
+            if count != 1 {
+                let mismatch = DiagnosticKind::CountMismatch { found: raw.count };
+                self.report_tag(mismatch, kind, tag, None);
             }
-            if let Some(&offset) = offsets.first() {
+            if let Some(offset) = offsets.next() {
                 // Exif, GPS and Interop IFDs have one canonical parent, which
                 // the writer uses; a pointer found elsewhere (a quirk) does
                 // not change that. Only SubIFDs hang off different IFDs.
@@ -724,6 +749,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 });
             }
         }
+        false
     }
 
     /// Extracts the IFD1 JPEG thumbnail. If it cannot be extracted, the
@@ -749,26 +775,14 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// if not, the reference tags are kept, and why is reported (or was,
     /// for a budget already exhausted).
     fn extract_thumbnail(&mut self, kind: IfdKind, at: u32, len: u32) -> bool {
-        // Bounds and budget first, so a stream reads only what fits.
-        let in_bounds = self.in_bounds(at, len);
-        let size = usize::try_from(len).unwrap_or(usize::MAX);
-        if in_bounds && size > self.options.limits.max_metadata {
-            // Bigger than any metadata block may be: keep the references.
-            self.report_at(DiagnosticKind::LimitExceeded(Limit::Metadata), kind, at);
+        let span = u64::from(at)..u64::from(at) + u64::from(len);
+        let Ok(bytes) = self.admit(kind, span.clone(), Owner::Thumbnail) else {
             return false;
-        }
-        if in_bounds && !self.charge(size, kind) {
-            // Out of budget (already reported): keep the references.
-            return false;
-        }
-        if in_bounds && let Some(bytes) = self.reader.bytes(at, len) {
-            self.thumbnail = Some(bytes.into_owned());
-            self.layout.thumbnail_at = Some(at);
-            self.layout.account(at, len);
-            return true;
-        }
-        self.report_at(DiagnosticKind::InvalidThumbnail, kind, at);
-        false
+        };
+        self.thumbnail = Some(bytes.into_owned());
+        self.layout.thumbnail_at = Some(at);
+        self.layout.account(span);
+        true
     }
 }
 

@@ -5,8 +5,14 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::dispatch::dispatch;
-use super::{Format, Input, Pieces, Slice};
+#[cfg(feature = "container")]
+use super::dispatch::Container;
+#[cfg(feature = "std")]
+use super::dispatch::rewrite_stream;
+use super::dispatch::{Op, dispatch, rewrite};
+use super::{Format, Input, Slice};
+#[cfg(feature = "container")]
+use super::{InputExt, Pieces};
 use crate::error::Result;
 
 /// One metadata block in a file: what it holds, and the bytes it occupies.
@@ -184,7 +190,7 @@ pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
 /// As [`blocks`], plus [`Error::Io`](crate::Error::Io).
 #[cfg(feature = "std")]
 pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Block>> {
-    blocks_in(&mut super::Stream(reader))
+    blocks_in(&mut super::Stream::new(reader))
 }
 
 /// [`blocks`] over any [`Input`].
@@ -259,11 +265,9 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// and the errors of reading and writing a TIFF file's metadata.
 pub fn retain_blocks(
     data: &[u8],
-    keep: impl FnMut(&Block) -> bool,
+    mut keep: impl FnMut(&Block) -> bool,
 ) -> Result<(Vec<u8>, Vec<Block>)> {
-    let mut input = Slice(data);
-    let (removed, pieces) = plan_strip(&mut input, keep)?;
-    Ok((pieces.to_vec(&mut input)?, removed))
+    rewrite(data, Op::Retain(&mut keep))
 }
 
 /// Removes every metadata block that `keep` rejects, between two streams.
@@ -285,29 +289,27 @@ pub fn retain_blocks(
 #[cfg(feature = "std")]
 pub fn retain_blocks_stream<R, W>(
     src: R,
-    mut dst: W,
-    keep: impl FnMut(&Block) -> bool,
+    dst: W,
+    mut keep: impl FnMut(&Block) -> bool,
 ) -> Result<Vec<Block>>
 where
     R: std::io::Read + std::io::Seek,
     W: std::io::Write,
 {
-    let mut input = super::Stream(src);
-    let (removed, pieces) = plan_strip(&mut input, keep)?;
-    pieces.emit(&mut input, &mut |bytes| Ok(dst.write_all(bytes)?))?;
-    Ok(removed)
+    rewrite_stream(src, dst, Op::Retain(&mut keep))
 }
 
-/// The blocks a strip with `keep` removes, and the pieces of the new file.
-/// `keep` sees every block, in order. A JFIF thumbnail goes with its JFIF
-/// segment, whatever `keep` says, and so do a JPEG's MPF segments when the
-/// trailer holding their images goes. A file with nothing to remove is copied as it
-/// is.
-fn plan_strip(
-    input: &mut impl Input,
-    mut keep: impl FnMut(&Block) -> bool,
-) -> Result<(Vec<Block>, Pieces)> {
-    let listed = blocks_in(input)?;
+/// The pieces of the file `container` holds stripped with `keep`, and the
+/// blocks removed. `keep` sees every block, in order. A JFIF thumbnail goes
+/// with its JFIF segment, whatever `keep` says, and so do a JPEG's MPF
+/// segments when the trailer holding their images goes. A file with nothing
+/// to remove is copied as it is.
+#[cfg(feature = "container")]
+pub(super) fn strip<'a, I: Input + 'a>(
+    container: &mut impl Container<'a, I>,
+    keep: &mut dyn FnMut(&Block) -> bool,
+) -> Result<(Pieces, Vec<Block>)> {
+    let listed = container.blocks()?;
     let mut gone = Vec::with_capacity(listed.len());
     // A JFIF thumbnail lies inside its JFIF segment and goes with it. That
     // is the only block that is part of another: two TIFF values that
@@ -332,48 +334,12 @@ fn plan_strip(
         .filter(|(block, gone)| *gone || (trailer_gone && block.kind == BlockKind::Mpf))
         .map(|(block, _)| block.clone())
         .collect();
-    let format = Format::of(input)?;
-    let len = input.len()?.unwrap_or(0);
     if removed.is_empty() {
         let mut pieces = Pieces::default();
-        pieces.copy(0..len);
-        return Ok((removed, pieces));
+        pieces.copy(0..container.input().known_len()?);
+        return Ok((pieces, removed));
     }
-    let pieces = dispatch!(format, input, c => c.remove_blocks(&listed, &removed))?;
-    Ok((removed, pieces))
-}
-
-#[cfg(feature = "container")]
-impl Pieces {
-    /// The pieces of a `len`-byte JPEG or PNG file without the `removed`
-    /// blocks. `replace` lists ranges, in file order and overlapping no
-    /// removed block, written by the pieces given instead: a JPEG's MPF
-    /// segments patched for what the cut moves, and its JFIF segments that
-    /// lose only their thumbnail, kept as their bare header.
-    pub(crate) fn cut(removed: &[Block], len: u64, replace: Vec<(Range<u64>, Pieces)>) -> Pieces {
-        let mut out = Pieces::default();
-        let mut copied_to = 0u64;
-        let mut replace = replace.into_iter().peekable();
-        let mut put = |out: &mut Pieces, copied_to: &mut u64, before: u64| {
-            while let Some((range, piece)) = replace.next_if(|(range, _)| range.start < before) {
-                out.copy(*copied_to..range.start);
-                out.extend(piece);
-                *copied_to = range.end;
-            }
-        };
-        for block in removed {
-            put(&mut out, &mut copied_to, block.range.start);
-            // Already cut, as part of the block it lies in.
-            if block.range.end <= copied_to {
-                continue;
-            }
-            out.copy(copied_to..block.range.start);
-            copied_to = block.range.end;
-        }
-        put(&mut out, &mut copied_to, u64::MAX);
-        out.copy(copied_to..len);
-        out
-    }
+    Ok((container.remove_blocks(&listed, &removed)?, removed))
 }
 
 /// Helpers for the format modules' tests of [`blocks`] and [`retain_blocks`].

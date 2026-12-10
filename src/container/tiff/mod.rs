@@ -2,22 +2,22 @@
 //! data lives in, so the Exif data is not a block but most of the tags.
 //!
 //! Reading, writing and stripping go through the model: the IFDs and values
-//! are read on demand through a page cache ([`Paged`]), and the image data
-//! (strips and tiles) is copied through by range, never held.
+//! of a stream are read on demand through a page cache ([`View::with`]), and
+//! the image data (strips and tiles) is copied through by range, never held.
 
 use alloc::vec::Vec;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::{Block, Encoding, Format, Input, Located, Pieces};
+use super::{Block, Encoding, Format, Input, Located, Pieces, Slice};
 use crate::ExifWriter;
 use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::read::ImageDataScan;
-use crate::tag::Tag;
-use crate::tiff::{Header, Paged, RawIfd, View};
+use crate::tag::{Namespace, Tag};
+use crate::tiff::{Header, RawIfd, View};
 
 mod blocks;
 mod strip;
@@ -38,17 +38,13 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
 
     /// The whole file is the TIFF block.
     fn locate(&mut self, _: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
-        let len = self.input.len()?.ok_or(Error::Unsupported {
-            what: "TIFF stream of unknown length",
-        })?;
+        let len = self.input.known_len()?;
         Ok(Located::new(Format::Tiff, Some(0..len), Encoding::Raw))
     }
 
     /// Removing a TIFF file's Exif would remove its structure.
-    fn plan(&mut self, _: Option<&[u8]>) -> Result<Pieces> {
-        Err(Error::Unsupported {
-            what: "removing Exif from a TIFF file (its metadata is the file's structure)",
-        })
+    fn splice(&mut self, _: Option<Vec<u8>>) -> Result<Pieces> {
+        Err(cannot_remove_exif())
     }
 
     /// The file is rewritten through the model, with itself as the source:
@@ -59,27 +55,21 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         let magic = self.magic()?;
         // Checked on what the rewrite copies from: the caller's source, or
         // the file itself.
-        if let Some(source) = options.source {
-            addressable(u64::try_from(source.len()).unwrap_or(u64::MAX))?;
-            let header = Header::parse(source.get(..8).unwrap_or_default())?;
-            check_own_file(
-                View::new(source, header.byte_order),
-                header.ifd0_offset,
-                exif,
-                &options.limits,
-            )?;
-            return exif
-                .tiff_pieces(options, &source, magic)
-                .map(Pieces::reading_source);
-        }
-        let len = self.input.known_len()?;
+        let mut source = options.source.map(Slice);
+        let input: &mut dyn Input = match &mut source {
+            Some(source) => source,
+            None => self.input,
+        };
+        let len = input.known_len()?;
         addressable(len)?;
-        Paged::with(self.input, len, |paged| {
-            let header = Header::parse(&paged.header()?)?;
-            let view = View::paged(paged, header.byte_order);
+        View::with(input, len, |view, header| {
             check_own_file(view, header.ifd0_offset, exif, &options.limits)?;
-            exif.tiff_pieces(options, paged, magic)
+            exif.tiff_pieces(options, &view, magic)
         })
+    }
+
+    fn writes_from_source(&self) -> bool {
+        true
     }
 
     fn blocks(&mut self) -> Result<Vec<Block>> {
@@ -93,12 +83,10 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
     fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
         addressable(len)?;
-        Paged::with(self.input, len, |paged| {
-            let header = Header::parse(&paged.header()?)?;
-            let reader = View::paged(paged, header.byte_order);
-            strip::stripped(reader, header.ifd0_offset, listed, removed)?.tiff_pieces(
+        View::with(self.input, len, |view, header| {
+            strip::stripped(view, header.ifd0_offset, listed, removed)?.tiff_pieces(
                 &ExifWriter::new(),
-                paged,
+                &view,
                 header.magic,
             )
         })
@@ -145,32 +133,33 @@ impl<I: Input> Tiff<'_, I> {
     /// tag, or its header or IFD0 is malformed; an I/O error fails.
     fn tag(&mut self, tag: u16) -> Result<Option<Payload>> {
         let len = self.input.known_len()?;
-        Paged::with(self.input, len, |paged| {
-            let header = match paged.header() {
-                Ok(header) => header,
-                Err(Error::InvalidHeader) => return Ok(None),
-                Err(err) => return Err(err),
-            };
+        let found = View::with(self.input, len, |view, header| {
             Ok((|| {
-                let header = Header::parse(&header).ok()?;
-                let reader = View::paged(paged, header.byte_order);
-                let entry = RawIfd::parse(reader, header.ifd0_offset)?
+                let entry = RawIfd::parse(view, header.ifd0_offset)?
                     .entries()
                     .find(|e| e.tag == tag)?;
-                let start = u64::from(entry.data_offset().ok()?);
-                let end = start.checked_add(u64::from(entry.byte_len().ok()?))?;
-                (end <= len).then_some(Payload::plain(start..end))
+                let span = entry.span().ok()?;
+                (span.end <= len).then_some(Payload::plain(span))
             })())
-        })
+        });
+        match found {
+            Err(Error::InvalidHeader) => Ok(None),
+            found => found,
+        }
     }
 }
 
-/// Photoshop image resources in IFD0, which the tag table does not list.
-const PHOTOSHOP: u16 = 0x8649;
+/// The error for removing a TIFF file's Exif, which would remove its
+/// structure.
+const fn cannot_remove_exif() -> Error {
+    Error::Unsupported {
+        what: "removing Exif from a TIFF file (its metadata is the file's structure)",
+    }
+}
 
 /// Whether `tag` is IFD0's pointer to the Exif or the GPS IFD.
-const fn is_exif_or_gps_pointer(tag: u16) -> bool {
-    tag == Tag::EXIF_IFD_POINTER.id() || tag == Tag::GPS_INFO_IFD_POINTER.id()
+const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
+    matches!(tag, Tag::EXIF_IFD_POINTER | Tag::GPS_INFO_IFD_POINTER)
 }
 
 /// Makes sure `exif` was read from the file it is written into: the rewrite
@@ -195,7 +184,6 @@ const fn is_exif_or_gps_pointer(tag: u16) -> bool {
 fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits) -> Result<()> {
     use crate::diagnostic::Limit;
     use crate::ifd::{Ifd, IfdKind};
-    use crate::tag::Namespace;
     use crate::value::Value;
 
     // The file's references in the IFD at `offset`, sorted by tag; the first
@@ -217,8 +205,10 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
             {
                 return Err(Error::LimitExceeded(Limit::Metadata));
             }
-            if let (Some(ty), Ok(data)) = (entry.ty(), entry.data()) {
-                refs.push((entry.tag, Value::decode(ty, &data, view.byte_order())));
+            if let (Some(ty), Ok(span)) = (entry.ty(), entry.span())
+                && let Some(data) = view.get(span)
+            {
+                refs.push((entry.tag, Value::decode(ty, data, view.byte_order())));
             }
         }
         refs.sort_by_key(|(tag, _)| *tag);

@@ -87,6 +87,10 @@ required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
 name = "exiftool"
 required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
 
+[[test]]
+name = "values"
+required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]
+
 [dev-dependencies]
 # Error handling in the examples.
 anyhow = "1.0"
