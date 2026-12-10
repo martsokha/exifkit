@@ -5,12 +5,13 @@
 //! and SubIFDs. [`IfdKind`] names each, and each holds [`Entry`]s sorted by
 //! tag id.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::tag::{Namespace, Role, Tag};
-use crate::value::{Copyright, Flash, FromValue, Strings, Value, write_text};
+use crate::value::{Flash, FromValue, Strings, Value, write_text};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -179,26 +180,26 @@ impl fmt::Display for DisplayValue<'_> {
 }
 
 /// Writes a `Copyright` value as its photographer and editor parts:
-/// `Jane Roe`, `editor: Ann Lee`, or `Jane Roe; editor: Ann Lee`. The
-/// spec's single space for an absent photographer is not shown. Any
-/// strings after the editor's follow, separated by `, `, so none is
-/// hidden.
+/// `Jane Roe`, `editor: Ann Lee`, or `Jane Roe; editor: Ann Lee`. An empty
+/// part is not shown, nor a photographer that is the single space the spec
+/// writes for an absent one. The parts are shown as stored, not trimmed,
+/// and any strings after the editor's follow, separated by `, `, so nothing
+/// is hidden.
 fn write_copyright(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    let Copyright {
-        photographer,
-        editor,
-    } = Copyright::parse(bytes);
+    let mut parts = bytes.splitn(3, |&b| b == 0);
+    let photographer = parts.next().filter(|p| !p.is_empty() && *p != b" ");
+    let editor = parts.next().filter(|e| !e.is_empty());
+    let rest = parts.next().unwrap_or_default();
     let mut first = true;
-    if let Some(photographer) = &photographer {
-        write_text(f, photographer)?;
+    if let Some(photographer) = photographer {
+        write_text(f, &String::from_utf8_lossy(photographer))?;
         first = false;
     }
-    if let Some(editor) = &editor {
+    if let Some(editor) = editor {
         f.write_str(if first { "editor: " } else { "; editor: " })?;
-        write_text(f, editor)?;
+        write_text(f, &String::from_utf8_lossy(editor))?;
         first = false;
     }
-    let rest = bytes.splitn(3, |&b| b == 0).nth(2).unwrap_or_default();
     for string in Strings::new(rest) {
         if !first {
             f.write_str(", ")?;

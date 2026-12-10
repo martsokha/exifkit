@@ -164,6 +164,10 @@ fn display_names_copyright_parts() {
     // Nothing after the editor is hidden.
     assert_eq!(shown(b"A\0B\0C\0\0D"), "A; editor: B, C, D");
     assert_eq!(shown(b"A\0B\x1b\0"), "A; editor: B\\u{1b}");
+    // Parts are shown as stored, not trimmed.
+    assert_eq!(shown(b"\tJane\n\0Ann\t\0"), "\\tJane\\n; editor: Ann\\t");
+    assert_eq!(shown(b"\t\0Ann\0"), "\\t; editor: Ann");
+    assert_eq!(shown(b"  \0Ann\0"), "  ; editor: Ann");
 }
 
 #[test]
