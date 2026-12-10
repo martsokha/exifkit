@@ -118,6 +118,19 @@ mod locate {
     }
 
     #[test]
+    fn a_chunk_header_past_the_riff_payload_is_no_chunk() {
+        // The RIFF payload ends at 16, inside the `XMP ` header the file
+        // goes on to hold.
+        let data = b"RIFF\x08\0\0\0WEBPXMP \0\0\0\0";
+        assert_eq!(crate::container::xmp(data).unwrap(), None);
+        assert_eq!(crate::container::icc_profile(data).unwrap(), None);
+        assert_eq!(
+            find(data).1.listed(),
+            [(DiagnosticKind::TruncatedContainer, Some(12))]
+        );
+    }
+
+    #[test]
     fn huge_chunk_length_terminates() {
         let mut data = webp(&[chunk(b"VP8 ", &[0; 4])]);
         data[16..20].copy_from_slice(&u32::MAX.to_le_bytes());

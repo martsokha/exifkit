@@ -88,7 +88,10 @@ impl Chunks {
         if self.cut.is_some() || at >= self.end {
             return Ok(None);
         }
-        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = input.array::<8>(at)? else {
+        // A header must fit before the RIFF payload ends, not only the file.
+        let fits = at.checked_add(8).is_some_and(|header| header <= self.end);
+        let header = if fits { input.array::<8>(at)? } else { None };
+        let Some([f0, f1, f2, f3, l0, l1, l2, l3]) = header else {
             self.cut = Some(at);
             return Ok(None);
         };

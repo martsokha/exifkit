@@ -106,7 +106,7 @@ impl Payload {
     }
 }
 
-#[cfg(any(feature = "inflate", feature = "png-legacy"))]
+#[cfg(all(feature = "png", feature = "inflate"))]
 fn read(input: &mut impl Input, range: Range<u64>, max: usize) -> Result<Cow<'_, [u8]>> {
     check_metadata_len(range.end.saturating_sub(range.start), max)?;
     input.bytes(range)

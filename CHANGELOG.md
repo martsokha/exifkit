@@ -47,15 +47,18 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   WebP or JPEG XL payload any of them is reported, as those formats have
   none. One rule tells TIFF, ORF and RW2 headers apart everywhere: ORF
   `IIRS` and RW2 only little-endian, as cameras write them.
-- A file cut short is read as far as it goes in every format, a JPEG XL
-  `Exif` box included, and the truncation is reported once. A cut `brob` box
+- A JPEG, PNG, WebP or JPEG XL file cut short is read as far as it goes, a
+  JPEG XL `Exif` box included, and the truncation is reported once; in a
+  TIFF, each value past the end is dropped and reported as `OutOfBounds`. A
+  cut `brob` box
   cannot be decompressed, so it is reported as truncated and the file has no
   Exif (or XMP, for one holding XMP); in strict mode the truncation fails the
   read.
 - Diagnostic offsets follow one rule, which `Diagnostic::offset` states: a
   container problem is at the start of the segment, chunk or box concerned
   (where the file ends, if it ends between two), a non-standard Exif header
-  where it starts. Diagnostics inside a decoded block (a `brob` box, a PNG
+  where it starts (a bare block's has none, as the block has no place in a
+  file). Diagnostics inside a decoded block (a `brob` box, a PNG
   raw profile) have no offset, as those bytes have no place in the file; a
   strict read failing on one reports the start of the box or chunk it was
   decoded from.
@@ -176,7 +179,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 #### Containers
 
 - `container::exif`, `xmp` and `icc_profile` return a file's Exif block, XMP
-  packet and ICC profile. All three read a truncated file as far as it goes.
+  packet and ICC profile. From a JPEG, PNG, WebP or JPEG XL file cut short
+  they read a payload as far as it goes (a cut `brob` box gives none); a
+  TIFF value cut short gives none.
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
   and `container::retain_blocks` removes every block a predicate does not keep.
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF

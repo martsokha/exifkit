@@ -110,6 +110,7 @@ fn a_bare_block_takes_every_exif_header_a_jpeg_does() {
 #[test]
 #[cfg(all(feature = "png-legacy", feature = "tiff"))]
 fn a_decoded_block_has_no_offsets() {
+    use alloc::vec::Vec;
     use core::fmt::Write;
 
     use crate::test_util::files::png::chunk;
