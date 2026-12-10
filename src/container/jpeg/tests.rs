@@ -427,12 +427,10 @@ mod splice {
             splice(&original, None).unwrap(),
             jpeg(&[jfif(), xmp.clone()])
         );
-        // Writing keeps a duplicate as it was: only the first is replaced.
+        // Writing replaces the first and removes the duplicate: a reader
+        // does not take it, so it would keep what the model no longer holds.
         let out = splice(&original, Some(EMPTY_TIFF_BE)).unwrap();
-        assert_eq!(
-            out,
-            jpeg(&[jfif(), exif(EMPTY_TIFF_BE), xmp, exif(EMPTY_TIFF_BE)])
-        );
+        assert_eq!(out, jpeg(&[jfif(), exif(EMPTY_TIFF_BE), xmp]));
     }
 
     /// SOI, `before`, a scan, `between`, a second scan, `after`, EOI and a
@@ -461,14 +459,10 @@ mod splice {
             splice(&original, None).unwrap(),
             progressive(&[jfif()], core::slice::from_ref(&dht), &[])
         );
-        // Writing replaces the first and keeps the later ones, as before the scan.
+        // Writing replaces the first and removes the later ones.
         assert_eq!(
             splice(&original, Some(EMPTY_TIFF_BE)).unwrap(),
-            progressive(
-                &[jfif(), exif(EMPTY_TIFF_BE)],
-                &[exif(EMPTY_TIFF_BE), dht],
-                &[exif(EMPTY_TIFF)]
-            )
+            progressive(&[jfif(), exif(EMPTY_TIFF_BE)], &[dht], &[])
         );
     }
 
@@ -1070,5 +1064,78 @@ mod blocks {
         assert_eq!(fields.len(), 64);
         let cut = segment(0xFE, b"a comment").len() as u32;
         assert!(fields.iter().all(|&(_, o)| o == 1000 - cut));
+    }
+
+    /// A JPEG with three Exif segments, each with its own Artist: two
+    /// before the scan, one after it.
+    fn three_exif() -> Vec<u8> {
+        let tiff = |artist: &str| {
+            let mut exif = crate::Exif::new();
+            exif.insert(crate::ifd::Entry::new(
+                crate::tag::Tag::ARTIST,
+                crate::value::Value::ascii(artist),
+            ))
+            .unwrap();
+            [
+                &b"Exif\0\0"[..],
+                &crate::ExifWriter::new().encode(&exif).unwrap(),
+            ]
+            .concat()
+        };
+        let mut data = vec![0xFF, 0xD8];
+        data.extend(segment(0xE1, &tiff("FIRSTARTIST")));
+        data.extend(segment(0xE1, &tiff("SECONDARTIST")));
+        data.extend_from_slice(SCAN);
+        data.extend(segment(0xE1, &tiff("AFTERSCAN")));
+        data.extend_from_slice(SCAN);
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        data
+    }
+
+    #[test]
+    fn only_the_exif_a_reader_takes_is_exif() {
+        use BlockKind::*;
+        let data = three_exif();
+        let found = blocks(&data).unwrap();
+        assert_eq!(kinds(&found), [Exif, DuplicateExif, DuplicateExif]);
+        // Keeping Exif keeps only what a reader reads.
+        let (out, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!(kinds(&removed), [DuplicateExif, DuplicateExif]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
+        assert!(crate::test_util::files::contains(&out, b"FIRSTARTIST"));
+        // A segment with an Exif header and no TIFF block is not Exif, to
+        // a reader or here: the next is the one read.
+        let mut empty = vec![0xFF, 0xD8];
+        empty.extend(segment(0xE1, b"Exif\0\0"));
+        empty.extend_from_slice(&data[2..]);
+        assert_eq!(
+            kinds(&blocks(&empty).unwrap()),
+            [JpegApp(1), Exif, DuplicateExif, DuplicateExif]
+        );
+    }
+
+    #[test]
+    fn writing_leaves_no_exif_the_model_never_held() {
+        // The repro of #33: removing a tag left it in the later segments.
+        let data = three_exif();
+        let (mut exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == crate::diagnostic::DiagnosticKind::DuplicateExif)
+        );
+        exif.remove(crate::tag::Tag::ARTIST);
+        for preserve in [true, false] {
+            let out = crate::ExifWriter::new()
+                .preserve_unreferenced(preserve)
+                .write(&exif, &data)
+                .unwrap();
+            for artist in [&b"FIRSTARTIST"[..], b"SECONDARTIST", b"AFTERSCAN"] {
+                assert!(!crate::test_util::files::contains(&out, artist));
+            }
+            assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
+            let (_, diagnostics) = crate::ExifReader::new().read(&out).unwrap();
+            assert!(diagnostics.is_empty());
+        }
     }
 }

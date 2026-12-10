@@ -396,6 +396,20 @@ mod locate {
 
     #[cfg(feature = "png-legacy")]
     #[test]
+    fn a_fallback_read_is_the_exif_block() {
+        // The named profile is malformed, so the APP1 one is read: it is
+        // the Exif block, the named one the duplicate.
+        let data = png(&[app1_profile(EMPTY_TIFF_BE, 0), bad_exif_profile()]);
+        let kinds: Vec<_> = crate::container::blocks(&data)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.kind)
+            .collect();
+        assert_eq!(kinds, [BlockKind::Exif, BlockKind::DuplicateExif]);
+    }
+
+    #[cfg(feature = "png-legacy")]
+    #[test]
     fn every_entry_point_reads_the_fallback_alike() {
         let app1 = app1_profile(EMPTY_TIFF_BE, 0);
         let data = png(&[app1.clone(), bad_exif_profile()]);
@@ -957,6 +971,25 @@ mod blocks {
         }
         out.extend_from_slice(b"trailing");
         out
+    }
+
+    #[test]
+    fn only_the_exif_a_reader_takes_is_exif() {
+        use BlockKind::*;
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, payload) in [
+            (b"IHDR", &[0u8; 13][..]),
+            (b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
+            (b"eXIf", b"MM\0*\0\0\0\x08\0\0\0\0\0\0"),
+            (b"IDAT", &[1, 2, 3]),
+            (b"IEND", &[]),
+        ] {
+            data.extend(chunk(kind, payload));
+        }
+        assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, DuplicateExif]);
+        let (out, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!(kinds(&removed), [DuplicateExif]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
     }
 
     #[test]

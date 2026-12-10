@@ -45,11 +45,11 @@ impl<I: Input> Jpeg<'_, I> {
         })
     }
 
-    /// Plans replacing the Exif APP1 segment of the file `layout` describes
-    /// with one holding `tiff`, inserting it after any JFIF/JFXX APP0
-    /// segments if there is none, or removing every Exif APP1 segment when
-    /// `tiff` is `None`, including those after the scan. An Exif block found
-    /// only after the scan is replaced by one in the usual place, before it.
+    /// Plans the file `layout` describes with every Exif APP1 segment
+    /// removed, those after the scan included, and with `tiff` in a new one
+    /// in place of the first, or after any JFIF/JFXX APP0 segments if there
+    /// is none before the scan. The others are copies a reader does not
+    /// take: left in, they would keep what the model no longer holds.
     /// Everything else is copied verbatim; MPF offsets are adjusted when the
     /// change sits behind them. Only the MPF segment is read, besides the
     /// bytes copied.
@@ -57,12 +57,8 @@ impl<I: Input> Jpeg<'_, I> {
         let segments = &layout.segments;
         let mut edits = Edits::default();
         let target = segments.iter().position(|s| s.exif.is_some());
-        // Writing replaces only the first Exif segment, and keeps the others
-        // as they are.
-        for (index, segment) in segments.iter().enumerate() {
-            if segment.exif.is_some() && (tiff.is_none() || Some(index) == target) {
-                edits.remove(segment.start..segment.end);
-            }
+        for segment in segments.iter().filter(|s| s.exif.is_some()) {
+            edits.remove(segment.start..segment.end);
         }
         if let Some(tiff) = tiff {
             // Where the old segment was, if before the scan; else before the
