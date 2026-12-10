@@ -90,6 +90,15 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`. A
   getter's `ValueError` converts to `Error::Value`, so `?` works in a
   function returning `exifkit::Result`. (#16)
+- `Value::strings` returns every string an ASCII or UTF-8 value holds,
+  where TIFF lets one value hold several separated by NUL
+  (`"Jane Roe\0Ann Lee\0"`); `Value::text` returns only the first. Empty
+  strings (the terminator, padding, runs of NULs) are skipped, and bytes
+  that are not UTF-8 are replaced, so no string is lost. A text value's
+  `Display`, and so `Entry::display_value`, shows every string, separated
+  by `, `, with control characters escaped (`\u{1b}`), since bytes after
+  the first NUL are often junk. `Entry::display_value` shows `Copyright` as
+  its parts (`Jane Roe; editor: Ann Lee`). (#31)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude,
   and the measurements their ASCII references qualify: `speed` (`Speed`,
