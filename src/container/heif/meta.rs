@@ -156,28 +156,22 @@ impl Location {
 }
 
 impl Meta {
-    /// Reads and parses the `meta` box `b` of `input`, and where the walk
-    /// of its children stopped at a broken one, if it did: what comes
-    /// before is read.
+    /// Reads and parses the `meta` box `b` of `input`, and where a walk
+    /// stopped at a broken box, if one did: of its children, or of theirs.
+    /// What comes before is read. Only the children parsed are read, within
+    /// the default [`Limits::max_metadata`](field@crate::Limits::max_metadata)
+    /// together; `idat`, which may hold image data, is not.
     ///
     /// # Errors
     ///
-    /// [`Error::LimitExceeded`] for a box larger than the default
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata), and
+    /// [`Error::LimitExceeded`] for children larger than that, and
     /// [`Error::Malformed`] for a child whose fields cannot be read.
     pub(super) fn read(input: &mut impl Input, b: BmffBox) -> Result<(Self, Option<u64>)> {
-        check_metadata_len(b.len(), crate::Limits::DEFAULT.max_metadata)?;
-        let data = input.read_range(b.data.clone())?;
-        let base = b.data.start;
-        let malformed = |at: u64, reason| Error::malformed(base.saturating_add(at), reason);
-        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
         // A full box (version and flags first), but for QuickTime's form,
         // which starts with its children.
-        let children = if data.get(4..8) == Some(b"hdlr") {
-            0
-        } else {
-            4
-        };
+        let quicktime = input.array::<4>(b.data.start.saturating_add(4))? == Some(*b"hdlr");
+        let children = b.data.start.saturating_add(if quicktime { 0 } else { 4 });
+        let mut walk = Boxes::new(children..b.data.end);
         let mut meta = Self {
             b,
             primary: None,
@@ -187,38 +181,47 @@ impl Meta {
             idat: None,
             iprp: None,
         };
-        let mut walk = Boxes::new(children..len);
-        let slice = &mut Slice(&data);
-        while let Some(child) = walk.next(slice)? {
-            let body = slice.get(child.data.clone())?;
-            let at = |b: &BmffBox| shifted(b, base);
-            let bad = |reason| malformed(child.start, reason);
+        let mut nested = None;
+        let mut read = 0u64;
+        while let Some(child) = walk.next(input)? {
+            match &child.kind {
+                b"idat" => {
+                    meta.idat.get_or_insert(child);
+                    continue;
+                }
+                b"pitm" | b"iinf" | b"iloc" | b"iref" | b"iprp" => {}
+                _ => continue,
+            }
+            read = read.saturating_add(child.len());
+            check_metadata_len(read, crate::Limits::DEFAULT.max_metadata)?;
+            let body = input.read_range(child.data.clone())?;
+            let bad = |reason| Error::malformed(child.start, reason);
             match &child.kind {
                 b"pitm" => {
-                    let mut f = Fields::full(body).ok_or(bad("malformed pitm box"))?;
+                    let mut f = Fields::full(&body).ok_or(bad("malformed pitm box"))?;
                     meta.primary = Some(f.id(f.version >= 1).ok_or(bad("malformed pitm box"))?);
                 }
                 b"iinf" if meta.iinf.is_none() => {
-                    let iinf = parse_iinf(body, at(&child)).ok_or(bad("malformed iinf box"))?;
-                    meta.iinf = Some(iinf);
+                    let iinf = parse_iinf(&body, child.clone(), &mut nested);
+                    meta.iinf = Some(iinf.ok_or(bad("malformed iinf box"))?);
                 }
                 b"iloc" if meta.iloc.is_none() => {
-                    let iloc = parse_iloc(body, at(&child)).ok_or(bad("malformed iloc box"))?;
-                    meta.iloc = Some(iloc);
+                    let iloc = parse_iloc(&body, child.clone());
+                    meta.iloc = Some(iloc.ok_or(bad("malformed iloc box"))?);
                 }
                 b"iref" if meta.iref.is_none() => {
-                    let iref = parse_iref(body, at(&child)).ok_or(bad("malformed iref box"))?;
-                    meta.iref = Some(iref);
+                    let iref = parse_iref(&body, child.clone(), &mut nested);
+                    meta.iref = Some(iref.ok_or(bad("malformed iref box"))?);
                 }
-                b"idat" if meta.idat.is_none() => meta.idat = Some(at(&child)),
                 b"iprp" if meta.iprp.is_none() => {
-                    let iprp = parse_iprp(body, at(&child)).ok_or(bad("malformed iprp box"))?;
-                    meta.iprp = Some(iprp);
+                    let iprp = parse_iprp(&body, child.clone(), &mut nested);
+                    meta.iprp = Some(iprp.ok_or(bad("malformed iprp box"))?);
                 }
                 _ => {}
             }
         }
-        Ok((meta, walk.broken().map(|at| base.saturating_add(at))))
+        let broken = [walk.broken(), nested].into_iter().flatten().min();
+        Ok((meta, broken))
     }
 
     /// Where the item `id`'s data is.
@@ -287,15 +290,21 @@ impl Meta {
             .collect())
     }
 
-    /// Where the extents of item `id` were meant to end, past the end of
-    /// a file of `len` bytes, if one of them was.
+    /// Where an extent of `location` was meant to end past the end of its
+    /// source (the file of `len` bytes, or `idat`), if one was: where its
+    /// source ends inside it.
     pub(super) fn cut_at(&self, location: &Location, len: u64) -> Option<u64> {
-        if location.method() != 0 {
-            return None;
-        }
+        let source = match location.method() {
+            0 => 0..len,
+            1 => self.idat.as_ref()?.data.clone(),
+            _ => return None,
+        };
         location.extents.iter().find_map(|e| {
-            let at = location.base_offset.saturating_add(e.offset);
-            (at.saturating_add(e.length) > len).then_some(at.min(len))
+            let at = source
+                .start
+                .saturating_add(location.base_offset)
+                .saturating_add(e.offset);
+            (at.saturating_add(e.length) > source.end).then_some(at.min(source.end))
         })
     }
 }
@@ -394,9 +403,19 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Parses the payload `body` of the `iinf` box `b`. Its entry count is not
-/// needed: the `infe` boxes are what there is.
-fn parse_iinf(body: &[u8], b: BmffBox) -> Option<Iinf> {
+/// Records, in `nested`, where `walk` (of a payload that starts at `base`)
+/// stopped at a broken box, if it did and nothing earlier has.
+fn note_broken(walk: &Boxes, base: u64, nested: &mut Option<u64>) {
+    if let Some(at) = walk.broken() {
+        let at = base.saturating_add(at);
+        *nested = Some(nested.map_or(at, |first| first.min(at)));
+    }
+}
+
+/// Parses the payload `body` of the `iinf` box `b`, noting a broken `infe`
+/// in `nested`. Its entry count is not needed: the `infe` boxes are what
+/// there is.
+fn parse_iinf(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iinf> {
     let mut f = Fields::full(body)?;
     let _count = if f.version == 0 {
         u32::from(f.u16()?)
@@ -417,6 +436,7 @@ fn parse_iinf(body: &[u8], b: BmffBox) -> Option<Iinf> {
         }
         children.push(child_at);
     }
+    note_broken(&walk, b.data.start, nested);
     Some(Iinf {
         b,
         version: f.version,
@@ -458,7 +478,9 @@ fn parse_infe(body: &[u8], b: BmffBox) -> Option<Infe> {
     })
 }
 
-/// Parses the payload `body` of the `iloc` box `b`.
+/// Parses the payload `body` of the `iloc` box `b`. It may hold no more
+/// extents than bytes: with every field 0 bytes wide an extent takes none,
+/// and a small box could declare millions.
 fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
     let mut f = Fields::full(body)?;
     let version = f.version;
@@ -475,6 +497,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         f.u32()?
     };
     let indexed = version >= 1 && index_size > 0;
+    let mut extents_left = body.len();
     let mut items = Vec::new();
     for _ in 0..count {
         let id = f.id(version == 2)?;
@@ -482,6 +505,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         let data_reference_index = f.u16()?;
         let base_offset = f.sized(base_offset_size)?;
         let extent_count = f.u16()?;
+        extents_left = extents_left.checked_sub(usize::from(extent_count))?;
         let mut extents = Vec::new();
         for _ in 0..extent_count {
             let index = if indexed { f.sized(index_size)? } else { 0 };
@@ -511,8 +535,9 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
     })
 }
 
-/// Parses the payload `body` of the `iref` box `b`.
-fn parse_iref(body: &[u8], b: BmffBox) -> Option<Iref> {
+/// Parses the payload `body` of the `iref` box `b`, noting a broken
+/// reference box in `nested`.
+fn parse_iref(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iref> {
     let f = Fields::full(body)?;
     let wide = f.version >= 1;
     let mut walk = Boxes::new(f.offset()..u64::try_from(body.len()).ok()?);
@@ -532,6 +557,7 @@ fn parse_iref(body: &[u8], b: BmffBox) -> Option<Iref> {
             to,
         });
     }
+    note_broken(&walk, b.data.start, nested);
     Some(Iref {
         b,
         version: f.version,
@@ -540,8 +566,9 @@ fn parse_iref(body: &[u8], b: BmffBox) -> Option<Iref> {
     })
 }
 
-/// Parses the payload `body` of the `iprp` box `b`.
-fn parse_iprp(body: &[u8], b: BmffBox) -> Option<Iprp> {
+/// Parses the payload `body` of the `iprp` box `b`, noting a broken box
+/// in it, or in `ipco`, in `nested`.
+fn parse_iprp(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iprp> {
     let at = |child: &BmffBox| shifted(child, b.data.start);
     let slice = &mut Slice(body);
     let mut properties = Vec::new();
@@ -554,6 +581,7 @@ fn parse_iprp(body: &[u8], b: BmffBox) -> Option<Iprp> {
                 while let Some(property) = props.next(slice).ok()? {
                     properties.push(at(&property));
                 }
+                note_broken(&props, b.data.start, nested);
             }
             b"ipma" => {
                 let mut f = Fields::full(slice.get(child.data.clone()).ok()?)?;
@@ -580,6 +608,7 @@ fn parse_iprp(body: &[u8], b: BmffBox) -> Option<Iprp> {
             _ => {}
         }
     }
+    note_broken(&walk, b.data.start, nested);
     Some(Iprp {
         b,
         properties,

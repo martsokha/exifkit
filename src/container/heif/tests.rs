@@ -46,6 +46,13 @@ fn item_data(file: &[u8], id: u32) -> Vec<u8> {
         .collect()
 }
 
+/// Where `needle` starts in `data`.
+fn contains_at(data: &[u8], needle: &[u8]) -> usize {
+    data.windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap()
+}
+
 /// The parsed `meta` box of `file`.
 fn meta_of(file: &[u8]) -> Meta {
     let meta_box = Boxes::new(0..file.len() as u64)
@@ -204,6 +211,96 @@ mod read {
         assert_eq!(
             &data[range.start as usize..range.end as usize],
             ORIENTED_TIFF
+        );
+    }
+
+    #[test]
+    fn a_split_item_with_a_bad_offset_reads_as_no_exif() {
+        let mut payload = 100u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(ORIENTED_TIFF);
+        let data = heif(vec![Item::new(2, b"Exif", &payload).split(2)]).build();
+        assert_eq!(crate::container::exif(&data).unwrap(), None);
+        let mut diagnostics = Diagnostics::default();
+        let (located, _) = find(&data);
+        let block = located
+            .read_block(&mut Slice(&data), &crate::Limits::DEFAULT, &mut diagnostics)
+            .unwrap();
+        assert_eq!(block, None);
+        assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidExifOffset]);
+    }
+
+    #[test]
+    fn an_extent_past_the_end_of_idat_is_reported() {
+        let data = heif(vec![Item::exif(2, ORIENTED_TIFF).in_idat()]).build();
+        // Its length, 4 + the block, made 10 bytes longer than `idat` holds.
+        let len = (4 + ORIENTED_TIFF.len()) as u32;
+        let iloc = meta_of(&data).iloc.unwrap().b;
+        let at = contains_at(
+            &data[iloc.start as usize..],
+            &[&0u32.to_be_bytes()[..], &len.to_be_bytes()].concat(),
+        ) + iloc.start as usize
+            + 4;
+        let mut long = data.clone();
+        long[at..at + 4].copy_from_slice(&(len + 10).to_be_bytes());
+        let (located, diagnostics) = find(&long);
+        assert_eq!(kinds(&diagnostics), [DiagnosticKind::TruncatedContainer]);
+        assert!(located.exif.is_some());
+    }
+
+    #[test]
+    fn a_broken_box_inside_a_child_of_meta_is_reported() {
+        let mut data = heif(vec![Item::exif(2, ORIENTED_TIFF)]).build();
+        // The first `infe` claims more than `iinf` holds.
+        let infe = meta_of(&data).iinf.unwrap().children[0].start as usize;
+        data[infe..infe + 4].copy_from_slice(&0x7FFFu32.to_be_bytes());
+        let (_, diagnostics) = find(&data);
+        assert_eq!(kinds(&diagnostics), [DiagnosticKind::TruncatedContainer]);
+        assert_eq!(diagnostics.iter().next().unwrap().offset, Some(infe as u64));
+        assert!(matches!(
+            crate::container::remove_exif(&data),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn iloc_holds_no_more_extents_than_bytes() {
+        // Every field 0 bytes wide: each item's 65535 extents take none.
+        let mut iloc = vec![0, 0];
+        let items = 100u16;
+        iloc.extend_from_slice(&items.to_be_bytes());
+        for id in 1..=items {
+            iloc.extend_from_slice(&id.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0]);
+            iloc.extend_from_slice(&u16::MAX.to_be_bytes());
+        }
+        let mut data = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        data.extend(full(b"meta", 0, 0, &full(b"iloc", 0, 0, &iloc)));
+        let meta = top(&data)[1].clone();
+        assert!(matches!(
+            Meta::read(&mut Slice(&data), meta),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn idat_is_not_read_to_find_exif() {
+        // A large grid in `idat`, the Exif item in `mdat`.
+        let data = heif(vec![
+            Item::new(2, b"grid", &vec![7; 1 << 20]).in_idat(),
+            Item::exif(3, ORIENTED_TIFF),
+        ])
+        .build();
+        let mut stream = crate::test_util::streams::CountedStream::new(&data);
+        let (exif, _) = crate::ExifReader::new().read_from(&mut stream).unwrap();
+        assert_eq!(
+            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            Some(6)
+        );
+        assert!(
+            stream.bytes_read() < 64 * 1024,
+            "read {}",
+            stream.bytes_read()
         );
     }
 
@@ -512,13 +609,6 @@ mod write {
         assert_eq!(written(&out, None), with_moov);
     }
 
-    /// Where `needle` starts in `data`.
-    fn contains_at(data: &[u8], needle: &[u8]) -> usize {
-        data.windows(needle.len())
-            .position(|w| w == needle)
-            .unwrap()
-    }
-
     #[test]
     fn data_shared_with_another_item_is_not_removed() {
         let data = heif(vec![
@@ -541,27 +631,104 @@ mod write {
         ));
     }
 
+    /// `data` with the 4 bytes of `old` in its `iloc` box set to `new`.
+    fn patch_iloc(data: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+        let iloc = meta_of(data).iloc.unwrap().b;
+        let at = contains_at(&data[iloc.start as usize..], old) + iloc.start as usize;
+        let mut out = data.to_vec();
+        out[at..at + new.len()].copy_from_slice(new);
+        out
+    }
+
     #[test]
     fn exif_data_must_be_item_data() {
-        let data = heif(vec![Item::exif(2, ORIENTED_TIFF)]).build();
-        let meta = meta_of(&data);
-        let iloc = meta.iloc.as_ref().unwrap().b.clone();
-        let at = meta.location(2).unwrap().extents[0].offset as u32;
-        let field =
-            contains_at(&data[iloc.start as usize..], &at.to_be_bytes()) + iloc.start as usize;
-        // Into `meta`, and across the end of `mdat`'s header.
-        for bad in [iloc.start as u32, top(&data)[2].start as u32 + 4] {
-            let mut moved = data.clone();
-            moved[field..field + 4].copy_from_slice(&bad.to_be_bytes());
+        let file = heif(vec![Item::exif(2, ORIENTED_TIFF)]);
+        let mut data = file.build();
+        // A `moov` after `mdat`, its `free` box holding bytes.
+        let free = data.len() + 16;
+        data.extend(bx(b"moov", &bx(b"free", &[0; 40])));
+        let at = meta_of(&data).location(2).unwrap().extents[0].offset as u32;
+        let iloc = meta_of(&data).iloc.unwrap().b.start as u32;
+        let mdat = top(&data)[2].start as u32;
+        // Into `meta`, across `mdat`'s header, and inside a box in `moov`
+        // (whose size the writer would not update).
+        for bad in [iloc, mdat + 4, free as u32] {
+            let moved = patch_iloc(&data, &at.to_be_bytes(), &bad.to_be_bytes());
             assert!(matches!(
                 crate::container::remove_exif(&moved),
-                Err(Error::Malformed { .. })
+                Err(Error::Unsupported { .. })
             ));
             assert!(matches!(
                 splice(&moved, Some(EMPTY_TIFF)),
-                Err(Error::Malformed { .. })
+                Err(Error::Unsupported { .. })
             ));
         }
+        // Two Exif items whose data overlap.
+        let data = heif(vec![
+            Item::exif(2, ORIENTED_TIFF),
+            Item::exif(3, EMPTY_TIFF),
+        ])
+        .build();
+        let (at2, at3) = {
+            let meta = meta_of(&data);
+            let at = |id| meta.location(id).unwrap().extents[0].offset as u32;
+            (at(2), at(3))
+        };
+        let overlapping = patch_iloc(&data, &at3.to_be_bytes(), &(at2 + 4).to_be_bytes());
+        assert!(matches!(
+            crate::container::remove_exif(&overlapping),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_base_inside_removed_data_still_finds_its_extent() {
+        // Item 3's base points into the Exif data, its extent past it.
+        let mut file = heif(vec![
+            Item::exif(2, ORIENTED_TIFF),
+            Item::new(3, b"hvc1", b"more"),
+        ]);
+        file.base_offset_size = 4;
+        let data = file.build();
+        let meta = meta_of(&data);
+        let exif = meta.location(2).unwrap().base_offset as u32;
+        let base = meta.location(3).unwrap().base_offset as u32;
+        // Base 4 bytes into the Exif data; the offset makes up the rest.
+        let mut patched = patch_iloc(&data, &base.to_be_bytes(), &(exif + 4).to_be_bytes());
+        let offset = (base - exif - 4).to_be_bytes();
+        let iloc = meta.iloc.unwrap().b;
+        let entry = contains_at(&patched[iloc.start as usize..], &(exif + 4).to_be_bytes())
+            + iloc.start as usize;
+        // After the base: the extent count, then the offset.
+        patched[entry + 6..entry + 10].copy_from_slice(&offset);
+        assert_eq!(item_data(&patched, 3), b"more");
+        let out = written(&patched, None);
+        assert_eq!(item_data(&out, 3), b"more");
+        assert_eq!(item_data(&out, 1), PIXELS);
+    }
+
+    #[test]
+    fn an_extent_to_the_end_keeps_its_bytes_when_data_is_appended() {
+        // The primary image's data runs to the end of the file (length 0).
+        let data = heif(Vec::new()).build();
+        let length = (PIXELS.len() as u32).to_be_bytes();
+        let open = patch_iloc(&data, &length, &[0; 4]);
+        assert_eq!(item_data(&open, 1), PIXELS);
+        let out = written(&open, Some(ORIENTED_TIFF));
+        assert_eq!(item_data(&out, 1), PIXELS);
+        assert_eq!(
+            crate::container::exif(&out).unwrap().as_deref(),
+            Some(ORIENTED_TIFF)
+        );
+    }
+
+    #[test]
+    fn a_new_id_is_never_one_in_use() {
+        let mut meta = meta_of(&heif(Vec::new()).build());
+        assert_eq!(super::super::write::next_id(&meta).unwrap(), 2);
+        // The last id is taken: the first free one.
+        meta.primary = Some(u32::MAX);
+        assert_eq!(super::super::write::next_id(&meta).unwrap(), 2);
     }
 
     #[test]

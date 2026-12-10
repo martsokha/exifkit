@@ -179,8 +179,8 @@ pub(super) struct Walker<'a, 'o> {
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
     stack: Vec<Task>,
-    /// The allocation budget: how many bytes the walk may decode.
-    budget: usize,
+    /// What the walk may spend: IFDs to read and bytes to decode.
+    budget: Budget,
     /// How many bytes the walk has decoded, as charged against the budget.
     allocated: usize,
     /// Set once a limit stops the walk: the allocation budget runs out, or
@@ -191,8 +191,44 @@ pub(super) struct Walker<'a, 'o> {
     layout: LayoutTracker,
 }
 
+/// What the walks of one file may still spend: IFDs to read and bytes to
+/// decode, as [`Limits`](crate::Limits) allow. A file whose Exif data is in
+/// several blocks (a Canon CR3's) shares one across their walks, so its
+/// limits hold for the file, not for each block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Budget {
+    /// IFDs left to read.
+    ifds: usize,
+    /// Bytes left to decode.
+    alloc: usize,
+}
+
+impl Budget {
+    /// The budget `options` allow for Exif data of `len` bytes.
+    pub(crate) fn new(options: &ExifReader, len: usize) -> Self {
+        Self {
+            ifds: usize::from(options.limits.max_ifds),
+            alloc: options.limits.alloc_budget(len),
+        }
+    }
+
+    /// Takes `bytes` from the bytes left to decode, or nothing (returning
+    /// `false`) if they do not fit.
+    #[cfg(feature = "cr3")]
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        match self.alloc.checked_sub(bytes) {
+            Some(left) => {
+                self.alloc = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl<'a, 'o> Walker<'a, 'o> {
-    pub(super) fn new(reader: View<'a>, options: &'o ExifReader) -> Self {
+    /// A walk of `reader` that may spend `budget`.
+    pub(super) fn new(reader: View<'a>, options: &'o ExifReader, budget: Budget) -> Self {
         Self {
             reader,
             options,
@@ -200,7 +236,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             visited: BTreeMap::new(),
             ifds: BTreeMap::new(),
             stack: Vec::new(),
-            budget: options.limits.alloc_budget(reader.len()),
+            budget,
             allocated: 0,
             stopped: false,
             sub_ifds: SubIfdSlots::default(),
@@ -211,8 +247,9 @@ impl<'a, 'o> Walker<'a, 'o> {
 
     /// Walks the IFDs from the first, at `first`, read as an IFD of kind
     /// `root`: IFD0 for a TIFF block, or another for a block that holds one
-    /// IFD on its own (a Canon CR3 file's Exif and GPS IFDs).
-    pub(super) fn run(mut self, first: u32, root: IfdKind) -> (Exif, Diagnostics) {
+    /// IFD on its own (a Canon CR3 file's Exif and GPS IFDs). Returns what
+    /// is left of the budget too.
+    pub(super) fn run(mut self, first: u32, root: IfdKind) -> (Exif, Diagnostics, Budget) {
         self.stack.push(Task {
             kind: root,
             parent: root.default_parent(),
@@ -249,7 +286,11 @@ impl<'a, 'o> Walker<'a, 'o> {
                 layout.referenced = Some(referenced);
             }
         }
-        (exif, self.diagnostics)
+        let left = Budget {
+            ifds: self.budget.ifds.saturating_sub(exif.ifds.len()),
+            alloc: self.budget.alloc.saturating_sub(self.allocated),
+        };
+        (exif, self.diagnostics, left)
     }
 
     /// Renumbers SubIFDs densely, in tree order: by parent, then by index in
@@ -324,7 +365,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// exhausted the walk stops.
     fn charge(&mut self, bytes: usize, kind: IfdKind) -> bool {
         self.allocated = self.allocated.saturating_add(bytes);
-        if self.allocated <= self.budget {
+        if self.allocated <= self.budget.alloc {
             return true;
         }
         if !self.stopped {
@@ -400,7 +441,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.report_at(DiagnosticKind::Cycle, kind, offset);
             return None;
         }
-        if self.ifds.len() >= usize::from(limits.max_ifds) {
+        if self.ifds.len() >= self.budget.ifds {
             self.report(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Ifds)).in_ifd(kind));
             self.stopped = true;
             return None;

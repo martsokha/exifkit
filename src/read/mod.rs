@@ -1,6 +1,7 @@
 //! Reading Exif from image files and bare blocks, in memory or streamed:
 //! finding the block, then walking its IFDs into the model.
 
+pub(crate) use self::walk::Budget;
 use crate::container::{self, Slice, TiffBlock};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
@@ -230,14 +231,28 @@ impl ExifReader {
             TiffBlock::InFile(range) => (Some(range.start), range.start),
             TiffBlock::Decoded { at, .. } => (None, *at),
         };
+        // One budget for the file's Exif data, a CR3's parts included.
+        let len = match &block {
+            TiffBlock::InFile(range) => range.end.saturating_sub(range.start),
+            TiffBlock::Decoded { bytes, .. } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        };
+        #[cfg(feature = "cr3")]
+        let len = located.parts.iter().fold(len, |len, (_, r)| {
+            len.saturating_add(r.end.saturating_sub(r.start))
+        });
+        let mut budget = Budget::new(self, usize::try_from(len).unwrap_or(usize::MAX));
         #[cfg_attr(not(feature = "cr3"), allow(unused_mut, reason = "only CR3 has parts"))]
-        let (mut exif, mut more) =
-            self.walk_input(&mut Slice(&block.bytes(input)?), IfdKind::Primary)?;
+        let (mut exif, mut more) = self.walk_within(
+            &mut Slice(&block.bytes(input)?),
+            IfdKind::Primary,
+            &mut budget,
+        )?;
         more.rebase(start);
         diagnostics.extend(more);
         #[cfg(feature = "cr3")]
         if !located.parts.is_empty() {
-            container::cr3::join(self, input, &mut exif, &located.parts, &mut diagnostics)?;
+            let parts = &located.parts;
+            container::cr3::join(self, input, &mut exif, parts, &mut budget, &mut diagnostics)?;
         }
         self.check_strict(&diagnostics, at)?;
         Ok((exif, diagnostics))
@@ -254,14 +269,30 @@ impl ExifReader {
 
     /// Walks the TIFF structure that is all of `input`, its first IFD read
     /// as one of kind `root`, ignoring [`ExifReader::strict`].
-    pub(crate) fn walk_input(
+    fn walk_input(
         &self,
         input: &mut dyn container::Input,
         root: IfdKind,
     ) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
+        let mut budget = Budget::new(self, usize::try_from(len).unwrap_or(usize::MAX));
+        self.walk_within(input, root, &mut budget)
+    }
+
+    /// [`ExifReader::walk_input`], spending from `budget`: what is left of
+    /// it stays there, for the next walk of the same file's Exif data.
+    pub(crate) fn walk_within(
+        &self,
+        input: &mut dyn container::Input,
+        root: IfdKind,
+        budget: &mut Budget,
+    ) -> Result<(Exif, Diagnostics)> {
+        let len = input.len()?.unwrap_or(0);
         View::with(input, len, |view, header| {
-            Ok(walk::Walker::new(view, self).run(header.ifd0_offset, root))
+            let (exif, diagnostics, left) =
+                walk::Walker::new(view, self, *budget).run(header.ifd0_offset, root);
+            *budget = left;
+            Ok((exif, diagnostics))
         })
     }
 
@@ -269,7 +300,10 @@ impl ExifReader {
     /// [`ExifReader::strict`].
     #[cfg(feature = "tiff")]
     pub(crate) fn walk(&self, view: View<'_>, ifd0: u32) -> (Exif, Diagnostics) {
-        walk::Walker::new(view, self).run(ifd0, IfdKind::Primary)
+        let budget = Budget::new(self, view.len());
+        let (exif, diagnostics, _) =
+            walk::Walker::new(view, self, budget).run(ifd0, IfdKind::Primary);
+        (exif, diagnostics)
     }
 
     /// In strict mode, turns the first error diagnostic into an [`Error`],

@@ -251,12 +251,20 @@ impl Located {
                 let decoded = super::png::decode_raw_profile(&text, compressed, limit)?;
                 TiffBlock::decoded(decoded, at, diagnostics)
             }
-            // Joined in memory, within what a block of `max` takes.
+            // Joined in memory, within what a block of `max` takes. A TIFF
+            // header offset past the payload is reported, as for one stored
+            // in one piece, and leaves no Exif.
             #[cfg(feature = "heif")]
             Encoding::Joined => {
                 let joined = super::extras::payload::join(input, &self.extents, max)?;
-                let tiff = super::bmff::tiff_of_payload(joined)?;
-                TiffBlock::decoded(tiff, at, diagnostics)
+                match super::bmff::tiff_of_payload(joined) {
+                    Ok(tiff) => TiffBlock::decoded(tiff, at, diagnostics),
+                    Err(crate::error::Error::Malformed { .. }) => {
+                        diagnostics.push(Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(at));
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
         Ok(Some(block))

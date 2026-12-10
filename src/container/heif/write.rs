@@ -111,6 +111,9 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     if tiff.is_none() && removed.is_empty() {
         return Ok(Edits::default().apply(len));
     }
+    // Sorted, for lookups among many items.
+    removed.sort_unstable();
+    let is_removed = |id: &u32| removed.binary_search(id).is_ok();
     let (Some(iinf), Some(iloc)) = (&meta.iinf, &meta.iloc) else {
         return Err(Error::malformed(
             meta.b.start,
@@ -136,6 +139,8 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     // The new payload: in place of the old one's first extent, the others
     // cut, or in a new `mdat` at the end.
     let mut edits = Edits::default();
+    // The length of a new `mdat` at the end, if one is appended.
+    let mut appended = 0;
     let target = match tiff {
         None => None,
         Some(tiff) => {
@@ -143,7 +148,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
             let target = Target {
                 id: match rewritten {
                     Some(id) => id,
-                    None if meta.primary.is_some() => next_id(&meta),
+                    None if meta.primary.is_some() => next_id(&meta)?,
                     None => {
                         return Err(Error::malformed(
                             meta.b.start,
@@ -168,6 +173,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
                     check_appendable(input, &top)?;
                     let mut mdat = bmff::header(*b"mdat", target.len);
                     mdat.extend(payload);
+                    appended = len_of(mdat.len());
                     edits.push(len..len, Pieces::from(mdat));
                 }
             }
@@ -193,7 +199,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     }
     // `ipma`: the removed items' associations dropped.
     for ipma in meta.iprp.iter().flat_map(|iprp| &iprp.ipma) {
-        if ipma.entries.iter().any(|(id, _)| removed.contains(id)) {
+        if ipma.entries.iter().any(|(id, _)| is_removed(id)) {
             edits.push(
                 ipma.b.start..ipma.b.end,
                 Pieces::from(rebuild_ipma(ipma, &removed)),
@@ -204,8 +210,8 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     // item's `cdsc` to the primary item added. A new `iref` follows `iloc`.
     let mut refs: Vec<Reference> = meta.iref.iter().flat_map(|r| r.refs.clone()).collect();
     refs.retain_mut(|r| {
-        r.to.retain(|id| !removed.contains(id));
-        !removed.contains(&r.from) && !r.to.is_empty()
+        r.to.retain(|id| !is_removed(id));
+        !is_removed(&r.from) && !r.to.is_empty()
     });
     if let (Some(id), Some(primary)) = (added, meta.primary) {
         refs.push(Reference {
@@ -234,7 +240,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     let mut locations: Vec<Location> = iloc
         .items
         .iter()
-        .filter(|l| !removed.contains(&l.id))
+        .filter(|l| !is_removed(&l.id))
         .cloned()
         .collect();
     if let Some(id) = added {
@@ -248,14 +254,18 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     }
     let idat = meta.idat.as_ref().map(|b| b.data.start);
     let at = iloc.b.start..iloc.b.end;
+    let index = edits.relocation();
     let mut layout = IlocLayout::of(iloc);
     let bytes = loop {
         let relocate = |moved: &dyn Fn(u64) -> u64| -> Vec<Location> {
+            // Where the original data ends, when a new `mdat` follows it:
+            // an extent to the end of the file must not take that in.
+            let data_end = (appended > 0).then(|| moved(len).saturating_sub(appended));
             locations
                 .iter()
                 .map(|l| match &target {
                     Some(t) if t.id == l.id => t.locate(l, moved, idat, len),
-                    _ => relocate(l, moved, idat),
+                    _ => relocate(l, moved, idat, data_end),
                 })
                 .collect()
         };
@@ -267,7 +277,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
                 .saturating_add(after_iloc.len()),
         );
         let moved = |offset: u64| {
-            let moved = edits.moved(offset);
+            let moved = index.moved(offset);
             if at.end <= offset {
                 moved
                     .saturating_add(iloc_len)
@@ -286,9 +296,10 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
 
     // The chunk offsets of every track, and the size of every box an edit
     // is inside: neither changes a length.
+    let index = edits.relocation();
     let mut patches = Vec::new();
     for table in chunk_offset_tables(input, &top)? {
-        if let Some(bytes) = relocate_chunk_offsets(input, &table, |at| edits.moved(at))? {
+        if let Some(bytes) = relocate_chunk_offsets(input, &table, |at| index.moved(at))? {
             patches.push((table.start..table.end, bytes));
         }
     }
@@ -297,7 +308,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
         .chain(&meta.idat)
         .chain(meta.iprp.iter().map(|iprp| &iprp.b));
     for b in sized {
-        if let Some(patch) = resize(input, b, edits.grown(&b.data))? {
+        if let Some(patch) = resize(input, b, index.grown(&b.data))? {
             patches.push(patch);
         }
     }
@@ -367,13 +378,15 @@ fn owned_extents(meta: &Meta, location: &Location, len: u64) -> Result<Vec<Range
 }
 
 /// Refuses to free data that is not the `owners`' alone: each range must be
-/// inside the data of a top-level box other than `meta`, or of `idat`,
+/// inside the data of a top-level `mdat` box or of `idat`, the boxes that
+/// only hold data (elsewhere, a nested box's header or size could be cut),
 /// apart from the others, and used by no other item.
 ///
 /// # Errors
 ///
-/// [`Error::Malformed`] for a range that overlaps the file's structure or
-/// another, and [`Error::Unsupported`] for one another item uses.
+/// [`Error::Unsupported`] for a range outside `mdat` and `idat`, or one
+/// another item uses, and [`Error::Malformed`] for one that overlaps
+/// another.
 fn check_freed(
     top: &[BmffBox],
     meta: &Meta,
@@ -389,11 +402,16 @@ fn check_freed(
         let in_data = meta.idat.iter().any(|idat| inside(&idat.data, range))
             || top
                 .iter()
-                .any(|b| &b.kind != b"meta" && inside(&b.data, range));
-        if !in_data || range.start < end {
+                .any(|b| &b.kind == b"mdat" && inside(&b.data, range));
+        if !in_data {
+            return Err(Error::Unsupported {
+                what: "HEIF Exif data outside mdat and idat",
+            });
+        }
+        if range.start < end {
             return Err(Error::malformed(
                 range.start,
-                "HEIF Exif data overlapping the file's boxes or other data",
+                "HEIF Exif data overlapping other data",
             ));
         }
         end = range.end;
@@ -434,21 +452,40 @@ fn payload(input: &mut impl Input, old: Option<&Range<u64>>, tiff: Vec<u8>) -> R
     Ok(out)
 }
 
-/// The id for a new item: past every id the `meta` box uses.
-fn next_id(meta: &Meta) -> u32 {
+/// The id for a new item: past every id the `meta` box uses, or the first
+/// free one if the last is taken.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if every id is taken.
+pub(super) fn next_id(meta: &Meta) -> Result<u32> {
     let referenced = meta
         .iref
         .iter()
         .flat_map(|i| &i.refs)
         .flat_map(|r| r.to.iter().copied().chain([r.from]));
-    let ids = meta
+    let mut ids: Vec<u32> = meta
         .iinf
         .iter()
         .flat_map(|i| i.entries.iter().map(|e| e.id))
         .chain(meta.iloc.iter().flat_map(|i| i.items.iter().map(|l| l.id)))
         .chain(referenced)
-        .chain(meta.primary);
-    ids.max().map_or(1, |max| max.saturating_add(1))
+        .chain(meta.primary)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    match ids.last() {
+        None => Ok(1),
+        Some(&last) if last < u32::MAX => Ok(last.saturating_add(1)),
+        // The first gap from 1 on (0 is not an item id).
+        Some(_) => (1..=u32::MAX)
+            .zip(ids.iter().skip_while(|&&id| id == 0))
+            .find(|(want, have)| want != *have)
+            .map(|(want, _)| want)
+            .ok_or(Error::Unsupported {
+                what: "a HEIF file whose item ids are all taken",
+            }),
+    }
 }
 
 /// Refuses to append a box after a last box that runs to the end of the
@@ -464,8 +501,8 @@ fn check_appendable(input: &mut impl Input, top: &[BmffBox]) -> Result<()> {
     Ok(())
 }
 
-/// `iinf` without the entries of the `removed` items, and with an `Exif`
-/// entry for item `added` last: the kept entries copied as they are.
+/// `iinf` without the entries of the `removed` items (sorted), and with an
+/// `Exif` entry for item `added` last: the kept entries copied as they are.
 fn rebuild_iinf(iinf: &Iinf, removed: &[u32], added: Option<u32>) -> Pieces {
     let new_entry = added.map(|id| {
         let wide = id > u32::from(u16::MAX);
@@ -475,12 +512,19 @@ fn rebuild_iinf(iinf: &Iinf, removed: &[u32], added: Option<u32>) -> Pieces {
         payload.extend_from_slice(b"Exif\0");
         full_box(*b"infe", if wide { 3 } else { 2 }, 0, &payload)
     });
-    let dropped = |child: &BmffBox| {
-        iinf.entries
-            .iter()
-            .any(|e| e.b.start == child.start && removed.contains(&e.id))
-    };
-    let kept: Vec<&BmffBox> = iinf.children.iter().filter(|c| !dropped(c)).collect();
+    // Where the removed entries start, sorted: `removed` is.
+    let mut dropped: Vec<u64> = iinf
+        .entries
+        .iter()
+        .filter(|e| removed.binary_search(&e.id).is_ok())
+        .map(|e| e.b.start)
+        .collect();
+    dropped.sort_unstable();
+    let kept: Vec<&BmffBox> = iinf
+        .children
+        .iter()
+        .filter(|c| dropped.binary_search(&c.start).is_err())
+        .collect();
     let count = kept.len().saturating_add(usize::from(new_entry.is_some()));
     let version = match iinf.version {
         0 if count > usize::from(u16::MAX) => 1,
@@ -505,12 +549,12 @@ fn rebuild_iinf(iinf: &Iinf, removed: &[u32], added: Option<u32>) -> Pieces {
     out
 }
 
-/// `ipma` without the associations of the `removed` items.
+/// `ipma` without the associations of the `removed` items (sorted).
 fn rebuild_ipma(ipma: &Ipma, removed: &[u32]) -> Vec<u8> {
     let entries: Vec<_> = ipma
         .entries
         .iter()
-        .filter(|(id, _)| !removed.contains(id))
+        .filter(|(id, _)| removed.binary_search(id).is_err())
         .collect();
     let mut payload = be32(entries.len()).to_vec();
     for (id, associations) in entries {
@@ -551,20 +595,43 @@ fn encode_iref(version: u8, flags: u32, refs: &[Reference]) -> Vec<u8> {
 
 /// `location` with every file offset moved as `moved` moves the bytes, in
 /// a file whose `idat` data starts at `idat`. An item in another file or
-/// built from other items has none.
-fn relocate(location: &Location, moved: impl Fn(u64) -> u64, idat: Option<u64>) -> Location {
+/// built from other items has none. Each extent's offset counts from the
+/// base, so the new base is the moved one, or an extent's if that comes
+/// earlier (a base inside data a change removed moves differently from the
+/// extents after it). An extent that runs to the end of the file (length
+/// 0) gets its length when new data follows the original's end at
+/// `data_end`.
+fn relocate(
+    location: &Location,
+    moved: impl Fn(u64) -> u64,
+    idat: Option<u64>,
+    data_end: Option<u64>,
+) -> Location {
     let mut l = location.clone();
     let origin = match (l.data_reference_index, l.method()) {
         (0, 0) => Some(0),
         (0, 1) => idat,
         _ => None,
     };
-    if let Some(origin) = origin {
-        let base = origin.saturating_add(l.base_offset);
-        let new_base = moved(base);
-        l.base_offset = new_base.saturating_sub(moved(origin));
-        for e in &mut l.extents {
-            e.offset = moved(base.saturating_add(e.offset)).saturating_sub(new_base);
+    let Some(origin) = origin else {
+        return l;
+    };
+    let base = origin.saturating_add(l.base_offset);
+    let starts: Vec<u64> = l
+        .extents
+        .iter()
+        .map(|e| moved(base.saturating_add(e.offset)))
+        .collect();
+    let new_base = starts.iter().copied().fold(moved(base), u64::min);
+    l.base_offset = new_base.saturating_sub(moved(origin));
+    let in_file = l.method() == 0;
+    for (e, start) in l.extents.iter_mut().zip(starts) {
+        e.offset = start.saturating_sub(new_base);
+        if e.length == 0
+            && in_file
+            && let Some(end) = data_end
+        {
+            e.length = end.saturating_sub(start);
         }
     }
     l

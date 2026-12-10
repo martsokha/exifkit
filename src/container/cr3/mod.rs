@@ -13,14 +13,14 @@ use super::extras::payload::Payload;
 use super::pieces::Pieces;
 use super::{Encoding, Format, Input, Located, Slice};
 use crate::container::InputExt;
-use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
+use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, MakerNoteOrigin};
 use crate::ifd::{Entry, IfdKind};
-use crate::read::{ExifReader, ImageDataScan};
-use crate::tag::Tag;
+use crate::read::{Budget, ExifReader, ImageDataScan};
+use crate::tag::{Tag, TagInfo};
 use crate::tiff::{ByteOrder, Header};
-use crate::value::Value;
+use crate::value::{UnicodeForm, Value};
 
 /// The extended type of the `uuid` box Canon keeps the metadata in.
 const CANON: [u8; 16] = [
@@ -148,14 +148,21 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
 }
 
 /// Joins to `exif`, read from a CR3 file's IFD0 block, the `parts` of its
-/// Exif data kept apart from it, as `reader` reads: the Exif and GPS IFDs,
-/// the MakerNote and the thumbnail. An IFD the model already has is
-/// reported as [`DiagnosticKind::DuplicateIfd`], and a block that is not
-/// one as [`DiagnosticKind::CorruptIfd`]; neither is joined. The model is
-/// not one block, so it keeps no layout: it writes like one built in code,
-/// but for the MakerNote, whose offsets count from its block's header, as
-/// its [`MakerNoteOrigin`] says. One in another byte order than the model
-/// cannot be kept: a MakerNote is in the Exif data's.
+/// Exif data kept apart from it, as `reader` reads, within the `budget` the
+/// IFD0 block's walk left: the IFD blocks first (the Exif and GPS IFDs),
+/// then the MakerNote and the thumbnail, whatever their order in the file.
+///
+/// An IFD the model already has is reported as
+/// [`DiagnosticKind::DuplicateIfd`], and a block that is not one as
+/// [`DiagnosticKind::CorruptIfd`]; neither is joined. A block's SubIFDs
+/// are numbered after those already joined, and its values whose bytes
+/// depend on the byte order are converted to the model's. The model is not
+/// one block, so it keeps no layout: it writes like one built in code, but
+/// for the MakerNote, whose offsets count from its block's header, as its
+/// [`MakerNoteOrigin`] says. One in another byte order than the model's
+/// cannot be kept: a MakerNote is in the Exif data's. The MakerNote and
+/// thumbnail are copied within the budget, or reported as
+/// [`Limit::Alloc`] and left out.
 ///
 /// # Errors
 ///
@@ -166,34 +173,37 @@ pub(crate) fn join(
     input: &mut impl Input,
     exif: &mut Exif,
     parts: &[(Part, Range<u64>)],
+    budget: &mut Budget,
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     exif.layout = None;
+    let mut parts: Vec<&(Part, Range<u64>)> = parts.iter().collect();
+    parts.sort_by_key(|(part, _)| !matches!(part, Part::Ifd(_)));
     for (part, range) in parts {
+        if *part == Part::Thumbnail && !reader.load_thumbnail {
+            continue;
+        }
         reader.check_block_len(range.end.saturating_sub(range.start))?;
         let bytes = input.bytes(range.clone())?;
-        let corrupt = Diagnostic::new(DiagnosticKind::CorruptIfd).at(range.start);
+        let at = |kind| Diagnostic::new(kind).at(range.start);
+        let over_budget = at(DiagnosticKind::LimitExceeded(Limit::Alloc));
         match *part {
             Part::Ifd(kind) => {
-                let Ok((other, mut more)) = reader.walk_input(&mut Slice(&bytes), kind) else {
-                    diagnostics.push(corrupt);
+                let Ok((other, mut more)) = reader.walk_within(&mut Slice(&bytes), kind, budget)
+                else {
+                    diagnostics.push(at(DiagnosticKind::CorruptIfd));
                     continue;
                 };
                 more.rebase(Some(range.start));
                 diagnostics.extend(more);
-                for ifd in other.ifds {
-                    let kind = ifd.kind();
-                    if exif.ifd(kind).is_some() {
-                        diagnostics
-                            .push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(range.start));
-                    } else {
-                        *exif.ifd_mut(kind) = ifd;
-                    }
-                }
+                adopt(exif, other, || {
+                    diagnostics.push(at(DiagnosticKind::DuplicateIfd))
+                });
             }
             Part::MakerNote => match maker_note(&bytes) {
-                None => diagnostics.push(corrupt),
+                None => diagnostics.push(at(DiagnosticKind::CorruptIfd)),
                 Some((order, ..)) if order != exif.byte_order() => {}
+                Some((_, note, _)) if !budget.take(note.len()) => diagnostics.push(over_budget),
                 Some((_, note, range)) => {
                     let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
                     if exif.ifd_mut(IfdKind::Exif).insert(entry).is_ok() {
@@ -205,15 +215,69 @@ pub(crate) fn join(
                     }
                 }
             },
-            Part::Thumbnail if reader.load_thumbnail => {
-                if let Some(jpeg) = thumbnail(&bytes) {
-                    exif.set_thumbnail(Some(jpeg.to_vec()));
-                }
-            }
-            Part::Thumbnail => {}
+            Part::Thumbnail => match thumbnail(&bytes) {
+                Some(jpeg) if !budget.take(jpeg.len()) => diagnostics.push(over_budget),
+                Some(jpeg) => exif.set_thumbnail(Some(jpeg.to_vec())),
+                None => {}
+            },
         }
     }
     Ok(())
+}
+
+/// Moves the IFDs of `other`, read from a block of its own, into `exif`,
+/// calling `duplicate` for each of a kind `exif` already has instead. Its
+/// SubIFDs are numbered after those `exif` has, the parent links and the
+/// MakerNote's IFD with them, so two blocks' `SubIFD 0`s stay apart. Its
+/// values whose bytes depend on the byte order (a UCS-2 `UserComment`,
+/// say) are converted to `exif`'s, as [`Exif::merge`] converts them. Its
+/// MakerNote keeps its origin, unless `exif` already tracks one.
+fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) {
+    let first_free = exif
+        .ifds
+        .iter()
+        .filter_map(|ifd| match ifd.kind() {
+            IfdKind::SubIfd(n) => Some(n.saturating_add(1)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let renumber = |kind: IfdKind| match kind {
+        IfdKind::SubIfd(n) => IfdKind::SubIfd(n.saturating_add(first_free)),
+        kind => kind,
+    };
+    let unicode = UnicodeForm::of_version(other.exif_version());
+    let (from, to) = (other.byte_order(), exif.byte_order());
+    let origin = other.maker_note_origin.map(|origin| MakerNoteOrigin {
+        ifd: renumber(origin.ifd),
+        ..origin
+    });
+    let mut adopted = Vec::new();
+    for mut ifd in other.ifds {
+        ifd.kind = renumber(ifd.kind);
+        ifd.parent = ifd.parent.map(renumber);
+        if exif.ifd(ifd.kind).is_some() {
+            duplicate();
+            continue;
+        }
+        if from != to {
+            for entry in &mut ifd.entries {
+                if let Value::Undefined(bytes) = &mut entry.value
+                    && let Some(layout) = entry.tag.info().and_then(TagInfo::layout)
+                {
+                    layout.reorder(bytes, from, to, unicode);
+                }
+            }
+        }
+        adopted.push(ifd.kind);
+        let kind = ifd.kind;
+        *exif.ifd_mut(kind) = ifd;
+    }
+    if exif.maker_note_origin.is_none()
+        && let Some(origin) = origin.filter(|o| adopted.contains(&o.ifd))
+    {
+        exif.maker_note_origin = Some(origin);
+    }
 }
 
 /// The MakerNote a `CMT3` block holds: its byte order, its bytes from its
