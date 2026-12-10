@@ -264,7 +264,8 @@ pub enum Category {
     /// What people wrote about the image: titles, descriptions, comments,
     /// keywords, ratings, the document name and a related sound file.
     Description,
-    /// Metadata in another format, carried in a TIFF tag: XMP and IPTC.
+    /// Metadata in another format, carried in a TIFF tag: XMP, IPTC and
+    /// Photoshop image resources.
     Embedded,
     /// The vendor's MakerNote.
     Vendor,

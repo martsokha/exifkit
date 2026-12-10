@@ -5,25 +5,14 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use super::{PHOTOSHOP, Tiff, is_exif_or_gps_pointer};
+use super::{Tiff, is_exif_or_gps_pointer};
 use crate::container::{Block, BlockKind, Input};
 use crate::error::{Error, Result};
-use crate::tag::Tag;
+use crate::tag::{Namespace, Tag};
 use crate::tiff::{Header, RawEntry, RawIfd, Type, View};
 
 /// Most IFDs [`Tiff::metadata_blocks`] visits: a cap against offset loops.
 pub(super) const MAX_IFDS: usize = 1024;
-
-/// SubIFDs tag: offsets of further image IFDs (DNG raw data, previews).
-const SUB_IFDS: u16 = Tag::SUB_IFDS.id();
-/// XMP packet tag.
-const XML_PACKET: u16 = Tag::XML_PACKET.id();
-/// IPTC-NAA tag.
-const IPTC_NAA: u16 = Tag::IPTC_NAA.id();
-/// ICC profile tag.
-const INTER_COLOR_PROFILE: u16 = Tag::INTER_COLOR_PROFILE.id();
-/// Exif IFD pointer tag.
-const EXIF_IFD_POINTER: u16 = Tag::EXIF_IFD_POINTER.id();
 
 impl<I: Input> Tiff<'_, I> {
     /// The metadata blocks of the `len`-byte file: the XMP, IPTC, Photoshop
@@ -160,17 +149,17 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
             queue.push(next)?;
         }
         for entry in ifd.entries() {
-            let kind = match entry.tag {
-                XML_PACKET => BlockKind::Xmp,
-                IPTC_NAA => BlockKind::Iptc,
-                PHOTOSHOP => BlockKind::Photoshop,
-                INTER_COLOR_PROFILE => BlockKind::Icc,
+            let kind = match Tag::new(Namespace::Main, entry.tag) {
+                Tag::XML_PACKET => BlockKind::Xmp,
+                Tag::IPTC_NAA => BlockKind::Iptc,
+                Tag::PHOTOSHOP => BlockKind::Photoshop,
+                Tag::INTER_COLOR_PROFILE => BlockKind::Icc,
                 tag if is_exif_or_gps_pointer(tag) => {
                     let Some(start) = entry.pointer(0) else {
                         continue;
                     };
                     // The Exif IFD can hold the tags above; the GPS IFD cannot.
-                    if tag == EXIF_IFD_POINTER {
+                    if tag == Tag::EXIF_IFD_POINTER {
                         queue.push(start)?;
                     }
                     // The IFD's entry table: count, entries, next-IFD offset,
@@ -186,7 +175,7 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
                     }
                     continue;
                 }
-                SUB_IFDS => {
+                Tag::SUB_IFDS => {
                     queue.sub_ifds(&entry, len)?;
                     continue;
                 }

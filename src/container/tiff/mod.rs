@@ -9,14 +9,14 @@ use alloc::vec::Vec;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::{Block, Encoding, Format, Input, Located, Pieces};
+use super::{Block, Encoding, Format, Input, Located, Pieces, Slice};
 use crate::ExifWriter;
 use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::read::ImageDataScan;
-use crate::tag::Tag;
+use crate::tag::{Namespace, Tag};
 use crate::tiff::{Header, RawIfd, View};
 
 mod blocks;
@@ -43,10 +43,8 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
     }
 
     /// Removing a TIFF file's Exif would remove its structure.
-    fn plan(&mut self, _: Option<&[u8]>) -> Result<Pieces> {
-        Err(Error::Unsupported {
-            what: "removing Exif from a TIFF file (its metadata is the file's structure)",
-        })
+    fn splice(&mut self, _: Option<Vec<u8>>) -> Result<Pieces> {
+        Err(cannot_remove_exif())
     }
 
     /// The file is rewritten through the model, with itself as the source:
@@ -57,25 +55,21 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         let magic = self.magic()?;
         // Checked on what the rewrite copies from: the caller's source, or
         // the file itself.
-        if let Some(source) = options.source {
-            addressable(u64::try_from(source.len()).unwrap_or(u64::MAX))?;
-            let header = Header::parse(source.get(..8).unwrap_or_default())?;
-            check_own_file(
-                View::new(source, header.byte_order),
-                header.ifd0_offset,
-                exif,
-                &options.limits,
-            )?;
-            return exif
-                .tiff_pieces(options, &source, magic)
-                .map(Pieces::reading_source);
-        }
-        let len = self.input.known_len()?;
+        let mut source = options.source.map(Slice);
+        let input: &mut dyn Input = match &mut source {
+            Some(source) => source,
+            None => self.input,
+        };
+        let len = input.known_len()?;
         addressable(len)?;
-        View::with(self.input, len, |view, header| {
+        View::with(input, len, |view, header| {
             check_own_file(view, header.ifd0_offset, exif, &options.limits)?;
             exif.tiff_pieces(options, &view, magic)
         })
+    }
+
+    fn writes_from_source(&self) -> bool {
+        true
     }
 
     fn blocks(&mut self) -> Result<Vec<Block>> {
@@ -155,12 +149,17 @@ impl<I: Input> Tiff<'_, I> {
     }
 }
 
-/// Photoshop image resources in IFD0, which the tag table does not list.
-const PHOTOSHOP: u16 = 0x8649;
+/// The error for removing a TIFF file's Exif, which would remove its
+/// structure.
+const fn cannot_remove_exif() -> Error {
+    Error::Unsupported {
+        what: "removing Exif from a TIFF file (its metadata is the file's structure)",
+    }
+}
 
 /// Whether `tag` is IFD0's pointer to the Exif or the GPS IFD.
-const fn is_exif_or_gps_pointer(tag: u16) -> bool {
-    tag == Tag::EXIF_IFD_POINTER.id() || tag == Tag::GPS_INFO_IFD_POINTER.id()
+const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
+    matches!(tag, Tag::EXIF_IFD_POINTER | Tag::GPS_INFO_IFD_POINTER)
 }
 
 /// Makes sure `exif` was read from the file it is written into: the rewrite
@@ -185,7 +184,6 @@ const fn is_exif_or_gps_pointer(tag: u16) -> bool {
 fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits) -> Result<()> {
     use crate::diagnostic::Limit;
     use crate::ifd::{Ifd, IfdKind};
-    use crate::tag::Namespace;
     use crate::value::Value;
 
     // The file's references in the IFD at `offset`, sorted by tag; the first

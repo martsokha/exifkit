@@ -7,6 +7,12 @@ use super::{Type, View};
 /// Size of one IFD entry, in bytes.
 const ENTRY_LEN: u32 = 12;
 
+/// Size of an IFD table of `entries` entries, in bytes: the entry count,
+/// the entries and the next-IFD offset.
+pub(crate) const fn table_len(entries: u64) -> u64 {
+    entries.saturating_mul(ENTRY_LEN as u64).saturating_add(6)
+}
+
 /// One IFD, parsed lazily from a [`View`]: its entries and next offset.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawIfd<'a> {

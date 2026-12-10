@@ -64,6 +64,21 @@ pub(crate) fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// Whether `range` shares a byte with one of `sorted`, which is sorted and
+/// merged ([`merge_ranges`]). An empty `range` strictly inside one counts.
+pub(crate) fn any_overlap(sorted: &[Range<u64>], range: &Range<u64>) -> bool {
+    // The first range ending past `range.start` is the only one that can
+    // overlap it.
+    let first = sorted.partition_point(|r| r.end <= range.start);
+    sorted.get(first).is_some_and(|r| overlaps(r, range))
+}
+
+/// `range` as a range of `u64`, as the writer's ranges are: the reader
+/// records ranges of a block, which is at most 4 GiB.
+pub(crate) fn widen(range: &Range<u32>) -> Range<u64> {
+    u64::from(range.start)..u64::from(range.end)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;

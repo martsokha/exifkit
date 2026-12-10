@@ -14,10 +14,10 @@ pub(super) const EXIF_KEYWORD: &[u8] = b"Raw profile type exif";
 /// or XMP.
 pub(super) const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
 
-/// The most text telling a raw profile's kind reads: what
-/// [`METADATA_LIMIT`](crate::container::METADATA_LIMIT) allows a profile's
-/// text.
-pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::container::METADATA_LIMIT);
+/// The most text telling a raw profile's kind reads: what the default
+/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows a
+/// profile's text.
+pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
 
 impl<I: Input> Png<'_, I> {
     /// A probe for one operation, reading at most `cap` bytes of raw

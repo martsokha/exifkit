@@ -974,6 +974,15 @@ origin = "tiff-ep"
 category = "embedded"
 
 [[tag]]
+name = "Photoshop"
+alias = "PhotoshopSettings"
+id = 0x8649
+types = ["byte", "undefined"]
+count = "any"
+origin = "adobe"
+category = "embedded"
+
+[[tag]]
 name = "ExifIFDPointer"
 alias = "ExifOffset"
 const = "EXIF_IFD_POINTER"

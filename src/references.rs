@@ -8,10 +8,9 @@ use core::ops::Range;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::ranges::merge_ranges;
+use crate::ranges::{merge_ranges, overlaps};
 use crate::tag::Tag;
 use crate::tiff::Header;
-use crate::value::FromValue;
 
 /// Tag pairs that reference data by offset and length.
 const DATA_PAIRS: [(Tag, Tag); 3] = [
@@ -35,32 +34,49 @@ enum Copies {
     Paired,
 }
 
+/// The ranges of an offsets entry and its lengths entry, matched by
+/// position. A missing length is 0: an offset without one has no known
+/// extent.
+fn spans<'a>(
+    offsets: &'a Entry,
+    lengths: Option<&'a Entry>,
+) -> impl Iterator<Item = Range<u64>> + 'a {
+    let mut lengths = lengths.into_iter().flat_map(|e| e.value().u32s());
+    offsets.value().u32s().map(move |offset| {
+        let offset = u64::from(offset);
+        offset..offset + u64::from(lengths.next().unwrap_or(0))
+    })
+}
+
 impl Ifd {
     /// Whether the offset/length pair `tag` belongs to references data outside
     /// `source` (or, for an offset without its length, starts outside it).
     pub(crate) fn dangles(&self, tag: Tag, source_len: u64) -> bool {
-        let Some((offsets_tag, lengths_tag)) =
-            DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
+        let Some((offsets, lengths)) = DATA_PAIRS.into_iter().find(|(o, l)| *o == tag || *l == tag)
         else {
             return false;
         };
-        let Some(offsets) = self
-            .entry(offsets_tag)
-            .and_then(|e| Vec::<u32>::from_value(e.value()).ok())
-        else {
+        let Some(offsets) = self.entry(offsets) else {
             return false;
         };
-        let lengths = self
-            .entry(lengths_tag)
-            .and_then(|e| Vec::<u32>::from_value(e.value()).ok());
-        offsets.iter().enumerate().any(|(i, &offset)| {
-            let length = lengths
-                .as_ref()
-                .and_then(|l| l.get(i))
-                .copied()
-                .unwrap_or(0);
-            u64::from(offset).saturating_add(u64::from(length)) > source_len
-                || u64::from(offset) >= source_len
+        spans(offsets, self.entry(lengths)).any(|r| r.start >= source_len || r.end > source_len)
+    }
+
+    /// Whether the `len` bytes at `at` (its first byte if `len` is 0)
+    /// overlap the bytes of this IFD's own strips or tiles. Strips or tiles
+    /// without lengths could be anywhere, so they count as overlapping; an
+    /// empty strip or tile overlaps nothing.
+    pub(crate) fn image_data_overlaps(&self, at: u32, len: u32) -> bool {
+        let range = u64::from(at)..u64::from(at) + u64::from(len.max(1));
+        [
+            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
+            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
+        ]
+        .into_iter()
+        .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
+        .any(|(offsets, lengths)| {
+            lengths.is_none()
+                || spans(offsets, lengths).any(|r| !r.is_empty() && overlaps(&r, &range))
         })
     }
 
@@ -76,6 +92,15 @@ impl Ifd {
 }
 
 impl Exif {
+    /// Whether `tag` in IFD `kind` is one of the thumbnail references the
+    /// writer manages: the offset and length of an extracted thumbnail,
+    /// which it writes itself. Strips and tiles in IFD1 are the model's.
+    pub(crate) fn is_managed_thumbnail(&self, kind: IfdKind, tag: Tag) -> bool {
+        self.thumbnail().is_some()
+            && kind == IfdKind::Thumbnail
+            && (tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH)
+    }
+
     /// Every offset/length pair of the model whose two tags are both
     /// present, as `(IFD, offsets tag, offsets, lengths)`, with the copies
     /// `copies` picks.
@@ -113,25 +138,15 @@ impl Exif {
     /// Fails if a range starts inside the TIFF header: the header is written
     /// anew, and the entry would point into it.
     pub(crate) fn data_ranges(&self, source_len: u64) -> Result<Vec<Range<u64>>> {
-        let extracted = self.thumbnail().is_some();
         let mut ranges = Vec::new();
         for (kind, offsets_tag, offsets, lengths) in self.data_pairs(Copies::First) {
-            if extracted
-                && kind == IfdKind::Thumbnail
-                && offsets_tag == Tag::JPEG_INTERCHANGE_FORMAT
-            {
+            if self.is_managed_thumbnail(kind, offsets_tag) {
                 continue;
             }
-            let (Ok(offsets), Ok(lengths)) = (
-                Vec::<u32>::from_value(offsets.value()),
-                Vec::<u32>::from_value(lengths.value()),
-            ) else {
-                continue;
-            };
-            for (offset, length) in offsets.into_iter().zip(lengths) {
-                let range = u64::from(offset)..u64::from(offset).saturating_add(u64::from(length));
+            for range in spans(offsets, Some(lengths)) {
                 if range.is_empty() || range.end > source_len {
-                    // Dangling in the source too: keep the entry, nothing to copy.
+                    // Empty, or dangling in the source: nothing to copy. The
+                    // writer drops a dangling entry (`Ifd::dangles`).
                     continue;
                 }
                 if range.start < Header::LEN as u64 {
@@ -156,10 +171,13 @@ impl Exif {
     pub(crate) fn referenced(&self, source_len: u32) -> Vec<Range<u32>> {
         let mut ranges = Vec::new();
         for (_, _, offsets, lengths) in self.data_pairs(Copies::Paired) {
-            for (at, len) in offsets.value().u32s().zip(lengths.value().u32s()) {
-                let start = at.max(Header::LEN as u32);
-                let end = at.saturating_add(len).min(source_len);
-                if start < end {
+            for range in spans(offsets, Some(lengths)) {
+                // Cut to `source_len`, so both ends fit a u32.
+                let start = range.start.max(Header::LEN as u64);
+                let end = range.end.min(u64::from(source_len));
+                if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
+                    && start < end
+                {
                     ranges.push(start..end);
                 }
             }

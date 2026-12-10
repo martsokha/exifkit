@@ -7,7 +7,8 @@ use core::ops::Range;
 use super::blocks::{Block, BlockKind};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::pieces::{Pieces, Splice};
+use super::input::STEP;
+use super::pieces::{Edits, Pieces};
 use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -26,16 +27,18 @@ use self::crc::{Crc32, crc32};
 pub(super) use self::profile::decode as decode_raw_profile;
 pub(crate) use self::text::raw_profile_text_cap;
 
-/// The [`Error::Unsupported`] for a raw profile without `png-legacy`.
-pub(super) const RAW_PROFILE_DISABLED: &str =
-    "legacy PNG Exif text chunk (enable the `png-legacy` feature)";
+/// The error for a raw profile in a build without the `png-legacy`
+/// feature.
+pub(super) const fn raw_profile_unsupported() -> Error {
+    Error::Unsupported {
+        what: "legacy PNG Exif text chunk (enable the `png-legacy` feature)",
+    }
+}
 
 /// [`decode_raw_profile`] without `png-legacy`: always unsupported.
 #[cfg(not(feature = "png-legacy"))]
 pub(super) const fn decode_raw_profile(_: &[u8], _: bool, _: usize) -> Result<Vec<u8>> {
-    Err(Error::Unsupported {
-        what: RAW_PROFILE_DISABLED,
-    })
+    Err(raw_profile_unsupported())
 }
 
 const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
@@ -67,14 +70,13 @@ impl Chunk {
         input: &mut impl Input,
         diagnostics: &mut Diagnostics,
     ) -> Result<()> {
-        const STEP: u64 = 64 * 1024;
         let Some(stored) = stored else {
             return Ok(());
         };
         let mut crc = Crc32::new();
         crc.update(&self.kind);
         let len = self.data.end.saturating_sub(self.data.start);
-        let mut buf = alloc::vec![0u8; usize::try_from(len.min(STEP)).unwrap_or(0)];
+        let mut buf = alloc::vec![0u8; usize::try_from(len).map_or(STEP, |len| len.min(STEP))];
         let read = input.for_each_step(self.data.clone(), &mut buf, |_, step| {
             crc.update(step);
             true
@@ -403,19 +405,17 @@ impl Chunks {
 }
 
 /// An `eXIf` chunk holding `tiff`.
-fn exif_chunk(tiff: &[u8]) -> Result<Vec<u8>> {
+fn exif_chunk(tiff: Vec<u8>) -> Result<Pieces> {
     let len = u32::try_from(tiff.len())
         .ok()
         .filter(|&len| len <= MAX_CHUNK)
-        .ok_or(Error::TooLarge {
-            size: tiff.len(),
-            max: MAX_CHUNK as usize,
-        })?;
-    let mut chunk = Vec::with_capacity(tiff.len().saturating_add(12));
-    chunk.extend_from_slice(&len.to_be_bytes());
-    chunk.extend_from_slice(b"eXIf");
-    chunk.extend_from_slice(tiff);
-    chunk.extend_from_slice(&crc32(&[b"eXIf", tiff]).to_be_bytes());
+        .ok_or(Error::too_large(tiff.len(), MAX_CHUNK))?;
+    let crc = crc32(&[b"eXIf", &tiff]);
+    let mut header = len.to_be_bytes().to_vec();
+    header.extend_from_slice(b"eXIf");
+    let mut chunk = Pieces::from(header);
+    chunk.bytes(tiff);
+    chunk.bytes(crc.to_be_bytes());
     Ok(chunk)
 }
 
@@ -457,37 +457,33 @@ impl<I: Input> Png<'_, I> {
         Ok(found)
     }
 
-    /// [`Png::plan`](Container::plan), reading at most `cap` bytes of raw
+    /// [`Png::splice`](Container::splice), reading at most `cap` bytes of raw
     /// profile text in all to tell the profiles apart.
-    fn plan_with_cap(&mut self, tiff: Option<&[u8]>, cap: usize) -> Result<Pieces> {
+    fn plan_with_cap(&mut self, tiff: Option<Vec<u8>>, cap: usize) -> Result<Pieces> {
         let len = self.input.known_len()?;
         let (spans, rest) = self.spans(len)?;
         let new_chunk = tiff.map(exif_chunk).transpose()?;
-        let target = spans.iter().position(|s| &s.kind == b"eXIf");
-        let insert_at = match (target, &new_chunk) {
-            (None, Some(_)) => Some(
-                spans
-                    .iter()
-                    .position(|s| &s.kind == b"IDAT" || &s.kind == b"IEND")
-                    .unwrap_or(spans.len()),
-            ),
-            _ => None,
-        };
-        let mut splice = Splice::new(target.or(insert_at), new_chunk);
-        let mut out = Pieces::default();
+        let mut edits = Edits::default();
         let mut probe = self.probe(cap);
-        out.bytes(SIGNATURE);
-        for (index, span) in spans.iter().enumerate() {
-            splice.at(index, &mut out);
-            // The target is an `eXIf` chunk too.
+        for span in &spans {
             if &span.kind == b"eXIf" || probe.is_raw_profile(&span.chunk())? {
-                continue;
+                edits.remove(span.start..span.end);
             }
-            out.copy(span.start..span.end);
         }
-        splice.rest(&mut out);
-        out.copy(rest..len);
-        Ok(out)
+        if let Some(chunk) = new_chunk {
+            // Where the old `eXIf` chunk was, or else before IDAT or IEND, or last.
+            let at = spans
+                .iter()
+                .find(|s| &s.kind == b"eXIf")
+                .or_else(|| {
+                    spans
+                        .iter()
+                        .find(|s| &s.kind == b"IDAT" || &s.kind == b"IEND")
+                })
+                .map_or(rest, |s| s.start);
+            edits.push(at..at, chunk);
+        }
+        Ok(edits.apply(len))
     }
 
     /// [`Png::blocks`](Container::blocks), reading at most `cap` bytes of
@@ -540,7 +536,7 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
     /// [`PROBE_CAP`](text::PROBE_CAP); spending it before a profile is told
     /// apart fails with [`Error::LimitExceeded`], so Exif is never left
     /// behind unknown. Without `png-legacy` such chunks are kept.
-    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces> {
+    fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
         self.plan_with_cap(tiff, text::PROBE_CAP)
     }
 

@@ -69,7 +69,8 @@ impl Strip {
     pub const DESCRIPTION: Self = Self(1 << 5);
     /// What made the image: [`Category::Device`], serial numbers included.
     pub const DEVICE: Self = Self(1 << 2);
-    /// XMP and IPTC carried in TIFF tags: [`Category::Embedded`].
+    /// XMP, IPTC and Photoshop image resources carried in TIFF tags:
+    /// [`Category::Embedded`].
     pub const EMBEDDED: Self = Self(1 << 7);
     /// Every flag, by name.
     const FLAGS: [(Self, &'static str); 12] = [
@@ -273,35 +274,6 @@ fn jpeg_is_page_data(ifd1: &Ifd) -> bool {
     };
     let len = first(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH).unwrap_or(0);
     ifd1.image_data_overlaps(at, len)
-}
-
-impl Ifd {
-    /// Whether the `len` bytes at `at` (its first byte if `len` is 0)
-    /// overlap the bytes of this IFD's own strips or tiles. Strips or tiles
-    /// without lengths could be anywhere, so they count as overlapping; an
-    /// empty strip or tile overlaps nothing.
-    pub(crate) fn image_data_overlaps(&self, at: u32, len: u32) -> bool {
-        let range = u64::from(at)..u64::from(at) + u64::from(len.max(1));
-        [
-            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
-            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
-        ]
-        .into_iter()
-        .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
-        .any(|(offsets, lengths)| {
-            let Some(lengths) = lengths else {
-                return true;
-            };
-            offsets
-                .value()
-                .u32s()
-                .zip(lengths.value().u32s())
-                .any(|(start, len)| {
-                    let start = u64::from(start);
-                    len > 0 && start < range.end && range.start < start + u64::from(len)
-                })
-        })
-    }
 }
 
 #[cfg(test)]

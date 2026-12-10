@@ -93,6 +93,25 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// [`Error::TooLarge`] for `size` bytes where at most `max` fit, either
+    /// saturating at `usize::MAX`.
+    pub(crate) fn too_large(size: impl TryInto<usize>, max: impl TryInto<usize>) -> Self {
+        Self::TooLarge {
+            size: size.try_into().unwrap_or(usize::MAX),
+            max: max.try_into().unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The error for a layout the writer planned inconsistently: a bug in
+    /// this crate, not in the input, reported instead of panicking.
+    pub(crate) const fn internal() -> Self {
+        Self::Unsupported {
+            what: "a block layout the writer planned inconsistently (an internal error)",
+        }
+    }
+}
+
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {

@@ -11,7 +11,7 @@ mod view;
 
 use core::fmt;
 
-pub(crate) use self::raw::{RawEntry, RawIfd};
+pub(crate) use self::raw::{RawEntry, RawIfd, table_len};
 pub(crate) use self::view::View;
 use crate::error::{Error, Result};
 
@@ -59,20 +59,30 @@ impl ByteOrder {
         }
     }
 
-    /// Appends `v` in this byte order.
-    pub(crate) fn put_u16(self, out: &mut alloc::vec::Vec<u8>, v: u16) {
-        out.extend_from_slice(&match self {
+    /// Encodes `v` in this byte order.
+    pub(crate) const fn u16_bytes(self, v: u16) -> [u8; 2] {
+        match self {
             Self::LittleEndian => v.to_le_bytes(),
             Self::BigEndian => v.to_be_bytes(),
-        });
+        }
+    }
+
+    /// Encodes `v` in this byte order.
+    pub(crate) const fn u32_bytes(self, v: u32) -> [u8; 4] {
+        match self {
+            Self::LittleEndian => v.to_le_bytes(),
+            Self::BigEndian => v.to_be_bytes(),
+        }
+    }
+
+    /// Appends `v` in this byte order.
+    pub(crate) fn put_u16(self, out: &mut alloc::vec::Vec<u8>, v: u16) {
+        out.extend_from_slice(&self.u16_bytes(v));
     }
 
     /// Appends `v` in this byte order.
     pub(crate) fn put_u32(self, out: &mut alloc::vec::Vec<u8>, v: u32) {
-        out.extend_from_slice(&match self {
-            Self::LittleEndian => v.to_le_bytes(),
-            Self::BigEndian => v.to_be_bytes(),
-        });
+        out.extend_from_slice(&self.u32_bytes(v));
     }
 
     /// Appends `v` in this byte order.
@@ -319,21 +329,14 @@ impl Header {
     /// Encodes the header.
     #[must_use]
     pub(crate) const fn to_bytes(self) -> [u8; 8] {
-        let (mark, magic, offset) = match self.byte_order {
-            ByteOrder::LittleEndian => (
-                *b"II",
-                self.magic.to_le_bytes(),
-                self.ifd0_offset.to_le_bytes(),
-            ),
-            ByteOrder::BigEndian => (
-                *b"MM",
-                self.magic.to_be_bytes(),
-                self.ifd0_offset.to_be_bytes(),
-            ),
+        let order = self.byte_order;
+        let [b0, b1] = match order {
+            ByteOrder::LittleEndian => *b"II",
+            ByteOrder::BigEndian => *b"MM",
         };
-        [
-            mark[0], mark[1], magic[0], magic[1], offset[0], offset[1], offset[2], offset[3],
-        ]
+        let [m0, m1] = order.u16_bytes(self.magic);
+        let [o0, o1, o2, o3] = order.u32_bytes(self.ifd0_offset);
+        [b0, b1, m0, m1, o0, o1, o2, o3]
     }
 }
 

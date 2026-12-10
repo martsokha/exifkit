@@ -159,6 +159,7 @@ mod tests {
 
     use super::*;
     use crate::tag::{Tag, TagInfo};
+    use crate::tiff::ByteOrder::{BigEndian, LittleEndian};
 
     /// What the writer and `merge` do: convert by the tag's layout, if any,
     /// here for a model before Exif 3.0.
@@ -168,12 +169,9 @@ mod tests {
         }
     }
 
-    const LE: ByteOrder = ByteOrder::LittleEndian;
-    const BE: ByteOrder = ByteOrder::BigEndian;
-
     fn converted(tag: Tag, little: &[u8]) -> Vec<u8> {
         let mut bytes = little.to_vec();
-        reorder(tag, &mut bytes, LE, BE);
+        reorder(tag, &mut bytes, LittleEndian, BigEndian);
         bytes
     }
 
@@ -224,7 +222,7 @@ mod tests {
         ] {
             assert_eq!(converted(tag, &little), big, "{tag}");
             let mut back = big.clone();
-            reorder(tag, &mut back, BE, LE);
+            reorder(tag, &mut back, BigEndian, LittleEndian);
             assert_eq!(back, little, "{tag} back");
         }
     }
@@ -233,7 +231,7 @@ mod tests {
     fn unicode_text_is_converted_only_as_utf16() {
         let convert = |bytes: &[u8], unicode| {
             let mut bytes = bytes.to_vec();
-            Layout::Text.reorder(&mut bytes, LE, BE, unicode);
+            Layout::Text.reorder(&mut bytes, LittleEndian, BigEndian, unicode);
             bytes
         };
         // UTF-8 "é" in an Exif 3.0 model has no byte order.

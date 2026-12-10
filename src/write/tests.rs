@@ -1128,3 +1128,34 @@ fn an_old_style_jpeg_page_keeps_its_jpeg() {
         .unwrap();
     assert_eq!(exif.thumbnail(), Some(THUMB));
 }
+
+#[test]
+fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
+    // IFD1 holds a thumbnail, extracted, and a strip of its own apart from
+    // it: the writer writes the thumbnail, but only a source has the strip.
+    let at = u32::try_from(tail_at(4)).unwrap();
+    let len = u32::try_from(THUMB.len()).unwrap();
+    let ifd1 = [(0x0111, at + len), (0x0117, 4), (0x0201, at), (0x0202, len)];
+    let mut tail = THUMB.to_vec();
+    tail.extend_from_slice(b"PAGE");
+    let source = block_with_ifd1(&ifd1, &tail);
+    let (exif, _) = ExifReader::new().read(&source).unwrap();
+    assert_eq!(exif.thumbnail(), Some(THUMB));
+    assert!(matches!(
+        ExifWriter::new().encode(&exif),
+        Err(Error::Unsupported { .. })
+    ));
+    // With the source, the strip is copied and still found.
+    let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+    let back = read(&out);
+    let ifd1 = back.ifd(IfdKind::Thumbnail).unwrap();
+    let strip = ifd1
+        .entry(Tag::STRIP_OFFSETS)
+        .unwrap()
+        .value()
+        .u32s()
+        .next();
+    let strip = usize::try_from(strip.unwrap()).unwrap();
+    assert_eq!(out.get(strip..strip + 4), Some(&b"PAGE"[..]));
+    assert_eq!(back.thumbnail(), Some(THUMB));
+}

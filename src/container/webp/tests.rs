@@ -162,7 +162,8 @@ mod splice {
     const TIFF: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
 
     fn raw(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        chunk(fourcc, data).unwrap()
+        let pieces = chunk(fourcc, data.to_vec()).unwrap();
+        pieces.to_vec(&mut crate::container::Slice(&[])).unwrap()
     }
 
     fn webp(chunks: &[Vec<u8>]) -> Vec<u8> {

@@ -5,25 +5,25 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::Jpeg;
-use crate::container::{Input, InputExt, Pieces};
+use crate::container::pieces::Edits;
+use crate::container::{Input, InputExt, Piece, Pieces};
 use crate::error::Result;
-use crate::tiff::{ByteOrder, Header as TiffHeader, RawIfd, View};
+use crate::tiff::{Header as TiffHeader, RawIfd, View};
 
 /// MP Entry tag of the MP Index IFD.
 const MP_ENTRY: u16 = 0xB002;
 
 impl<I: Input> Jpeg<'_, I> {
-    /// Every MPF segment in `mpfs` (whole segments, fill bytes included, in
-    /// file order) planned to be patched for a rewrite that changes the file's
-    /// size by `delta` at each `(at, delta)` of `resized`, all before EOI. A
-    /// rewrite never changes what an MPF segment means: each records its
-    /// secondary images' offsets from itself, which move by what changes after
-    /// it, and the primary image's size, which changes by everything before
-    /// EOI. So every one is patched, a stray copy too; in a valid file there
-    /// is one. Returns, in file order, the range of each segment to replace
-    /// (from its marker) and the piece that patches it as it is written. A
-    /// segment neither change moves is left out; one that cannot be parsed is
-    /// copied as it is when written.
+    /// Adds to `edits` a patch of every MPF segment in `mpfs` (whole segments,
+    /// fill bytes included, in file order) for the other changes in `edits`,
+    /// all before EOI. A rewrite never changes what an MPF segment means:
+    /// each records its secondary images' offsets from itself, which move by
+    /// what changes after it, and the primary image's size, which changes by
+    /// everything before EOI. So every one is patched, a stray copy too; in
+    /// a valid file there is one. Each patch replaces the segment from its
+    /// marker with a [`Piece::Mpf`] of it. A segment whose `moved` and
+    /// `grown` are both 0 is left as it is, unpatched; one that cannot be
+    /// parsed is copied as it is when written.
     ///
     /// The changes after each segment come from running totals over the sorted
     /// changes, so many segments and changes cost one sort, not their product.
@@ -33,21 +33,20 @@ impl<I: Input> Jpeg<'_, I> {
     pub(super) fn patch_mpfs(
         &mut self,
         mpfs: impl IntoIterator<Item = Range<u64>>,
-        resized: &[(u64, i64)],
-    ) -> Result<Vec<(Range<u64>, Pieces)>> {
-        let mut resized = resized.to_vec();
-        resized.sort_unstable_by_key(|&(at, _)| at);
-        // `before[i]`: the total change of the first `i` positions.
-        let mut before = Vec::with_capacity(resized.len().saturating_add(1));
+        edits: &mut Edits,
+    ) -> Result<()> {
+        let mut changes: Vec<(u64, i64)> = edits.changes().collect();
+        changes.sort_unstable_by_key(|&(at, _)| at);
+        // `before[i]`: the total change of the first `i` changes.
+        let mut before = Vec::with_capacity(changes.len().saturating_add(1));
         before.push(0i64);
-        for &(_, delta) in &resized {
+        for &(_, delta) in &changes {
             let sum = before.last().copied().unwrap_or(0).saturating_add(delta);
             before.push(sum);
         }
         let grown = before.last().copied().unwrap_or(0);
-        let mut patched = Vec::new();
         for mpf in mpfs {
-            let first_after = resized.partition_point(|&(at, _)| at < mpf.end);
+            let first_after = changes.partition_point(|&(at, _)| at < mpf.end);
             let moved = grown.saturating_sub(before.get(first_after).copied().unwrap_or(0));
             if grown == 0 && moved == 0 {
                 continue;
@@ -55,14 +54,14 @@ impl<I: Input> Jpeg<'_, I> {
             let Some(marker) = self.marker_in(&mpf)? else {
                 continue;
             };
-            let mut piece = Pieces::default();
-            piece.patched(
-                marker..mpf.end,
-                alloc::boxed::Box::new(move |segment| patch_mpf(segment, moved, grown)),
-            );
-            patched.push((marker..mpf.end, piece));
+            let piece = Piece::Mpf {
+                range: marker..mpf.end,
+                moved,
+                grown,
+            };
+            edits.push(marker..mpf.end, Pieces::from(piece));
         }
-        Ok(patched)
+        Ok(())
     }
 
     /// Where the marker of the segment listed as `range` is: past the fill
@@ -83,7 +82,7 @@ impl<I: Input> Jpeg<'_, I> {
 /// and the primary image's size (its entry has offset 0) by `grown`, the
 /// bytes that changed between its SOI and EOI. Returns `None` if the MPF
 /// data cannot be parsed; the segment is then copied unchanged.
-fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
+pub(in crate::container) fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
     // FF E2 len(2) "MPF\0" then a TIFF structure.
     let mp_start = 8usize;
     let mp = segment.get(mp_start..)?;
@@ -100,10 +99,7 @@ fn patch_mpf(segment: &[u8], moved: i64, grown: i64) -> Option<Vec<u8>> {
         let bytes = out.get_mut(field..field.checked_add(4)?)?;
         let value = order.u32(<[u8; 4]>::try_from(&*bytes).ok()?);
         let value = u32::try_from(i64::from(value).checked_add(delta)?).ok()?;
-        bytes.copy_from_slice(&match order {
-            ByteOrder::LittleEndian => value.to_le_bytes(),
-            ByteOrder::BigEndian => value.to_be_bytes(),
-        });
+        bytes.copy_from_slice(&order.u32_bytes(value));
         Some(())
     };
     for index in 0..len / 16 {

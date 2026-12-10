@@ -305,15 +305,11 @@ impl Encoding {
         match self {
             #[cfg(feature = "jxl")]
             Encoding::Brotli if !cfg!(feature = "jxl-brob") => {
-                Some(crate::error::Error::Unsupported {
-                    what: super::jxl::BROTLI_DISABLED,
-                })
+                Some(super::jxl::brotli_unsupported())
             }
             #[cfg(feature = "png")]
             Encoding::PngRawProfile { .. } if !cfg!(feature = "png-legacy") => {
-                Some(crate::error::Error::Unsupported {
-                    what: super::png::RAW_PROFILE_DISABLED,
-                })
+                Some(super::png::raw_profile_unsupported())
             }
             _ => None,
         }

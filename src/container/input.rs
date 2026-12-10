@@ -4,6 +4,10 @@
 use crate::error::Error;
 use crate::error::Result;
 
+/// The step a long range is read in: what copying, CRC checks and
+/// [`InputExt::read_range`] hold of it at a time.
+pub(super) const STEP: usize = 64 * 1024;
+
 /// Random-access reads, implemented for byte slices and (with `std`) for
 /// `Read + Seek` streams. Implementers provide the reads; the helpers built
 /// on them are [`InputExt`]'s, for every input alike.
@@ -43,10 +47,10 @@ pub(crate) trait InputExt: Input {
     }
 
     /// Reads `range` into memory, failing if the input ends first. The
-    /// buffer grows in 64 KiB steps as bytes arrive, so a range claiming
-    /// more than the input holds fails before allocating it.
+    /// buffer grows by at most [`STEP`] bytes at a time as bytes arrive, so
+    /// a range claiming more than the input holds fails before allocating
+    /// it.
     fn read_range(&mut self, range: core::ops::Range<u64>) -> Result<alloc::vec::Vec<u8>> {
-        const STEP: u64 = 64 * 1024;
         let len = range.end.saturating_sub(range.start);
         // A range longer than memory can address (on 32-bit targets).
         if usize::try_from(len).is_err() {
@@ -57,7 +61,10 @@ pub(crate) trait InputExt: Input {
         let mut out = alloc::vec::Vec::new();
         let mut at = range.start;
         while at < range.end {
-            let n = range.end.saturating_sub(at).min(STEP);
+            let n = range
+                .end
+                .saturating_sub(at)
+                .min(u64::try_from(STEP).unwrap_or(u64::MAX));
             let start = out.len();
             out.resize(start.saturating_add(usize::try_from(n).unwrap_or(0)), 0);
             if !self.read_at(at, out.get_mut(start..).unwrap_or_default())? {

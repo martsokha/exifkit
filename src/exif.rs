@@ -297,7 +297,8 @@ impl Exif {
     }
 
     /// Returns the TIFF-relative offset of the MakerNote data in the source,
-    /// used to keep the MakerNote in place when writing.
+    /// as the reader recorded it.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn maker_note_offset(&self) -> Option<u32> {
         let (_, range) = self.layout.as_ref()?.maker_note.as_ref()?;
@@ -305,7 +306,8 @@ impl Exif {
     }
 
     /// Returns the source's `OffsetSchema` (0xEA1D): how far an earlier
-    /// writer moved the MakerNote. The writer keeps it consistent.
+    /// writer moved the MakerNote.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn offset_schema(&self) -> Option<i32> {
         self.layout.as_ref()?.offset_schema

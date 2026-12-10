@@ -7,7 +7,7 @@ use self::walk::{End, Walk};
 use super::blocks::{Block, BlockKind};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::pieces::Pieces;
+use super::pieces::{Edits, Pieces};
 use super::{Encoding, Format, Input, Located};
 use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
@@ -17,6 +17,8 @@ use crate::read::ImageDataScan;
 mod mpf;
 mod walk;
 mod write;
+
+pub(super) use self::mpf::patch_mpf;
 
 /// Length of a JFIF APP0 payload without a thumbnail: `JFIF\0`, version,
 /// units, X and Y density, thumbnail width and height.
@@ -33,11 +35,10 @@ const XMP_EXTENSION: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 /// The signature of an APP2 segment holding part of the ICC profile.
 const ICC_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
 
-/// The JFIF segment whose thumbnail is `thumbnail`, kept as its bare header
-/// when the thumbnail is cut: the range it replaces, from its length field
-/// to the end of the thumbnail, and the pieces written instead, the new
-/// length, the header as it is and a thumbnail size of 0×0.
-fn bare_jfif(thumbnail: &Range<u64>) -> (Range<u64>, Pieces) {
+/// Cuts `thumbnail` out of its JFIF segment, which stays as its bare
+/// header: its length field is set to that of the header alone, and the
+/// thumbnail width and height before the thumbnail to 0×0.
+fn bare_jfif(thumbnail: &Range<u64>, edits: &mut Edits) {
     // The length field is 16 bytes before the thumbnail, and the thumbnail
     // width and height the 2 bytes before it.
     let length_at = thumbnail
@@ -45,11 +46,11 @@ fn bare_jfif(thumbnail: &Range<u64>) -> (Range<u64>, Pieces) {
         .saturating_sub(JFIF_HEADER)
         .saturating_sub(2);
     let size_at = thumbnail.start.saturating_sub(2);
-    let mut piece = Pieces::default();
-    piece.bytes(JFIF_SEGMENT_LEN.to_be_bytes());
-    piece.copy(length_at.saturating_add(2)..size_at);
-    piece.bytes([0, 0]);
-    (length_at..thumbnail.end, piece)
+    edits.push(
+        length_at..length_at.saturating_add(2),
+        Pieces::from(JFIF_SEGMENT_LEN.to_be_bytes().to_vec()),
+    );
+    edits.push(size_at..thumbnail.end, Pieces::from(alloc::vec![0, 0]));
 }
 
 /// One APP2 `ICC_PROFILE` segment: its part of the profile.
@@ -149,7 +150,7 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
     }
 
     /// [`Jpeg::rewrite`] of the file's [`Jpeg::layout`].
-    fn plan(&mut self, tiff: Option<&[u8]>) -> Result<Pieces> {
+    fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
         let layout = self.layout()?;
         self.rewrite(&layout, tiff)
     }
@@ -160,7 +161,7 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
         let layout = self.layout()?;
         let located = Located::new(Format::Jpeg, layout.exif(), Encoding::Raw);
         let tiff = options.block_for(exif, self.input, &located)?;
-        self.rewrite(&layout, Some(&tiff))
+        self.rewrite(&layout, Some(tiff))
     }
 
     /// The metadata blocks of a JPEG: its application and comment segments
@@ -205,29 +206,22 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
     /// not walked again.
     fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
-        // Where the cut shrinks the file before EOI: each removed block, but
-        // one inside a block already counted, or the trailer after EOI.
-        let mut resized = Vec::new();
-        // The blocks cut out whole: all but JFIF thumbnails. A thumbnail
-        // whose segment stays is cut by writing that segment's bare header
-        // in its place; one inside a removed segment is cut with it.
-        let mut cut = Vec::with_capacity(removed.len());
-        let mut replace = Vec::new();
+        let mut edits = Edits::default();
+        // A JFIF thumbnail whose segment stays is cut by keeping the
+        // segment's bare header; one inside a removed segment is cut with it.
+        // The trailer, after EOI, is cut after the MPF segments are patched:
+        // they are patched for what changes before EOI.
         let mut cut_to = 0u64;
+        let mut trailer = None;
         for block in removed {
-            let thumbnail = block.kind == BlockKind::JfifThumbnail;
-            if !thumbnail {
-                cut.push(block.clone());
-            }
-            if block.range.end <= cut_to || block.kind == BlockKind::Trailer {
+            if block.range.end <= cut_to {
                 continue;
             }
-            let size = i64::try_from(block.range.end.saturating_sub(block.range.start))
-                .unwrap_or(i64::MAX);
-            resized.push((block.range.start, size.saturating_neg()));
             cut_to = block.range.end;
-            if thumbnail {
-                replace.push(bare_jfif(&block.range));
+            match block.kind {
+                BlockKind::Trailer => trailer = Some(block.range.clone()),
+                BlockKind::JfifThumbnail => bare_jfif(&block.range, &mut edits),
+                _ => edits.remove(block.range.clone()),
             }
         }
         // The kept MPF segments: `removed` is a subsequence of `listed`, both
@@ -239,9 +233,11 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
             .filter(|block| block.kind == BlockKind::Mpf)
             .map(|block| block.range.clone())
             .collect();
-        replace.extend(self.patch_mpfs(mpfs, &resized)?);
-        replace.sort_by_key(|(range, _)| range.start);
-        Ok(Pieces::cut(&cut, len, replace))
+        self.patch_mpfs(mpfs, &mut edits)?;
+        if let Some(trailer) = trailer {
+            edits.remove(trailer);
+        }
+        Ok(edits.apply(len))
     }
 
     /// Where the standard XMP packet is: the first APP1 segment with the XMP

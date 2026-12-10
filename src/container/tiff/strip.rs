@@ -3,15 +3,16 @@
 //! checked to lose nothing else.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
-use super::{PHOTOSHOP, is_exif_or_gps_pointer};
+use super::{cannot_remove_exif, is_exif_or_gps_pointer};
 use crate::ExifReader;
 use crate::container::{Block, BlockKind};
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::IfdKind;
-use crate::ranges::overlaps;
+use crate::ranges::{any_overlap, widen};
 use crate::tag::{Namespace, Tag};
 use crate::tiff::{RawIfd, View};
 use crate::value::{FromValue, Value};
@@ -35,7 +36,7 @@ pub(super) fn stripped(
     let ifd0_pointers = RawIfd::parse(reader, ifd0)
         .into_iter()
         .flat_map(|ifd| ifd.entries())
-        .filter(|e| is_exif_or_gps_pointer(e.tag))
+        .filter(|e| is_exif_or_gps_pointer(Tag::new(Namespace::Main, e.tag)))
         .filter_map(|e| e.pointer(0).map(u64::from))
         .collect();
     let strip = Strip {
@@ -51,7 +52,7 @@ pub(super) fn stripped(
 const BLOCK_TAGS: [Tag; 4] = [
     Tag::XML_PACKET,
     Tag::IPTC_NAA,
-    Tag::new(Namespace::Main, PHOTOSHOP),
+    Tag::PHOTOSHOP,
     Tag::INTER_COLOR_PROFILE,
 ];
 
@@ -83,7 +84,11 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
         let Some(raw) = ifd.offset().and_then(|offset| RawIfd::parse(view, offset)) else {
             continue;
         };
-        if ifd.kind() != IfdKind::Primary && raw.entries().any(|e| is_exif_or_gps_pointer(e.tag)) {
+        if ifd.kind() != IfdKind::Primary
+            && raw
+                .entries()
+                .any(|e| is_exif_or_gps_pointer(Tag::new(Namespace::Main, e.tag)))
+        {
             return Err(Error::Unsupported {
                 what: "stripping a TIFF file with an Exif or GPS pointer outside IFD0",
             });
@@ -154,9 +159,7 @@ impl Strip<'_> {
             .iter()
             .any(|block| block.kind == BlockKind::Exif)
         {
-            return Err(Error::Unsupported {
-                what: "removing Exif from a TIFF file (its metadata is the file's structure)",
-            });
+            return Err(cannot_remove_exif());
         }
         holds_the_whole_file(diagnostics)?;
         self.remove_blocks()?;
@@ -177,10 +180,15 @@ impl Strip<'_> {
     fn check_writable(&self) -> Result<()> {
         // An extracted thumbnail's references are no entries: the model
         // keeps the thumbnail, and the offset it was read from.
-        let extracted = |tag: Tag| match tag {
-            Tag::JPEG_INTERCHANGE_FORMAT => self.exif.layout.as_ref()?.thumbnail,
-            Tag::JPEG_INTERCHANGE_FORMAT_LENGTH => u32::try_from(self.exif.thumbnail()?.len()).ok(),
-            _ => None,
+        let extracted = |kind: IfdKind, tag: Tag| {
+            if !self.exif.is_managed_thumbnail(kind, tag) {
+                return None;
+            }
+            if tag == Tag::JPEG_INTERCHANGE_FORMAT {
+                self.exif.layout.as_ref()?.thumbnail
+            } else {
+                u32::try_from(self.exif.thumbnail()?.len()).ok()
+            }
         };
         for ifd in self.exif.ifds() {
             let unknown = ifd
@@ -192,7 +200,7 @@ impl Strip<'_> {
                 .iter()
                 .any(|copy| match ifd.entry(copy.tag()) {
                     Some(kept) => kept.value() != copy.value(),
-                    None => extracted(copy.tag())
+                    None => extracted(ifd.kind(), copy.tag())
                         .is_none_or(|kept| u32::from_value(copy.value()).ok() != Some(kept)),
                 });
             if unknown || lost_copy {
@@ -256,21 +264,12 @@ impl Strip<'_> {
             .layout
             .as_ref()
             .map_or(u32::MAX, |layout| layout.len);
-        // Sorted and merged: the first range ending past a block's start is
-        // the only one that can overlap it. An empty block shares nothing.
-        let data = self.exif.referenced(len);
-        let shared = self.removed.iter().any(|block| {
-            if block.range.is_empty() {
-                return false;
-            }
-            let first = data.partition_point(|range| u64::from(range.end) <= block.range.start);
-            data.get(first).is_some_and(|range| {
-                overlaps(
-                    &block.range,
-                    &(u64::from(range.start)..u64::from(range.end)),
-                )
-            })
-        });
+        let data: Vec<_> = self.exif.referenced(len).iter().map(widen).collect();
+        // An empty block shares nothing.
+        let shared = self
+            .removed
+            .iter()
+            .any(|block| !block.range.is_empty() && any_overlap(&data, &block.range));
         if shared {
             return Err(Error::Unsupported {
                 what: "stripping a TIFF file whose removed metadata shares bytes with image data",
@@ -356,5 +355,63 @@ impl Strip<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeSet;
+    use alloc::vec;
+
+    use super::Strip;
+    use crate::ExifReader;
+    use crate::ifd::{Entry, IfdKind};
+    use crate::tag::Tag;
+    use crate::tiff::{Header, View};
+    use crate::value::Value;
+
+    /// IFD0, chained to IFD1 with a 4-byte thumbnail at 50.
+    fn with_thumbnail() -> alloc::vec::Vec<u8> {
+        let mut data = b"II*\0\x08\0\0\0\0\0".to_vec();
+        data.extend_from_slice(&14u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
+        data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(data.len(), 44);
+        data.resize(50, 0);
+        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
+        data
+    }
+
+    #[test]
+    fn thumbnail_references_repeated_outside_ifd1_are_entries() {
+        // A copy of the extracted thumbnail's offset or length outside IFD1
+        // is an entry of its own, which the rewrite would drop: the
+        // thumbnail's values do not stand in for it, as they do in IFD1.
+        let data = with_thumbnail();
+        let header = Header::parse(&data).unwrap();
+        let view = View::new(&data, header.byte_order);
+        for (tag, value) in [
+            (Tag::JPEG_INTERCHANGE_FORMAT, 50),
+            (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 4),
+        ] {
+            let (mut exif, _) = ExifReader::new().walk(view, header.ifd0_offset);
+            assert!(exif.thumbnail().is_some());
+            let copy = Entry::new(tag, Value::Long(vec![value]));
+            exif.ifd_mut(IfdKind::Thumbnail)
+                .duplicates
+                .push(copy.clone());
+            let strip = |exif| Strip {
+                exif,
+                listed: &[],
+                removed: &[],
+                ifd0_pointers: BTreeSet::new(),
+            };
+            strip(exif.clone()).check_writable().unwrap();
+            exif.ifd_mut(IfdKind::Thumbnail).duplicates.clear();
+            exif.ifd_mut(IfdKind::Primary).duplicates.push(copy);
+            assert!(strip(exif).check_writable().is_err(), "{tag:?}");
+        }
     }
 }

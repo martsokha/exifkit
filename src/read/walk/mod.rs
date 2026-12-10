@@ -13,7 +13,7 @@ use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::merge_ranges;
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
-use crate::tiff::{Header, RawEntry, RawIfd, View};
+use crate::tiff::{Header, RawEntry, RawIfd, View, table_len};
 use crate::value::{FromValue, Value};
 
 /// Bad entries after which the rest of an IFD is treated as garbage.
@@ -402,8 +402,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             return None;
         };
         self.visited.insert(offset, kind);
-        // The entry count, the entries and the next-IFD offset.
-        let table = 2 + 12 * u64::from(raw.len()) + 4;
+        let table = table_len(u64::from(raw.len()));
         self.layout
             .account(u64::from(offset)..u64::from(offset) + table);
         if raw.is_truncated() {

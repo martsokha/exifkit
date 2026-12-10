@@ -50,7 +50,7 @@ pub(crate) use self::input::InputExt;
 #[cfg(feature = "std")]
 pub(crate) use self::input::Stream;
 pub(crate) use self::input::{Input, Skip, Slice};
-pub(crate) use self::pieces::Pieces;
+pub(crate) use self::pieces::{Piece, Pieces};
 pub use self::remove::remove_exif;
 #[cfg(feature = "std")]
 pub use self::remove::remove_exif_stream;
@@ -62,12 +62,6 @@ pub(crate) use self::remove::splice;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
-
-/// Most bytes a metadata payload may take where no
-/// [`Limits`](crate::Limits) are passed in:
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
-#[cfg(feature = "container")]
-pub(crate) const METADATA_LIMIT: usize = crate::Limits::DEFAULT.max_metadata;
 
 /// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

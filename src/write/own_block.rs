@@ -2,6 +2,7 @@
 //! against the file's own block, decoded as the reader decodes it, so that
 //! it is a minimal diff of the old one.
 
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::ExifWriter;
@@ -21,16 +22,17 @@ impl ExifWriter<'_> {
         located: &Located,
     ) -> Result<Vec<u8>> {
         let own = self.own_source(input, located)?;
-        let mut options = *self;
-        options.source = options.source.or(own.as_deref());
-        options.encode(exif)
+        let source = self.source.or(own.as_deref());
+        ExifWriter { source, ..*self }.encode(exif)
     }
 
     /// The file's own Exif block, read by the reader's own function, to serve
     /// as the writer's source (`None` if the file has none or the caller gave a
-    /// source). So the source is exactly the block the model was read from:
-    /// decoded the same way, without the same Exif header quirk, and cut short
-    /// where the file is. Both write paths take it from here, so they agree.
+    /// source): borrowed only where the block is stored as it is in a file held
+    /// in memory, and owned where it is read from a stream or decoded. So the
+    /// source is exactly the block the model was read from: decoded the same
+    /// way, without the same Exif header quirk, and cut short where the file
+    /// is. Both write paths take it from here, so they agree.
     ///
     /// Memory stays bounded by the metadata: a block this build cannot decode
     /// fails before it is read; one stored over its share of
@@ -45,13 +47,15 @@ impl ExifWriter<'_> {
     /// this build cannot decode it,
     /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past the cap, or
     /// the decoding error.
-    fn own_source(&self, input: &mut impl Input, located: &Located) -> Result<Option<Vec<u8>>> {
+    fn own_source<'i>(
+        &self,
+        input: &'i mut impl Input,
+        located: &Located,
+    ) -> Result<Option<Cow<'i, [u8]>>> {
         if self.source.is_some() {
             return Ok(None);
         }
         let block = located.read_block(input, &self.limits, &mut Diagnostics::default())?;
-        block
-            .map(|block| block.bytes(input).map(alloc::borrow::Cow::into_owned))
-            .transpose()
+        block.map(|block| block.bytes(input)).transpose()
     }
 }
