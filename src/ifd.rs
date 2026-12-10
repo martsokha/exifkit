@@ -10,7 +10,7 @@ use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::tag::{Namespace, Role, Tag};
-use crate::value::{Flash, FromValue, Value};
+use crate::value::{Copyright, Flash, FromValue, Strings, Value, write_text};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -110,7 +110,9 @@ impl Entry {
     /// (`Rotate 90 CW`), a `Flash` value decoded ([`Flash`]'s `Display`),
     /// a number in its [`Unit`](crate::tag::Unit)
     /// (`1/250 s`, `f/7.1`, APEX values converted), anything else as
-    /// [`Value`] shows it.
+    /// [`Value`] shows it. Text shows every string the value holds,
+    /// separated by `, ` (see [`Value::strings`]), with control characters
+    /// escaped. `Copyright` shows its parts: `Jane Roe; editor: Ann Lee`.
     ///
     /// ```
     /// use exifkit::ifd::Entry;
@@ -155,6 +157,11 @@ impl fmt::Display for DisplayValue<'_> {
         {
             return write!(f, "{flash}");
         }
+        if *tag == Tag::COPYRIGHT
+            && let Value::Ascii(bytes) | Value::Utf8(bytes) = value
+        {
+            return write_copyright(f, bytes);
+        }
         let info = tag.info();
         if let Some(info) = info
             && let Ok(raw) = u16::from_value(value)
@@ -169,6 +176,37 @@ impl fmt::Display for DisplayValue<'_> {
         }
         write!(f, "{value}")
     }
+}
+
+/// Writes a `Copyright` value as its photographer and editor parts:
+/// `Jane Roe`, `editor: Ann Lee`, or `Jane Roe; editor: Ann Lee`. The
+/// spec's single space for an absent photographer is not shown. Any
+/// strings after the editor's follow, separated by `, `, so none is
+/// hidden.
+fn write_copyright(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    let Copyright {
+        photographer,
+        editor,
+    } = Copyright::parse(bytes);
+    let mut first = true;
+    if let Some(photographer) = &photographer {
+        write_text(f, photographer)?;
+        first = false;
+    }
+    if let Some(editor) = &editor {
+        f.write_str(if first { "editor: " } else { "; editor: " })?;
+        write_text(f, editor)?;
+        first = false;
+    }
+    let rest = bytes.splitn(3, |&b| b == 0).nth(2).unwrap_or_default();
+    for string in Strings::new(rest) {
+        if !first {
+            f.write_str(", ")?;
+        }
+        write_text(f, &string)?;
+        first = false;
+    }
+    Ok(())
 }
 
 /// One IFD of the model: its entries, sorted by tag id, and its duplicates.

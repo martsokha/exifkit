@@ -33,6 +33,7 @@ mod into;
 mod jiff;
 mod learning;
 mod reorder;
+mod strings;
 mod text;
 mod units;
 
@@ -47,6 +48,7 @@ pub use self::gps::{
 };
 pub use self::into::IntoValue;
 pub use self::learning::LearningPolicy;
+pub use self::strings::Strings;
 pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};
 pub(crate) use self::text::{utf16_fallback_as_utf8, utf16_text_as_utf8};
 
@@ -100,7 +102,8 @@ rational! {
 ///
 /// Text values (`Ascii`, `Utf8`) hold the stored bytes including any NUL
 /// terminator, so they round-trip byte for byte. Use [`Value::text`] for the
-/// string itself.
+/// string itself, or [`Value::strings`] for every string when a value holds
+/// several.
 ///
 /// Equality means "the same stored value": floats compare bit for bit, so a
 /// NaN equals itself and `0.0` differs from `-0.0`. That keeps `==` an
@@ -253,6 +256,9 @@ impl Value {
     }
 
     /// For text values, returns the bytes before the first NUL.
+    ///
+    /// A value can hold several NUL-separated strings; this is the first.
+    /// See [`Value::strings`] for all of them.
     #[must_use]
     pub fn text_bytes(&self) -> Option<&[u8]> {
         match self {
@@ -270,6 +276,37 @@ impl Value {
     pub fn text(&self) -> Option<&str> {
         self.text_bytes()
             .and_then(|bytes| core::str::from_utf8(bytes).ok())
+    }
+
+    /// For text values, returns every string the value holds.
+    ///
+    /// TIFF lets an ASCII value hold several NUL-terminated strings, and
+    /// [`Value::text`] returns only the first. This returns them all, as
+    /// stored and in order. Empty strings are skipped: the terminator, the
+    /// padding after it, and empty strings between NULs. Bytes that are not
+    /// UTF-8 are replaced with U+FFFD, so no string is dropped.
+    ///
+    /// Bytes after the first NUL are often junk left in a fixed-size buffer
+    /// rather than a second string; they are returned all the same, since
+    /// they are in the file.
+    ///
+    /// ```
+    /// use exifkit::value::Value;
+    ///
+    /// let artist = Value::Ascii(b"Jane Roe\0Ann Lee\0".to_vec());
+    /// assert_eq!(artist.text(), Some("Jane Roe"));
+    /// let names: Vec<_> = artist.strings().unwrap().collect();
+    /// assert_eq!(names, ["Jane Roe", "Ann Lee"]);
+    /// assert_eq!(artist.to_string(), "Jane Roe, Ann Lee");
+    ///
+    /// assert!(Value::Short(vec![1]).strings().is_none());
+    /// ```
+    #[must_use]
+    pub fn strings(&self) -> Option<Strings<'_>> {
+        match self {
+            Self::Ascii(bytes) | Self::Utf8(bytes) => Some(Strings::new(bytes)),
+            _ => None,
+        }
     }
 
     /// Decodes `data` as `count` values of type `ty`. `data` must be exactly
@@ -351,6 +388,22 @@ fn write_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::
     Ok(())
 }
 
+/// Writes `text` with control characters escaped (`\n`, `\u{1b}`), so
+/// junk bytes in a text value cannot drive the terminal it is printed to.
+pub(crate) fn write_text(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    let mut rest = text;
+    while let Some(at) = rest.find(char::is_control) {
+        let (plain, tail) = rest.split_at(at);
+        f.write_str(plain)?;
+        let mut chars = tail.chars();
+        if let Some(c) = chars.next() {
+            write!(f, "{}", c.escape_debug())?;
+        }
+        rest = chars.as_str();
+    }
+    f.write_str(rest)
+}
+
 fn write_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     let printable = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ');
     if printable && bytes.len() <= 64 {
@@ -370,11 +423,21 @@ fn write_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 }
 
 impl fmt::Display for Value {
+    /// Formats text as every string it holds, separated by `, `, as
+    /// [`Value::strings`] returns them, with control characters escaped
+    /// (`\n`, `\u{1b}`). UNDEFINED bytes show as hex, or as
+    /// text when short and printable; other values as a list separated by
+    /// `, `, eliding all but the first 16.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ascii(_) | Self::Utf8(_) => {
-                let bytes = self.text_bytes().unwrap_or_default();
-                f.write_str(&String::from_utf8_lossy(bytes))
+                for (i, string) in self.strings().into_iter().flatten().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write_text(f, &string)?;
+                }
+                Ok(())
             }
             Self::Undefined(bytes) => write_bytes(f, bytes),
             Self::Byte(v) => write_list(f, v),
