@@ -445,16 +445,14 @@ impl Copyright {
     /// the spec writes an absent photographer) or empty is `None`.
     #[must_use]
     pub fn parse(bytes: &[u8]) -> Self {
-        let mut parts = bytes.split(|&b| b == 0);
-        let mut part = || {
-            parts
-                .next()
-                .map(|p| String::from(String::from_utf8_lossy(p).trim()))
+        let raw = RawCopyright::split(bytes);
+        let part = |part: Option<&[u8]>| {
+            part.map(|p| String::from(String::from_utf8_lossy(p).trim()))
                 .filter(|p| !p.is_empty())
         };
         Self {
-            photographer: part(),
-            editor: part(),
+            photographer: part(raw.photographer),
+            editor: part(raw.editor),
         }
     }
 
@@ -489,6 +487,31 @@ impl Copyright {
         }
         bytes.push(0);
         Ok(bytes)
+    }
+}
+
+/// A `Copyright` value's parts as stored, untrimmed: what
+/// [`Copyright::parse`] trims and `Entry::display_value` shows as is.
+pub(crate) struct RawCopyright<'a> {
+    /// The photographer's part; `None` if empty or the single space the
+    /// spec writes for an absent photographer.
+    pub(crate) photographer: Option<&'a [u8]>,
+    /// The editor's part; `None` if empty.
+    pub(crate) editor: Option<&'a [u8]>,
+    /// The bytes after the editor's terminator, which the spec leaves
+    /// undefined.
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'a> RawCopyright<'a> {
+    /// Splits `"photographer\0editor\0"` into its parts.
+    pub(crate) fn split(bytes: &'a [u8]) -> Self {
+        let mut parts = bytes.splitn(3, |&b| b == 0);
+        Self {
+            photographer: parts.next().filter(|p| !p.is_empty() && *p != b" "),
+            editor: parts.next().filter(|e| !e.is_empty()),
+            rest: parts.next().unwrap_or_default(),
+        }
     }
 }
 

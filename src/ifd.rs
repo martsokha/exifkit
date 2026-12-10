@@ -11,7 +11,7 @@ use core::fmt;
 
 use crate::error::{Error, Result};
 use crate::tag::{Namespace, Role, Tag};
-use crate::value::{Flash, FromValue, Strings, Value, write_text};
+use crate::value::{Flash, FromValue, RawCopyright, Strings, Value, write_text};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -186,10 +186,11 @@ impl fmt::Display for DisplayValue<'_> {
 /// and any strings after the editor's follow, separated by `, `, so nothing
 /// is hidden.
 fn write_copyright(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    let mut parts = bytes.splitn(3, |&b| b == 0);
-    let photographer = parts.next().filter(|p| !p.is_empty() && *p != b" ");
-    let editor = parts.next().filter(|e| !e.is_empty());
-    let rest = parts.next().unwrap_or_default();
+    let RawCopyright {
+        photographer,
+        editor,
+        rest,
+    } = RawCopyright::split(bytes);
     let mut first = true;
     if let Some(photographer) = photographer {
         write_text(f, &String::from_utf8_lossy(photographer))?;
