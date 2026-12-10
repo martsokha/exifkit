@@ -28,6 +28,8 @@ pub struct Exif {
     pub(crate) thumbnail: Option<Vec<u8>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) layout: Option<SourceLayout>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) maker_note_origin: Option<MakerNoteOrigin>,
 }
 
 /// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
@@ -134,12 +136,6 @@ impl TryFrom<ExifRepr> for Exif {
 pub(crate) struct SourceLayout {
     pub(crate) len: u32,
     pub(crate) free: Vec<core::ops::Range<u32>>,
-    /// The MakerNote the reader tracked: the IFD holding it, and where its
-    /// data sat.
-    pub(crate) maker_note: Option<(IfdKind, core::ops::Range<u32>)>,
-    /// The source's `OffsetSchema` (0xEA1D): how far an earlier writer
-    /// moved the MakerNote.
-    pub(crate) offset_schema: Option<i32>,
     pub(crate) thumbnail: Option<u32>,
     /// The ranges the model's offset/length pairs referenced when it was
     /// read ([`Exif::referenced`]): a range no longer referenced when
@@ -149,6 +145,24 @@ pub(crate) struct SourceLayout {
     /// references, as with
     /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced).
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
+}
+
+/// Where the MakerNote the reader tracked sat, relative to the TIFF header
+/// its internal offsets count from, and how far an earlier writer had moved
+/// it.
+///
+/// Unlike [`SourceLayout`], this holds wherever the model is written: it
+/// describes the MakerNote's own offsets, not the block. A writer keeps the
+/// MakerNote at `range.start` where it can, and otherwise records how far
+/// it moved in `OffsetSchema` (0xEA1D).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MakerNoteOrigin {
+    /// The IFD holding it.
+    pub(crate) ifd: IfdKind,
+    /// Where its data sat.
+    pub(crate) range: core::ops::Range<u32>,
+    /// The source's `OffsetSchema`: how far an earlier writer moved it.
+    pub(crate) offset_schema: Option<i32>,
 }
 
 /// The version an `ExifVersion` value declares: four ASCII digits, stored
@@ -205,6 +219,7 @@ impl Exif {
             ifds: Vec::new(),
             thumbnail: None,
             layout: None,
+            maker_note_origin: None,
         }
     }
 
@@ -301,8 +316,7 @@ impl Exif {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn maker_note_offset(&self) -> Option<u32> {
-        let (_, range) = self.layout.as_ref()?.maker_note.as_ref()?;
-        Some(range.start)
+        Some(self.maker_note_origin.as_ref()?.range.start)
     }
 
     /// Returns the source's `OffsetSchema` (0xEA1D): how far an earlier
@@ -310,7 +324,7 @@ impl Exif {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn offset_schema(&self) -> Option<i32> {
-        self.layout.as_ref()?.offset_schema
+        self.maker_note_origin.as_ref()?.offset_schema
     }
 
     /// Returns the IFD of the given kind, creating it if it is missing.

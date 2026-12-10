@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::Limits;
-use crate::container::{Input, InputExt, Slice};
+use crate::container::{Input, Slice};
 use crate::error::Result;
 use crate::limits::check_metadata_len;
 
@@ -67,17 +67,7 @@ impl Payload {
     pub(crate) fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
         let max = Limits::DEFAULT.max_metadata;
         match self {
-            Self::Plain(ranges) => {
-                let total = ranges.iter().fold(0u64, |sum, r| {
-                    sum.saturating_add(r.end.saturating_sub(r.start))
-                });
-                check_metadata_len(total, max)?;
-                let mut out = Vec::new();
-                for range in ranges {
-                    out.extend(input.read_range(range)?);
-                }
-                Ok(out)
-            }
+            Self::Plain(ranges) => join(input, &ranges, max),
             // Without `inflate` it fails before anything is read.
             #[cfg(feature = "png")]
             Self::Zlib { range, what } => {
@@ -104,6 +94,24 @@ impl Payload {
             }
         }
     }
+}
+
+/// The bytes of `ranges` of `input`, joined in order.
+///
+/// # Errors
+///
+/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past `max` bytes,
+/// before anything is read.
+pub(crate) fn join(input: &mut impl Input, ranges: &[Range<u64>], max: usize) -> Result<Vec<u8>> {
+    let total = ranges.iter().fold(0u64, |sum, r| {
+        sum.saturating_add(r.end.saturating_sub(r.start))
+    });
+    check_metadata_len(total, max)?;
+    let mut out = Vec::new();
+    for range in ranges {
+        out.extend_from_slice(&input.bytes(range.clone())?);
+    }
+    Ok(out)
 }
 
 #[cfg(all(feature = "png", feature = "inflate"))]

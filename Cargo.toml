@@ -6,7 +6,7 @@ authors = ["Oleh Martsokha <o.martsokha@gmail.com>"]
 edition = "2024"
 rust-version = "1.95"
 
-description = "Read, edit and write Exif metadata in JPEG, TIFF, PNG, WebP, HEIF/AVIF and JPEG XL."
+description = "Read, edit and write Exif metadata in JPEG, TIFF, PNG, WebP, HEIF/AVIF and JPEG XL, and read it from Canon CR3."
 license = "MIT"
 keywords = ["exif", "metadata", "image", "photo", "tiff"]
 categories = ["multimedia::images", "parser-implementations", "encoding", "no-std"]
@@ -27,7 +27,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["std", "jpeg", "tiff", "png", "webp", "heif", "jxl"]
+default = ["std", "jpeg", "tiff", "png", "webp", "heif", "jxl", "cr3"]
 
 # `Read + Seek` APIs and `std::error::Error`. Without it the crate is `no_std + alloc`.
 std = ["serde?/std", "jiff?/std"]
@@ -37,8 +37,9 @@ jpeg = ["container"]
 tiff = ["container"]
 png = ["container"]
 webp = ["container"]
-# Detected and reported as unsupported for now; reading comes with #15.
-heif = []
+heif = ["container"]
+# Canon CR3 raw files, read only.
+cr3 = ["container"]
 jxl = ["container"]
 # Internal: the machinery the container formats share. Each format above
 # enables it; it is not meant to be enabled on its own.

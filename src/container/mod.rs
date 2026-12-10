@@ -1,10 +1,11 @@
 //! Image containers: where the Exif and other metadata sit in each format.
 //!
-//! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file,
-//! [`xmp`] and [`icc_profile`] the other metadata as stored.
-//! [`blocks()`] and [`retain_blocks`] list and remove every metadata block
-//! of a JPEG, PNG or TIFF file; for WebP and JPEG XL they return
-//! [`Error::Unsupported`]. [`remove_exif`] removes only the Exif data.
+//! [`exif()`] reads the Exif block of a JPEG, TIFF, PNG, WebP, HEIF or JPEG
+//! XL file, [`xmp`] and [`icc_profile`] the other metadata as stored (of a
+//! Canon CR3 too). [`blocks()`] and [`retain_blocks`] list and remove every
+//! metadata block of a JPEG, PNG or TIFF file; for other formats they
+//! return [`Error::Unsupported`]. [`remove_exif`] removes only the Exif
+//! data.
 //!
 //! Each format implements one internal trait, so every function treats every
 //! format alike, and each format's walk works over an internal `Input`
@@ -12,11 +13,15 @@
 //! stream without loading the file.
 
 mod blocks;
-#[cfg(feature = "jxl")]
+#[cfg(any(feature = "jxl", feature = "heif", feature = "cr3"))]
 mod bmff;
+#[cfg(feature = "cr3")]
+pub(crate) mod cr3;
 pub(crate) mod dispatch;
 mod exif;
 mod extras;
+#[cfg(feature = "heif")]
+pub(crate) mod heif;
 mod input;
 #[cfg(feature = "jpeg")]
 pub(crate) mod jpeg;
@@ -56,14 +61,20 @@ pub use self::remove::remove_exif;
 pub use self::remove::remove_exif_stream;
 #[cfg(all(
     test,
-    any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+    any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif"
+    )
 ))]
 pub(crate) use self::remove::splice;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::read::ImageDataScan;
 
-/// An image file format: JPEG, TIFF, PNG, WebP, HEIF or JPEG XL.
+/// An image file format: JPEG, TIFF, PNG, WebP, HEIF, JPEG XL or Canon CR3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -76,11 +87,13 @@ pub enum Format {
     Png,
     /// WebP.
     WebP,
-    /// HEIF, HEIC or AVIF. Detected, but reported as unsupported until
-    /// issue #15.
+    /// HEIF, HEIC or AVIF.
     Heif,
     /// JPEG XL, a bare codestream or the container.
     Jxl,
+    /// Canon CR3 raw, read only: its Exif data is in four TIFF blocks, which
+    /// [`ExifReader`](crate::ExifReader) joins.
+    Cr3,
 }
 
 impl fmt::Display for Format {
@@ -92,6 +105,7 @@ impl fmt::Display for Format {
             Self::WebP => "WebP",
             Self::Heif => "HEIF",
             Self::Jxl => "JPEG XL",
+            Self::Cr3 => "Canon CR3",
         })
     }
 }
@@ -121,6 +135,11 @@ pub(crate) enum Encoding {
         /// Byte offset of the text within the chunk data (after keyword and flags).
         text_offset: u32,
     },
+    /// A HEIF Exif item stored in several extents: [`Located::extents`],
+    /// joined in order, hold its payload (a u32 TIFF header offset, then
+    /// the block). [`Located::exif`] spans them.
+    #[cfg(feature = "heif")]
+    Joined,
 }
 
 /// Where a file keeps its Exif data: its format, byte range and encoding.
@@ -140,6 +159,14 @@ pub(crate) struct Located {
     /// `Raw profile type exif`, whose header alone was checked.
     #[cfg(feature = "png")]
     pub(crate) fallback: Option<alloc::boxed::Box<png::Fallback>>,
+    /// The extents of a payload stored in several ([`Encoding::Joined`]).
+    #[cfg(feature = "heif")]
+    pub(crate) extents: alloc::vec::Vec<Range<u64>>,
+    /// Where the rest of a Canon CR3 file's Exif data is: each part read on
+    /// its own, then joined to the model the block at [`Located::exif`]
+    /// gives.
+    #[cfg(feature = "cr3")]
+    pub(crate) parts: alloc::vec::Vec<(cr3::Part, Range<u64>)>,
 }
 
 /// Finds the Exif data in any [`Input`] holding a file of `format`. `scan`
@@ -177,8 +204,8 @@ impl Format {
     #[must_use]
     pub fn detect(prefix: &[u8]) -> Option<Self> {
         const HEIF_BRANDS: &[&[u8; 4]] = &[
-            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif",
-            b"avis",
+            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"mif2", b"mif3",
+            b"msf1", b"avif", b"avis",
         ];
         match prefix {
             [0xFF, 0xD8, 0xFF, ..] => Some(Self::Jpeg),
@@ -219,11 +246,12 @@ impl Format {
                 ..,
             ]
             | [0xFF, 0x0A, ..] => Some(Self::Jxl),
-            [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..]
-                if HEIF_BRANDS.contains(&&[*a, *b, *c, *d]) =>
-            {
-                Some(Self::Heif)
-            }
+            // ISOBMFF, by its major brand.
+            [_, _, _, _, b'f', b't', b'y', b'p', a, b, c, d, ..] => match [*a, *b, *c, *d] {
+                [b'c', b'r', b'x', b' '] => Some(Self::Cr3),
+                brand if HEIF_BRANDS.contains(&&brand) => Some(Self::Heif),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -247,12 +275,16 @@ impl Located {
             holder: None,
             #[cfg(feature = "png")]
             fallback: None,
+            #[cfg(feature = "heif")]
+            extents: alloc::vec::Vec::new(),
+            #[cfg(feature = "cr3")]
+            parts: alloc::vec::Vec::new(),
         }
     }
 
     /// This payload, decoded from the structure (chunk or box) that starts
     /// at `at`.
-    #[cfg(any(feature = "jxl", feature = "png"))]
+    #[cfg(any(feature = "jxl", feature = "png", feature = "heif"))]
     const fn held_by(mut self, at: u64) -> Self {
         self.holder = Some(at);
         self
@@ -267,7 +299,8 @@ impl Error {
         feature = "png",
         feature = "webp",
         feature = "tiff",
-        feature = "jxl"
+        feature = "jxl",
+        feature = "heif"
     ))]
     pub(crate) const fn malformed(offset: u64, reason: &'static str) -> Self {
         Self::Malformed { offset, reason }
@@ -277,7 +310,14 @@ impl Error {
 impl Diagnostics {
     /// Reports that the container ends at `offset`, before a structure it
     /// declares.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif",
+        feature = "cr3"
+    ))]
     pub(crate) fn truncated(&mut self, offset: u64) {
         use crate::diagnostic::{Diagnostic, DiagnosticKind};
         self.push(Diagnostic::new(DiagnosticKind::TruncatedContainer).at(offset));
@@ -315,6 +355,14 @@ mod tests {
             Some(Format::Heif)
         );
         assert_eq!(
+            Format::detect(b"\0\0\0\x10ftypmif3avif"),
+            Some(Format::Heif)
+        );
+        assert_eq!(
+            Format::detect(b"\0\0\0\x18ftypcrx \0\0\0\x01"),
+            Some(Format::Cr3)
+        );
+        assert_eq!(
             Format::detect(b"\0\0\0\x0cJXL \r\n\x87\n"),
             Some(Format::Jxl)
         );
@@ -323,9 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn heif_is_unsupported_and_unknown_formats_are_refused() {
+    fn a_disabled_format_is_unsupported_and_an_unknown_one_refused() {
         let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
-        assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
+        if cfg!(feature = "heif") {
+            assert_eq!(exif(heic).unwrap(), None);
+        } else {
+            assert!(matches!(exif(heic), Err(Error::Unsupported { .. })));
+        }
         assert!(matches!(exif(b"GIF89a......."), Err(Error::UnknownFormat)));
     }
 }

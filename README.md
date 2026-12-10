@@ -8,7 +8,8 @@ Read, edit and write Exif metadata in pure Rust.
 
 > **Status:** early development, so the API may still change. Reading,
 > editing and writing work for JPEG, TIFF (including DNG, NEF, CR2, ORF, RW2
-> and other TIFF-based raw files), PNG, WebP and JPEG XL. HEIF/AVIF is next.
+> and other TIFF-based raw files), PNG, WebP, HEIF/HEIC/AVIF and JPEG XL;
+> Canon CR3 is read.
 
 ## Features
 
@@ -17,8 +18,8 @@ Read, edit and write Exif metadata in pure Rust.
 - **Robust on hostile input**: never panics, terminates on cyclic IFDs and
   caps memory use. Malformed data produces diagnostics and a partial
   result, not a failed parse.
-- **Read and write in every common container**: JPEG, TIFF, PNG, WebP and
-  JPEG XL, with HEIF/HEIC/AVIF to come. Only the metadata segment is
+- **Read and write in every common container**: JPEG, TIFF, PNG, WebP,
+  HEIF/HEIC/AVIF and JPEG XL, and read Canon CR3. Only the metadata is
   rewritten.
 - **Typed and checked**: `exif.set(Tag::ORIENTATION, Orientation::Rotate90)`
   picks the field type from the tag table and rejects values the spec does
@@ -185,8 +186,9 @@ It is copyrighted, so it is not included in this repository.
 | `tiff`       | yes     | Writing, listing and stripping TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
 | `png`        | yes     | PNG `eXIf` chunk                                     |
 | `webp`       | yes     | WebP container                                       |
-| `heif`       | yes     | HEIF/HEIC/AVIF: detected and reported as unsupported for now; reading them comes with [#15](https://github.com/martsokha/exifkit/issues/15) |
+| `heif`       | yes     | HEIF/HEIC/AVIF `Exif` item                           |
 | `jxl`        | yes     | JPEG XL `Exif` box                                   |
+| `cr3`        | yes     | Canon CR3 raw files, read only                       |
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
 | `jxl-brob`   | no      | Brotli-compressed JPEG XL `brob` boxes (needs `std`) |

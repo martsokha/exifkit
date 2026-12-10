@@ -32,8 +32,9 @@ use crate::error::Result;
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) (HEIF, a disabled
-/// feature, or compressed PNG XMP without `inflate`), or
+/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) (a disabled
+/// feature, compressed PNG XMP without `inflate`, a content-encoded HEIF
+/// XMP item, or a minimized HEIF file), or
 /// [`Error::Malformed`](crate::Error::Malformed) if the container cannot be walked.
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);

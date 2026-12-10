@@ -6,14 +6,17 @@ use super::dispatch::rewrite_stream;
 use super::dispatch::{Op, rewrite};
 use crate::error::Result;
 
-/// Removes the Exif data from a JPEG, PNG, WebP or JPEG XL file.
+/// Removes the Exif data from a JPEG, PNG, WebP, HEIF or JPEG XL file.
 ///
 /// What goes: the Exif APP1 segments, the `eXIf` chunk (and legacy
-/// raw-profile text chunks), the `EXIF` chunk, or the `Exif` and Exif
-/// `brob` boxes. Everything else is copied byte for byte, but for the
-/// bookkeeping that keeps the file consistent: every MPF segment of a JPEG
-/// gets the new offsets of the images it indexes, and a WebP file's `VP8X` Exif flag
-/// and RIFF size are updated. A file without Exif is returned unchanged.
+/// raw-profile text chunks), the `EXIF` chunk, the Exif items and their
+/// data, or the `Exif` and Exif `brob` boxes. Everything else is copied
+/// byte for byte, but for the bookkeeping that keeps the file consistent:
+/// every MPF segment of a JPEG gets the new offsets of the images it
+/// indexes, a WebP file's `VP8X` Exif flag and RIFF size are updated, and a
+/// HEIF file's offsets past the removed data move with it (see
+/// [`ExifWriter`](crate::ExifWriter)). A file without Exif is returned
+/// unchanged.
 ///
 /// With `png-legacy`, a PNG `Raw profile type APP1` chunk goes only if it
 /// is told Exif, within one budget of text read for all such chunks; a file
@@ -24,7 +27,7 @@ use crate::error::Result;
 /// # Errors
 ///
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for TIFF (its metadata is
-/// the file's structure) and HEIF, or [`Error::Malformed`](crate::Error::Malformed) if the
+/// the file's structure) and Canon CR3, or [`Error::Malformed`](crate::Error::Malformed) if the
 /// file is too broken to rewrite safely.
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     rewrite(original, Op::RemoveExif).map(|(out, _)| out)
@@ -58,7 +61,13 @@ where
 /// the block against the old one.
 #[cfg(all(
     test,
-    any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+    any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif"
+    )
 ))]
 pub(crate) fn splice(data: &[u8], tiff: Option<&[u8]>) -> Result<alloc::vec::Vec<u8>> {
     let op = match tiff {

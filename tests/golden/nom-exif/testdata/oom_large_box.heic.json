@@ -1,0 +1,9 @@
+{
+  "entries": [],
+  "exiftool": "13.55",
+  "warnings": [
+    "Truncated '\\x00\\x00\\x00\\x00' data at offset 0x0",
+    "Truncated '\\x00\\x00\\x07\\xee' data (missing 1940 bytes)",
+    "Truncated 'xif\\x00' data at offset 0x4b5"
+  ]
+}

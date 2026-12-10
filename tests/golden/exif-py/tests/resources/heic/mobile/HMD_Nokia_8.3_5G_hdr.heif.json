@@ -1,0 +1,181 @@
+{
+  "entries": [
+    {
+      "copy": 0,
+      "group": "IFD0",
+      "id": 274,
+      "name": "Orientation",
+      "value": 1
+    },
+    {
+      "copy": 0,
+      "group": "IFD0",
+      "id": 305,
+      "name": "Software",
+      "value": "00WW_2_270_SP04"
+    },
+    {
+      "copy": 0,
+      "group": "IFD0",
+      "id": 306,
+      "name": "ModifyDate",
+      "value": "2022:01:12 07:30:14"
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 33434,
+      "name": "ExposureTime",
+      "value": 0.008
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 33437,
+      "name": "FNumber",
+      "value": 1.89
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 34850,
+      "name": "ExposureProgram",
+      "value": 0
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 34855,
+      "name": "ISO",
+      "value": 100
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 37383,
+      "name": "MeteringMode",
+      "value": 2
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 37385,
+      "name": "Flash",
+      "value": 0
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 37386,
+      "name": "FocalLength",
+      "value": 1
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 37520,
+      "name": "SubSecTime",
+      "value": 364
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 41987,
+      "name": "WhiteBalance",
+      "value": 0
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 1,
+      "name": "GPSLatitudeRef",
+      "value": "N"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 2,
+      "name": "GPSLatitude",
+      "value": 40.6629935
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 3,
+      "name": "GPSLongitudeRef",
+      "value": "W"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 4,
+      "name": "GPSLongitude",
+      "value": 3.76374051
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 5,
+      "name": "GPSAltitudeRef",
+      "value": 0
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 6,
+      "name": "GPSAltitude",
+      "value": 940.3186
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 7,
+      "name": "GPSTimeStamp",
+      "value": "07:30:14"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 12,
+      "name": "GPSSpeedRef",
+      "value": "K"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 13,
+      "name": "GPSSpeed",
+      "value": 0.7559
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 16,
+      "name": "GPSImgDirectionRef",
+      "value": "M"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 17,
+      "name": "GPSImgDirection",
+      "value": 82
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 27,
+      "name": "GPSProcessingMethod",
+      "value": "gps"
+    },
+    {
+      "copy": 0,
+      "group": "GPS",
+      "id": 29,
+      "name": "GPSDateStamp",
+      "value": "2022:01:12"
+    }
+  ],
+  "exiftool": "13.55",
+  "warnings": []
+}

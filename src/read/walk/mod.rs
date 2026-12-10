@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
-use crate::exif::{Exif, SourceLayout};
+use crate::exif::{Exif, MakerNoteOrigin, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::merge_ranges;
 use crate::read::ExifReader;
@@ -128,17 +128,24 @@ impl LayoutTracker {
         self.maker_note_candidates = candidates.into_iter().map(|(k, v)| (remap(k), v)).collect();
     }
 
-    /// The layout of the source, with the MakerNote the writer anchors
-    /// chosen among those in `ifds`.
-    fn into_source_layout(self, ifds: &BTreeMap<IfdKind, Ifd>) -> SourceLayout {
-        SourceLayout {
+    /// The layout of the source, and the origin of the MakerNote the writer
+    /// anchors, chosen among those in `ifds`.
+    fn finish(self, ifds: &BTreeMap<IfdKind, Ifd>) -> (SourceLayout, Option<MakerNoteOrigin>) {
+        let origin =
+            Self::choose_maker_note(&self.maker_note_candidates, ifds).map(|(ifd, range)| {
+                MakerNoteOrigin {
+                    ifd,
+                    range,
+                    offset_schema: self.offset_schema,
+                }
+            });
+        let layout = SourceLayout {
             len: self.len,
-            maker_note: Self::choose_maker_note(&self.maker_note_candidates, ifds),
             free: merge_ranges(self.free),
-            offset_schema: self.offset_schema,
             thumbnail: self.thumbnail_at,
             referenced: None,
-        }
+        };
+        (layout, origin)
     }
 
     /// Picks the MakerNote the writer anchors: the Exif IFD's, else the one
@@ -202,11 +209,14 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
     }
 
-    pub(super) fn run(mut self, ifd0: u32) -> (Exif, Diagnostics) {
+    /// Walks the IFDs from the first, at `first`, read as an IFD of kind
+    /// `root`: IFD0 for a TIFF block, or another for a block that holds one
+    /// IFD on its own (a Canon CR3 file's Exif and GPS IFDs).
+    pub(super) fn run(mut self, first: u32, root: IfdKind) -> (Exif, Diagnostics) {
         self.stack.push(Task {
-            kind: IfdKind::Primary,
-            parent: None,
-            offset: ifd0,
+            kind: root,
+            parent: root.default_parent(),
+            offset: first,
             depth: 0,
         });
         while let Some(task) = self.stack.pop() {
@@ -225,12 +235,13 @@ impl<'a, 'o> Walker<'a, 'o> {
             IfdKind::Primary,
         );
         let len = self.layout.len;
-        let layout = self.layout.into_source_layout(&self.ifds);
+        let (layout, maker_note_origin) = self.layout.finish(&self.ifds);
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
             layout: Some(layout),
+            maker_note_origin,
         };
         if track {
             let referenced = exif.referenced(len);

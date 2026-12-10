@@ -13,7 +13,7 @@ impl ExifWriter<'_> {
     /// # Errors
     ///
     /// - [`Error::UnknownFormat`](crate::Error::UnknownFormat), or
-    ///   [`Error::Unsupported`](crate::Error::Unsupported) for HEIF, formats
+    ///   [`Error::Unsupported`](crate::Error::Unsupported) for Canon CR3, formats
     ///   whose feature is disabled, a TIFF file of 4 GiB or more (past
     ///   what a TIFF offset reaches), and a TIFF file `exif` was not read
     ///   from: its image data is copied by the model's offsets, so carry

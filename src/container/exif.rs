@@ -13,19 +13,20 @@ use crate::error::Result;
 use crate::limits::Limits;
 use crate::read::ImageDataScan;
 
-/// The Exif block of a JPEG, TIFF, PNG, WebP or JPEG XL file: its TIFF
-/// structure.
+/// The Exif block of a JPEG, TIFF, PNG, WebP, HEIF or JPEG XL file: its
+/// TIFF structure.
 ///
 /// These are the bytes [`ExifReader`](crate::ExifReader) decodes: as stored,
 /// without the Exif header (`Exif\0\0`) some formats put before them, or
-/// decoded if the file keeps them compressed (JPEG XL `brob`) or as hex text
-/// (legacy PNG chunks). A TIFF file is its own Exif block, so it is all of the file.
+/// decoded if the file keeps them compressed (JPEG XL `brob`), as hex text
+/// (legacy PNG chunks) or in several pieces (a HEIF item's extents). A TIFF file is its own Exif block, so it is all of the file.
 /// Returns `None` if there is none.
 ///
 /// # Errors
 ///
 /// As [`xmp`](super::xmp), plus [`Error::Unsupported`](crate::Error::Unsupported) for a block this build cannot
-/// decode, and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored or decoded over
+/// decode or a Canon CR3 file (its Exif data is in several blocks, which
+/// [`ExifReader`](crate::ExifReader) joins), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored or decoded over
 /// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
 pub fn exif(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let block = exif_block(&mut Slice(data))?;
@@ -55,6 +56,12 @@ fn exif_block(input: &mut impl Input) -> Result<Option<TiffBlock>> {
     let mut diagnostics = Diagnostics::default();
     let format = Format::of(input)?;
     let located = locate_in(input, format, &mut diagnostics, ImageDataScan::WhenMissing)?;
+    #[cfg(feature = "cr3")]
+    if format == Format::Cr3 {
+        return Err(crate::error::Error::Unsupported {
+            what: "the Exif block of a Canon CR3 file: its Exif data is in several blocks",
+        });
+    }
     located.read_block(input, &Limits::DEFAULT, &mut diagnostics)
 }
 
@@ -67,8 +74,8 @@ pub(crate) enum TiffBlock {
     /// Decoded, so with no position in the file, from the chunk or box that
     /// starts `at`.
     #[cfg_attr(
-        not(any(feature = "jxl", feature = "png")),
-        allow(dead_code, reason = "only JPEG XL and PNG payloads are decoded")
+        not(any(feature = "jxl", feature = "png", feature = "heif")),
+        allow(dead_code, reason = "only JPEG XL, PNG and HEIF payloads are decoded")
     )]
     Decoded { bytes: Vec<u8>, at: u64 },
 }
@@ -110,7 +117,7 @@ impl TiffBlock {
 
     /// The block decoded as `decoded`, past an Exif header as
     /// [`TiffBlock::in_file`], reported with no offset.
-    #[cfg(any(feature = "jxl", feature = "png"))]
+    #[cfg(any(feature = "jxl", feature = "png", feature = "heif"))]
     fn decoded(mut decoded: Vec<u8>, at: u64, diagnostics: &mut Diagnostics) -> Self {
         if let Some(skip) = crate::tiff::tiff_start(&decoded).filter(|&skip| skip > 0) {
             diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
@@ -214,7 +221,7 @@ impl Located {
     /// size at what a block of `max` takes.
     #[cfg_attr(
         not(any(feature = "jxl", feature = "png")),
-        allow(unused_variables, reason = "only encoded payloads are decoded")
+        allow(unused_variables, reason = "only compressed payloads take `limit`")
     )]
     fn read_one(
         &self,
@@ -228,7 +235,7 @@ impl Located {
             return Ok(None);
         };
         // Where a decoded block's problems are: its chunk or box.
-        #[cfg(any(feature = "jxl", feature = "png"))]
+        #[cfg(any(feature = "jxl", feature = "png", feature = "heif"))]
         let at = self.holder.unwrap_or(range.start);
         let block = match self.encoding {
             Encoding::Raw => TiffBlock::in_file(input, range, diagnostics)?,
@@ -243,6 +250,13 @@ impl Located {
                 let text = input.bytes(range)?;
                 let decoded = super::png::decode_raw_profile(&text, compressed, limit)?;
                 TiffBlock::decoded(decoded, at, diagnostics)
+            }
+            // Joined in memory, within what a block of `max` takes.
+            #[cfg(feature = "heif")]
+            Encoding::Joined => {
+                let joined = super::extras::payload::join(input, &self.extents, max)?;
+                let tiff = super::bmff::tiff_of_payload(joined)?;
+                TiffBlock::decoded(tiff, at, diagnostics)
             }
         };
         Ok(Some(block))
@@ -297,6 +311,9 @@ impl Encoding {
             }
             #[cfg(feature = "jxl")]
             Encoding::Brotli => true,
+            // Checked as the extents are joined.
+            #[cfg(feature = "heif")]
+            Encoding::Joined => true,
         }
     }
 

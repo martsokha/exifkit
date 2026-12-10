@@ -283,6 +283,10 @@ impl<I: Input> Probe<'_, I> {
         };
         chunk.check_crc(crc, self.png.input, diagnostics)?;
         Ok(Some(Located {
+            #[cfg(feature = "heif")]
+            extents: Vec::new(),
+            #[cfg(feature = "cr3")]
+            parts: Vec::new(),
             fallback: fallback.map(alloc::boxed::Box::new),
             ..Located::new(Format::Png, Some(chunk.data), encoding).held_by(chunk.start)
         }))

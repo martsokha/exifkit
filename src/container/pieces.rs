@@ -75,6 +75,34 @@ impl Edits {
             .fold(0, |sum, (_, delta)| sum.saturating_add(delta))
     }
 
+    /// Where the byte of the original at `at`, outside every change, ends
+    /// up: moved by every change that ends at or before it (an insertion at
+    /// `at` goes before it). Adding before subtracting cannot underflow: the
+    /// changes before `at` replace no more than `at` bytes.
+    #[cfg(feature = "heif")]
+    pub(crate) fn moved(&self, at: u64) -> u64 {
+        self.0
+            .iter()
+            .filter(|(range, _)| range.end <= at)
+            .fold(at, |at, (range, with)| {
+                at.saturating_add(with.len)
+                    .saturating_sub(range.end.saturating_sub(range.start))
+            })
+    }
+
+    /// The length of `range` of the original once the changes inside it
+    /// (each a non-empty range within it) are made.
+    #[cfg(feature = "heif")]
+    pub(crate) fn grown(&self, range: &Range<u64>) -> u64 {
+        self.0
+            .iter()
+            .filter(|(r, _)| !r.is_empty() && range.start <= r.start && r.end <= range.end)
+            .fold(range.end.saturating_sub(range.start), |len, (r, with)| {
+                len.saturating_add(with.len)
+                    .saturating_sub(r.end.saturating_sub(r.start))
+            })
+    }
+
     /// The pieces of the `len`-byte original with the changes made. The
     /// changes must not overlap, but for a removal inside another, which
     /// adds nothing. They are made in order of where they start, an

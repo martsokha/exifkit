@@ -5,6 +5,7 @@ use crate::container::{self, Slice, TiffBlock};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::exif::Exif;
+use crate::ifd::IfdKind;
 use crate::limits::Limits;
 use crate::tiff::View;
 
@@ -48,9 +49,11 @@ pub enum ImageDataScan {
 
 /// Reads Exif data from image files, or from bare Exif blocks.
 ///
-/// It reads JPEG, TIFF, PNG, WebP and JPEG XL files, detecting the format,
-/// and bare Exif blocks. It finds the Exif block in the file and
-/// decodes it into an [`Exif`]. Problems that do not stop it are returned as
+/// It reads JPEG, TIFF, PNG, WebP, HEIF, JPEG XL and Canon CR3 files,
+/// detecting the format, and bare Exif blocks. It finds the Exif block in
+/// the file and decodes it into an [`Exif`]; a CR3 file's four blocks (IFD0,
+/// the Exif IFD, the MakerNote and the GPS IFD) and its thumbnail become
+/// one model. Problems that do not stop it are returned as
 /// [`Diagnostics`] beside a partial result. Configure it once and read any
 /// number of files with it.
 ///
@@ -181,7 +184,7 @@ impl ExifReader {
             let non_standard = !head.get(..skip).is_some_and(crate::tiff::is_exif_header);
             let mut block = container::Skip::new(input, u64::try_from(skip).unwrap_or(u64::MAX));
             self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
-            let (exif, walked) = self.walk_input(&mut block)?;
+            let (exif, walked) = self.walk_input(&mut block, IfdKind::Primary)?;
             // The block's offsets start after its header, so the header's
             // diagnostic has none.
             let mut diagnostics = Diagnostics::default();
@@ -194,7 +197,7 @@ impl ExifReader {
         }
         match container::Format::detect(head) {
             Some(container::Format::Tiff) => {
-                let (exif, diagnostics) = self.walk_input(input)?;
+                let (exif, diagnostics) = self.walk_input(input, IfdKind::Primary)?;
                 self.check_strict(&diagnostics, 0)?;
                 Ok((exif, diagnostics))
             }
@@ -227,9 +230,15 @@ impl ExifReader {
             TiffBlock::InFile(range) => (Some(range.start), range.start),
             TiffBlock::Decoded { at, .. } => (None, *at),
         };
-        let (exif, mut more) = self.walk_input(&mut Slice(&block.bytes(input)?))?;
+        #[cfg_attr(not(feature = "cr3"), allow(unused_mut, reason = "only CR3 has parts"))]
+        let (mut exif, mut more) =
+            self.walk_input(&mut Slice(&block.bytes(input)?), IfdKind::Primary)?;
         more.rebase(start);
         diagnostics.extend(more);
+        #[cfg(feature = "cr3")]
+        if !located.parts.is_empty() {
+            container::cr3::join(self, input, &mut exif, &located.parts, &mut diagnostics)?;
+        }
         self.check_strict(&diagnostics, at)?;
         Ok((exif, diagnostics))
     }
@@ -239,23 +248,28 @@ impl ExifReader {
     /// container is. Only a block with an Exif header is known to be one:
     /// without it, it cannot be told from a TIFF file, which is walked
     /// in place and exempt.
-    fn check_block_len(&self, len: u64) -> Result<()> {
+    pub(crate) fn check_block_len(&self, len: u64) -> Result<()> {
         crate::limits::check_metadata_len(len, self.limits.max_metadata)
     }
 
-    /// Walks the TIFF structure that is all of `input`, ignoring
-    /// [`ExifReader::strict`].
-    fn walk_input(&self, input: &mut dyn container::Input) -> Result<(Exif, Diagnostics)> {
+    /// Walks the TIFF structure that is all of `input`, its first IFD read
+    /// as one of kind `root`, ignoring [`ExifReader::strict`].
+    pub(crate) fn walk_input(
+        &self,
+        input: &mut dyn container::Input,
+        root: IfdKind,
+    ) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
         View::with(input, len, |view, header| {
-            Ok(self.walk(view, header.ifd0_offset))
+            Ok(walk::Walker::new(view, self).run(header.ifd0_offset, root))
         })
     }
 
     /// Walks the IFDs behind `view`, starting at IFD0, ignoring
     /// [`ExifReader::strict`].
+    #[cfg(feature = "tiff")]
     pub(crate) fn walk(&self, view: View<'_>, ifd0: u32) -> (Exif, Diagnostics) {
-        walk::Walker::new(view, self).run(ifd0)
+        walk::Walker::new(view, self).run(ifd0, IfdKind::Primary)
     }
 
     /// In strict mode, turns the first error diagnostic into an [`Error`],

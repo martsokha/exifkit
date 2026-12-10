@@ -1,0 +1,232 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::*;
+use crate::diagnostic::DiagnosticKind;
+use crate::tag::Tag;
+use crate::test_util::files::{EMPTY_TIFF, ORIENTED_TIFF, bx};
+
+/// A little-endian TIFF block with one IFD at offset 8 holding `entries`
+/// (tag, type, count, value in place), then `data`.
+fn tiff(entries: &[(u16, u16, u32, [u8; 4])], data: &[u8]) -> Vec<u8> {
+    let mut out = b"II*\0\x08\0\0\0".to_vec();
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, ty, count, value) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(data);
+    out
+}
+
+/// IFD0: Orientation 6.
+fn cmt1() -> Vec<u8> {
+    ORIENTED_TIFF.to_vec()
+}
+
+/// The Exif IFD: ISO 100.
+fn cmt2() -> Vec<u8> {
+    tiff(&[(0x8827, 3, 1, [100, 0, 0, 0])], &[])
+}
+
+/// A MakerNote IFD whose one value is out of line, at an offset that
+/// counts from its block's header: 8 + 2 + 12 + 4 = 26.
+fn cmt3() -> Vec<u8> {
+    tiff(&[(0x0006, 2, 6, [26, 0, 0, 0])], b"EOS R\0")
+}
+
+/// The GPS IFD: version 2.3.
+fn cmt4() -> Vec<u8> {
+    tiff(&[(0x0000, 1, 4, [2, 3, 0, 0])], &[])
+}
+
+/// A `THMB` payload, version 0, holding `jpeg`.
+fn thmb(jpeg: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 0, 0, 160, 0, 120];
+    out.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+    out.extend_from_slice(&[0, 1, 0, 0]);
+    out.extend_from_slice(jpeg);
+    out
+}
+
+/// A CR3 file whose Canon box holds `boxes`, with an XMP box.
+fn cr3(boxes: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
+    out.extend(bx(
+        b"moov",
+        &bx(b"uuid", &[&CANON[..], &boxes.concat()].concat()),
+    ));
+    // The XMP box holds the packet itself, after its extended type.
+    out.extend(bx(b"uuid", &[&XMP[..], b"<x:xmpmeta/>"].concat()));
+    out.extend(bx(b"mdat", b"raw data"));
+    out
+}
+
+const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xD9];
+
+fn all() -> Vec<u8> {
+    cr3(&[
+        bx(b"CNCV", b"CanonCR3_001"),
+        bx(b"CMT1", &cmt1()),
+        bx(b"CMT2", &cmt2()),
+        bx(b"CMT3", &cmt3()),
+        bx(b"CMT4", &cmt4()),
+        bx(b"THMB", &thmb(JPEG)),
+    ])
+}
+
+#[test]
+fn detects_cr3() {
+    assert_eq!(Format::detect(&all()), Some(Format::Cr3));
+}
+
+#[test]
+fn reads_every_block_into_one_model() {
+    let data = all();
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+    assert_eq!(
+        exif.ifd(IfdKind::Exif)
+            .unwrap()
+            .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
+            .map(|e| e.value().clone()),
+        Some(crate::value::Value::Short(vec![100]))
+    );
+    assert!(
+        exif.ifd(IfdKind::Gps)
+            .unwrap()
+            .entry(Tag::GPS_VERSION_ID)
+            .is_some()
+    );
+    // The MakerNote past its block's header, its offsets counting from
+    // there.
+    let note = exif
+        .ifd(IfdKind::Exif)
+        .unwrap()
+        .entry(Tag::MAKER_NOTE)
+        .unwrap();
+    assert_eq!(
+        note.value(),
+        &crate::value::Value::Undefined(cmt3()[8..].to_vec())
+    );
+    assert_eq!(exif.maker_note_offset(), Some(8));
+    assert_eq!(exif.thumbnail(), Some(JPEG));
+    assert!(exif.layout.is_none());
+    #[cfg(feature = "std")]
+    assert_eq!(
+        crate::ExifReader::new()
+            .read_from(std::io::Cursor::new(&data))
+            .unwrap()
+            .0,
+        exif
+    );
+    // Without the thumbnail, if asked.
+    let (exif, _) = crate::ExifReader::new()
+        .load_thumbnail(false)
+        .read(&data)
+        .unwrap();
+    assert_eq!(exif.thumbnail(), None);
+}
+
+#[test]
+fn the_maker_note_keeps_its_offset_in_a_new_block() {
+    let (exif, _) = crate::ExifReader::new().read(&all()).unwrap();
+    let block = crate::ExifWriter::new().encode(&exif).unwrap();
+    let (back, _) = crate::ExifReader::new().read(&block).unwrap();
+    assert_eq!(back.maker_note_offset(), Some(8));
+    assert_eq!(back.offset_schema(), None);
+    // So its out-of-line value is where its offset says.
+    assert_eq!(&block[26..32], b"EOS R\0");
+}
+
+#[test]
+fn a_maker_note_in_another_byte_order_is_left_out() {
+    let mut big_endian = cmt3();
+    big_endian[..8].copy_from_slice(b"MM\0*\0\0\0\x08");
+    let data = cr3(&[bx(b"CMT1", EMPTY_TIFF), bx(b"CMT3", &big_endian)]);
+    let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(exif.ifd(IfdKind::Exif).is_none());
+    assert_eq!(exif.maker_note_offset(), None);
+}
+
+#[test]
+fn broken_and_duplicate_blocks_are_reported() {
+    let data = cr3(&[
+        bx(b"CMT1", &cmt1()),
+        bx(b"CMT2", b"not a TIFF block"),
+        bx(b"CMT4", &cmt4()),
+        bx(b"CMT4", &cmt4()),
+    ]);
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
+    assert_eq!(kinds, [DiagnosticKind::CorruptIfd]);
+    assert!(exif.ifd(IfdKind::Gps).is_some());
+    // Each part is read once: a second CMT4 is ignored, and a GPS IFD
+    // IFD0 already points to is not replaced.
+    let mut with_gps = cmt1();
+    let gps_at = with_gps.len() as u32;
+    with_gps.splice(8..10, [2u8, 0]);
+    with_gps.splice(
+        22..22,
+        [
+            &0x8825u16.to_le_bytes()[..],
+            &4u16.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &(gps_at + 12).to_le_bytes(),
+        ]
+        .concat(),
+    );
+    with_gps.extend(cmt4()[8..].to_vec());
+    let data = cr3(&[bx(b"CMT1", &with_gps), bx(b"CMT4", &cmt4())]);
+    let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::DuplicateIfd)
+    );
+}
+
+#[test]
+fn xmp_is_read_and_writing_is_unsupported() {
+    let data = all();
+    assert_eq!(
+        crate::container::xmp(&data).unwrap().as_deref(),
+        Some(&b"<x:xmpmeta/>"[..])
+    );
+    assert_eq!(crate::container::icc_profile(&data).unwrap(), None);
+    assert!(matches!(
+        crate::container::exif(&data),
+        Err(Error::Unsupported { .. })
+    ));
+    let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(matches!(
+        crate::ExifWriter::new().write(&exif, &data),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        crate::container::remove_exif(&data),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn a_cut_file_is_read_as_far_as_it_goes() {
+    let data = all();
+    let canon = data.windows(4).position(|w| w == b"CMT3").unwrap();
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data[..canon + 20]).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::TruncatedContainer)
+    );
+    assert!(
+        exif.ifd(IfdKind::Exif)
+            .unwrap()
+            .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
+            .is_some()
+    );
+}

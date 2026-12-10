@@ -172,7 +172,7 @@ fn moved_maker_note_records_offset_schema() {
 #[test]
 fn an_offset_schema_that_overflows_fails_encoded_len_too() {
     let (mut exif, _) = with_maker_note();
-    exif.layout.as_mut().unwrap().offset_schema = Some(i32::MAX);
+    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(i32::MAX);
     // New data before the MakerNote moves it forward, past what the schema
     // can record.
     exif.insert(Entry::new(
@@ -192,8 +192,7 @@ fn an_offset_schema_that_overflows_fails_encoded_len_too() {
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
     // Inside the header: cannot anchor there.
-    let (_, range) = exif.layout.as_mut().unwrap().maker_note.as_mut().unwrap();
-    range.start = 4;
+    exif.maker_note_origin.as_mut().unwrap().range.start = 4;
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
@@ -337,7 +336,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 #[test]
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
-    exif.layout.as_mut().unwrap().offset_schema = Some(-12);
+    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(-12);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
