@@ -101,6 +101,28 @@ pub enum DiagnosticKind {
     /// An ISOBMFF `Exif` payload (JPEG XL, HEIF) says the TIFF header starts
     /// past the end of the payload. The Exif data is ignored.
     InvalidExifOffset,
+    /// Non-zero bytes of the Exif block that nothing read references: not
+    /// the header, an IFD, a value, the MakerNote, strips, tiles or the
+    /// thumbnail. The leftovers of an old value, or data hidden between
+    /// IFDs. One is reported for each run of such bytes, at its first
+    /// non-zero byte and up to its last. Zeros hold nothing and are not
+    /// reported (to tell them apart, the reader reads the gaps, up to
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bytes in
+    /// all; what it leaves unread is reported as it is), nor is a single byte that brings the next offset to a word
+    /// boundary, which is alignment padding. Data outside a MakerNote
+    /// that only the MakerNote's own offsets point at is reported: the
+    /// reader does not follow them.
+    ///
+    /// These are the bytes a write with
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
+    /// zeroes; without this diagnostic, it has none to clear. Not reported
+    /// when a [`Limits`](crate::Limits) field stopped the reader from
+    /// reading everything ([`DiagnosticKind::LimitExceeded`]), since what
+    /// it skipped would count. See [`Diagnostics::unreferenced`].
+    UnreferencedData {
+        /// How many bytes the run holds.
+        len: u32,
+    },
 }
 
 impl DiagnosticKind {
@@ -119,7 +141,8 @@ impl DiagnosticKind {
             | Self::DuplicateExif
             | Self::NonStandardExifHeader
             | Self::ExifAfterImageData
-            | Self::CrcMismatch => Severity::Warning,
+            | Self::CrcMismatch
+            | Self::UnreferencedData { .. } => Severity::Warning,
             Self::OutOfBounds
             | Self::ValueTooLarge
             | Self::Truncated
@@ -163,6 +186,7 @@ impl DiagnosticKind {
             Self::CrcMismatch => "chunk CRC mismatch",
             Self::TruncatedContainer => "truncated file",
             Self::InvalidExifOffset => "Exif TIFF header offset out of bounds",
+            Self::UnreferencedData { .. } => "data no tag references",
         }
     }
 }
@@ -249,6 +273,7 @@ impl fmt::Display for DiagnosticKind {
             Self::CountMismatch { found } => write!(f, " ({found})"),
             Self::MisplacedTag { expected } => write!(f, " (expected {expected})"),
             Self::LimitExceeded(limit) => write!(f, " ({limit})"),
+            Self::UnreferencedData { len } => write!(f, " ({len} bytes)"),
             _ => Ok(()),
         }
     }
@@ -339,6 +364,33 @@ impl Diagnostics {
     #[must_use]
     pub fn contains(&self, kind: DiagnosticKind) -> bool {
         self.0.iter().any(|d| d.kind == kind)
+    }
+
+    /// Returns how many bytes of the Exif block nothing references: the
+    /// total of every [`DiagnosticKind::UnreferencedData`]. Zero means a
+    /// write with
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
+    /// has nothing to clear.
+    ///
+    /// ```no_run
+    /// # fn main() -> exifkit::Result<()> {
+    /// # let data: &[u8] = &[];
+    /// let (_, diagnostics) = exifkit::ExifReader::new().read(data)?;
+    /// if diagnostics.unreferenced() > 0 {
+    ///     // Rewrite the block without them.
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn unreferenced(&self) -> u64 {
+        self.0
+            .iter()
+            .map(|d| match d.kind {
+                DiagnosticKind::UnreferencedData { len } => u64::from(len),
+                _ => 0,
+            })
+            .sum()
     }
 }
 

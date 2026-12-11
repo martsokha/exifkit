@@ -64,6 +64,16 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   raw profile) have no offset, as those bytes have no place in the file; a
   strict read failing on one reports the start of the box or chunk it was
   decoded from.
+- Bytes of the Exif block that nothing references (not the header, an
+  IFD, a value, the MakerNote, strips, tiles or the thumbnail) are
+  reported as `UnreferencedData { len }`, one warning per run, at its
+  first non-zero byte: leftovers of an old value, stale IFDs, data hidden
+  between IFDs. Zeros and single alignment-padding bytes are not reported,
+  so the output of `ExifWriter::preserve_unreferenced(false)` reports
+  none, and `Diagnostics::unreferenced` gives the total, to check a strip
+  or skip a rewrite with nothing to clear. Telling zeros from data reads
+  at most `max_metadata` bytes; a read a limit cut short reports none.
+  (#46)
 
 #### The model
 
