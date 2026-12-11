@@ -75,7 +75,7 @@ required-features = ["std", "jiff"]
 name = "shift_time"
 required-features = ["jiff"]
 
-# The corpus tests read every container, and stream through `Reader::read_from`.
+# The corpus tests read every container, and stream through `ExifReader::read_from`.
 [[test]]
 name = "goldens"
 required-features = ["std", "jpeg", "png", "webp", "tiff", "jxl"]

@@ -54,7 +54,7 @@ Tags and their value enums live in `data/tags.toml`. After editing it,
 regenerate the Rust code and commit both:
 
 ```bash
-cargo xtask codegen          # rewrites src/tag/generated.rs and src/tag/enums.rs
+cargo xtask codegen          # rewrites src/tag/generated.rs, enums.rs and keys.rs
 cargo xtask codegen --check  # what CI runs
 ```
 
@@ -119,6 +119,25 @@ See [`fuzz/README.md`](fuzz/README.md). Fuzzing needs nightly and
 - Keep PRs focused on a single feature or fix
 - Update CHANGELOG.md with your changes
 - Ensure CI passes (tests, formatting, clippy)
+
+## Releasing
+
+Releases follow [Semantic Versioning](https://semver.org); before 1.0, a
+breaking change bumps the minor version. To release:
+
+1. Move the `[Unreleased]` entries of `CHANGELOG.md` under a new version
+   heading with the date, and update the links at the bottom.
+2. Set `version` in `Cargo.toml`, and check the package:
+   ```bash
+   cargo publish --dry-run
+   ```
+3. Merge, then tag the merge commit and push the tag:
+   ```bash
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+The `Release` workflow checks that the tag matches `Cargo.toml`, publishes
+to crates.io with the `CARGO_TOKEN` secret, then creates the GitHub release.
 
 ## Reporting Bugs
 
