@@ -212,12 +212,38 @@ fn edit(
     };
     let mut cut = Vec::new();
     for &id in &removed {
-        cut.extend(data_of(id)?);
+        match meta.location(id) {
+            // Built from other items' data, or in another file: it has no
+            // bytes of its own here, and goes with its entries alone.
+            Some(l) if l.method() == 2 || l.data_reference_index != 0 => {}
+            _ => cut.extend(data_of(id)?),
+        }
     }
     let old = rewritten.map(data_of).transpose()?.unwrap_or_default();
     let mut owners = removed.clone();
     owners.extend(rewritten);
     owners.sort_unstable();
+    // An item built from others' data (construction method 2) finds it
+    // through its `iloc` references, by offset: a source removed or
+    // rewritten would leave it pointing at other bytes, or none.
+    let mut built: Vec<u32> = meta
+        .iloc
+        .iter()
+        .flat_map(|iloc| &iloc.items)
+        .filter(|l| l.method() == 2 && owners.binary_search(&l.id).is_err())
+        .map(|l| l.id)
+        .collect();
+    built.sort_unstable();
+    let source_goes = meta.iref.iter().flat_map(|i| &i.refs).any(|r| {
+        &r.kind == b"iloc"
+            && built.binary_search(&r.from).is_ok()
+            && r.to.iter().any(|id| owners.binary_search(id).is_ok())
+    });
+    if source_goes {
+        return Err(Error::Unsupported {
+            what: "HEIF item data another item is built from",
+        });
+    }
     // Top-level boxes are in file order, so these are sorted.
     let mdats: Vec<&BmffBox> = top.iter().filter(|b| &b.kind == b"mdat").collect();
     let tables = sample_tables(input, top)?;

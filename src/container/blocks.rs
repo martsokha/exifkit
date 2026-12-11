@@ -282,6 +282,10 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
     };
     let taken = |block: &Range<u64>| match decoded {
         Some(at) => block.start == at,
+        // A block with no TIFF bytes (an empty WebP `EXIF` chunk, say)
+        // gives an empty range where its payload ends: the block it ends,
+        // not the one that starts there.
+        None if exif.is_empty() => block.start < exif.start && exif.start <= block.end,
         None => block.start < exif.end && exif.start < block.end,
     };
     for block in blocks.iter_mut().filter(|b| b.kind == BlockKind::Exif) {

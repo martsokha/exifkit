@@ -267,15 +267,35 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
         let Some(meta) = self.whole_meta()? else {
             return Ok(());
         };
-        for item in self.items(&meta)? {
-            let of_item = |b: &Block| item.ranges.contains(&b.range);
-            let goes = listed
+        // The listed blocks by range, sorted, so each extent is found
+        // without a scan of them all.
+        let mut by_range: Vec<(u64, u64, usize)> = listed
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.range.start, b.range.end, i))
+            .collect();
+        by_range.sort_unstable();
+        let indexes = |r: &Range<u64>| {
+            let key = (r.start, r.end);
+            let from = by_range.partition_point(|&(s, e, _)| (s, e) < key);
+            by_range
+                .get(from..)
+                .unwrap_or_default()
                 .iter()
-                .zip(gone.iter())
-                .any(|(b, &g)| g && of_item(b));
+                .take_while(move |&&(s, e, _)| (s, e) == key)
+                .map(|&(_, _, i)| i)
+        };
+        for item in self.items(&meta)? {
+            let goes = item
+                .ranges
+                .iter()
+                .flat_map(indexes)
+                .any(|i| gone.get(i).copied().unwrap_or(false));
             if goes {
-                for (b, g) in listed.iter().zip(gone.iter_mut()) {
-                    *g |= of_item(b);
+                for i in item.ranges.iter().flat_map(indexes) {
+                    if let Some(g) = gone.get_mut(i) {
+                        *g = true;
+                    }
                 }
             }
         }
@@ -299,10 +319,19 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
         let Some(meta) = self.whole_meta()? else {
             return Ok(super::pieces::Edits::default().apply(self.input.known_len()?));
         };
+        let mut gone: Vec<(u64, u64)> = removed
+            .iter()
+            .map(|b| (b.range.start, b.range.end))
+            .collect();
+        gone.sort_unstable();
         let ids = self
             .items(&meta)?
             .into_iter()
-            .filter(|item| removed.iter().any(|b| item.ranges.contains(&b.range)))
+            .filter(|item| {
+                item.ranges
+                    .iter()
+                    .any(|r| gone.binary_search(&(r.start, r.end)).is_ok())
+            })
             .map(|item| item.id)
             .collect();
         write::remove_items(self.input, ids)

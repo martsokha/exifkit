@@ -495,6 +495,18 @@ mod blocks {
     }
 
     #[test]
+    fn an_exif_box_without_a_tiff_block_read_first_is_the_exif() {
+        use BlockKind::*;
+        // The first Exif box holds only its TIFF header offset.
+        let data = jxl(&[
+            exif(0, b""),
+            exif(0, EMPTY_TIFF),
+            bx(b"jxlc", &[0xFF, 0x0A]),
+        ]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, DuplicateExif]);
+    }
+
+    #[test]
     fn only_the_first_xmp_box_holds_the_reconstruction_data() {
         use BlockKind::*;
         // Two `xml ` boxes, and reconstruction data recording XMP: libjxl

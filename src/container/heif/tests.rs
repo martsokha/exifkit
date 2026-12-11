@@ -1137,6 +1137,57 @@ mod blocks {
     }
 
     #[test]
+    fn an_item_of_many_extents_goes_whole() {
+        // 4 000 extents: finding an item's blocks must not scan them all for
+        // each.
+        let packet = vec![b'x'; 4000];
+        let data = heif(vec![Item::xmp(2, &packet).split(4000)]).build();
+        assert_eq!(blocks(&data).unwrap().len(), 4000);
+        let first = blocks(&data).unwrap()[0].range.clone();
+        let (out, removed) = retain_blocks(&data, |b| b.range != first).unwrap();
+        assert_eq!(removed.len(), 4000);
+        assert!(blocks(&out).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_source_another_item_is_built_from_stays() {
+        // Item 3 is built from item 2's data (construction method 2, an
+        // `iloc` reference): item 2 cannot go, or be rewritten, without it.
+        let built = |source: Item| {
+            let mut from = Item::xmp(3, b"<built/>");
+            from.method = 2;
+            let mut file = heif(vec![source, from]);
+            file.refs = vec![(*b"iloc", 3, vec![2])];
+            file.build()
+        };
+        let data = built(Item::xmp(2, XMP));
+        // Item 2's data; item 3 is listed by its `infe` box, in `meta`.
+        let source = blocks(&data)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.range)
+            .find(|r| &data[r.start as usize..r.end as usize] == XMP)
+            .unwrap();
+        // Item 3 alone can go: it owns no bytes.
+        let (out, _) = retain_blocks(&data, |b| b.range == source).unwrap();
+        assert_eq!(crate::container::xmp(&out).unwrap().as_deref(), Some(XMP));
+        assert!(matches!(
+            retain_blocks(&data, |b| b.range != source),
+            Err(Error::Unsupported { .. })
+        ));
+        // Both going is fine.
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(blocks(&out).unwrap().is_empty());
+        // An Exif source is not rewritten either.
+        let exif = built(Item::exif(2, EMPTY_TIFF));
+        assert!(matches!(
+            splice(&exif, Some(ORIENTED_TIFF)),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
     fn the_icc_profile_stays() {
         let data = sample();
         assert!(matches!(

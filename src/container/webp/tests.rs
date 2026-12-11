@@ -416,6 +416,19 @@ mod blocks {
     }
 
     #[test]
+    fn an_empty_exif_chunk_read_first_is_the_exif() {
+        use BlockKind::*;
+        // The reader takes the first `EXIF` chunk, which holds no TIFF
+        // bytes: it, not the chunk after it, is the Exif.
+        let data = webp(&[
+            chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]),
+            chunk(b"EXIF", b""),
+            chunk(b"EXIF", EMPTY_TIFF),
+        ]);
+        assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, DuplicateExif]);
+    }
+
+    #[test]
     fn strips_many_chunks() {
         // 20 000 empty unknown chunks after the image; each is looked up
         // among the removed ones, which must not cost a scan of them all.
