@@ -1023,3 +1023,141 @@ mod write {
         ));
     }
 }
+
+mod blocks {
+    use super::*;
+    use crate::container::blocks::tests::{kinds, rendering, with_exif};
+    use crate::container::{Block, BlockKind, blocks, retain_blocks};
+
+    const XMP: &[u8] = b"<x:xmpmeta/>";
+    const ICC: &[u8] = b"an icc profile";
+
+    /// A file with the primary image, two Exif items (the first is read),
+    /// XMP in two extents, a C2PA manifest, and an ICC profile the primary
+    /// item has.
+    fn sample() -> Vec<u8> {
+        let mut c2pa = Item::xmp(5, b"a c2pa manifest");
+        c2pa.content_type = b"application/c2pa";
+        let mut file = heif(vec![
+            Item::exif(2, ORIENTED_TIFF),
+            Item::exif(3, EMPTY_TIFF),
+            Item::xmp(4, XMP).split(2),
+            c2pa,
+        ]);
+        file.properties = vec![bx(b"colr", &[&b"prof"[..], ICC].concat())];
+        file.associations = vec![(1, vec![0x81])];
+        file.build()
+    }
+
+    #[test]
+    fn lists_metadata_items_and_profiles() {
+        use BlockKind::*;
+        let data = sample();
+        let found = blocks(&data).unwrap();
+        // The profile, in `meta`, then the items' data, an extent each.
+        assert_eq!(
+            kinds(&found),
+            [Icc, Exif, DuplicateExif, Xmp, Xmp, HeifItem(*b"mime")]
+        );
+        let bytes = |b: &Block| &data[b.range.start as usize..b.range.end as usize];
+        assert_eq!(bytes(&found[1]), item_data(&data, 2));
+        assert_eq!([bytes(&found[3]), bytes(&found[4])].concat(), XMP);
+        // The image item is not a block; a file without items has none.
+        assert!(found.iter().all(|b| bytes(b) != PIXELS));
+        let bare = heif(Vec::new()).build();
+        assert!(blocks(&bare).unwrap().is_empty());
+    }
+
+    #[test]
+    fn strips_all_but_what_renders() {
+        use BlockKind::*;
+        let data = sample();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [Exif, DuplicateExif, Xmp, Xmp, HeifItem(*b"mime")]
+        );
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
+        assert!(matches!(
+            crate::ExifReader::new().read(&out),
+            Err(Error::NoExif)
+        ));
+        assert_eq!(crate::container::xmp(&out).unwrap(), None);
+        assert_eq!(
+            crate::container::icc_profile(&out).unwrap().as_deref(),
+            Some(ICC)
+        );
+        // The image stays, as the only item.
+        assert_eq!(item_data(&out, 1), PIXELS);
+        assert_eq!(meta_of(&out).iinf.unwrap().entries.len(), 1);
+        assert!(!contains(&out, XMP));
+    }
+
+    #[test]
+    fn strips_keeping_exif() {
+        use BlockKind::*;
+        let data = sample();
+        let (out, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [DuplicateExif, Xmp, Xmp, HeifItem(*b"mime")]
+        );
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Icc, Exif]);
+        let (exif, diagnostics) = crate::ExifReader::new().read(&out).unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+    }
+
+    #[test]
+    fn an_item_goes_whole() {
+        // Only XMP's first extent is rejected: both go, and are reported.
+        let data = sample();
+        let first = blocks(&data).unwrap()[3].range.clone();
+        let (out, removed) = retain_blocks(&data, |b| b.range != first).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp, BlockKind::Xmp]);
+        assert_eq!(crate::container::xmp(&out).unwrap(), None);
+    }
+
+    #[test]
+    fn removing_exif_is_remove_exif() {
+        let data = sample();
+        let exif = |b: &Block| matches!(b.kind, BlockKind::Exif | BlockKind::DuplicateExif);
+        let (out, _) = retain_blocks(&data, |b| !exif(b)).unwrap();
+        assert_eq!(out, crate::container::remove_exif(&data).unwrap());
+    }
+
+    #[test]
+    fn an_item_in_idat_is_removed_from_it() {
+        let data = heif(vec![Item::xmp(2, XMP).in_idat()]).build();
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
+        let (out, _) = retain_blocks(&data, rendering).unwrap();
+        assert!(blocks(&out).unwrap().is_empty());
+        assert!(!contains(&out, XMP));
+        assert_eq!(item_data(&out, 1), PIXELS);
+    }
+
+    #[test]
+    fn the_icc_profile_stays() {
+        let data = sample();
+        assert!(matches!(
+            retain_blocks(&data, |b| b.kind != BlockKind::Icc),
+            Err(Error::Unsupported { .. })
+        ));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn streams_as_in_memory() {
+        let data = sample();
+        let from = crate::container::blocks_from(std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(from, blocks(&data).unwrap());
+        let mut out = Vec::new();
+        let removed = crate::container::retain_blocks_stream(
+            std::io::Cursor::new(&data),
+            &mut out,
+            with_exif,
+        )
+        .unwrap();
+        assert_eq!((out, removed), retain_blocks(&data, with_exif).unwrap());
+    }
+}

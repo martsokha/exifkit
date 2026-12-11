@@ -67,8 +67,16 @@ pub(crate) trait Container<'a, I: Input + 'a>: Sized {
     /// Every metadata block, in file order.
     fn blocks(&mut self) -> Result<Vec<Block>> {
         Err(Error::Unsupported {
-            what: "listing the metadata blocks of this format (JPEG, PNG, WebP, JPEG XL and TIFF only)",
+            what: "listing the metadata blocks of this format (JPEG, PNG, WebP, JPEG XL, HEIF and TIFF only)",
         })
+    }
+
+    /// Whether [`Self::blocks`] already marks every Exif block but the one
+    /// a reader takes [`BlockKind::DuplicateExif`](super::BlockKind::DuplicateExif),
+    /// as HEIF's does: its Exif items are chosen as the reader chooses, and
+    /// one item's data can be several blocks.
+    fn marks_duplicate_exif(&self) -> bool {
+        false
     }
 
     /// Marks in `gone` the blocks that go with those it already marks,
