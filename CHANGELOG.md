@@ -93,7 +93,14 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `Exif`: IFDs (`Ifd`, `IfdKind`) of entries (`Entry`) holding `Value`s of
   every TIFF and Exif type, including UTF-8 (129), with exact rationals and
   `Value::Unknown` for unknown types. Equality compares content, not layout.
-  SubIFDs are numbered canonically, so the numbers survive a write.
+  SubIFDs are numbered canonically, so the numbers survive a write. A page
+  or a SubIFD can have its own Exif, GPS and Interoperability IFDs, as in a
+  multi-page TIFF or a DNG: `IfdKind::Exif(Owner)` and the like name whose
+  they are, and `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is
+  read, written under its owner and stripped like IFD0's. `Exif::get` and
+  the typed accessors read IFD0's set; `Exif::get_in` reads another's, as
+  `get_in(IfdKind::Exif(Owner::Chain(2)), tag::DATE_TIME_ORIGINAL)`, and
+  `Exif::copies` and `Exif::remove` cover every set. (#19)
 - `Tag`, `Namespace` and `TagInfo`, generated from `data/tags.toml`: the
   IFD0/IFD1, Exif, GPS and Interoperability tags up to Exif 3.1, checked
   against CIPA DC-008-2026, and the TIFF 6.0 tags that describe how pixels
@@ -103,11 +110,11 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `TagInfo::is_personal` marks the tags that can identify a person. `TagInfo`
   is read through methods, so its representation can change. (#14)
 - Standard traits: `Tag` parses from its name (`FromStr`, `UnknownTag`);
-  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`;
-  `3.1`), and diagnostics name IFDs that way; `Type` converts from and to
-  its `u16` id, and `DevelopmentType` from and to its SHORT. `Version`'s
-  minor is in hundredths, as `ExifVersion` writes it (2.3 is
-  `Version::new(2, 30)`), so versions order as decimals.
+  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`,
+  `Exif IFD of IFD2`; `3.1`), and diagnostics name IFDs that way; `Type`
+  converts from and to its `u16` id, and `DevelopmentType` from and to its
+  SHORT. `Version`'s minor is in hundredths, as `ExifVersion` writes it (2.3
+  is `Version::new(2, 30)`), so versions order as decimals.
   `container::Format::detect` tells a file's format from its first bytes.
   (#16)
 - Typed access through typed keys: the `tag` module has a `TagOf<T>` for
@@ -330,8 +337,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   A model serializes its content, not where things sat in the source. One
   deserialized is refused if a read could not give it and the writer could
   not place it (two IFDs of a kind, a tag in another IFD's namespace, an IFD
-  with a parent it cannot have, a SubIFD whose parents loop), and is sorted
-  as a read leaves it. `Offset` and `SubSec` are the text the tags hold
+  with a parent it cannot have, an Exif, GPS or Interoperability IFD whose
+  owner it lacks, a SubIFD whose parents loop), and is sorted as a read
+  leaves it. `Offset` and `SubSec` are the text the tags hold
   (`"+09:00"`, `"05"`), and only that exact text is read back. In a text
   format a NaN or infinite float is its bit pattern in hex, so it survives
   with its payload; a binary format carries the float itself. An

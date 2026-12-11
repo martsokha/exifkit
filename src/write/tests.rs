@@ -102,7 +102,7 @@ fn missing_parents_are_created() {
     let exif = exif_with(&[(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98"))]);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     let kinds: Vec<IfdKind> = back.ifds().iter().map(|i| i.kind()).collect();
-    assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Interop]);
+    assert_eq!(kinds, [IfdKind::Primary, IfdKind::EXIF, IfdKind::INTEROP]);
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn removed_values_do_not_leak_into_the_output() {
     let (source, mut exif) = written_camera();
     assert!(contains(&source, b"SECRET"));
     exif.remove(Tag::IMAGE_DESCRIPTION);
-    exif.remove_ifd(IfdKind::Gps);
+    exif.remove_ifd(IfdKind::GPS);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
     assert!(!contains(&out, b"SECRET"), "removed text survived");
     let latitude = 1234u32.to_le_bytes();

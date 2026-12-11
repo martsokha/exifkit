@@ -162,7 +162,7 @@ fn an_image_edit_leaves_other_images_alone() {
             .unwrap();
     }
     exif.prepare_for_image_edit(&ImageEdit::new(now())).unwrap();
-    for kind in [IfdKind::Primary, IfdKind::Exif] {
+    for kind in [IfdKind::Primary, IfdKind::EXIF] {
         let ifd = exif.ifd(kind).unwrap();
         assert!(ifd.entry(Tag::PIXEL_X_DIMENSION).is_none(), "{kind}");
     }

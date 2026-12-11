@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use super::{MAX_BAD_ENTRIES, *};
 use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
+use crate::ifd::Owner;
 use crate::tag::Orientation;
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
@@ -105,7 +106,7 @@ fn reads_a_well_formed_block() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
     let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
-    assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Gps]);
+    assert_eq!(kinds, [IfdKind::Primary, IfdKind::EXIF, IfdKind::GPS]);
 
     assert_eq!(exif.get_tag::<String>(Tag::MAKE), Ok(Some("Canon".into())));
     assert_eq!(
@@ -162,8 +163,164 @@ fn pointer_cycle_terminates() {
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_at)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::Cycle]);
-    assert!(exif.ifd(IfdKind::Exif).is_some());
-    assert!(exif.ifd(IfdKind::Interop).is_none());
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::INTEROP).is_none());
+}
+
+/// IFD0 → Exif IFD (version 0300), IFD1, and IFD2 (a page) → its own Exif
+/// IFD (version 0231) and GPS IFD.
+fn pages_with_their_own_exif() -> Vec<u8> {
+    let mut t = Tiff::new();
+    let exif0 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0300"))], 0);
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
+    let gps2 = t.ifd(&[(0x0001, ASCII, 2, inline(*b"S\0\0\0"))], 0);
+    let ifd2 = t.ifd(
+        &[
+            (0x0100, SHORT, 1, 8),
+            (0x8769, LONG, 1, exif2),
+            (0x8825, LONG, 1, gps2),
+        ],
+        0,
+    );
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    t.root(ifd0)
+}
+
+/// `tag`'s value in IFD `kind`, as text.
+fn text_in(exif: &Exif, kind: IfdKind, tag: Tag) -> Option<String> {
+    Some(exif.ifd(kind)?.entry(tag)?.value().to_string())
+}
+
+#[test]
+fn each_page_reads_its_own_exif_and_gps() {
+    // A second Exif IFD used to be a `DuplicateIfd`, dropped with its tags.
+    let (exif, diagnostics) = read(&pages_with_their_own_exif());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let page = Owner::Chain(2);
+    let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            IfdKind::Primary,
+            IfdKind::Thumbnail,
+            IfdKind::Chain(2),
+            IfdKind::EXIF,
+            IfdKind::Exif(page),
+            IfdKind::Gps(page),
+        ]
+    );
+    let version = |kind| text_in(&exif, kind, Tag::EXIF_VERSION);
+    assert_eq!(version(IfdKind::EXIF).as_deref(), Some("0300"));
+    assert_eq!(version(IfdKind::Exif(page)).as_deref(), Some("0231"));
+    let parent = |kind| exif.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::Exif(page)), Some(IfdKind::Chain(2)));
+    assert_eq!(parent(IfdKind::Gps(page)), Some(IfdKind::Chain(2)));
+
+    // Written back, each page points at its own.
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert!(back.1.is_empty(), "{:?}", back.1);
+    assert_eq!(back.0, exif);
+}
+
+#[test]
+fn a_page_exif_alone_is_not_the_main_one() {
+    // Only IFD2 has an Exif IFD: it used to be read as IFD0's, and written
+    // back under IFD0.
+    let mut t = Tiff::new();
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
+    let ifd2 = t.ifd(&[(0x8769, LONG, 1, exif2)], 0);
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(exif.ifd(IfdKind::EXIF).is_none());
+    assert!(exif.ifd(IfdKind::Exif(Owner::Chain(2))).is_some());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap()).0;
+    assert_eq!(back, exif);
+}
+
+#[test]
+fn a_sub_ifd_has_its_own_exif_and_sub_ifds_under_it() {
+    // IFD0 → SubIFD → its Exif IFD → a SubIFD of that Exif IFD, as a DNG
+    // may nest them. The first SubIFDs pointer is invalid, so numbering
+    // has to be redone and must follow the set's owner too.
+    let mut t = Tiff::new();
+    let inner = t.ifd(&[(0x0100, SHORT, 1, 4)], 0);
+    let exif_sub = t.ifd(
+        &[
+            (0x014A, LONG, 1, inner),
+            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+        ],
+        0,
+    );
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_sub)], 0);
+    let mut offsets = vec![0xFFu8, 0xFF, 0, 0];
+    offsets.extend_from_slice(&sub.to_le_bytes());
+    let list = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
+    let (exif, _) = read(&t.root(ifd0));
+    let set = IfdKind::Exif(Owner::SubIfd(0));
+    let parent = |kind| exif.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::SubIfd(0)), Some(IfdKind::Primary));
+    assert_eq!(parent(set), Some(IfdKind::SubIfd(0)));
+    assert_eq!(parent(IfdKind::SubIfd(1)), Some(set));
+    assert!(exif.ifd(IfdKind::EXIF).is_none());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert!(back.1.is_empty(), "{:?}", back.1);
+    assert_eq!(back.0, exif);
+}
+
+#[test]
+fn an_exif_ifd_two_sets_share_is_read_once() {
+    // IFD1 points at IFD0's Exif IFD: a shared link, not a cycle.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::Exif(Owner::Thumbnail)).is_none());
+    // A GPS pointer to that IFD is still a cycle.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let ifd1 = t.ifd(&[(0x8825, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
+    let (_, diagnostics) = read(&t.root(ifd0));
+    assert_eq!(kinds(&diagnostics), [DiagnosticKind::Cycle]);
+}
+
+#[test]
+fn a_page_misplaced_tag_belongs_in_its_own_set() {
+    // An Exif tag in IFD2 belongs in IFD2's Exif IFD, and an IFD0 tag in
+    // IFD2's Exif IFD belongs in IFD2.
+    let mut t = Tiff::new();
+    let exposure = t.blob(&[1, 0, 0, 0, 60, 0, 0, 0]);
+    let exif2 = t.ifd(&[(0x0112, SHORT, 1, 1)], 0);
+    let ifd2 = t.ifd(
+        &[(0x829A, RATIONAL, 1, exposure), (0x8769, LONG, 1, exif2)],
+        0,
+    );
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
+    let (_, diagnostics) = read(&t.root(ifd0));
+    let mut expected: Vec<_> = diagnostics.iter().map(|d| (d.ifd, d.kind)).collect();
+    expected.sort_by_key(|&(ifd, _)| ifd);
+    let misplaced = |expected| DiagnosticKind::MisplacedTag { expected };
+    assert_eq!(
+        expected,
+        [
+            (
+                Some(IfdKind::Chain(2)),
+                misplaced(IfdKind::Exif(Owner::Chain(2)))
+            ),
+            (
+                Some(IfdKind::Exif(Owner::Chain(2))),
+                misplaced(IfdKind::Chain(2))
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -249,7 +406,7 @@ fn invalid_first_entry_means_a_corrupt_ifd() {
     let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1), (0x8825, LONG, 1, gps)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::CorruptIfd]);
-    assert!(exif.ifd(IfdKind::Gps).is_none());
+    assert!(exif.ifd(IfdKind::GPS).is_none());
     assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
 }
 
@@ -422,7 +579,7 @@ fn misplaced_tag_is_kept_where_it_was_found() {
     assert_eq!(
         kinds(&diagnostics),
         [DiagnosticKind::MisplacedTag {
-            expected: IfdKind::Exif
+            expected: IfdKind::EXIF
         }]
     );
     // Not where the spec places it, so not read as if it were: it is read
@@ -782,7 +939,7 @@ fn malformed_offset_schema_is_dropped() {
         [(DiagnosticKind::CountMismatch { found: 2 }, None)]
     );
     assert_eq!(exif.offset_schema(), None);
-    assert!(exif.ifd(IfdKind::Exif).unwrap().is_empty());
+    assert!(exif.ifd(IfdKind::EXIF).unwrap().is_empty());
 }
 
 #[test]

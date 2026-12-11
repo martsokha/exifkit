@@ -91,14 +91,14 @@ fn reads_every_block_into_one_model() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
     assert_eq!(
-        exif.ifd(IfdKind::Exif)
+        exif.ifd(IfdKind::EXIF)
             .unwrap()
             .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
             .map(|e| e.value().clone()),
         Some(crate::value::Value::Short(vec![100]))
     );
     assert!(
-        exif.ifd(IfdKind::Gps)
+        exif.ifd(IfdKind::GPS)
             .unwrap()
             .entry(Tag::GPS_VERSION_ID)
             .is_some()
@@ -106,7 +106,7 @@ fn reads_every_block_into_one_model() {
     // The MakerNote past its block's header, its offsets counting from
     // there.
     let note = exif
-        .ifd(IfdKind::Exif)
+        .ifd(IfdKind::EXIF)
         .unwrap()
         .entry(Tag::MAKER_NOTE)
         .unwrap();
@@ -150,7 +150,7 @@ fn a_maker_note_in_another_byte_order_is_left_out() {
     big_endian[..8].copy_from_slice(b"MM\0*\0\0\0\x08");
     let data = cr3(&[bx(b"CMT1", EMPTY_TIFF), bx(b"CMT3", &big_endian)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
-    assert!(exif.ifd(IfdKind::Exif).is_none());
+    assert!(exif.ifd(IfdKind::EXIF).is_none());
     assert_eq!(exif.maker_note_offset(), None);
 }
 
@@ -165,7 +165,7 @@ fn broken_and_duplicate_blocks_are_reported() {
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
     assert_eq!(kinds, [DiagnosticKind::CorruptIfd]);
-    assert!(exif.ifd(IfdKind::Gps).is_some());
+    assert!(exif.ifd(IfdKind::GPS).is_some());
     // Each part is read once: a second CMT4 is ignored, and a GPS IFD
     // IFD0 already points to is not replaced.
     let mut with_gps = cmt1();
@@ -225,7 +225,7 @@ fn a_cut_file_is_read_as_far_as_it_goes() {
             .any(|d| d.kind == DiagnosticKind::TruncatedContainer)
     );
     assert!(
-        exif.ifd(IfdKind::Exif)
+        exif.ifd(IfdKind::EXIF)
             .unwrap()
             .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
             .is_some()
@@ -247,7 +247,7 @@ fn a_canon_box_running_past_moov_is_reported() {
         .collect();
     assert_eq!(cut, [Some(canon as u64)]);
     // Its blocks, all inside `moov`, are read.
-    assert!(exif.ifd(IfdKind::Exif).is_some());
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
     assert!(crate::ExifReader::new().strict(true).read(&data).is_err());
 }
 
@@ -299,7 +299,7 @@ fn the_ifd_blocks_are_joined_before_the_maker_note() {
     ]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let ifd = exif.ifd(IfdKind::Exif).unwrap();
+    let ifd = exif.ifd(IfdKind::EXIF).unwrap();
     assert!(ifd.entry(Tag::PHOTOGRAPHIC_SENSITIVITY).is_some());
     assert!(ifd.entry(Tag::MAKER_NOTE).is_some());
 }
@@ -336,7 +336,7 @@ fn a_block_in_the_other_byte_order_is_converted() {
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
     let comment = exif
-        .ifd(IfdKind::Exif)
+        .ifd(IfdKind::EXIF)
         .unwrap()
         .entry(Tag::USER_COMMENT)
         .unwrap();
@@ -356,7 +356,7 @@ fn duplicates_and_byte_text_are_converted_too() {
     let converted = b"UNICODE\0\x2d\x4e".to_vec();
     let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &twice)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
-    let ifd = exif.ifd(IfdKind::Exif).unwrap();
+    let ifd = exif.ifd(IfdKind::EXIF).unwrap();
     let duplicate = ifd
         .duplicates()
         .iter()
@@ -406,7 +406,7 @@ fn a_maker_note_tag_in_the_other_byte_order_is_left_out() {
     for (cmt2, kept) in [(tiff_be(&[entry], &[]), false), (tiff(&[entry], &[]), true)] {
         let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &cmt2)]);
         let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
-        let ifd = exif.ifd(IfdKind::Exif).unwrap();
+        let ifd = exif.ifd(IfdKind::EXIF).unwrap();
         assert_eq!(ifd.entry(Tag::MAKER_NOTE).is_some(), kept, "{kept}");
     }
 }
@@ -432,9 +432,9 @@ fn what_is_under_a_duplicate_ifd_is_left_out_with_it() {
     let cmt2 = tiff(&[(0xA005, 4, 1, [26, 0, 0, 0])], &interop);
     let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
-    assert!(exif.ifd(IfdKind::Interop).is_none());
+    assert!(exif.ifd(IfdKind::INTEROP).is_none());
     assert!(
-        exif.ifd(IfdKind::Exif)
+        exif.ifd(IfdKind::EXIF)
             .unwrap()
             .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
             .is_some()
@@ -454,7 +454,7 @@ fn the_limits_hold_for_the_file_not_each_block() {
         .limits(limits)
         .read(&all())
         .unwrap();
-    assert!(exif.ifd(IfdKind::Gps).is_none());
+    assert!(exif.ifd(IfdKind::GPS).is_none());
     assert!(
         diagnostics
             .iter()
@@ -491,7 +491,7 @@ fn two_blocks_sub_ifds_stay_apart() {
     );
     let parent = |n| exif.ifd(IfdKind::SubIfd(n)).map(crate::ifd::Ifd::parent);
     assert_eq!(parent(0), Some(Some(IfdKind::Primary)));
-    assert_eq!(parent(1), Some(Some(IfdKind::Exif)));
+    assert_eq!(parent(1), Some(Some(IfdKind::EXIF)));
 }
 
 #[test]
@@ -504,7 +504,7 @@ fn gps_text_takes_the_files_unicode_form() {
         let data = cr3(&[bx(b"CMT1", cmt1), bx(b"CMT2", &cmt2), bx(b"CMT4", &cmt4)]);
         let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
         assert_eq!(exif.exif_version(), Some(crate::tag::Version::new(3, 0)));
-        let gps = exif.ifd(IfdKind::Gps).unwrap();
+        let gps = exif.ifd(IfdKind::GPS).unwrap();
         gps.entry(Tag::GPS_PROCESSING_METHOD)
             .unwrap()
             .value()
@@ -529,7 +529,7 @@ fn a_corrupt_ifd_counts_against_the_limit() {
     ]);
     let limits = crate::Limits::DEFAULT.max_ifds(2);
     let (exif, diagnostics) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
-    assert!(exif.ifd(IfdKind::Gps).is_none());
+    assert!(exif.ifd(IfdKind::GPS).is_none());
     let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
     assert!(kinds.contains(&DiagnosticKind::CorruptIfd), "{kinds:?}");
     assert!(

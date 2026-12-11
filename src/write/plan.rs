@@ -18,7 +18,7 @@ use super::{ExifWriter, MakerNotePolicy};
 use crate::container::{Piece, Pieces};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, SourceLayout};
-use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::ifd::{Entry, Ifd, IfdKind, Rank};
 use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type, table_len};
@@ -100,8 +100,7 @@ impl Exif {
     fn written_parent(&self, kind: IfdKind) -> Option<IfdKind> {
         match kind {
             IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_) => kind.prev_in_chain(),
-            IfdKind::Exif | IfdKind::Gps => Some(IfdKind::Primary),
-            IfdKind::Interop => Some(IfdKind::Exif),
+            IfdKind::Exif(_) | IfdKind::Gps(_) | IfdKind::Interop(_) => kind.default_parent(),
             IfdKind::SubIfd(_) => Some(
                 self.ifd(kind)
                     .and_then(Ifd::parent)
@@ -308,7 +307,7 @@ impl MakerNotePlan {
             .or_else(|| {
                 // A model built by hand: its MakerNote has no original offset,
                 // so it is only located, never anchored.
-                [IfdKind::Exif, IfdKind::Primary].into_iter().find(|&kind| {
+                [IfdKind::EXIF, IfdKind::Primary].into_iter().find(|&kind| {
                     exif.ifd(kind)
                         .is_some_and(|ifd| ifd.entry(Tag::MAKER_NOTE).is_some())
                 })
@@ -366,7 +365,7 @@ impl MakerNotePlan {
 /// the Exif IFD for `OffsetSchema` (`offset_schema`), and every parent they
 /// need.
 fn written_ifds(exif: &Exif, offset_schema: bool) -> Vec<IfdKind> {
-    let mut by_rank: BTreeMap<(u8, u16), IfdKind> = BTreeMap::new();
+    let mut by_rank: BTreeMap<Rank, IfdKind> = BTreeMap::new();
     let mut add = |kind: IfdKind| {
         let mut next = Some(kind);
         while let Some(k) = next {
@@ -384,20 +383,20 @@ fn written_ifds(exif: &Exif, offset_schema: bool) -> Vec<IfdKind> {
         add(IfdKind::Thumbnail);
     }
     if offset_schema {
-        add(IfdKind::Exif);
+        add(IfdKind::EXIF);
     }
     by_rank.into_values().collect()
 }
 
 /// The pointer entries of the `written` IFDs, by the parent's write rank:
 /// each parent's pointer tags and the children each lists.
-fn pointer_tags(exif: &Exif, written: &[IfdKind]) -> BTreeMap<(u8, u16), Vec<PointerTag>> {
-    let mut pointers: BTreeMap<(u8, u16), Vec<PointerTag>> = BTreeMap::new();
+fn pointer_tags(exif: &Exif, written: &[IfdKind]) -> BTreeMap<Rank, Vec<PointerTag>> {
+    let mut pointers: BTreeMap<Rank, Vec<PointerTag>> = BTreeMap::new();
     for &kind in written {
         let tag = match kind {
-            IfdKind::Exif => Tag::EXIF_IFD_POINTER,
-            IfdKind::Gps => Tag::GPS_INFO_IFD_POINTER,
-            IfdKind::Interop => Tag::INTEROPERABILITY_IFD_POINTER,
+            IfdKind::Exif(_) => Tag::EXIF_IFD_POINTER,
+            IfdKind::Gps(_) => Tag::GPS_INFO_IFD_POINTER,
+            IfdKind::Interop(_) => Tag::INTEROPERABILITY_IFD_POINTER,
             IfdKind::SubIfd(_) => Tag::SUB_IFDS,
             _ => continue,
         };
@@ -455,7 +454,7 @@ fn node(
             Data::Bytes(cx.order.u32_bytes(len).to_vec()),
         ));
     }
-    if kind == IfdKind::Exif
+    if kind == IfdKind::EXIF
         && let Some(schema) = &maker_note.schema
     {
         entries.push(Out::new(

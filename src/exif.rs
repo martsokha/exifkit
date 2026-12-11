@@ -36,7 +36,7 @@ pub struct Exif {
 
 /// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
 /// a tag in whichever of the two the target already has it in.
-const PRIMARY_AND_EXIF: [IfdKind; 2] = [IfdKind::Primary, IfdKind::Exif];
+const PRIMARY_AND_EXIF: [IfdKind; 2] = [IfdKind::Primary, IfdKind::EXIF];
 
 /// An [`Exif`] as serialized, checked before it becomes one.
 #[cfg(feature = "serde")]
@@ -52,7 +52,8 @@ impl TryFrom<ExifRepr> for Exif {
     type Error = &'static str;
 
     /// Refuses two IFDs of the same kind, a page of the IFD0 chain whose
-    /// predecessor is not in the model, and a SubIFD whose parent is not
+    /// predecessor is not in the model, an Exif, GPS or Interoperability IFD
+    /// whose owner is not, and a SubIFD whose parent is not
     /// (IFD0 always is: the writer writes it) or that leads back to itself.
     /// Sorts the IFDs as a read does, and gives a thumbnail its IFD1, as
     /// [`Exif::set_thumbnail`] does.
@@ -69,7 +70,7 @@ impl TryFrom<ExifRepr> for Exif {
             return Err("two IFDs of the same kind");
         }
         let ifds = &repr.ifds;
-        let index = |kind: IfdKind| ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok();
+        let index = |kind: IfdKind| position(ifds, kind).ok();
         for ifd in ifds {
             // The writer links each page to the one before it.
             if let IfdKind::Chain(_) = ifd.kind
@@ -77,6 +78,12 @@ impl TryFrom<ExifRepr> for Exif {
                 && index(before).is_none()
             {
                 return Err("a chain IFD's predecessor is not in the model");
+            }
+            // And each Exif, GPS and Interop IFD to its owner (IFD0 is
+            // always written).
+            let owner = ifd.kind.owner().kind();
+            if owner != IfdKind::Primary && index(owner).is_none() {
+                return Err("an Exif, GPS or Interop IFD's owner is not in the model");
             }
         }
         // Up the SubIFD parents: each must exist, and the walk must not come
@@ -179,13 +186,19 @@ fn version_of(value: &Value) -> Option<Version> {
     }
 }
 
+/// Where the IFD of kind `kind` is in `ifds`, sorted by kind, as
+/// [`slice::binary_search`] gives it: `Err` if missing, with where it would go.
+fn position(ifds: &[Ifd], kind: IfdKind) -> core::result::Result<usize, usize> {
+    ifds.binary_search_by_key(&kind, |ifd| ifd.kind)
+}
+
 /// The IFD [`Exif::insert`] puts `tag` in: the one the spec places it in,
 /// else its namespace's (IFD0 for the main namespace).
 fn home(tag: Tag) -> IfdKind {
     tag.info().map_or(
         match tag.namespace() {
-            Namespace::Gps => IfdKind::Gps,
-            Namespace::Interop => IfdKind::Interop,
+            Namespace::Gps => IfdKind::GPS,
+            Namespace::Interop => IfdKind::INTEROP,
             _ => IfdKind::Primary,
         },
         |info| info.ifd(),
@@ -245,8 +258,7 @@ impl Exif {
     /// Returns the IFD of the given kind, if present.
     #[must_use]
     pub fn ifd(&self, kind: IfdKind) -> Option<&Ifd> {
-        self.ifds
-            .binary_search_by_key(&kind, |ifd| ifd.kind())
+        position(&self.ifds, kind)
             .ok()
             .and_then(|i| self.ifds.get(i))
     }
@@ -257,8 +269,8 @@ impl Exif {
     /// [`Exif::set`] and [`Exif::insert`] put it.
     ///
     /// A copy elsewhere (misplaced, which the reader reports as
-    /// [`MisplacedTag`], or another image's, in IFD1 or a later page) is not
-    /// looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
+    /// [`MisplacedTag`], or another image's, in IFD1, a later page or a
+    /// SubIFD, or in one's own Exif or GPS IFD) is not looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
     ///
     /// `tag` is a [`Tag`] or a typed key such as [`tag::ARTIST`]: every lookup
     /// and removal takes either. What each one covers:
@@ -294,8 +306,8 @@ impl Exif {
     /// are not looked in.
     pub(crate) fn main_entry(&self, tag: Tag) -> Option<&Entry> {
         let home = tag.info().map(|info| info.ifd());
-        let [first, second] = if home == Some(IfdKind::Exif) {
-            [IfdKind::Exif, IfdKind::Primary]
+        let [first, second] = if home == Some(IfdKind::EXIF) {
+            [IfdKind::EXIF, IfdKind::Primary]
         } else {
             PRIMARY_AND_EXIF
         };
@@ -417,7 +429,7 @@ impl Exif {
 
     /// Returns the IFD of the given kind, creating it if it is missing.
     pub fn ifd_mut(&mut self, kind: IfdKind) -> &mut Ifd {
-        let index = match self.ifds.binary_search_by_key(&kind, |ifd| ifd.kind) {
+        let index = match position(&self.ifds, kind) {
             Ok(i) => i,
             Err(i) => {
                 self.ifds.insert(i, Ifd::new(kind));
@@ -431,7 +443,7 @@ impl Exif {
 
     /// Removes and returns the IFD of the given kind.
     pub fn remove_ifd(&mut self, kind: IfdKind) -> Option<Ifd> {
-        let index = self.ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok()?;
+        let index = position(&self.ifds, kind).ok()?;
         Some(self.ifds.remove(index))
     }
 
@@ -471,7 +483,7 @@ impl Exif {
     /// The tag's duplicates in that IFD go too; other IFDs' copies stay. A
     /// missing IFD is left missing, where [`Exif::ifd_mut`] would create it.
     pub fn remove_in(&mut self, ifd: IfdKind, tag: impl Into<Tag>) -> Option<Entry> {
-        let index = self.ifds.binary_search_by_key(&ifd, |own| own.kind).ok()?;
+        let index = position(&self.ifds, ifd).ok()?;
         self.ifds.get_mut(index)?.remove(tag)
     }
 
@@ -576,7 +588,7 @@ impl Exif {
     /// `"0300"` otherwise.
     fn require_version_3(&mut self) {
         let declared = self
-            .ifd(IfdKind::Exif)
+            .ifd(IfdKind::EXIF)
             .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
             .map(Entry::value);
         if let Some(value @ Value::Undefined(bytes)) = declared
@@ -604,7 +616,7 @@ impl Exif {
     /// above sea level before 3.0 (the reference defaults to 0), gets the
     /// reference 2, as BYTE.
     fn remap_altitude_ref(&mut self) {
-        let Some(gps) = self.ifds.iter_mut().find(|ifd| ifd.kind == IfdKind::Gps) else {
+        let Some(gps) = self.ifds.iter_mut().find(|ifd| ifd.kind == IfdKind::GPS) else {
             return;
         };
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
@@ -652,7 +664,7 @@ impl Exif {
         for ifd in self
             .ifds
             .iter_mut()
-            .filter(|ifd| matches!(ifd.kind, IfdKind::Primary | IfdKind::Exif | IfdKind::Gps))
+            .filter(|ifd| matches!(ifd.kind, IfdKind::Primary | IfdKind::EXIF | IfdKind::GPS))
         {
             let kind = ifd.kind;
             let entries = ifd.entries.iter_mut().map(|entry| (entry, false));
@@ -801,7 +813,7 @@ impl Exif {
             let kind = ifd.kind;
             if !matches!(
                 kind,
-                IfdKind::Primary | IfdKind::Exif | IfdKind::Gps | IfdKind::Interop
+                IfdKind::Primary | IfdKind::EXIF | IfdKind::GPS | IfdKind::INTEROP
             ) {
                 continue;
             }
@@ -828,8 +840,8 @@ impl Exif {
                         text_from_donor.push((to, entry.tag));
                     }
                     altitude_ref_from_donor |=
-                        to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE_REF;
-                    altitude_from_donor |= to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE;
+                        to == IfdKind::GPS && entry.tag == Tag::GPS_ALTITUDE_REF;
+                    altitude_from_donor |= to == IfdKind::GPS && entry.tag == Tag::GPS_ALTITUDE;
                 }
             }
         }
@@ -841,7 +853,7 @@ impl Exif {
             && other.entry(Tag::GPS_ALTITUDE_REF).is_none()
         {
             let implicit = Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(alloc::vec![0]));
-            altitude_ref_from_donor = self.merge_insert(IfdKind::Gps, implicit);
+            altitude_ref_from_donor = self.merge_insert(IfdKind::GPS, implicit);
         }
         // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
         // only 3.0 can say: the result declares it, as for copied UTF-8.
@@ -890,7 +902,7 @@ impl Exif {
         other: &Self,
         keep: &mut impl FnMut(IfdKind, &Entry) -> bool,
     ) -> bool {
-        let Some((kind, entry)) = [IfdKind::Exif, IfdKind::Primary]
+        let Some((kind, entry)) = [IfdKind::EXIF, IfdKind::Primary]
             .into_iter()
             .find_map(|kind| Some((kind, other.ifd(kind)?.entry(Tag::EXIF_VERSION)?)))
         else {
@@ -980,7 +992,7 @@ impl Exif {
     /// else IFD0's (not IFD1's, a SubIFD's or a later page's). `None` if
     /// neither has one, or it is not four ASCII digits.
     pub(crate) fn exif_version(&self) -> Option<Version> {
-        let entry = [IfdKind::Exif, IfdKind::Primary]
+        let entry = [IfdKind::EXIF, IfdKind::Primary]
             .into_iter()
             .find_map(|kind| self.ifd(kind)?.entry(Tag::EXIF_VERSION))?;
         version_of(entry.value())

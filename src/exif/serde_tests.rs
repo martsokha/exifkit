@@ -81,7 +81,7 @@ fn invalid_models_are_refused() {
         .as_array()
         .unwrap()
         .iter()
-        .position(|ifd| ifd["kind"] == "Gps")
+        .position(|ifd| ifd["kind"] == serde_json::json!({ "Gps": "Primary" }))
         .unwrap();
     let entry = misplaced["ifds"][gps]["entries"][0].clone();
     misplaced["ifds"][0]["entries"]
@@ -158,8 +158,28 @@ fn ifds_the_writer_cannot_place_are_refused() {
     };
     refused(ifd(json!({ "Chain": 0 }), json!(null)), "numbered from 2");
     refused(ifd(json!({ "Chain": 1 }), json!(null)), "numbered from 2");
-    refused(ifd(json!("Interop"), json!("Primary")), "parent");
-    refused(ifd(json!({ "SubIfd": 0 }), json!("Gps")), "parent");
+    refused(
+        ifd(json!({ "Interop": "Primary" }), json!("Primary")),
+        "parent",
+    );
+    refused(
+        ifd(json!({ "SubIfd": 0 }), json!({ "Gps": "Primary" })),
+        "parent",
+    );
+    // A set's IFDs hang off their owner, which must be a page numbered
+    // from 2 and in the model.
+    refused(
+        ifd(json!({ "Exif": { "Chain": 2 } }), json!("Primary")),
+        "parent",
+    );
+    refused(
+        ifd(json!({ "Gps": { "Chain": 1 } }), json!("Thumbnail")),
+        "numbered from 2",
+    );
+    refused(
+        ifd(json!({ "Exif": { "SubIfd": 4 } }), json!({ "SubIfd": 4 })),
+        "owner is not in the model",
+    );
     refused(
         ifd(json!({ "SubIfd": 0 }), json!({ "SubIfd": 0 })),
         "parent",
@@ -185,6 +205,19 @@ fn ifds_the_writer_cannot_place_are_refused() {
     ifds.push(ifd(json!({ "SubIfd": 0 }), json!("Primary")));
     ifds.push(ifd(json!({ "SubIfd": 1 }), json!({ "SubIfd": 0 })));
     ifds.push(ifd(json!({ "Chain": 2 }), json!(null)));
+    // And a page's or SubIFD's own Exif, Interop and GPS IFDs.
+    ifds.push(ifd(
+        json!({ "Exif": { "Chain": 2 } }),
+        json!({ "Chain": 2 }),
+    ));
+    ifds.push(ifd(
+        json!({ "Interop": { "Chain": 2 } }),
+        json!({ "Exif": { "Chain": 2 } }),
+    ));
+    ifds.push(ifd(
+        json!({ "Gps": { "SubIfd": 1 } }),
+        json!({ "SubIfd": 1 }),
+    ));
     serde_json::from_value::<Exif>(json).unwrap();
 
     // A page after a gap in the chain: the writer cannot link it.

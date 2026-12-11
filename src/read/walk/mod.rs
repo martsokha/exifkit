@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, MakerNoteOrigin, SourceLayout};
-use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner, Rank};
 use crate::ranges::{merge_ranges, subtract};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
@@ -40,7 +40,7 @@ enum Unread {
 
 /// What [`Walker::admit`] reads, which decides how a refusal is reported.
 #[derive(Debug, Clone, Copy)]
-enum Owner {
+enum Admitted {
     /// The value of `tag`, in the entry at offset `at`.
     Entry { tag: Tag, at: u32 },
     /// The IFD1 JPEG thumbnail.
@@ -172,13 +172,7 @@ impl LayoutTracker {
         candidates: &BTreeMap<IfdKind, (u32, u32)>,
         ifds: &BTreeMap<IfdKind, Ifd>,
     ) -> Option<(IfdKind, Range<u32>)> {
-        let order = |kind: &IfdKind| {
-            let inner = match *kind {
-                IfdKind::Chain(n) | IfdKind::SubIfd(n) => n,
-                _ => 0,
-            };
-            (u8::from(*kind != IfdKind::Exif), kind.read_order(), inner)
-        };
+        let order = |kind: &IfdKind| (u8::from(*kind != IfdKind::EXIF), kind.read_order());
         candidates
             .iter()
             .filter(|(kind, _)| ifds.contains_key(kind))
@@ -338,26 +332,36 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// the parent's `SubIFDs` list. Numbers no longer depend on file layout
     /// or on pointers that failed, so they survive a write and read back.
     fn renumber_sub_ifds(&mut self) {
+        // A SubIFD's place in the tree, from the top: the IFD its branch
+        // starts at, then each step down, a SubIFD by its index in its
+        // parent's list and an Exif, GPS or Interoperability IFD by its
+        // place in its owner's set.
         let path = |mut kind: IfdKind| {
             // Parents always got their number before their children, so this
             // walks strictly downwards; the bound is just a backstop.
             let mut path = Vec::new();
             for _ in 0..=u16::MAX {
-                let IfdKind::SubIfd(n) = kind else {
-                    let chain = if let IfdKind::Chain(n) = kind { n } else { 0 };
-                    path.push((kind.read_order(), chain));
+                if let IfdKind::SubIfd(n) = kind {
+                    let Some((parent, index)) = self.sub_ifds.slot(n) else {
+                        break;
+                    };
+                    path.push((u8::MAX, index, 0));
+                    kind = parent;
+                } else if let Owner::SubIfd(n) = kind.owner()
+                    && kind != IfdKind::SubIfd(n)
+                {
+                    let (_, _, member) = kind.read_order();
+                    path.push((u8::MAX, 0, member));
+                    kind = IfdKind::SubIfd(n);
+                } else {
+                    path.push(kind.read_order());
                     break;
-                };
-                let Some((parent, index)) = self.sub_ifds.slot(n) else {
-                    break;
-                };
-                path.push((u8::MAX, index));
-                kind = parent;
+                }
             }
             path.reverse();
             path
         };
-        let mut subs: Vec<(Vec<(u8, u16)>, u16)> = self
+        let mut subs: Vec<(Vec<Rank>, u16)> = self
             .ifds
             .keys()
             .filter_map(|kind| match kind {
@@ -371,9 +375,13 @@ impl<'a, 'o> Walker<'a, 'o> {
             .enumerate()
             .filter_map(|(new, (_, old))| Some((*old, u16::try_from(new).ok()?)))
             .collect();
+        let number = |n: u16| renumbered.get(&n).copied().unwrap_or(n);
         let remap = |kind: IfdKind| match kind {
-            IfdKind::SubIfd(n) => renumbered.get(&n).map_or(kind, |&m| IfdKind::SubIfd(m)),
-            other => other,
+            IfdKind::SubIfd(n) => IfdKind::SubIfd(number(n)),
+            other => match other.owner() {
+                Owner::SubIfd(n) => other.in_set_of(Owner::SubIfd(number(n))),
+                _ => other,
+            },
         };
         let ifds = core::mem::take(&mut self.ifds);
         for (kind, mut ifd) in ifds {
@@ -430,6 +438,10 @@ impl<'a, 'o> Walker<'a, 'o> {
         let mut ifd = Ifd::new(kind);
         ifd.parent = parent;
         ifd.offset = Some(offset);
+        // The pointers the entries queue sit above the next IFD in the
+        // chain, so each IFD's own subtree is walked before the next page's:
+        // an IFD two sets share goes to the first in order, IFD0's first.
+        let mark = self.stack.len();
         let Some(thumbnail) = self.read_entries(&mut ifd, &raw, task) else {
             return;
         };
@@ -444,12 +456,15 @@ impl<'a, 'o> Walker<'a, 'o> {
         if let Some(next) = raw.next()
             && let Some(next_kind) = kind.next_in_chain()
         {
-            self.stack.push(Task {
-                kind: next_kind,
-                parent: None,
-                offset: next,
-                depth,
-            });
+            self.stack.insert(
+                mark,
+                Task {
+                    kind: next_kind,
+                    parent: None,
+                    offset: next,
+                    depth,
+                },
+            );
         }
         self.ifds.insert(kind, ifd);
     }
@@ -478,8 +493,12 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
             return None;
         }
-        if self.visited.contains_key(&offset) {
-            self.report_at(DiagnosticKind::Cycle, kind, offset);
+        if let Some(&seen) = self.visited.get(&offset) {
+            // An Exif, GPS or Interop IFD another image's set already
+            // holds, shared with it: the model keeps it there.
+            if seen == kind || seen.in_set_of(kind.owner()) != kind {
+                self.report_at(DiagnosticKind::Cycle, kind, offset);
+            }
             return None;
         }
         // Every IFD visited counts, one later found corrupt and dropped too.
@@ -683,7 +702,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.report_tag(DiagnosticKind::ValueTooLarge, kind, tag, Some(at));
             return Err(Unread::Bad);
         };
-        let owner = Owner::Entry {
+        let owner = Admitted::Entry {
             tag,
             at: raw.offset(),
         };
@@ -700,7 +719,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         &mut self,
         kind: IfdKind,
         span: Range<u64>,
-        owner: Owner,
+        owner: Admitted,
     ) -> Result<Cow<'a, [u8]>, Unread> {
         if self.reader.contains(&span) {
             let len = span.end - span.start;
@@ -710,10 +729,10 @@ impl<'a, 'o> Walker<'a, 'o> {
             if size > self.options.limits.max_metadata {
                 let limit = DiagnosticKind::LimitExceeded(Limit::Metadata);
                 match owner {
-                    Owner::Entry { tag, at } => {
+                    Admitted::Entry { tag, at } => {
                         self.report_tag(limit, kind, tag, Some(u64::from(at)));
                     }
-                    Owner::Thumbnail => {
+                    Admitted::Thumbnail => {
                         self.report(Diagnostic::new(limit).in_ifd(kind).at(span.start));
                     }
                 }
@@ -722,7 +741,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             // Out-of-line value data is rewritten from the model, so its
             // source range may be reused. The MakerNote is the exception, and
             // the thumbnail is accounted for once it is read.
-            if let Owner::Entry { tag, .. } = owner
+            if let Admitted::Entry { tag, .. } = owner
                 && len > 4
             {
                 if tag == Tag::MAKER_NOTE {
@@ -739,10 +758,10 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
         }
         match owner {
-            Owner::Entry { tag, .. } => {
+            Admitted::Entry { tag, .. } => {
                 self.report_tag(DiagnosticKind::OutOfBounds, kind, tag, Some(span.start));
             }
-            Owner::Thumbnail => {
+            Admitted::Thumbnail => {
                 self.report(
                     Diagnostic::new(DiagnosticKind::InvalidThumbnail)
                         .in_ifd(kind)
@@ -778,13 +797,17 @@ impl<'a, 'o> Walker<'a, 'o> {
         if !info.count().allows(count) {
             self.report(diagnostic(DiagnosticKind::CountMismatch { found: count }));
         }
-        // IFD0, IFD1 and SubIFDs share TIFF tags; only the Exif IFD is distinct.
+        // IFD0, IFD1 and SubIFDs share TIFF tags; only Exif IFDs are distinct.
         if tag.namespace() == Namespace::Main
-            && (info.ifd() == IfdKind::Exif) != (kind == IfdKind::Exif)
+            && (info.ifd() == IfdKind::EXIF) != matches!(kind, IfdKind::Exif(_))
         {
-            self.report(diagnostic(DiagnosticKind::MisplacedTag {
-                expected: info.ifd(),
-            }));
+            // In the IFD's own set: a page's Exif tag belongs in its Exif
+            // IFD, and an IFD0 tag in its Exif IFD in the page itself.
+            let expected = match info.ifd() {
+                IfdKind::Primary => kind.owner().kind(),
+                home => home.in_set_of(kind.owner()),
+            };
+            self.report(diagnostic(DiagnosticKind::MisplacedTag { expected }));
         }
     }
 
@@ -837,9 +860,13 @@ impl<'a, 'o> Walker<'a, 'o> {
                 self.report_tag(mismatch, kind, tag, None);
             }
             if let Some(offset) = offsets.next() {
-                // Exif, GPS and Interop IFDs have one canonical parent, which
-                // the writer uses; a pointer found elsewhere (a quirk) does
-                // not change that. Only SubIFDs hang off different IFDs.
+                // The IFD the pointer is in decides whose set the target
+                // joins: IFD0's for one in IFD0 or its Exif, GPS or
+                // Interop IFD, a page's or SubIFD's for one under it.
+                // Within a set the parent is the canonical one, which the
+                // writer uses; a pointer found elsewhere in the set (a
+                // quirk: GPS in the Exif IFD, say) does not change that.
+                let target = target.in_set_of(kind.owner());
                 self.stack.push(Task {
                     kind: target,
                     parent: target.default_parent(),
@@ -876,7 +903,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// for a budget already exhausted).
     fn extract_thumbnail(&mut self, kind: IfdKind, at: u32, len: u32) -> bool {
         let span = u64::from(at)..u64::from(at) + u64::from(len);
-        let Ok(bytes) = self.admit(kind, span.clone(), Owner::Thumbnail) else {
+        let Ok(bytes) = self.admit(kind, span.clone(), Admitted::Thumbnail) else {
             return false;
         };
         self.thumbnail = Some(bytes.into_owned());

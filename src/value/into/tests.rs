@@ -12,7 +12,7 @@ use crate::value::{
 use crate::{ExifReader, ExifWriter, tag};
 
 fn exif_version(exif: &Exif) -> Option<Vec<u8>> {
-    match exif.ifd(IfdKind::Exif)?.entry(Tag::EXIF_VERSION)?.value() {
+    match exif.ifd(IfdKind::EXIF)?.entry(Tag::EXIF_VERSION)?.value() {
         Value::Undefined(v) => Some(v.clone()),
         _ => None,
     }
@@ -186,7 +186,7 @@ fn text_picks_ascii_or_utf8_and_raises_the_version() {
         &Value::ascii("Jane Doe")
     );
     assert_eq!(exif_version(&exif), None, "ASCII needs no version");
-    exif.ifd_mut(IfdKind::Exif)
+    exif.ifd_mut(IfdKind::EXIF)
         .insert(Entry::new(
             Tag::EXIF_VERSION,
             Value::Undefined(b"0232".to_vec()),
@@ -296,7 +296,7 @@ fn date_times_are_the_main_images() {
         exif.set_tag(Tag::SUB_SEC_TIME, "5").unwrap();
         exif.set_date_time(plain).unwrap();
         assert!(
-            exif.ifd(IfdKind::Exif)
+            exif.ifd(IfdKind::EXIF)
                 .unwrap()
                 .entry(Tag::SUB_SEC_TIME)
                 .is_none()

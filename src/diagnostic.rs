@@ -85,7 +85,7 @@ pub enum DiagnosticKind {
     CorruptIfd,
     /// An IFD offset points at an IFD that was already read. It is skipped.
     Cycle,
-    /// Two pointers name the same kind of IFD, such as two Exif IFDs.
+    /// Two pointers in one IFD name the same kind of IFD, such as two Exif IFDs.
     ///
     /// The first wins.
     DuplicateIfd,
@@ -513,6 +513,7 @@ mod tests {
     use alloc::string::ToString;
 
     use super::*;
+    use crate::ifd::Owner;
 
     #[test]
     fn ifd_kinds_display_their_names() {
@@ -520,10 +521,16 @@ mod tests {
             (IfdKind::Primary, "IFD0"),
             (IfdKind::Thumbnail, "IFD1"),
             (IfdKind::Chain(2), "IFD2"),
-            (IfdKind::Exif, "Exif IFD"),
-            (IfdKind::Gps, "GPS IFD"),
-            (IfdKind::Interop, "Interoperability IFD"),
+            (IfdKind::EXIF, "Exif IFD"),
+            (IfdKind::GPS, "GPS IFD"),
+            (IfdKind::INTEROP, "Interoperability IFD"),
             (IfdKind::SubIfd(0), "SubIFD 0"),
+            (IfdKind::Exif(Owner::Chain(2)), "Exif IFD of IFD2"),
+            (IfdKind::Gps(Owner::Thumbnail), "GPS IFD of IFD1"),
+            (
+                IfdKind::Interop(Owner::SubIfd(1)),
+                "Interoperability IFD of SubIFD 1",
+            ),
         ] {
             assert_eq!(kind.to_string(), shown);
         }
@@ -538,14 +545,14 @@ mod tests {
         );
         assert_eq!(
             DiagnosticKind::MisplacedTag {
-                expected: IfdKind::Gps
+                expected: IfdKind::GPS
             }
             .to_string(),
             "tag in unexpected IFD (expected GPS IFD)"
         );
         let diagnostic = Diagnostic::new(DiagnosticKind::TypeMismatch { found: Type::Long })
             .for_tag(Tag::ORIENTATION)
-            .in_ifd(IfdKind::Exif)
+            .in_ifd(IfdKind::EXIF)
             .at(8u32);
         assert_eq!(
             diagnostic.to_string(),

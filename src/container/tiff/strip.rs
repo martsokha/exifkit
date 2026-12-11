@@ -5,7 +5,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::{cannot_remove_exif, is_exif_or_gps_pointer};
+use super::cannot_remove_exif;
 use crate::ExifReader;
 use crate::container::{Block, BlockKind};
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
@@ -31,19 +31,10 @@ pub(super) fn stripped(
 ) -> Result<Exif> {
     let (exif, diagnostics) = ExifReader::new().walk(reader, ifd0);
     check_links(reader, &exif)?;
-    // Where IFD0 itself points for Exif and GPS: the only Exif and GPS IFDs
-    // the rewrite keeps where they were.
-    let ifd0_pointers = RawIfd::parse(reader, ifd0)
-        .into_iter()
-        .flat_map(|ifd| ifd.entries())
-        .filter(|e| is_exif_or_gps_pointer(Tag::new(Namespace::Main, e.tag)))
-        .filter_map(|e| e.pointer(0).map(u64::from))
-        .collect();
     let strip = Strip {
         exif,
         listed,
         removed,
-        ifd0_pointers,
     };
     strip.apply(&diagnostics)
 }
@@ -70,27 +61,48 @@ impl BlockKind {
 }
 
 /// Makes sure the file has no link the model drops, which the rewrite would
-/// lose without a block to report: the rewrite puts the Exif and GPS
-/// pointers in IFD0 only, and gives an IFD outside the IFD0 chain no next
-/// IFD. Read from the file, IFD by IFD, since the model keeps neither.
+/// lose without a block to report: the rewrite writes an Exif or GPS
+/// pointer only in the IFD that owns the Exif or GPS IFD (IFD0, a page or
+/// a SubIFD), and only to the one the model holds there, and gives an IFD
+/// outside the IFD0 chain no next IFD. Read from the file, IFD by IFD,
+/// since the model keeps neither.
 ///
 /// # Errors
 ///
-/// [`Error::Unsupported`] for an Exif or GPS pointer outside IFD0 (shared
-/// with IFD0's or not), or an IFD that a SubIFD, Exif, GPS or Interop IFD
-/// chains to.
+/// [`Error::Unsupported`] for an Exif or GPS pointer to an IFD the model
+/// holds, in another IFD than that one (a GPS pointer in an Exif IFD, say)
+/// or to another IFD than the model's there (one another image's set
+/// holds, shared with it), or an IFD that a SubIFD, Exif, GPS or Interop
+/// IFD chains to. A pointer to no IFD the model holds (out of bounds) is
+/// dropped, losing nothing.
 fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
+    let held: BTreeMap<u32, IfdKind> = exif
+        .ifds()
+        .iter()
+        .filter_map(|ifd| Some((ifd.offset()?, ifd.kind())))
+        .collect();
     for ifd in exif.ifds() {
         let Some(raw) = ifd.offset().and_then(|offset| RawIfd::parse(view, offset)) else {
             continue;
         };
-        if ifd.kind() != IfdKind::Primary
-            && raw
-                .entries()
-                .any(|e| is_exif_or_gps_pointer(Tag::new(Namespace::Main, e.tag)))
-        {
+        let owner = ifd.kind().owner();
+        // A pointer that reaches no IFD the model holds leads nowhere, so
+        // the rewrite drops nothing with it.
+        let lost = raw.entries().any(|e| {
+            let target = match Tag::new(Namespace::Main, e.tag) {
+                Tag::EXIF_IFD_POINTER => IfdKind::Exif(owner),
+                Tag::GPS_INFO_IFD_POINTER => IfdKind::Gps(owner),
+                _ => return false,
+            };
+            e.pointer(0)
+                .and_then(|at| held.get(&at))
+                .is_some_and(|&reached| {
+                    reached != target || target.default_parent() != Some(ifd.kind())
+                })
+        });
+        if lost {
             return Err(Error::Unsupported {
-                what: "stripping a TIFF file with an Exif or GPS pointer outside IFD0",
+                what: "stripping a TIFF file with an Exif or GPS pointer the rewrite would move or drop",
             });
         }
         let in_chain = matches!(
@@ -113,9 +125,9 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
 /// Makes sure the model read every IFD of the file, so a rewrite from it
 /// loses none, whatever blocks it holds. A read that stopped at a limit
 /// missed the IFDs past it ([`Error::LimitExceeded`]); one that dropped an
-/// IFD (too corrupt to read, or a second Exif or GPS IFD) lost it, and one
-/// that reached an IFD twice (a SubIFD two IFDs share, or a loop) keeps
-/// only one way to it ([`Error::Unsupported`]).
+/// IFD (too corrupt to read, or a second Exif or GPS IFD in one set) lost
+/// it, and one that reached an IFD twice (a SubIFD two IFDs share, or a
+/// loop) keeps only one way to it ([`Error::Unsupported`]).
 fn holds_the_whole_file(diagnostics: &Diagnostics) -> Result<()> {
     for diagnostic in diagnostics {
         match diagnostic.kind {
@@ -140,8 +152,6 @@ struct Strip<'a> {
     exif: Exif,
     listed: &'a [Block],
     removed: &'a [Block],
-    /// Where IFD0 points for its Exif and GPS IFDs, read from the file.
-    ifd0_pointers: BTreeSet<u64>,
 }
 
 impl Strip<'_> {
@@ -316,9 +326,9 @@ impl Strip<'_> {
     /// kept block the model does not hold (in an IFD it dropped, or of a
     /// type the writer cannot write) would vanish while being reported as
     /// kept: that is an error. A kept Exif block is an Exif or GPS IFD the
-    /// model holds at that offset, which IFD0 points to (the model gives an
-    /// Exif IFD found elsewhere IFD0 as parent, so the rewrite would move
-    /// it); any other is an entry with exactly that range.
+    /// model holds at that offset (under the IFD that points to it, which
+    /// [`check_links`] made sure of); any other is an entry with exactly
+    /// that range.
     fn check_kept(&self) -> Result<()> {
         let held: BTreeSet<(u16, u64, u64)> = self
             .exif
@@ -332,7 +342,7 @@ impl Strip<'_> {
             .exif
             .ifds()
             .iter()
-            .filter(|ifd| matches!(ifd.kind(), IfdKind::Exif | IfdKind::Gps))
+            .filter(|ifd| matches!(ifd.kind(), IfdKind::Exif(_) | IfdKind::Gps(_)))
             .filter_map(|ifd| ifd.offset().map(u64::from))
             .collect();
         let mut removed = self.removed.iter().peekable();
@@ -342,9 +352,7 @@ impl Strip<'_> {
             }
             let (start, end) = (block.range.start, block.range.end);
             let kept = match (block.kind, block.kind.tiff_tag()) {
-                (BlockKind::Exif, _) => {
-                    ifds.contains(&start) && self.ifd0_pointers.contains(&start)
-                }
+                (BlockKind::Exif, _) => ifds.contains(&start),
                 (_, Some(tag)) => held.contains(&(tag.id(), start, end)),
                 _ => true,
             };
@@ -360,7 +368,6 @@ impl Strip<'_> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeSet;
     use alloc::vec;
 
     use super::Strip;
@@ -406,7 +413,6 @@ mod tests {
                 exif,
                 listed: &[],
                 removed: &[],
-                ifd0_pointers: BTreeSet::new(),
             };
             strip(exif.clone()).check_writable().unwrap();
             exif.ifd_mut(IfdKind::Thumbnail).duplicates.clear();

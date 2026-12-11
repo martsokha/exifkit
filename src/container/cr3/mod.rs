@@ -119,9 +119,9 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
                     located.exif.get_or_insert(b.data);
                     continue;
                 }
-                b"CMT2" => Part::Ifd(IfdKind::Exif),
+                b"CMT2" => Part::Ifd(IfdKind::EXIF),
                 b"CMT3" => Part::MakerNote,
-                b"CMT4" => Part::Ifd(IfdKind::Gps),
+                b"CMT4" => Part::Ifd(IfdKind::GPS),
                 b"THMB" => Part::Thumbnail,
                 _ => continue,
             };
@@ -238,9 +238,9 @@ pub(crate) fn join(
                 Some((_, note, _)) if !budget.take(note.len()) => diagnostics.push(over_budget),
                 Some((_, note, range)) => {
                     let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
-                    if exif.ifd_mut(IfdKind::Exif).insert(entry).is_ok() {
+                    if exif.ifd_mut(IfdKind::EXIF).insert(entry).is_ok() {
                         exif.maker_note_origin = Some(MakerNoteOrigin {
-                            ifd: IfdKind::Exif,
+                            ifd: IfdKind::EXIF,
                             range,
                             offset_schema: None,
                         });
