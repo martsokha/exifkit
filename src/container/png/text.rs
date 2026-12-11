@@ -15,8 +15,9 @@ pub(super) const EXIF_KEYWORD: &[u8] = b"Raw profile type exif";
 pub(super) const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
 
 /// The most text telling a raw profile's kind reads: what the default
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows a
-/// profile's text.
+/// [`Limits::max_metadata`] allows a profile's text.
+///
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
 pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
 
 impl<I: Input> Png<'_, I> {
@@ -136,20 +137,21 @@ impl<'a, I: Input> Probe<'a, I> {
         Ok(false)
     }
 
-    /// Whether a raw profile's payload is Exif: `Some(true)` or
-    /// `Some(false)` once its first bytes are decoded, `None` if they
-    /// cannot be (it is malformed). Its text is read only as far as those
-    /// bytes need, so telling a chunk's kind costs little in any usual
-    /// profile however large, and every byte read is taken from the
-    /// budget: [`PROBE_CAP`] for one profile, what the default
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows its
-    /// text, or what is left of it for several.
+    /// Whether a raw profile's payload is Exif: `Some(true)` or `Some(false)`
+    /// once its first bytes are decoded, `None` if they cannot be (it is
+    /// malformed). Its text is read only as far as those bytes need, so telling
+    /// a chunk's kind costs little in any usual profile however large, and
+    /// every byte read is taken from the budget: [`PROBE_CAP`] for one profile,
+    /// what the default [`Limits::max_metadata`] allows its text, or what is
+    /// left of it for several.
     ///
     /// # Errors
     ///
     /// [`Error::LimitExceeded`] for a profile whose first bytes lie past
     /// the budget (whitespace before the hex, say): it is never taken for
     /// text, or for Exif, unread.
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
     #[cfg(feature = "png-legacy")]
     pub(super) fn is_exif_payload(
         &mut self,

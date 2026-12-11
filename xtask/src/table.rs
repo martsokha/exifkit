@@ -64,6 +64,9 @@ pub struct Tag {
     pub since: Option<Version>,
     #[serde(rename = "enum")]
     pub enum_name: Option<String>,
+    /// The type of the tag's typed key, when not the one derived from its
+    /// types, count, enum and layout.
+    pub value: Option<String>,
     pub category: Category,
     #[serde(default)]
     pub personal: bool,

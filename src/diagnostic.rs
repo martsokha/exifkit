@@ -1,9 +1,11 @@
 //! Problems found while reading that do not stop it, and how serious each is.
 //!
-//! Reading is lenient: an offset out of bounds, a cycle or a truncated value
-//! is skipped and reported as a [`Diagnostic`], and the rest of the file is
-//! still read. [`ExifReader::strict`](crate::ExifReader::strict) makes
-//! the first error-level diagnostic fail the read instead.
+//! Reading is lenient: an offset out of bounds, a cycle or a truncated value is
+//! skipped and reported as a [`Diagnostic`], and the rest of the file is still
+//! read. [`ExifReader::strict`] makes the first error-level diagnostic fail the
+//! read instead.
+//!
+//! [`ExifReader::strict`]: crate::ExifReader::strict
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -20,7 +22,10 @@ pub enum Severity {
     /// The data deviates from the spec, but nothing was lost.
     Warning,
     /// Some data could not be read and is missing from the result.
-    /// With [`ExifReader::strict`](crate::ExifReader::strict) this fails the read.
+    ///
+    /// With [`ExifReader::strict`] this fails the read.
+    ///
+    /// [`ExifReader::strict`]: crate::ExifReader::strict
     Error,
 }
 
@@ -29,18 +34,21 @@ pub enum Severity {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DiagnosticKind {
-    /// An entry has a field type this crate does not know. It is kept as
-    /// [`Value::Unknown`](crate::value::Value::Unknown).
+    /// An entry has a field type this crate does not know.
+    ///
+    /// It is kept as [`Value::Unknown`].
+    ///
+    /// [`Value::Unknown`]: crate::value::Value::Unknown
     UnknownType(u16),
     /// A known tag has a type the spec does not allow. The value is kept as
     /// stored.
     TypeMismatch {
-        /// The stored type.
+        /// The field type stored in the file, which the spec does not allow.
         found: Type,
     },
     /// A known tag has a count the spec does not allow. The value is kept.
     CountMismatch {
-        /// The stored count.
+        /// The count stored in the file, which the spec does not allow.
         found: u32,
     },
     /// A tag was found in an IFD where the spec does not place it.
@@ -54,26 +62,31 @@ pub enum DiagnosticKind {
     ValueTooLarge,
     /// An IFD's entries are not sorted by tag id.
     UnsortedEntries,
-    /// A tag appears twice in one IFD. The first is used; the others are kept
-    /// as duplicates.
+    /// A tag appears twice in one IFD.
+    ///
+    /// The first is used; the others are kept as duplicates.
     DuplicateTag,
     /// A UTF-8 value is not valid UTF-8.
     InvalidUtf8,
-    /// A value breaks a rule of its tag's definition (for example a
-    /// `LearningOptOutIn` whose first set is not for all usages). The value
-    /// is kept as stored.
+    /// A value breaks a rule of its tag's definition.
+    ///
+    /// For example a `LearningOptOutIn` whose first set is not for all usages.
+    /// The value is kept as stored.
     InvalidValue,
     /// An IFD runs past the end of the data. The entries that fit are kept.
     Truncated,
     /// An IFD offset is out of bounds. The IFD is missing.
     InvalidIfdOffset,
-    /// An IFD is garbage: its first entry has an invalid type, or it has
-    /// too many bad entries. In the first case the IFD is missing; in the
-    /// second, the entries after the bad run are.
+    /// An IFD is garbage, so some or all of its entries are missing.
+    ///
+    /// Its first entry has an invalid type, or it has too many bad entries. In
+    /// the first case the IFD is missing; in the second, the entries after the
+    /// bad run are.
     CorruptIfd,
     /// An IFD offset points at an IFD that was already read. It is skipped.
     Cycle,
-    /// Two pointers name the same kind of IFD (for example two Exif IFDs).
+    /// Two pointers name the same kind of IFD, such as two Exif IFDs.
+    ///
     /// The first wins.
     DuplicateIfd,
     /// A pointer tag has an unusable value. The child IFD is missing.
@@ -82,52 +95,61 @@ pub enum DiagnosticKind {
     InvalidThumbnail,
     /// A resource limit was hit. Data beyond it is missing.
     LimitExceeded(Limit),
-    /// The file holds more than one Exif block. The first (for PNG, the
-    /// `eXIf` chunk) is used; the others are ignored.
+    /// The file holds more than one Exif block.
+    ///
+    /// The first (for PNG, the `eXIf` chunk) is used; the others are ignored.
     DuplicateExif,
-    /// The Exif block has a non-standard header (for example a PNG `eXIf`
-    /// chunk starting with JPEG's `Exif\0\0`, or a JPEG APP1 segment with
-    /// none). It was read anyway.
+    /// The Exif block has a non-standard header, but was read anyway.
+    ///
+    /// For example a PNG `eXIf` chunk starting with JPEG's `Exif\0\0`, or a
+    /// JPEG APP1 segment with none.
     NonStandardExifHeader,
-    /// The Exif block comes after the image data: a PNG `eXIf` chunk after
-    /// `IDAT` (valid since PNG 3rd edition), or a JPEG Exif APP1 segment
-    /// after the scan. Some readers ignore it, others find it.
+    /// The Exif block comes after the image data.
+    ///
+    /// That is a PNG `eXIf` chunk after `IDAT` (valid since PNG 3rd edition),
+    /// or a JPEG Exif APP1 segment after the scan. Some readers ignore it,
+    /// others find it.
     ExifAfterImageData,
     /// A PNG chunk's CRC does not match its contents.
     CrcMismatch,
-    /// The container ends before a structure it declares. The Exif data may
-    /// be incomplete.
+    /// The container ends before a structure it declares.
+    ///
+    /// The Exif data may be incomplete.
     TruncatedContainer,
-    /// An ISOBMFF `Exif` payload (JPEG XL, HEIF) says the TIFF header starts
-    /// past the end of the payload. The Exif data is ignored.
+    /// An ISOBMFF `Exif` payload's TIFF header offset points past its end.
+    ///
+    /// Such payloads are in JPEG XL and HEIF files. The Exif data is ignored.
     InvalidExifOffset,
-    /// Non-zero bytes of the Exif block that nothing read references: not
-    /// the header, an IFD, a value, the MakerNote, strips, tiles or the
-    /// thumbnail. The leftovers of an old value, or data hidden between
-    /// IFDs. One is reported for each run of such bytes, at its first
-    /// non-zero byte and up to its last. Data outside a MakerNote that only
-    /// the MakerNote's own offsets point at is reported: the reader does
-    /// not follow them.
+    /// Non-zero bytes of the Exif block that nothing read references.
+    ///
+    /// That is, not the header, an IFD, a value, the MakerNote, strips, tiles
+    /// or the thumbnail. The leftovers of an old value, or data hidden between
+    /// IFDs. One is reported for each run of such bytes, at its first non-zero
+    /// byte and up to its last. Data outside a MakerNote that only the
+    /// MakerNote's own offsets point at is reported: the reader does not follow
+    /// them.
     ///
     /// Not reported:
     ///
-    /// - Zeros, which hold nothing. To tell them from data the reader reads
-    ///   the gaps, up to
-    ///   [`Limits::max_metadata`](field@crate::Limits::max_metadata) bytes
-    ///   in all; what it leaves unread is reported as it is, since it
-    ///   cannot be shown to be zeros.
+    /// - Zeros, which hold nothing. To tell them from data the reader reads the
+    ///   gaps, up to [`Limits::max_metadata`] bytes in all; what it leaves
+    ///   unread is reported as it is, since it cannot be shown to be zeros.
     /// - The byte after something that ends at an odd offset, which brings
     ///   the next offset to a word boundary: alignment padding.
-    /// - Anything, when a [`Limits`](crate::Limits) field stopped the
-    ///   reader from reading everything ([`DiagnosticKind::LimitExceeded`]),
-    ///   since what it skipped would count.
+    /// - Anything, when a [`Limits`] field stopped the reader from reading
+    ///   everything ([`DiagnosticKind::LimitExceeded`]), since what it skipped
+    ///   would count.
     ///
     /// The bytes reported are those a write with
-    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
-    /// zeroes. [`Diagnostics::unreferenced`] gives their total, or `None`
-    /// when a limit made it unknown.
+    /// [`ExifWriter::preserve_unreferenced(false)`] zeroes.
+    /// [`Diagnostics::unreferenced`] gives their total, or `None` when a limit
+    /// made it unknown.
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    /// [`Limits`]: crate::Limits
+    /// [`ExifWriter::preserve_unreferenced(false)`]: crate::ExifWriter::preserve_unreferenced
     UnreferencedData {
-        /// How many bytes the run holds.
+        /// The run's length in bytes, from its first non-zero byte to its last.
         len: u32,
     },
 }
@@ -165,7 +187,9 @@ impl DiagnosticKind {
         }
     }
 
-    /// A short, static description, used for [`Error::Malformed`](crate::Error::Malformed).
+    /// A short, static description, used for [`Error::Malformed`].
+    ///
+    /// [`Error::Malformed`]: crate::Error::Malformed
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
@@ -203,11 +227,11 @@ impl DiagnosticKind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Diagnostic {
-    /// What went wrong.
+    /// What went wrong; [`Diagnostic::severity`] tells how serious it is.
     pub kind: DiagnosticKind,
     /// The IFD it happened in, if any.
     pub ifd: Option<IfdKind>,
-    /// The tag it concerns, if any.
+    /// The tag of the entry it concerns, if any.
     pub tag: Option<Tag>,
     /// The byte offset involved, if any, relative to the start of the file.
     ///
@@ -269,8 +293,10 @@ impl Diagnostic {
     }
 }
 
-/// The [`reason`](DiagnosticKind::reason), then any detail the kind holds:
-/// `unknown field type (13)`, `tag in unexpected IFD (expected GPS IFD)`.
+/// The [`reason`], then any detail the kind holds: `unknown field type (13)`,
+/// `tag in unexpected IFD (expected GPS IFD)`.
+///
+/// [`reason`]: DiagnosticKind::reason
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.reason())?;
@@ -373,21 +399,21 @@ impl Diagnostics {
         self.0.iter().any(|d| d.kind == kind)
     }
 
-    /// Returns how many bytes of the Exif block nothing references: the
-    /// total of every [`DiagnosticKind::UnreferencedData`]. `Some(0)` means
+    /// Returns how many bytes of the Exif block nothing references.
+    ///
+    /// The total of every [`DiagnosticKind::UnreferencedData`]. `Some(0)` means
     /// there are none, so a write with
-    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
-    /// has nothing to clear.
+    /// [`ExifWriter::preserve_unreferenced(false)`] has nothing to clear.
     ///
     /// `None` if a limit cut the read short
     /// ([`DiagnosticKind::LimitExceeded`]): what it skipped is unknown, so
     /// no `UnreferencedData` is reported, and how many bytes nothing
     /// references is unknown too.
     ///
-    /// What the reader cannot read to tell zeros from data counts: in a
-    /// TIFF file, where the block is the whole file, a zero gap past
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) counts
-    /// from that point, even in the output of a clean write.
+    /// What the reader cannot read to tell zeros from data counts: in a TIFF
+    /// file, where the block is the whole file, a zero gap past
+    /// [`Limits::max_metadata`] counts from that point, even in the output of a
+    /// clean write.
     ///
     /// ```no_run
     /// # fn main() -> exifkit::Result<()> {
@@ -399,6 +425,9 @@ impl Diagnostics {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// [`ExifWriter::preserve_unreferenced(false)`]: crate::ExifWriter::preserve_unreferenced
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
     #[must_use]
     pub fn unreferenced(&self) -> Option<u64> {
         let mut total = 0u64;
@@ -433,23 +462,36 @@ impl IntoIterator for Diagnostics {
     }
 }
 
-/// Which [`Limits`](crate::Limits) field a file exceeded, as errors and diagnostics report
-/// it.
+/// Which [`Limits`] field a file exceeded, as errors and diagnostics report it.
+///
+/// [`Limits`]: crate::Limits
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Limit {
-    /// [`Limits::max_depth`](field@crate::Limits::max_depth).
+    /// IFD nesting depth: [`Limits::max_depth`].
+    ///
+    /// [`Limits::max_depth`]: field@crate::Limits::max_depth
     Depth,
-    /// [`Limits::max_ifds`](field@crate::Limits::max_ifds).
+    /// IFDs visited in total: [`Limits::max_ifds`].
+    ///
+    /// [`Limits::max_ifds`]: field@crate::Limits::max_ifds
     Ifds,
-    /// [`Limits::max_entries`](field@crate::Limits::max_entries).
+    /// Entries in one IFD: [`Limits::max_entries`].
+    ///
+    /// [`Limits::max_entries`]: field@crate::Limits::max_entries
     Entries,
-    /// [`Limits::max_sub_ifds`](field@crate::Limits::max_sub_ifds).
+    /// SubIFDs one IFD references: [`Limits::max_sub_ifds`].
+    ///
+    /// [`Limits::max_sub_ifds`]: field@crate::Limits::max_sub_ifds
     SubIfds,
-    /// [`Limits::max_alloc`](field@crate::Limits::max_alloc).
+    /// Bytes allocated while building the model: [`Limits::max_alloc`].
+    ///
+    /// [`Limits::max_alloc`]: field@crate::Limits::max_alloc
     Alloc,
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata).
+    /// Size of one metadata block or value: [`Limits::max_metadata`].
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
     Metadata,
 }
 

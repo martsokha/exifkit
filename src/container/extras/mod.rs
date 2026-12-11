@@ -32,10 +32,14 @@ use crate::error::Result;
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) (a disabled
-/// feature, compressed PNG XMP without `inflate`, a content-encoded HEIF
-/// XMP item, or a minimized HEIF file), or
-/// [`Error::Malformed`](crate::Error::Malformed) if the container cannot be walked.
+/// [`Error::UnknownFormat`], [`Error::Unsupported`] (a disabled feature,
+/// compressed PNG XMP without `inflate`, a content-encoded HEIF XMP item, or a
+/// minimized HEIF file), or [`Error::Malformed`] if the container cannot be
+/// walked.
+///
+/// [`Error::UnknownFormat`]: crate::Error::UnknownFormat
+/// [`Error::Unsupported`]: crate::Error::Unsupported
+/// [`Error::Malformed`]: crate::Error::Malformed
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
@@ -49,9 +53,12 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 ///
 /// # Errors
 ///
-/// As [`xmp`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for a
-/// packet over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
-/// default.
+/// As [`xmp`], plus [`Error::Io`], and [`Error::LimitExceeded`] for a packet
+/// over [`Limits::max_metadata`]'s default.
+///
+/// [`Error::Io`]: crate::Error::Io
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
 #[cfg(feature = "std")]
 pub fn xmp_from<R: std::io::Read + std::io::Seek>(
     reader: R,
@@ -75,10 +82,13 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 ///
 /// # Errors
 ///
-/// As [`xmp`], plus [`Error::Malformed`](crate::Error::Malformed) for JPEG profile segments that
-/// are missing or inconsistent, and [`Error::Unsupported`](crate::Error::Unsupported) for a JPEG XL
-/// file (its color encoding is in the codestream) or a PNG profile without
-/// the `inflate` feature.
+/// As [`xmp`], plus [`Error::Malformed`] for JPEG profile segments that are
+/// missing or inconsistent, and [`Error::Unsupported`] for a JPEG XL file (its
+/// color encoding is in the codestream) or a PNG profile without the `inflate`
+/// feature.
+///
+/// [`Error::Malformed`]: crate::Error::Malformed
+/// [`Error::Unsupported`]: crate::Error::Unsupported
 pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
@@ -93,9 +103,12 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 ///
 /// # Errors
 ///
-/// As [`icc_profile`], plus [`Error::Io`](crate::Error::Io), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for
-/// a profile over [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s
-/// default.
+/// As [`icc_profile`], plus [`Error::Io`], and [`Error::LimitExceeded`] for a
+/// profile over [`Limits::max_metadata`]'s default.
+///
+/// [`Error::Io`]: crate::Error::Io
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
 #[cfg(feature = "std")]
 pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
     reader: R,

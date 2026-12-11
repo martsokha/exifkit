@@ -30,6 +30,8 @@ impl From<Offset> for tz::Offset {
 impl TryFrom<tz::Offset> for Offset {
     type Error = ValueError;
 
+    /// The offset in whole minutes, as the `OffsetTime*` tags record it.
+    ///
     /// Fails with [`ValueError::OutOfRange`] for an offset with seconds, or
     /// past ±23:59: the `OffsetTime*` tags record hours and minutes.
     fn try_from(offset: tz::Offset) -> Result<Self, ValueError> {
@@ -46,6 +48,7 @@ impl TryFrom<DateTime> for civil::DateTime {
     type Error = ValueError;
 
     /// The wall-clock time, sub-seconds included; the offset is not used.
+    ///
     /// A leap second (60) becomes second 59. Fails with
     /// [`ValueError::OutOfRange`] for a year past 9999, which jiff does not
     /// hold, and with [`ValueError::Invalid`] for a date or time that does
@@ -75,6 +78,7 @@ impl TryFrom<civil::DateTime> for DateTime {
     type Error = ValueError;
 
     /// A date and time with no offset, sub-seconds in the fewest digits.
+    ///
     /// Fails with [`ValueError::OutOfRange`] for a year before 0: Exif
     /// writes four digits.
     fn try_from(dt: civil::DateTime) -> Result<Self, ValueError> {
@@ -100,8 +104,9 @@ impl TryFrom<civil::DateTime> for DateTime {
 impl TryFrom<DateTime> for Timestamp {
     type Error = ValueError;
 
-    /// The instant the date and time names at its offset. Fails with
-    /// [`ValueError::NoOffset`] without one, and as for
+    /// The instant the date and time names at its offset.
+    ///
+    /// Fails with [`ValueError::NoOffset`] without one, and as for
     /// [`civil::DateTime`].
     fn try_from(dt: DateTime) -> Result<Self, ValueError> {
         let offset = tz::Offset::from(dt.offset.ok_or(ValueError::NoOffset)?);
@@ -125,8 +130,9 @@ impl TryFrom<Timestamp> for DateTime {
 impl TryFrom<DateTime> for ZonedDateTime {
     type Error = ValueError;
 
-    /// The date and time in a time zone fixed at its offset. Fails with
-    /// [`ValueError::NoOffset`] without one, and as for
+    /// The date and time in a time zone fixed at its offset.
+    ///
+    /// Fails with [`ValueError::NoOffset`] without one, and as for
     /// [`civil::DateTime`].
     fn try_from(dt: DateTime) -> Result<Self, ValueError> {
         let offset = tz::Offset::from(dt.offset.ok_or(ValueError::NoOffset)?);
@@ -140,7 +146,9 @@ impl TryFrom<&ZonedDateTime> for DateTime {
     type Error = ValueError;
 
     /// The wall-clock time and its offset; the time zone's name is not
-    /// recorded. Fails as for [`civil::DateTime`] and [`tz::Offset`].
+    /// recorded.
+    ///
+    /// Fails as for [`civil::DateTime`] and [`tz::Offset`].
     fn try_from(zoned: &ZonedDateTime) -> Result<Self, ValueError> {
         let mut dt = Self::try_from(zoned.datetime())?;
         dt.offset = Some(Offset::try_from(zoned.offset())?);
@@ -151,7 +159,7 @@ impl TryFrom<&ZonedDateTime> for DateTime {
 impl TryFrom<ZonedDateTime> for DateTime {
     type Error = ValueError;
 
-    /// As for `&ZonedDateTime`.
+    /// The wall-clock time and its offset, as for `&ZonedDateTime`.
     fn try_from(zoned: ZonedDateTime) -> Result<Self, ValueError> {
         Self::try_from(&zoned)
     }

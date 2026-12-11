@@ -4,8 +4,7 @@
 
 use bench::{compare, samples};
 use criterion::{Criterion, criterion_group, criterion_main};
-use exifkit::tag::Tag;
-use exifkit::{ExifReader, ExifWriter};
+use exifkit::{ExifReader, ExifWriter, tag};
 use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
 
@@ -14,7 +13,7 @@ fn edit(c: &mut Criterion) {
     for sample in &samples() {
         compare(&mut group, "exifkit", sample, |s| {
             let (mut exif, _) = ExifReader::new().read(&s.data)?;
-            exif.set(Tag::ARTIST, "Jane Doe")?;
+            exif.set(tag::ARTIST, "Jane Doe")?;
             ExifWriter::new().write(&exif, &s.data)
         });
         compare(&mut group, "little_exif", sample, |s| {

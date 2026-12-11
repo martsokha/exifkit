@@ -4,11 +4,12 @@
 use alloc::borrow::Cow;
 use core::ops::Range;
 
-/// The TIFF block the model was read from, as the writer reads it: a slice
-/// in memory, or a [`View`](crate::tiff::View) of a file, which may be read
-/// on demand.
-/// The writer only needs its length and a few small reads; image data is
-/// copied by range, never read into the plan.
+/// The TIFF block the model was read from, as the writer reads it: a slice in
+/// memory, or a [`View`] of a file, which may be read on demand. The writer
+/// only needs its length and a few small reads; image data is copied by range,
+/// never read into the plan.
+///
+/// [`View`]: crate::tiff::View
 pub(crate) trait Source {
     /// The length of the block.
     fn len(&self) -> u64;

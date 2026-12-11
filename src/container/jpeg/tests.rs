@@ -1179,7 +1179,7 @@ mod bare_tiff {
     /// A TIFF block of IFD0 with Orientation 6, in `order`.
     fn oriented(order: ByteOrder) -> Vec<u8> {
         let mut exif = Exif::new();
-        exif.set(Tag::ORIENTATION, 6u16).unwrap();
+        exif.set_tag(Tag::ORIENTATION, 6u16).unwrap();
         ExifWriter::new().byte_order(order).encode(&exif).unwrap()
     }
 
@@ -1200,7 +1200,7 @@ mod bare_tiff {
             let (exif, diagnostics) = ExifReader::new()
                 .read(&with_app1(&[oriented(order)]))
                 .unwrap();
-            assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+            assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
             assert_eq!(exif.byte_order(), order);
             // At the payload, after the marker and length.
             assert_eq!(
@@ -1229,14 +1229,14 @@ mod bare_tiff {
     fn writing_replaces_it_with_a_standard_segment() {
         let data = with_app1(&[oriented(ByteOrder::LittleEndian)]);
         let (mut exif, _) = ExifReader::new().read(&data).unwrap();
-        exif.set(Tag::ORIENTATION, 8u16).unwrap();
+        exif.set_tag(Tag::ORIENTATION, 8u16).unwrap();
         let out = ExifWriter::new().write(&exif, &data).unwrap();
         let found = blocks(&out).unwrap();
         assert_eq!(kinds(&found), [BlockKind::Exif]);
         let payload = found[0].range.start + 4;
         assert!(out[payload as usize..].starts_with(EXIF_HEADER));
         let (back, diagnostics) = ExifReader::new().read(&out).unwrap();
-        assert_eq!(back.get::<u16>(Tag::ORIENTATION).unwrap(), Some(8));
+        assert_eq!(back.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(8));
         assert!(diagnostics.is_empty());
     }
 

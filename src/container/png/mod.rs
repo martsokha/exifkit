@@ -128,11 +128,11 @@ impl<I: Input> Png<'_, I> {
     /// `Raw profile type exif` ones, are reported as
     /// [`DiagnosticKind::DuplicateExif`].
     ///
-    /// The walk only notes raw profiles; they are decoded only if there is
-    /// no `eXIf` chunk, and only until one is chosen, never to report a
-    /// duplicate. All of them share one budget of `cap` bytes of text read
-    /// ([`PROBE_CAP`] for [`Png::locate`](Container::locate)), so however
-    /// many a file has, choosing costs at most one profile's worth.
+    /// The walk only notes raw profiles; they are decoded only if there is no
+    /// `eXIf` chunk, and only until one is chosen, never to report a duplicate.
+    /// All of them share one budget of `cap` bytes of text read ([`PROBE_CAP`]
+    /// for [`Png::locate`]), so however many a file has, choosing costs at most
+    /// one profile's worth.
     ///
     /// A `Raw profile type exif` whose header (name and length) is malformed
     /// is taken only if nothing else is found, so its error stands then; one
@@ -145,6 +145,7 @@ impl<I: Input> Png<'_, I> {
     /// leaves it unknown: it is taken, and the reader's own budget decides.
     ///
     /// [`PROBE_CAP`]: text::PROBE_CAP
+    /// [`Png::locate`]: Container::locate
     fn locate_with_cap(&mut self, diagnostics: &mut Diagnostics, cap: usize) -> Result<Located> {
         let mut found: Option<Range<u64>> = None;
         // The raw profiles, in file order.
@@ -217,14 +218,15 @@ impl<I: Input> Png<'_, I> {
 }
 
 impl<I: Input> Probe<'_, I> {
-    /// Chooses among the raw profiles of a PNG with no `eXIf` chunk,
-    /// decoding them in order, `named` (`Raw profile type exif`) first,
-    /// until one is chosen. Returns where its payload is, having checked its
-    /// CRC, with, for a `Raw profile type exif` (whose header alone was
-    /// checked), the first `Raw profile type APP1` told Exif within the same
-    /// budget (or not told apart by its end) as the
-    /// [`fallback`](Located::fallback), to read should the chosen one turn
-    /// out malformed.
+    /// Chooses among the raw profiles of a PNG with no `eXIf` chunk, decoding
+    /// them in order, `named` (`Raw profile type exif`) first, until one is
+    /// chosen. Returns where its payload is, having checked its CRC, with, for
+    /// a `Raw profile type exif` (whose header alone was checked), the first
+    /// `Raw profile type APP1` told Exif within the same budget (or not told
+    /// apart by its end) as the [`fallback`], to read should the chosen one
+    /// turn out malformed.
+    ///
+    /// [`fallback`]: Located::fallback
     fn choose_profile(
         &mut self,
         diagnostics: &mut Diagnostics,
@@ -463,8 +465,10 @@ impl<I: Input> Png<'_, I> {
         Ok(found)
     }
 
-    /// [`Png::splice`](Container::splice), reading at most `cap` bytes of raw
-    /// profile text in all to tell the profiles apart.
+    /// [`Png::splice`], reading at most `cap` bytes of raw profile text in all
+    /// to tell the profiles apart.
+    ///
+    /// [`Png::splice`]: Container::splice
     fn plan_with_cap(&mut self, tiff: Option<Vec<u8>>, cap: usize) -> Result<Pieces> {
         let len = self.input.known_len()?;
         let (spans, rest) = self.spans(len)?;
@@ -492,8 +496,10 @@ impl<I: Input> Png<'_, I> {
         Ok(edits.apply(len))
     }
 
-    /// [`Png::blocks`](Container::blocks), reading at most `cap` bytes of
-    /// raw profile text in all to tell the profiles apart.
+    /// [`Png::blocks`], reading at most `cap` bytes of raw profile text in all
+    /// to tell the profiles apart.
+    ///
+    /// [`Png::blocks`]: Container::blocks
     fn blocks_with_cap(&mut self, cap: usize) -> Result<Vec<Block>> {
         let len = self.input.known_len()?;
         let (spans, rest) = self.spans(len)?;
@@ -526,7 +532,9 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
         self.input
     }
 
-    /// [`Png::locate_with_cap`], within [`PROBE_CAP`](text::PROBE_CAP).
+    /// [`Png::locate_with_cap`], within [`PROBE_CAP`].
+    ///
+    /// [`PROBE_CAP`]: text::PROBE_CAP
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         self.locate_with_cap(diagnostics, text::PROBE_CAP)
     }
@@ -536,21 +544,25 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
     /// `None`. PNG allows one `eXIf`, so extra ones are removed, and legacy
     /// raw-profile Exif text chunks are removed too: left in place they would
     /// contradict the new data. Everything else is copied verbatim. Chunk
-    /// headers and text-chunk keywords are read; with `png-legacy`, so is
-    /// the start of a `Raw profile type APP1` payload, decoded to tell Exif
-    /// from other data. All such profiles share one budget of text read,
-    /// [`PROBE_CAP`](text::PROBE_CAP); spending it before a profile is told
-    /// apart fails with [`Error::LimitExceeded`], so Exif is never left
-    /// behind unknown. Without `png-legacy` such chunks are kept.
+    /// headers and text-chunk keywords are read; with `png-legacy`, so is the
+    /// start of a `Raw profile type APP1` payload, decoded to tell Exif from
+    /// other data. All such profiles share one budget of text read,
+    /// [`PROBE_CAP`]; spending it before a profile is told apart fails with
+    /// [`Error::LimitExceeded`], so Exif is never left behind unknown. Without
+    /// `png-legacy` such chunks are kept.
+    ///
+    /// [`PROBE_CAP`]: text::PROBE_CAP
     fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
         self.plan_with_cap(tiff, text::PROBE_CAP)
     }
 
-    /// The metadata blocks of a PNG: its ancillary chunks through IEND,
-    /// then the bytes after IEND. With `png-legacy`, a `Raw profile type
-    /// APP1` chunk is Exif or XMP by the start of its payload, all of them
-    /// within one budget of text read, [`PROBE_CAP`](text::PROBE_CAP); one
-    /// that cannot be told within what is left of it is text.
+    /// The metadata blocks of a PNG: its ancillary chunks through IEND, then
+    /// the bytes after IEND. With `png-legacy`, a `Raw profile type APP1` chunk
+    /// is Exif or XMP by the start of its payload, all of them within one
+    /// budget of text read, [`PROBE_CAP`]; one that cannot be told within what
+    /// is left of it is text.
+    ///
+    /// [`PROBE_CAP`]: text::PROBE_CAP
     fn blocks(&mut self) -> Result<Vec<Block>> {
         self.blocks_with_cap(text::PROBE_CAP)
     }

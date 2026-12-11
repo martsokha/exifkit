@@ -8,29 +8,32 @@ use crate::error::Result;
 
 /// Removes the Exif data from a JPEG, PNG, WebP, HEIF or JPEG XL file.
 ///
-/// What goes: the Exif APP1 segments, the `eXIf` chunk (and legacy
-/// raw-profile text chunks), the `EXIF` chunk, the Exif items and their
-/// data, or the `Exif` and Exif `brob` boxes. Everything else is copied
-/// byte for byte, but for the bookkeeping that keeps the file consistent:
-/// every MPF segment of a JPEG gets the new offsets of the images it
-/// indexes, a WebP file's `VP8X` Exif flag and RIFF size are updated, and a
-/// HEIF file's offsets past the removed data move with it (see
-/// [`ExifWriter`](crate::ExifWriter)). A file without Exif is returned
-/// unchanged.
+/// What goes: the Exif APP1 segments, the `eXIf` chunk (and legacy raw-profile
+/// text chunks), the `EXIF` chunk, the Exif items and their data, or the `Exif`
+/// and Exif `brob` boxes. Everything else is copied byte for byte, but for the
+/// bookkeeping that keeps the file consistent: every MPF segment of a JPEG gets
+/// the new offsets of the images it indexes, a WebP file's `VP8X` Exif flag and
+/// RIFF size are updated, and a HEIF file's offsets past the removed data move
+/// with it (see [`ExifWriter`]). A file without Exif is returned unchanged.
 ///
-/// With `png-legacy`, a PNG `Raw profile type APP1` chunk goes only if it
-/// is told Exif, within one budget of text read for all such chunks; a file
-/// whose profiles spend it before they are told apart fails with
-/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) rather than keep
-/// one that may be Exif.
+/// With `png-legacy`, a PNG `Raw profile type APP1` chunk goes only if it is
+/// told Exif, within one budget of text read for all such chunks; a file whose
+/// profiles spend it before they are told apart fails with
+/// [`Error::LimitExceeded`] rather than keep one that may be Exif.
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for TIFF (its metadata is
-/// the file's structure), Canon CR3, and a HEIF layout the writer cannot
-/// change safely (as [`ExifWriter::write`](crate::ExifWriter::write)
-/// lists), or [`Error::Malformed`](crate::Error::Malformed) if the file is
-/// too broken to rewrite safely.
+/// [`Error::UnknownFormat`], [`Error::Unsupported`] for TIFF (its metadata is
+/// the file's structure), Canon CR3, and a HEIF layout the writer cannot change
+/// safely (as [`ExifWriter::write`] lists), or [`Error::Malformed`] if the file
+/// is too broken to rewrite safely.
+///
+/// [`ExifWriter`]: crate::ExifWriter
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
+/// [`Error::UnknownFormat`]: crate::Error::UnknownFormat
+/// [`Error::Unsupported`]: crate::Error::Unsupported
+/// [`ExifWriter::write`]: crate::ExifWriter::write
+/// [`Error::Malformed`]: crate::Error::Malformed
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     rewrite(original, Op::RemoveExif).map(|(out, _)| out)
 }
@@ -47,8 +50,10 @@ pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
 ///
 /// # Errors
 ///
-/// As [`remove_exif`], plus [`Error::Io`](crate::Error::Io) from either stream. On an error,
+/// As [`remove_exif`], plus [`Error::Io`] from either stream. On an error,
 /// `dst` may hold a partial file.
+///
+/// [`Error::Io`]: crate::Error::Io
 #[cfg(feature = "std")]
 pub fn remove_exif_stream<R, W>(src: R, dst: W) -> Result<()>
 where

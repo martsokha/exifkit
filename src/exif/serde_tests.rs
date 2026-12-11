@@ -7,9 +7,10 @@ use crate::value::{DateTime, Offset, Rational, SubSec};
 
 fn photo() -> Exif {
     let mut exif = Exif::new();
-    exif.set(Tag::MAKE, "Canon").unwrap();
-    exif.set(Tag::X_RESOLUTION, Rational::new(300, 1)).unwrap();
-    exif.set(Tag::GPS_LATITUDE_REF, "N").unwrap();
+    exif.set_tag(Tag::MAKE, "Canon").unwrap();
+    exif.set_tag(Tag::X_RESOLUTION, Rational::new(300, 1))
+        .unwrap();
+    exif.set_tag(Tag::GPS_LATITUDE_REF, "N").unwrap();
     exif.set_date_time_original(DateTime {
         year: 2024,
         month: 5,

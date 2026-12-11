@@ -1,10 +1,11 @@
 //! Exif dates and times, with their sub-second and UTC-offset tags merged.
 //!
 //! A [`DateTime`] joins a `DateTime*` tag with its `SubSecTime*` and
-//! `OffsetTime*` companions, as
-//! [`Exif::date_time_original`](crate::Exif::date_time_original) reads them
-//! and [`Exif::set_date_time_original`](crate::Exif::set_date_time_original)
-//! writes all three back.
+//! `OffsetTime*` companions, as [`Exif::date_time_original`] reads them and
+//! [`Exif::set_date_time_original`] writes all three back.
+//!
+//! [`Exif::date_time_original`]: crate::Exif::date_time_original
+//! [`Exif::set_date_time_original`]: crate::Exif::set_date_time_original
 
 use core::fmt;
 
@@ -22,7 +23,7 @@ pub struct Offset {
 }
 
 impl Offset {
-    /// UTC.
+    /// The offset of UTC itself, `+00:00`.
     pub const UTC: Self = Self { minutes: 0 };
 
     /// Creates an offset east of UTC, in minutes. Returns `None` outside ±23:59.
@@ -89,8 +90,9 @@ pub struct SubSec {
 }
 
 impl SubSec {
-    /// Parses a run of ASCII digits (at most 9). Trailing spaces and NULs
-    /// are ignored; blank parses as `None`.
+    /// Parses a run of ASCII digits (at most 9).
+    ///
+    /// Trailing spaces and NULs are ignored; blank parses as `None`.
     ///
     /// # Errors
     ///
@@ -109,8 +111,10 @@ impl SubSec {
     }
 
     /// Creates sub-seconds from nanoseconds, in the fewest digits that hold
-    /// them (at least one): 500,000,000 is `"5"`, 50,000,000 is `"05"`.
-    /// Returns `None` for a second or more.
+    /// them.
+    ///
+    /// At least one digit: 500,000,000 is `"5"`, 50,000,000 is `"05"`. Returns
+    /// `None` for a second or more.
     #[must_use]
     pub const fn from_nanos(nanos: u32) -> Option<Self> {
         if nanos >= 1_000_000_000 {
@@ -206,15 +210,15 @@ mod text_serde {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DateTime {
-    /// Year, e.g. 2026.
+    /// The year, e.g. 2026: at most four digits, 0–9999.
     pub year: u16,
-    /// Month, 1–12.
+    /// The month, 1–12, where 1 is January.
     pub month: u8,
-    /// Day of the month, 1–31.
+    /// The day of the month, 1–31, not checked against the month.
     pub day: u8,
-    /// Hour, 0–23.
+    /// The hour, 0–23, on a 24-hour wall clock.
     pub hour: u8,
-    /// Minute, 0–59.
+    /// The minute past the hour, 0–59, on the wall clock.
     pub minute: u8,
     /// Second, 0–60 (60 for a leap second).
     pub second: u8,
@@ -310,8 +314,10 @@ impl fmt::Display for DateTime {
 }
 
 impl FromValue for DateTime {
-    /// Converts a `DateTime*` value alone. Use [`Exif::date_time_original`]
-    /// and friends to merge the sub-second and offset tags.
+    /// Converts a `DateTime*` value alone, without sub-seconds or offset.
+    ///
+    /// Use [`Exif::date_time_original`] and friends to merge the sub-second and
+    /// offset tags.
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         Self::parse(value.expect_text()?)?.ok_or(ValueError::Invalid)
     }
@@ -391,8 +397,9 @@ impl Exif {
         Ok(Some(parsed))
     }
 
-    /// When the image was captured: `DateTimeOriginal`, with
-    /// `SubSecTimeOriginal` and `OffsetTimeOriginal` merged in, all three
+    /// When the image was captured: `DateTimeOriginal`.
+    ///
+    /// With `SubSecTimeOriginal` and `OffsetTimeOriginal` merged in, all three
     /// the main image's (from IFD0 or the Exif IFD).
     ///
     /// # Errors
@@ -406,8 +413,9 @@ impl Exif {
         )
     }
 
-    /// When the image was stored as digital data: `DateTimeDigitized`, with
-    /// `SubSecTimeDigitized` and `OffsetTimeDigitized` merged in, all
+    /// When the image was stored as digital data: `DateTimeDigitized`.
+    ///
+    /// With `SubSecTimeDigitized` and `OffsetTimeDigitized` merged in, all
     /// three the main image's.
     ///
     /// # Errors
@@ -421,8 +429,10 @@ impl Exif {
         )
     }
 
-    /// When the file was last changed: `DateTime`, with `SubSecTime` and
-    /// `OffsetTime` merged in, all three the main image's.
+    /// When the file was last changed: `DateTime`.
+    ///
+    /// With `SubSecTime` and `OffsetTime` merged in, all three the main
+    /// image's.
     ///
     /// # Errors
     ///
@@ -449,22 +459,23 @@ impl Exif {
             .offset
             .map(|o| o.into_value(offset).map_err(invalid(offset)))
             .transpose()?;
-        self.set(date_time, main)?;
+        self.set_tag(date_time, main)?;
         match subsec_value {
-            Some(v) => drop(self.set(subsec, v)?),
+            Some(v) => drop(self.set_tag(subsec, v)?),
             None => self.remove_from_main(subsec),
         }
         match offset_value {
-            Some(v) => drop(self.set(offset, v)?),
+            Some(v) => drop(self.set_tag(offset, v)?),
             None => self.remove_from_main(offset),
         }
         Ok(())
     }
 
-    /// Sets `DateTimeOriginal`, `SubSecTimeOriginal` and `OffsetTimeOriginal`
-    /// together; a part that is `None` removes its tag from the main image
-    /// (IFD0 and the Exif IFD), so the three agree. Other images keep
-    /// theirs.
+    /// Sets `DateTimeOriginal` together with its sub-second and offset tags.
+    ///
+    /// `SubSecTimeOriginal` and `OffsetTimeOriginal` are set with it; a part
+    /// that is `None` removes its tag from the main image (IFD0 and the Exif
+    /// IFD), so the three agree. Other images keep theirs.
     ///
     /// # Errors
     ///
@@ -479,8 +490,10 @@ impl Exif {
         )
     }
 
-    /// Sets `DateTimeDigitized`, `SubSecTimeDigitized` and
-    /// `OffsetTimeDigitized` together, as [`Exif::set_date_time_original`].
+    /// Sets `DateTimeDigitized` together with its sub-second and offset tags.
+    ///
+    /// `SubSecTimeDigitized` and `OffsetTimeDigitized` are set with it, as
+    /// [`Exif::set_date_time_original`].
     ///
     /// # Errors
     ///
@@ -494,7 +507,9 @@ impl Exif {
         )
     }
 
-    /// Sets `DateTime`, `SubSecTime` and `OffsetTime` together, as
+    /// Sets `DateTime` together with its sub-second and offset tags.
+    ///
+    /// `SubSecTime` and `OffsetTime` are set with it, as
     /// [`Exif::set_date_time_original`].
     ///
     /// # Errors

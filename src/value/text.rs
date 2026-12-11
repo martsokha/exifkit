@@ -9,20 +9,20 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::exif::Exif;
 use crate::tag::{Layout, Tag};
 use crate::tiff::{ByteOrder, Type};
-use crate::value::{IntoValue, Strings, Value, ValueError};
+use crate::value::{FromValue, IntoValue, Strings, Value, ValueError};
 
 /// The character code named by the 8-byte prefix of an encoded text value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TextEncoding {
-    /// `"ASCII\0\0\0"`.
+    /// `"ASCII\0\0\0"`: 7-bit ASCII text (ITU-T T.50 IA5).
     Ascii,
-    /// `"UNICODE\0"`: UTF-8 since Exif 3.0, UTF-16 (UCS-2) before; see
-    /// [`UnicodeForm`].
+    /// `"UNICODE\0"`: UTF-8 since Exif 3.0, UTF-16 before.
+    ///
+    /// UTF-16 is UCS-2 here; see [`UnicodeForm`].
     Unicode,
     /// `"JIS\0\0\0\0\0"`: JIS X 0208.
     Jis,
@@ -52,20 +52,27 @@ impl TextEncoding {
     }
 }
 
-/// How `UNICODE` text is encoded. Exif 3.0 defines the `UNICODE` character
-/// code as UTF-8; Exif 2.x only said "Unicode", which writers stored as
-/// UTF-16 (UCS-2), in either byte order and sometimes with a byte-order
-/// mark. Which a value uses follows the version of the model it is in
-/// ([`Exif::user_comment`] and the other getters choose by it). Raising a
-/// model's version across 3.0 ([`Exif::set`], [`Exif::merge`]) rewrites
-/// its UTF-16 text as UTF-8.
+/// How `UNICODE` text is encoded: UTF-8 or UTF-16, by the model's version.
+///
+/// Exif 3.0 defines the `UNICODE` character code as UTF-8; Exif 2.x only said
+/// "Unicode", which writers stored as UTF-16 (UCS-2), in either byte order and
+/// sometimes with a byte-order mark. Which a value uses follows the version of
+/// the model it is in ([`Exif::context`] gives it, for [`Exif::get`] to read
+/// encoded text in). Raising a model's version across 3.0 ([`Exif::set`],
+/// [`Exif::merge`]) rewrites its UTF-16 text as UTF-8.
+///
+/// [`Exif::context`]: crate::Exif::context
+/// [`Exif::get`]: crate::Exif::get
+/// [`Exif::set`]: crate::Exif::set
+/// [`Exif::merge`]: crate::Exif::merge
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum UnicodeForm {
-    /// UTF-8, as Exif 3.0 and later define it. Text that is not UTF-8
-    /// (with no NUL before its end), as written by older tools, is read
-    /// as UTF-16.
+    /// UTF-8, as Exif 3.0 and later define it.
+    ///
+    /// Text that is not UTF-8 (with no NUL before its end), as written by older
+    /// tools, is read as UTF-16.
     Utf8,
     /// UTF-16, as written for Exif 2.x.
     Utf16,
@@ -82,9 +89,12 @@ impl UnicodeForm {
         }
     }
 
-    /// Whether `UNICODE` text `data` in this form is UTF-16, so its code
-    /// units are in a byte order: always for [`Utf16`](Self::Utf16), and
-    /// for [`Utf8`](Self::Utf8) when the text is not UTF-8.
+    /// Whether `UNICODE` text `data` in this form is UTF-16, so its code units
+    /// are in a byte order: always for [`Utf16`], and for [`Utf8`] when the
+    /// text is not UTF-8.
+    ///
+    /// [`Utf16`]: Self::Utf16
+    /// [`Utf8`]: Self::Utf8
     pub(crate) fn is_utf16(self, data: &[u8]) -> bool {
         self == Self::Utf16 || utf8_text(data).is_none()
     }
@@ -105,8 +115,10 @@ pub(crate) fn utf8_text(data: &[u8]) -> Option<&str> {
 /// UTF-8 since 3.0, UTF-16 before (see [`UnicodeForm`]). A value carries
 /// the form its text is read in.
 ///
-/// With `serde`, a value read back must be one [`parse`](Self::parse)
-/// gives for the bytes it stores: an encoding that matches its text.
+/// With `serde`, a value read back must be one [`parse`] gives for the bytes it
+/// stores: an encoding that matches its text.
+///
+/// [`parse`]: Self::parse
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "EncodedTextRepr"))]
@@ -167,10 +179,13 @@ impl TryFrom<EncodedTextRepr> for EncodedText {
 }
 
 impl EncodedText {
-    /// Encodes text for `UserComment` and the GPS text tags: with the ASCII
-    /// prefix when it is ASCII, else with the `UNICODE` prefix as UTF-8, as
-    /// Exif 3.0 defines it. [`Exif::set`] raises the model to Exif 3.0 for
-    /// UTF-8 text, as for a UTF-8 string.
+    /// Encodes text for `UserComment` and the GPS text tags.
+    ///
+    /// The text gets the ASCII prefix when it is ASCII, else the `UNICODE`
+    /// prefix as UTF-8, as Exif 3.0 defines it. [`Exif::set`] raises the model
+    /// to Exif 3.0 for UTF-8 text, as for a UTF-8 string.
+    ///
+    /// [`Exif::set`]: crate::Exif::set
     #[must_use]
     pub fn new(text: &str) -> Self {
         let encoding = if text.is_ascii() {
@@ -187,10 +202,11 @@ impl EncodedText {
         }
     }
 
-    /// Parses an UNDEFINED value. `unicode` is the form `UNICODE` text is
-    /// in: UTF-8 in an Exif 3.0 model, UTF-16 before. `order` is the TIFF
-    /// block's byte order, used for UTF-16 when the text itself gives no
-    /// hint.
+    /// Parses an UNDEFINED value: an 8-byte character code prefix, then text.
+    ///
+    /// `unicode` is the form `UNICODE` text is in: UTF-8 in an Exif 3.0 model,
+    /// UTF-16 before. `order` is the TIFF block's byte order, used for UTF-16
+    /// when the text itself gives no hint.
     ///
     /// **quirk** (as ExifTool): spaces instead of NULs in the prefix are
     /// accepted, and only the upper-case `UNICODE` prefix means Unicode.
@@ -232,7 +248,7 @@ impl EncodedText {
         bytes
     }
 
-    /// Returns the character code.
+    /// Returns the character code the value's 8-byte prefix names.
     #[must_use]
     pub const fn encoding(&self) -> TextEncoding {
         self.encoding
@@ -244,20 +260,22 @@ impl EncodedText {
         self.unicode
     }
 
-    /// Returns the text bytes after the prefix (the whole value for
-    /// [`TextEncoding::Invalid`]).
+    /// Returns the text bytes after the prefix.
+    ///
+    /// For [`TextEncoding::Invalid`], this is the whole value.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
-    /// Decodes the text, trimming trailing blanks. ASCII and undefined text
-    /// stops at the first NUL and is decoded as UTF-8, replacing invalid
-    /// bytes. `UNICODE` text is decoded in the value's [`UnicodeForm`]:
-    /// as UTF-8 if it is UTF-8, else as UTF-16, whose byte order is taken
-    /// from a BOM, else guessed from the text, else the TIFF byte order.
-    /// Returns `None` for JIS, which needs conversion tables this crate
-    /// does not carry.
+    /// Decodes the text, trimming trailing blanks.
+    ///
+    /// ASCII and undefined text stops at the first NUL and is decoded as UTF-8,
+    /// replacing invalid bytes. `UNICODE` text is decoded in the value's
+    /// [`UnicodeForm`]: as UTF-8 if it is UTF-8, else as UTF-16, whose byte
+    /// order is taken from a BOM, else guessed from the text, else the TIFF
+    /// byte order. Returns `None` for JIS, which needs conversion tables this
+    /// crate does not carry.
     ///
     /// Text can go on after a NUL, which this leaves out; see
     /// [`EncodedText::strings`] for every string.
@@ -424,15 +442,16 @@ pub(crate) fn utf16_fallback_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<V
 /// writers pad with, are kept. JIS and [`TextEncoding::Invalid`] values are
 /// not checked.
 ///
-/// `UNICODE` text in the UTF-16 form ([`UnicodeForm::Utf16`], as parsed
-/// from a model before Exif 3.0) is stored as [`EncodedText::new`] encodes
-/// the text [`EncodedText::text`] reads, trailing blanks kept: its bytes
-/// alone could read as other, UTF-8, text. ASCII text gets the `ASCII`
-/// code; other text the `UNICODE` code as UTF-8, for which [`Exif::set`]
-/// raises the model to 3.0. UTF-16 that does not decode whole (an odd byte
-/// left over, an unpaired surrogate) is refused rather than stored with
-/// what does not decode lost; empty text (nothing, NULs, or only a
-/// byte-order mark) keeps its bytes.
+/// `UNICODE` text in the UTF-16 form ([`UnicodeForm::Utf16`], as parsed from a
+/// model before Exif 3.0) is stored as [`EncodedText::new`] encodes the text
+/// [`EncodedText::text`] reads, trailing blanks kept: its bytes alone could
+/// read as other, UTF-8, text. ASCII text gets the `ASCII` code; other text the
+/// `UNICODE` code as UTF-8, for which [`Exif::set`] raises the model to 3.0.
+/// UTF-16 that does not decode whole (an odd byte left over, an unpaired
+/// surrogate) is refused rather than stored with what does not decode lost;
+/// empty text (nothing, NULs, or only a byte-order mark) keeps its bytes.
+///
+/// [`Exif::set`]: crate::Exif::set
 impl IntoValue for EncodedText {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
         if self.cut_by_nul() {
@@ -494,8 +513,10 @@ pub struct Copyright {
 }
 
 impl Copyright {
-    /// Parses `"photographer\0editor\0"`. A part that is a single space (as
-    /// the spec writes an absent photographer) or empty is `None`.
+    /// Parses a `Copyright` value: `"photographer\0editor\0"`.
+    ///
+    /// A part that is a single space (as the spec writes an absent
+    /// photographer) or empty is `None`.
     #[must_use]
     pub fn parse(bytes: &[u8]) -> Self {
         let raw = RawCopyright::split(bytes);
@@ -568,6 +589,34 @@ impl<'a> RawCopyright<'a> {
     }
 }
 
+/// The photographer and editor parts of ASCII or UTF-8 text, as stored, so
+/// setting the value back writes the same parts: not trimmed, and refused
+/// ([`ValueError::InvalidText`]) if not UTF-8, rather than replaced. A
+/// photographer that is the single space the spec writes for none is `None`.
+/// Bytes after the editor's terminator, which the spec leaves undefined, are
+/// not part of it; the raw value has them. For a lenient reading, trimmed and
+/// with what is not UTF-8 replaced, see [`Copyright::parse`].
+impl FromValue for Copyright {
+    fn from_value(value: &Value) -> Result<Self, ValueError> {
+        let (Value::Ascii(bytes) | Value::Utf8(bytes)) = value else {
+            return Err(value.wrong_type());
+        };
+        let raw = RawCopyright::split(bytes);
+        let part = |part: Option<&[u8]>| {
+            part.map(|p| {
+                core::str::from_utf8(p)
+                    .map(String::from)
+                    .map_err(|_| ValueError::InvalidText)
+            })
+            .transpose()
+        };
+        Ok(Self {
+            photographer: part(raw.photographer)?,
+            editor: part(raw.editor)?,
+        })
+    }
+}
+
 /// `"photographer\0editor\0"`; an absent photographer is a single space
 /// when there is an editor, as the spec writes it. ASCII text is stored as
 /// ASCII, other text (such as "©") as UTF-8.
@@ -607,63 +656,6 @@ impl Value {
             return utf8_text(data).is_some_and(|text| !text.is_empty());
         }
         false
-    }
-}
-
-impl Exif {
-    fn encoded_text(&self, tag: Tag) -> Result<Option<EncodedText>, ValueError> {
-        match self.entry(tag).map(|e| e.value()) {
-            None => Ok(None),
-            Some(Value::Undefined(bytes) | Value::Byte(bytes)) => EncodedText::parse(
-                bytes,
-                self.byte_order(),
-                UnicodeForm::of_version(self.exif_version()),
-            )
-            .map(Some),
-            Some(value) => Err(ValueError::WrongType { found: value.ty() }),
-        }
-    }
-
-    /// The `UserComment` tag. Its `UNICODE` text is read as UTF-8 if the
-    /// model declares Exif 3.0 or later ([`UnicodeForm::Utf8`]), else as
-    /// UTF-16.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the value is not UNDEFINED or is shorter than its prefix.
-    pub fn user_comment(&self) -> Result<Option<EncodedText>, ValueError> {
-        self.encoded_text(Tag::USER_COMMENT)
-    }
-
-    /// The `GPSProcessingMethod` tag.
-    ///
-    /// # Errors
-    ///
-    /// Fails like [`Exif::user_comment`].
-    pub fn gps_processing_method(&self) -> Result<Option<EncodedText>, ValueError> {
-        self.encoded_text(Tag::GPS_PROCESSING_METHOD)
-    }
-
-    /// The `GPSAreaInformation` tag.
-    ///
-    /// # Errors
-    ///
-    /// Fails like [`Exif::user_comment`].
-    pub fn gps_area_information(&self) -> Result<Option<EncodedText>, ValueError> {
-        self.encoded_text(Tag::GPS_AREA_INFORMATION)
-    }
-
-    /// The `Copyright` tag, split into its photographer and editor parts.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the value is not text.
-    pub fn copyright(&self) -> Result<Option<Copyright>, ValueError> {
-        match self.entry(Tag::COPYRIGHT).map(|e| e.value()) {
-            None => Ok(None),
-            Some(Value::Ascii(bytes) | Value::Utf8(bytes)) => Ok(Some(Copyright::parse(bytes))),
-            Some(value) => Err(ValueError::WrongType { found: value.ty() }),
-        }
     }
 }
 

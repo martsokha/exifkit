@@ -6,8 +6,8 @@
 //! ```
 
 use anyhow::{Context, Result};
-use exifkit::ExifReader;
 use exifkit::tag::Tag;
+use exifkit::{ExifReader, tag};
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: summary <file>")?;
@@ -16,8 +16,8 @@ fn main() -> Result<()> {
         .read(&data)
         .with_context(|| format!("reading Exif from {path}"))?;
 
-    let text = |tag| exif.get::<String>(tag).ok().flatten();
-    if let (Some(make), Some(model)) = (text(Tag::MAKE), text(Tag::MODEL)) {
+    let text = |key| exif.get(key).ok().flatten();
+    if let (Some(make), Some(model)) = (text(tag::MAKE), text(tag::MODEL)) {
         println!("camera:   {make} {model}");
     }
     // `ExposureTime` and `FNumber`, or converted from their APEX forms.
@@ -36,7 +36,10 @@ fn main() -> Result<()> {
     if let Ok(Some(f)) = exif.f_number() {
         exposure.push(format!("f/{f:.1}"));
     }
-    if let Ok(Some(iso)) = exif.get::<u32>(Tag::PHOTOGRAPHIC_SENSITIVITY) {
+    // The tag can hold several values; the first is the one cameras mean.
+    if let Ok(Some(iso)) = exif.get(tag::PHOTOGRAPHIC_SENSITIVITY)
+        && let Some(iso) = iso.first()
+    {
         exposure.push(format!("ISO {iso}"));
     }
     if !exposure.is_empty() {
@@ -58,7 +61,7 @@ fn main() -> Result<()> {
     if let Ok(Some((latitude, longitude))) = exif.gps().coordinates() {
         println!("place:    {latitude:.5}, {longitude:.5}");
     }
-    match exif.learning_policy() {
+    match exif.get(tag::LEARNING_OPT_OUT_IN) {
         Ok(Some(policy)) => println!("AI use:   {policy}"),
         Ok(None) => {}
         Err(err) => println!("AI use:   invalid ({err})"),

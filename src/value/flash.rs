@@ -5,15 +5,16 @@ use core::fmt;
 use crate::tag::Tag;
 use crate::value::{FromValue, IntoValue, Value, ValueError};
 
-/// Whether the flash's return light was detected (bits 1 and 2 of a
-/// [`Flash`] value, section 4.6.6.7.21, Figure 19).
+/// Whether the flash's return light was detected.
+///
+/// Bits 1 and 2 of a [`Flash`] value (section 4.6.6.7.21, Figure 19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FlashReturn {
     /// No strobe return detection function (00b).
     #[default]
     NoDetection,
-    /// Reserved (01b).
+    /// Reserved (01b): a code the spec does not assign a meaning.
     Reserved,
     /// Strobe return light not detected (10b).
     NotDetected,
@@ -21,19 +22,20 @@ pub enum FlashReturn {
     Detected,
 }
 
-/// The camera's flash mode (bits 3 and 4 of a [`Flash`] value, section
-/// 4.6.6.7.21, Figure 19).
+/// The camera's flash mode: compulsory firing, suppression, or auto.
+///
+/// Bits 3 and 4 of a [`Flash`] value (section 4.6.6.7.21, Figure 19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FlashMode {
-    /// Unknown (00b).
+    /// Unknown (00b): the value does not say which mode was used.
     #[default]
     Unknown,
     /// Compulsory flash firing (01b).
     CompulsoryFiring,
     /// Compulsory flash suppression (10b).
     CompulsorySuppression,
-    /// Auto mode (11b).
+    /// Auto mode (11b): the camera decides whether the flash fires.
     Auto,
 }
 
@@ -41,11 +43,13 @@ pub enum FlashMode {
 /// the spec does not define.
 const RESERVED_BITS: u16 = 0xFF80;
 
-/// A `Flash` value (section 4.6.6.7.21, Figure 19): one SHORT whose bits
-/// say whether the flash fired (bit 0), whether its return light was
-/// detected (bits 1 and 2), the flash mode (bits 3 and 4), whether there is
-/// a flash function (bit 5) and whether red-eye reduction is supported
-/// (bit 6). Bits 7 to 15 are kept as stored, so every value round-trips.
+/// A `Flash` value: the flash's state and abilities, as one SHORT of bits.
+///
+/// Section 4.6.6.7.21, Figure 19: the bits say whether the flash fired (bit 0),
+/// whether its return light was detected (bits 1 and 2), the flash mode (bits 3
+/// and 4), whether there is a flash function (bit 5) and whether red-eye
+/// reduction is supported (bit 6). Bits 7 to 15 are kept as stored, so every
+/// value round-trips.
 ///
 /// ```
 /// use exifkit::value::{Flash, FlashMode};
@@ -64,7 +68,7 @@ const RESERVED_BITS: u16 = 0xFF80;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(from = "u16", into = "u16"))]
 pub struct Flash {
-    /// The flash fired (bit 0).
+    /// Whether the flash fired when the image was taken (bit 0).
     pub fired: bool,
     /// Whether the return light was detected (bits 1 and 2).
     pub return_light: FlashReturn,
@@ -74,10 +78,11 @@ pub struct Flash {
     pub no_function: bool,
     /// Red-eye reduction is supported (bit 6).
     pub red_eye_reduction: bool,
-    /// Bits 7 to 15, which the spec does not define, in place (`0` in a
-    /// value that follows the spec). Only those bits are kept:
-    /// [`Flash::to_u16`] drops bits 0 to 6 of this field, so two values
-    /// compare equal as stored once read back with [`Flash::from_u16`].
+    /// Bits 7 to 15, which the spec does not define, in place.
+    ///
+    /// They are `0` in a value that follows the spec. Only those bits are kept:
+    /// [`Flash::to_u16`] drops bits 0 to 6 of this field, so two values compare
+    /// equal as stored once read back with [`Flash::from_u16`].
     pub reserved: u16,
 }
 
@@ -182,6 +187,8 @@ impl fmt::Display for FlashMode {
 }
 
 impl fmt::Display for Flash {
+    /// Describes the flash in words, as in `Flash fired; Auto mode`.
+    ///
     /// `Flash fired; Auto mode; Red-eye reduction supported`: whether the
     /// flash fired, then each field that is not zero, in bit order.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -280,16 +287,17 @@ mod tests {
             mode: FlashMode::CompulsoryFiring,
             ..Flash::default()
         };
-        exif.set(Tag::FLASH, flash).unwrap();
+        exif.set_tag(Tag::FLASH, flash).unwrap();
         assert_eq!(
             exif.entry(Tag::FLASH).unwrap().value(),
             &Value::Short(vec![0x09])
         );
-        assert_eq!(exif.get::<Flash>(Tag::FLASH), Ok(Some(flash)));
+        assert_eq!(exif.get_tag::<Flash>(Tag::FLASH), Ok(Some(flash)));
         assert_eq!(u16::from(flash), 0x09);
         assert_eq!(Flash::from(0x09), flash);
         // Malformed: two values, or text.
-        exif.set(Tag::FLASH, Value::Short(vec![1, 2])).unwrap_err();
+        exif.set_tag(Tag::FLASH, Value::Short(vec![1, 2]))
+            .unwrap_err();
         let two = Value::Short(vec![1, 2]);
         assert_eq!(
             Flash::from_value(&two),

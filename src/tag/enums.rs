@@ -6,9 +6,11 @@
 //! which writes its methods and impls.
 
 tag_enum! {
-    /// Typed values of the `Compression` tag, undefined ones included.
+    /// Typed values of the `Compression` tag.
     ///
-    /// The values of [`Tag::COMPRESSION`](crate::tag::Tag::COMPRESSION).
+    /// The values of [`Tag::COMPRESSION`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::COMPRESSION`]: crate::tag::Tag::COMPRESSION
     pub enum Compression {
         Uncompressed = 1 => "Uncompressed",
         CcittRle = 2 => "CCITT modified Huffman RLE",
@@ -24,9 +26,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `PhotometricInterpretation` tag, undefined ones included.
+    /// Typed values of the `PhotometricInterpretation` tag.
     ///
-    /// The values of [`Tag::PHOTOMETRIC_INTERPRETATION`](crate::tag::Tag::PHOTOMETRIC_INTERPRETATION).
+    /// The values of [`Tag::PHOTOMETRIC_INTERPRETATION`]. Undefined ones are
+    /// kept as `Other`.
+    ///
+    /// [`Tag::PHOTOMETRIC_INTERPRETATION`]: crate::tag::Tag::PHOTOMETRIC_INTERPRETATION
     pub enum PhotometricInterpretation {
         WhiteIsZero = 0 => "White is zero",
         BlackIsZero = 1 => "Black is zero",
@@ -42,9 +47,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `Orientation` tag, undefined ones included.
+    /// Typed values of the `Orientation` tag.
     ///
-    /// The values of [`Tag::ORIENTATION`](crate::tag::Tag::ORIENTATION).
+    /// The values of [`Tag::ORIENTATION`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::ORIENTATION`]: crate::tag::Tag::ORIENTATION
     pub enum Orientation {
         Normal = 1 => "Horizontal (normal)",
         MirrorHorizontal = 2 => "Mirror horizontal",
@@ -58,9 +65,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `PlanarConfiguration` tag, undefined ones included.
+    /// Typed values of the `PlanarConfiguration` tag.
     ///
-    /// The values of [`Tag::PLANAR_CONFIGURATION`](crate::tag::Tag::PLANAR_CONFIGURATION).
+    /// The values of [`Tag::PLANAR_CONFIGURATION`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::PLANAR_CONFIGURATION`]: crate::tag::Tag::PLANAR_CONFIGURATION
     pub enum PlanarConfiguration {
         Chunky = 1 => "Chunky (interleaved)",
         Planar = 2 => "Planar",
@@ -68,9 +78,13 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the two `ResolutionUnit` tags, undefined ones included.
+    /// Typed values of the two `ResolutionUnit` tags.
     ///
-    /// Used by [`Tag::RESOLUTION_UNIT`](crate::tag::Tag::RESOLUTION_UNIT), [`Tag::FOCAL_PLANE_RESOLUTION_UNIT`](crate::tag::Tag::FOCAL_PLANE_RESOLUTION_UNIT).
+    /// Used by [`Tag::RESOLUTION_UNIT`], [`Tag::FOCAL_PLANE_RESOLUTION_UNIT`].
+    /// Undefined values are kept as `Other`.
+    ///
+    /// [`Tag::RESOLUTION_UNIT`]: crate::tag::Tag::RESOLUTION_UNIT
+    /// [`Tag::FOCAL_PLANE_RESOLUTION_UNIT`]: crate::tag::Tag::FOCAL_PLANE_RESOLUTION_UNIT
     pub enum ResolutionUnit {
         NoUnit = 1 => "No absolute unit",
         Inch = 2 => "Inch",
@@ -79,9 +93,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `YCbCrPositioning` tag, undefined ones included.
+    /// Typed values of the `YCbCrPositioning` tag.
     ///
-    /// The values of [`Tag::Y_CB_CR_POSITIONING`](crate::tag::Tag::Y_CB_CR_POSITIONING).
+    /// The values of [`Tag::Y_CB_CR_POSITIONING`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::Y_CB_CR_POSITIONING`]: crate::tag::Tag::Y_CB_CR_POSITIONING
     pub enum YCbCrPositioning {
         Centered = 1 => "Centered",
         CoSited = 2 => "Co-sited",
@@ -89,9 +106,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `ExposureProgram` tag, undefined ones included.
+    /// Typed values of the `ExposureProgram` tag.
     ///
-    /// The values of [`Tag::EXPOSURE_PROGRAM`](crate::tag::Tag::EXPOSURE_PROGRAM).
+    /// The values of [`Tag::EXPOSURE_PROGRAM`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::EXPOSURE_PROGRAM`]: crate::tag::Tag::EXPOSURE_PROGRAM
     pub enum ExposureProgram {
         NotDefined = 0 => "Not defined",
         Manual = 1 => "Manual",
@@ -106,9 +126,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `SensitivityType` tag, undefined ones included.
+    /// Typed values of the `SensitivityType` tag.
     ///
-    /// The values of [`Tag::SENSITIVITY_TYPE`](crate::tag::Tag::SENSITIVITY_TYPE).
+    /// The values of [`Tag::SENSITIVITY_TYPE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::SENSITIVITY_TYPE`]: crate::tag::Tag::SENSITIVITY_TYPE
     pub enum SensitivityType {
         Unknown = 0 => "Unknown",
         Sos = 1 => "Standard output sensitivity",
@@ -122,9 +145,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `MeteringMode` tag, undefined ones included.
+    /// Typed values of the `MeteringMode` tag.
     ///
-    /// The values of [`Tag::METERING_MODE`](crate::tag::Tag::METERING_MODE).
+    /// The values of [`Tag::METERING_MODE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::METERING_MODE`]: crate::tag::Tag::METERING_MODE
     pub enum MeteringMode {
         Unknown = 0 => "Unknown",
         Average = 1 => "Average",
@@ -138,9 +164,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `LightSource` tag, undefined ones included.
+    /// Typed values of the `LightSource` tag.
     ///
-    /// The values of [`Tag::LIGHT_SOURCE`](crate::tag::Tag::LIGHT_SOURCE).
+    /// The values of [`Tag::LIGHT_SOURCE`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::LIGHT_SOURCE`]: crate::tag::Tag::LIGHT_SOURCE
     pub enum LightSource {
         Unknown = 0 => "Unknown",
         Daylight = 1 => "Daylight",
@@ -178,9 +206,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `ColorSpace` tag, undefined ones included.
+    /// Typed values of the `ColorSpace` tag.
     ///
-    /// The values of [`Tag::COLOR_SPACE`](crate::tag::Tag::COLOR_SPACE).
+    /// The values of [`Tag::COLOR_SPACE`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::COLOR_SPACE`]: crate::tag::Tag::COLOR_SPACE
     pub enum ColorSpace {
         Srgb = 1 => "sRGB",
         Uncalibrated = 65535 => "Uncalibrated",
@@ -188,9 +218,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `SensingMethod` tag, undefined ones included.
+    /// Typed values of the `SensingMethod` tag.
     ///
-    /// The values of [`Tag::SENSING_METHOD`](crate::tag::Tag::SENSING_METHOD).
+    /// The values of [`Tag::SENSING_METHOD`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::SENSING_METHOD`]: crate::tag::Tag::SENSING_METHOD
     pub enum SensingMethod {
         NotDefined = 1 => "Not defined",
         OneChipColorArea = 2 => "One-chip color area sensor",
@@ -203,9 +236,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `FileSource` tag, undefined ones included.
+    /// Typed values of the `FileSource` tag.
     ///
-    /// The values of [`Tag::FILE_SOURCE`](crate::tag::Tag::FILE_SOURCE).
+    /// The values of [`Tag::FILE_SOURCE`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::FILE_SOURCE`]: crate::tag::Tag::FILE_SOURCE
     pub enum FileSource {
         Others = 0 => "Others",
         ScannerTransparent = 1 => "Scanner of transparent type",
@@ -215,18 +250,23 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `SceneType` tag, undefined ones included.
+    /// Typed values of the `SceneType` tag.
     ///
-    /// The values of [`Tag::SCENE_TYPE`](crate::tag::Tag::SCENE_TYPE).
+    /// The values of [`Tag::SCENE_TYPE`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::SCENE_TYPE`]: crate::tag::Tag::SCENE_TYPE
     pub enum SceneType {
         DirectlyPhotographed = 1 => "Directly photographed",
     }
 }
 
 tag_enum! {
-    /// Typed values of the `CustomRendered` tag, undefined ones included.
+    /// Typed values of the `CustomRendered` tag.
     ///
-    /// The values of [`Tag::CUSTOM_RENDERED`](crate::tag::Tag::CUSTOM_RENDERED).
+    /// The values of [`Tag::CUSTOM_RENDERED`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::CUSTOM_RENDERED`]: crate::tag::Tag::CUSTOM_RENDERED
     pub enum CustomRendered {
         Normal = 0 => "Normal process",
         Custom = 1 => "Custom process",
@@ -234,9 +274,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `ExposureMode` tag, undefined ones included.
+    /// Typed values of the `ExposureMode` tag.
     ///
-    /// The values of [`Tag::EXPOSURE_MODE`](crate::tag::Tag::EXPOSURE_MODE).
+    /// The values of [`Tag::EXPOSURE_MODE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::EXPOSURE_MODE`]: crate::tag::Tag::EXPOSURE_MODE
     pub enum ExposureMode {
         Auto = 0 => "Auto exposure",
         Manual = 1 => "Manual exposure",
@@ -245,9 +288,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `WhiteBalance` tag, undefined ones included.
+    /// Typed values of the `WhiteBalance` tag.
     ///
-    /// The values of [`Tag::WHITE_BALANCE`](crate::tag::Tag::WHITE_BALANCE).
+    /// The values of [`Tag::WHITE_BALANCE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::WHITE_BALANCE`]: crate::tag::Tag::WHITE_BALANCE
     pub enum WhiteBalance {
         Auto = 0 => "Auto white balance",
         Manual = 1 => "Manual white balance",
@@ -255,9 +301,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `SceneCaptureType` tag, undefined ones included.
+    /// Typed values of the `SceneCaptureType` tag.
     ///
-    /// The values of [`Tag::SCENE_CAPTURE_TYPE`](crate::tag::Tag::SCENE_CAPTURE_TYPE).
+    /// The values of [`Tag::SCENE_CAPTURE_TYPE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::SCENE_CAPTURE_TYPE`]: crate::tag::Tag::SCENE_CAPTURE_TYPE
     pub enum SceneCaptureType {
         Standard = 0 => "Standard",
         Landscape = 1 => "Landscape",
@@ -267,9 +316,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `GainControl` tag, undefined ones included.
+    /// Typed values of the `GainControl` tag.
     ///
-    /// The values of [`Tag::GAIN_CONTROL`](crate::tag::Tag::GAIN_CONTROL).
+    /// The values of [`Tag::GAIN_CONTROL`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::GAIN_CONTROL`]: crate::tag::Tag::GAIN_CONTROL
     pub enum GainControl {
         Off = 0 => "None",
         LowGainUp = 1 => "Low gain up",
@@ -280,9 +331,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `Contrast` tag, undefined ones included.
+    /// Typed values of the `Contrast` tag.
     ///
-    /// The values of [`Tag::CONTRAST`](crate::tag::Tag::CONTRAST).
+    /// The values of [`Tag::CONTRAST`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::CONTRAST`]: crate::tag::Tag::CONTRAST
     pub enum Contrast {
         Normal = 0 => "Normal",
         Soft = 1 => "Soft",
@@ -291,9 +344,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `Saturation` tag, undefined ones included.
+    /// Typed values of the `Saturation` tag.
     ///
-    /// The values of [`Tag::SATURATION`](crate::tag::Tag::SATURATION).
+    /// The values of [`Tag::SATURATION`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::SATURATION`]: crate::tag::Tag::SATURATION
     pub enum Saturation {
         Normal = 0 => "Normal",
         Low = 1 => "Low saturation",
@@ -302,9 +357,11 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `Sharpness` tag, undefined ones included.
+    /// Typed values of the `Sharpness` tag.
     ///
-    /// The values of [`Tag::SHARPNESS`](crate::tag::Tag::SHARPNESS).
+    /// The values of [`Tag::SHARPNESS`]. Undefined ones are kept as `Other`.
+    ///
+    /// [`Tag::SHARPNESS`]: crate::tag::Tag::SHARPNESS
     pub enum Sharpness {
         Normal = 0 => "Normal",
         Soft = 1 => "Soft",
@@ -313,9 +370,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `SubjectDistanceRange` tag, undefined ones included.
+    /// Typed values of the `SubjectDistanceRange` tag.
     ///
-    /// The values of [`Tag::SUBJECT_DISTANCE_RANGE`](crate::tag::Tag::SUBJECT_DISTANCE_RANGE).
+    /// The values of [`Tag::SUBJECT_DISTANCE_RANGE`]. Undefined ones are kept
+    /// as `Other`.
+    ///
+    /// [`Tag::SUBJECT_DISTANCE_RANGE`]: crate::tag::Tag::SUBJECT_DISTANCE_RANGE
     pub enum SubjectDistanceRange {
         Unknown = 0 => "Unknown",
         Macro = 1 => "Macro",
@@ -325,9 +385,15 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the three `Correction` tags, undefined ones included.
+    /// Typed values of the three `Correction` tags.
     ///
-    /// Used by [`Tag::DISTORTION_CORRECTION`](crate::tag::Tag::DISTORTION_CORRECTION), [`Tag::CHROMATIC_ABERRATION_CORRECTION`](crate::tag::Tag::CHROMATIC_ABERRATION_CORRECTION), [`Tag::SHADING_CORRECTION`](crate::tag::Tag::SHADING_CORRECTION).
+    /// Used by [`Tag::DISTORTION_CORRECTION`],
+    /// [`Tag::CHROMATIC_ABERRATION_CORRECTION`], [`Tag::SHADING_CORRECTION`].
+    /// Undefined values are kept as `Other`.
+    ///
+    /// [`Tag::DISTORTION_CORRECTION`]: crate::tag::Tag::DISTORTION_CORRECTION
+    /// [`Tag::CHROMATIC_ABERRATION_CORRECTION`]: crate::tag::Tag::CHROMATIC_ABERRATION_CORRECTION
+    /// [`Tag::SHADING_CORRECTION`]: crate::tag::Tag::SHADING_CORRECTION
     pub enum Correction {
         NotApplied = 0 => "Not applied",
         Applied = 1 => "Applied",
@@ -335,9 +401,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `NoiseReduction` tag, undefined ones included.
+    /// Typed values of the `NoiseReduction` tag.
     ///
-    /// The values of [`Tag::NOISE_REDUCTION`](crate::tag::Tag::NOISE_REDUCTION).
+    /// The values of [`Tag::NOISE_REDUCTION`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::NOISE_REDUCTION`]: crate::tag::Tag::NOISE_REDUCTION
     pub enum NoiseReduction {
         NotApplied = 0 => "Not applied",
         Low = 1 => "Low strength",
@@ -347,9 +416,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `GPSAltitudeRef` tag, undefined ones included.
+    /// Typed values of the `GPSAltitudeRef` tag.
     ///
-    /// The values of [`Tag::GPS_ALTITUDE_REF`](crate::tag::Tag::GPS_ALTITUDE_REF).
+    /// The values of [`Tag::GPS_ALTITUDE_REF`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::GPS_ALTITUDE_REF`]: crate::tag::Tag::GPS_ALTITUDE_REF
     pub enum AltitudeRef {
         AboveEllipsoid = 0 => "Positive ellipsoidal height (at or above the ellipsoidal surface)",
         BelowEllipsoid = 1 => "Negative ellipsoidal height (below the ellipsoidal surface)",
@@ -359,9 +431,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `CompositeImage` tag, undefined ones included.
+    /// Typed values of the `CompositeImage` tag.
     ///
-    /// The values of [`Tag::COMPOSITE_IMAGE`](crate::tag::Tag::COMPOSITE_IMAGE).
+    /// The values of [`Tag::COMPOSITE_IMAGE`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::COMPOSITE_IMAGE`]: crate::tag::Tag::COMPOSITE_IMAGE
     pub enum CompositeImage {
         Unknown = 0 => "Unknown",
         NotComposite = 1 => "Not a composite image",
@@ -371,9 +446,12 @@ tag_enum! {
 }
 
 tag_enum! {
-    /// Typed values of the `GPSDifferential` tag, undefined ones included.
+    /// Typed values of the `GPSDifferential` tag.
     ///
-    /// The values of [`Tag::GPS_DIFFERENTIAL`](crate::tag::Tag::GPS_DIFFERENTIAL).
+    /// The values of [`Tag::GPS_DIFFERENTIAL`]. Undefined ones are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::GPS_DIFFERENTIAL`]: crate::tag::Tag::GPS_DIFFERENTIAL
     pub enum GpsDifferential {
         Uncorrected = 0 => "Measurement without differential correction",
         Corrected = 1 => "Differential correction applied",
@@ -381,9 +459,12 @@ tag_enum! {
 }
 
 field_enum! {
-    /// Values of the usage in a `LearningOptOutIn` value, undefined ones included.
+    /// Values of the usage of `LearningOptOutIn`.
     ///
-    /// Part of [`Tag::LEARNING_OPT_OUT_IN`](crate::tag::Tag::LEARNING_OPT_OUT_IN).
+    /// Part of [`Tag::LEARNING_OPT_OUT_IN`]. Undefined values are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::LEARNING_OPT_OUT_IN`]: crate::tag::Tag::LEARNING_OPT_OUT_IN
     pub enum LearningUsage: u16 {
         All = 0 => "All / individual usage not specified",
         NonGenerativeTraining = 1 => "Non-generative AI/ML training",
@@ -394,9 +475,12 @@ field_enum! {
 }
 
 field_enum! {
-    /// Values of the intention in a `LearningOptOutIn` value, undefined ones included.
+    /// Values of the intention of `LearningOptOutIn`.
     ///
-    /// Part of [`Tag::LEARNING_OPT_OUT_IN`](crate::tag::Tag::LEARNING_OPT_OUT_IN).
+    /// Part of [`Tag::LEARNING_OPT_OUT_IN`]. Undefined values are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::LEARNING_OPT_OUT_IN`]: crate::tag::Tag::LEARNING_OPT_OUT_IN
     pub enum LearningIntention: u16 {
         OptOut = 0 => "Opt-out",
         OptIn = 1 => "Opt-in",
@@ -405,9 +489,12 @@ field_enum! {
 }
 
 field_enum! {
-    /// Values of the development characteristic (high byte) in a `DevelopmentType` value, undefined ones included.
+    /// Values of the development characteristic (high byte) of
+    /// `DevelopmentType`.
     ///
-    /// Part of [`Tag::DEVELOPMENT_TYPE`](crate::tag::Tag::DEVELOPMENT_TYPE).
+    /// Part of [`Tag::DEVELOPMENT_TYPE`]. Undefined values are kept as `Other`.
+    ///
+    /// [`Tag::DEVELOPMENT_TYPE`]: crate::tag::Tag::DEVELOPMENT_TYPE
     pub enum DevelopmentCharacteristic: u8 {
         Faithful = 1 => "Faithful reproduction of the captured scene",
         NotExtreme = 2 => "Not identical to the captured scene, but no extreme difference",
@@ -416,9 +503,12 @@ field_enum! {
 }
 
 field_enum! {
-    /// Values of the difference from the factory default (low byte) in a `DevelopmentType` value, undefined ones included.
+    /// Values of the factory-default difference (low byte) of
+    /// `DevelopmentType`.
     ///
-    /// Part of [`Tag::DEVELOPMENT_TYPE`](crate::tag::Tag::DEVELOPMENT_TYPE).
+    /// Part of [`Tag::DEVELOPMENT_TYPE`]. Undefined values are kept as `Other`.
+    ///
+    /// [`Tag::DEVELOPMENT_TYPE`]: crate::tag::Tag::DEVELOPMENT_TYPE
     pub enum DevelopmentDifference: u8 {
         FactoryDefault = 1 => "Not different from the factory default",
         Different = 2 => "Different from the factory default",
@@ -427,9 +517,12 @@ field_enum! {
 }
 
 field_enum! {
-    /// Values of the component (each byte) in a `ComponentsConfiguration` value, undefined ones included.
+    /// Values of the component (each byte) of `ComponentsConfiguration`.
     ///
-    /// Part of [`Tag::COMPONENTS_CONFIGURATION`](crate::tag::Tag::COMPONENTS_CONFIGURATION).
+    /// Part of [`Tag::COMPONENTS_CONFIGURATION`]. Undefined values are kept as
+    /// `Other`.
+    ///
+    /// [`Tag::COMPONENTS_CONFIGURATION`]: crate::tag::Tag::COMPONENTS_CONFIGURATION
     pub enum ColorComponent: u8 {
         Absent = 0 => "Does not exist",
         Y = 1 => "Y",
@@ -442,9 +535,12 @@ field_enum! {
 }
 
 field_enum! {
-    /// Values of the filter color (each byte after the two SHORTs) in a `CFAPattern` value, undefined ones included.
+    /// Values of the filter color (each byte after the two SHORTs) of
+    /// `CFAPattern`.
     ///
-    /// Part of [`Tag::CFA_PATTERN`](crate::tag::Tag::CFA_PATTERN).
+    /// Part of [`Tag::CFA_PATTERN`]. Undefined values are kept as `Other`.
+    ///
+    /// [`Tag::CFA_PATTERN`]: crate::tag::Tag::CFA_PATTERN
     pub enum CfaColor: u8 {
         Red = 0 => "Red",
         Green = 1 => "Green",

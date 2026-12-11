@@ -79,9 +79,10 @@ impl<I: Input> Jpeg<'_, I> {
 }
 
 impl Layout {
-    /// The TIFF block of the first Exif APP1 segment, the one a write
-    /// replaces: what
-    /// [`Jpeg::locate`](crate::container::dispatch::Container::locate) finds.
+    /// The TIFF block of the first Exif APP1 segment, the one a write replaces:
+    /// what [`Jpeg::locate`] finds.
+    ///
+    /// [`Jpeg::locate`]: crate::container::dispatch::Container::locate
     pub(super) fn exif(&self) -> Option<Range<u64>> {
         self.segments
             .iter()

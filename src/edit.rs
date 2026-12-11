@@ -56,8 +56,9 @@ impl<'a> ImageEdit<'a> {
         self
     }
 
-    /// The edited image's width and height in pixels, recorded as
-    /// `PixelXDimension` and `PixelYDimension`.
+    /// The edited image's width and height in pixels.
+    ///
+    /// They are recorded as `PixelXDimension` and `PixelYDimension`.
     #[must_use]
     pub const fn size(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
@@ -77,10 +78,10 @@ const STALE_AFTER_IMAGE_EDIT: [Tag; 5] = [
 ];
 
 impl Exif {
-    /// Updates the metadata after an edit of the metadata alone, at `time`,
-    /// following Exif Annex H (an informative guideline; see
-    /// [`Rank`](crate::tag::Rank)). Nothing is applied unless this is
-    /// called.
+    /// Updates the metadata after an edit of the metadata alone, at `time`.
+    ///
+    /// Follows Exif Annex H (an informative guideline; see [`Rank`]). Nothing
+    /// is applied unless this is called.
     ///
     /// Sets `DateTime`, `SubSecTime` and `OffsetTime` to `time` (Update 0:
     /// updated with every edit), and records the `software`, if given, as
@@ -90,33 +91,36 @@ impl Exif {
     ///
     /// As [`Exif::set`], if `software` is not valid text for its tag;
     /// nothing is changed then.
+    ///
+    /// [`Rank`]: crate::tag::Rank
     pub fn prepare_for_metadata_edit(
         &mut self,
         time: DateTime,
         software: Option<&str>,
     ) -> Result<()> {
         // Check the name first, so a failure changes nothing.
+        let cx = self.context();
         let software = software
-            .map(|name| Self::checked(Tag::METADATA_EDITING_SOFTWARE, name))
+            .map(|name| Self::checked(cx, Tag::METADATA_EDITING_SOFTWARE, name))
             .transpose()?;
         self.set_date_time(time)?;
         if let Some(software) = software {
-            self.set(Tag::METADATA_EDITING_SOFTWARE, software)?;
+            self.set_tag(Tag::METADATA_EDITING_SOFTWARE, software)?;
         }
         Ok(())
     }
 
-    /// Updates the metadata after an edit of the pixels, following Exif
-    /// Annex H (an informative guideline; see [`Rank`](crate::tag::Rank)).
-    /// Nothing is applied unless this is called.
+    /// Updates the metadata after an edit of the pixels.
+    ///
+    /// Follows Exif Annex H (an informative guideline; see [`Rank`]). Nothing
+    /// is applied unless this is called.
     ///
     /// - Sets `DateTime`, `SubSecTime` and `OffsetTime` to the edit's time
     ///   (Update 0: updated with every edit).
-    /// - Records the [software](ImageEdit::software) as
-    ///   `ImageEditingSoftware` and the [editor](ImageEdit::editor) as
+    /// - Records the [software] as `ImageEditingSoftware` and the [editor] as
     ///   `ImageEditor`, if given.
-    /// - Sets `PixelXDimension` and `PixelYDimension` to the
-    ///   [size](ImageEdit::size), or without one removes them.
+    /// - Sets `PixelXDimension` and `PixelYDimension` to the [size], or without
+    ///   one removes them.
     /// - Removes the Update 0 tags that describe the old pixels and cannot
     ///   be recomputed here: `SubjectArea`, `SubjectLocation` (positions in
     ///   the old image) and `CompressedBitsPerPixel`.
@@ -124,10 +128,10 @@ impl Exif {
     /// Tags are removed from the main image only (IFD0 and the Exif IFD):
     /// a SubIFD or later page describes other pixels.
     /// - Removes the IFD1 JPEG thumbnail, which shows the old pixels, as
-    ///   [`Strip::THUMBNAIL`](crate::Strip::THUMBNAIL) does (set a new one
-    ///   with [`Exif::set_thumbnail`]). Image data IFD1 holds in strips or
-    ///   tiles stays, as it may be a TIFF page: remove IFD1 with
-    ///   [`Exif::remove_ifd`] if it is a thumbnail of the old pixels too.
+    ///   [`Strip::THUMBNAIL`] does (set a new one with
+    ///   [`Exif::set_thumbnail`]). Image data IFD1 holds in strips or tiles
+    ///   stays, as it may be a TIFF page: remove IFD1 with [`Exif::remove_ifd`]
+    ///   if it is a thumbnail of the old pixels too.
     ///
     /// Freeze tags (capture settings and time, location, `ImageUniqueID`)
     /// are left alone, as Annex H asks. So are the tags that say how the
@@ -139,25 +143,32 @@ impl Exif {
     ///
     /// As [`Exif::set`], if a given name is not valid text for its tag;
     /// nothing is changed then.
+    ///
+    /// [`Rank`]: crate::tag::Rank
+    /// [software]: ImageEdit::software
+    /// [editor]: ImageEdit::editor
+    /// [size]: ImageEdit::size
+    /// [`Strip::THUMBNAIL`]: crate::Strip::THUMBNAIL
     pub fn prepare_for_image_edit(&mut self, edit: &ImageEdit<'_>) -> Result<()> {
         // Check every value first, so a failure changes nothing.
+        let cx = self.context();
         let mut values = Vec::new();
         for (tag, name) in [
             (Tag::IMAGE_EDITING_SOFTWARE, edit.software),
             (Tag::IMAGE_EDITOR, edit.editor),
         ] {
             if let Some(name) = name {
-                values.push((tag, Self::checked(tag, name)?));
+                values.push((tag, Self::checked(cx, tag, name)?));
             }
         }
         if let Some((width, height)) = edit.size {
             values.push((
                 Tag::PIXEL_X_DIMENSION,
-                Self::checked(Tag::PIXEL_X_DIMENSION, width)?,
+                Self::checked(cx, Tag::PIXEL_X_DIMENSION, width)?,
             ));
             values.push((
                 Tag::PIXEL_Y_DIMENSION,
-                Self::checked(Tag::PIXEL_Y_DIMENSION, height)?,
+                Self::checked(cx, Tag::PIXEL_Y_DIMENSION, height)?,
             ));
         }
         self.set_date_time(edit.time)?;
@@ -170,7 +181,7 @@ impl Exif {
             }
         }
         for (tag, value) in values {
-            self.set(tag, value)?;
+            self.set_tag(tag, value)?;
         }
         self.strip(crate::Strip::THUMBNAIL);
         Ok(())

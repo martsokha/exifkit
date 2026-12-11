@@ -7,9 +7,11 @@ use core::fmt;
 use crate::tag::{ColorComponent, Tag};
 use crate::value::{FromValue, IntoValue, Value, ValueError};
 
-/// A `ComponentsConfiguration` value (section 4.6.6.3.3): the component
-/// each of the four channels holds, first to fourth, one byte each.
-/// Undefined codes are kept as [`ColorComponent::Other`].
+/// A `ComponentsConfiguration` value: the component each channel holds.
+///
+/// Section 4.6.6.3.3: the component each of the four channels holds, first to
+/// fourth, one byte each. Undefined codes are kept as
+/// [`ColorComponent::Other`].
 ///
 /// ```
 /// use exifkit::tag::ColorComponent::{Absent, Cb, Cr, Y};
@@ -24,7 +26,7 @@ use crate::value::{FromValue, IntoValue, Value, ValueError};
 pub struct ComponentsConfiguration(pub [ColorComponent; 4]);
 
 impl ComponentsConfiguration {
-    /// Reads the four stored bytes.
+    /// Reads the four stored bytes, one component code per channel.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 4]) -> Self {
         let [a, b, c, d] = bytes;
@@ -36,7 +38,7 @@ impl ComponentsConfiguration {
         ])
     }
 
-    /// The four stored bytes.
+    /// The four stored bytes: each channel's component code, in order.
     #[must_use]
     pub const fn to_bytes(self) -> [u8; 4] {
         let [a, b, c, d] = self.0;
@@ -52,12 +54,9 @@ impl ComponentsConfiguration {
 /// [`ValueError::Invalid`] for another count.
 impl FromValue for ComponentsConfiguration {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
-        match value {
-            Value::Undefined(bytes) | Value::Byte(bytes) => <[u8; 4]>::try_from(bytes.as_slice())
-                .map(Self::from_bytes)
-                .map_err(|_| ValueError::Invalid),
-            _ => Err(ValueError::WrongType { found: value.ty() }),
-        }
+        <[u8; 4]>::try_from(value.opaque_bytes()?)
+            .map(Self::from_bytes)
+            .map_err(|_| ValueError::Invalid)
     }
 }
 
@@ -85,10 +84,11 @@ impl fmt::Display for ComponentsConfiguration {
     }
 }
 
-/// A `YCbCrSubSampling` value (section 4.6.5.1.12): how much the
-/// chrominance is subsampled, horizontally then vertically, as two SHORTs.
-/// The spec defines `[2, 1]` and `[2, 2]`; any other pair is kept as
-/// [`Other`](Self::Other).
+/// A `YCbCrSubSampling` value: how much the chrominance is subsampled.
+///
+/// Section 4.6.5.1.12: the subsampling horizontally then vertically, as two
+/// SHORTs. The spec defines `[2, 1]` and `[2, 2]`; any other pair is kept as
+/// [`Other`].
 ///
 /// ```
 /// use exifkit::value::YCbCrSubSampling;
@@ -96,14 +96,16 @@ impl fmt::Display for ComponentsConfiguration {
 /// assert_eq!(YCbCrSubSampling::from_shorts([2, 2]), YCbCrSubSampling::YCbCr420);
 /// assert_eq!(YCbCrSubSampling::YCbCr422.to_shorts(), [2, 1]);
 /// ```
+///
+/// [`Other`]: Self::Other
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(from = "[u16; 2]", into = "[u16; 2]"))]
 #[non_exhaustive]
 pub enum YCbCrSubSampling {
-    /// YCbCr 4:2:2 (`[2, 1]`).
+    /// YCbCr 4:2:2 (`[2, 1]`): chrominance halved horizontally only.
     YCbCr422,
-    /// YCbCr 4:2:0 (`[2, 2]`).
+    /// YCbCr 4:2:0 (`[2, 2]`): chrominance halved in both directions.
     YCbCr420,
     /// A pair the spec does not define.
     ///
@@ -183,8 +185,9 @@ impl IntoValue for YCbCrSubSampling {
 }
 
 impl fmt::Display for YCbCrSubSampling {
-    /// `YCbCr4:2:2` or `YCbCr4:2:0`, as the spec names them, else the two
-    /// numbers: `1, 1`.
+    /// The subsampling as the spec names it, such as `YCbCr4:2:2`.
+    ///
+    /// `YCbCr4:2:2` or `YCbCr4:2:0`, else the two numbers: `1, 1`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::YCbCr422 => f.write_str("YCbCr4:2:2"),
@@ -203,8 +206,8 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::Exif;
     use crate::tag::ColorComponent as C;
+    use crate::{Exif, tag};
 
     #[test]
     fn components_decode_and_round_trip() {
@@ -237,12 +240,12 @@ mod tests {
     fn components_are_set_and_read_as_undefined() {
         let mut exif = Exif::new();
         let ycbcr = ComponentsConfiguration([C::Y, C::Cb, C::Cr, C::Absent]);
-        exif.set(Tag::COMPONENTS_CONFIGURATION, ycbcr).unwrap();
+        exif.set(tag::COMPONENTS_CONFIGURATION, ycbcr).unwrap();
         assert_eq!(
             exif.entry(Tag::COMPONENTS_CONFIGURATION).unwrap().value(),
             &Value::Undefined(vec![1, 2, 3, 0])
         );
-        assert_eq!(exif.get(Tag::COMPONENTS_CONFIGURATION), Ok(Some(ycbcr)));
+        assert_eq!(exif.get(tag::COMPONENTS_CONFIGURATION), Ok(Some(ycbcr)));
         // A BYTE value is read too; another count or type is not.
         let byte = Value::Byte(vec![1, 2, 3, 0]);
         assert_eq!(ComponentsConfiguration::from_value(&byte), Ok(ycbcr));
@@ -288,14 +291,14 @@ mod tests {
     #[test]
     fn subsampling_is_set_and_read_as_shorts() {
         let mut exif = Exif::new();
-        exif.set(Tag::Y_CB_CR_SUB_SAMPLING, YCbCrSubSampling::YCbCr420)
+        exif.set(tag::Y_CB_CR_SUB_SAMPLING, YCbCrSubSampling::YCbCr420)
             .unwrap();
         assert_eq!(
             exif.entry(Tag::Y_CB_CR_SUB_SAMPLING).unwrap().value(),
             &Value::Short(vec![2, 2])
         );
         assert_eq!(
-            exif.get(Tag::Y_CB_CR_SUB_SAMPLING),
+            exif.get(tag::Y_CB_CR_SUB_SAMPLING),
             Ok(Some(YCbCrSubSampling::YCbCr420))
         );
         for bad in [Value::Short(vec![2]), Value::Short(vec![2, 1, 1])] {

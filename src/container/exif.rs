@@ -13,21 +13,28 @@ use crate::error::Result;
 use crate::limits::Limits;
 use crate::read::ImageDataScan;
 
-/// The Exif block of a JPEG, TIFF, PNG, WebP, HEIF or JPEG XL file: its
-/// TIFF structure.
+/// The Exif block of an image file, as its TIFF structure.
 ///
-/// These are the bytes [`ExifReader`](crate::ExifReader) decodes: as stored,
-/// without the Exif header (`Exif\0\0`) some formats put before them, or
-/// decoded if the file keeps them compressed (JPEG XL `brob`), as hex text
-/// (legacy PNG chunks) or in several pieces (a HEIF item's extents). A TIFF file is its own Exif block, so it is all of the file.
-/// Returns `None` if there is none.
+/// A JPEG, TIFF, PNG, WebP, HEIF or JPEG XL file.
+///
+/// These are the bytes [`ExifReader`] decodes: as stored, without the Exif
+/// header (`Exif\0\0`) some formats put before them, or decoded if the file
+/// keeps them compressed (JPEG XL `brob`), as hex text (legacy PNG chunks) or
+/// in several pieces (a HEIF item's extents). A TIFF file is its own Exif
+/// block, so it is all of the file. Returns `None` if there is none.
 ///
 /// # Errors
 ///
-/// As [`xmp`](super::xmp), plus [`Error::Unsupported`](crate::Error::Unsupported) for a block this build cannot
-/// decode or a Canon CR3 file (its Exif data is in several blocks, which
-/// [`ExifReader`](crate::ExifReader) joins), and [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored or decoded over
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default.
+/// As [`xmp`], plus [`Error::Unsupported`] for a block this build cannot decode
+/// or a Canon CR3 file (its Exif data is in several blocks, which
+/// [`ExifReader`] joins), and [`Error::LimitExceeded`] for one stored or
+/// decoded over [`Limits::max_metadata`]'s default.
+///
+/// [`ExifReader`]: crate::ExifReader
+/// [`xmp`]: super::xmp
+/// [`Error::Unsupported`]: crate::Error::Unsupported
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
 pub fn exif(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let block = exif_block(&mut Slice(data))?;
     block.map(|block| block.in_slice(data)).transpose()
@@ -37,10 +44,13 @@ pub fn exif(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 ///
 /// # Errors
 ///
-/// As [`exif`], plus [`Error::Io`](crate::Error::Io). A TIFF file is its
-/// own Exif block, so one larger than
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata)'s default,
-/// as most are, is [`Error::LimitExceeded`](crate::Error::LimitExceeded).
+/// As [`exif`], plus [`Error::Io`]. A TIFF file is its own Exif block, so one
+/// larger than [`Limits::max_metadata`]'s default, as most are, is
+/// [`Error::LimitExceeded`].
+///
+/// [`Error::Io`]: crate::Error::Io
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
 #[cfg(feature = "std")]
 pub fn exif_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Option<Vec<u8>>> {
     let mut input = Stream::new(reader);
@@ -90,10 +100,12 @@ impl TiffBlock {
         }
     }
 
-    /// The block stored as is in `range` of `input`, past an Exif header
-    /// some writers keep before it (**quirk**, any form
-    /// [`tiff_start`](crate::tiff::tiff_start) accepts), reported at the
-    /// start of `range` if it is there, as these payloads have no header.
+    /// The block stored as is in `range` of `input`, past an Exif header some
+    /// writers keep before it (**quirk**, any form [`tiff_start`] accepts),
+    /// reported at the start of `range` if it is there, as these payloads have
+    /// no header.
+    ///
+    /// [`tiff_start`]: crate::tiff::tiff_start
     fn in_file(
         input: &mut impl Input,
         range: Range<u64>,
@@ -142,18 +154,21 @@ impl Located {
     /// A payload cut short by the end of the file is read as far as it goes.
     /// Without a payload, nothing is read.
     ///
-    /// Memory stays bounded by the metadata: a payload this build cannot
-    /// decode fails before it is read, a compressed one is decompressed as it
-    /// is read, its output capped by
-    /// [`Limits::metadata_budget`](crate::Limits::metadata_budget) for the
-    /// file's length, and any other is refused if it is stored in more bytes
-    /// than a block of [`Limits::max_metadata`](field@crate::Limits::max_metadata)
-    /// takes (see [`Encoding::fits`]). A payload stored as is is not read at
-    /// all, past an Exif header: the block is its range of the file.
+    /// Memory stays bounded by the metadata: a payload this build cannot decode
+    /// fails before it is read, a compressed one is decompressed as it is read,
+    /// its output capped by [`Limits::metadata_budget`] for the file's length,
+    /// and any other is refused if it is stored in more bytes than a block of
+    /// [`Limits::max_metadata`] takes (see [`Encoding::fits`]). A payload
+    /// stored as is is not read at all, past an Exif header: the block is its
+    /// range of the file.
     ///
-    /// A payload that turns out malformed gives way to its
-    /// [`fallback`](Located::fallback), if it has one and that reads, within
-    /// the same limits; the first error stands otherwise.
+    /// A payload that turns out malformed gives way to its [`fallback`], if it
+    /// has one and that reads, within the same limits; the first error stands
+    /// otherwise.
+    ///
+    /// [`Limits::metadata_budget`]: crate::Limits::metadata_budget
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    /// [`fallback`]: Located::fallback
     pub(crate) fn read_block(
         &self,
         input: &mut impl Input,
@@ -268,11 +283,12 @@ impl Located {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`](crate::Error::Unsupported) for a payload this
-    /// build cannot decode, and
-    /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) for one stored
-    /// in more bytes than a block of `max` takes (see [`Encoding::fits`]):
-    /// both before anything is read.
+    /// [`Error::Unsupported`] for a payload this build cannot decode, and
+    /// [`Error::LimitExceeded`] for one stored in more bytes than a block of
+    /// `max` takes (see [`Encoding::fits`]): both before anything is read.
+    ///
+    /// [`Error::Unsupported`]: crate::Error::Unsupported
+    /// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
     fn payload(&self, len: Option<u64>, max: usize) -> Result<Option<Range<u64>>> {
         let Some(range) = self.exif.clone() else {
             return Ok(None);

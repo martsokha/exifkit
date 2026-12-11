@@ -33,7 +33,10 @@ macro_rules! tag_enum {
             }
         }
 
-        /// Converts to the tag's integer type; [`Exif::set`](crate::Exif::set) checks the value is defined.
+        /// Converts to the tag's integer type; [`Exif::set`] checks the value
+        /// is defined.
+        ///
+        /// [`Exif::set`]: crate::Exif::set
         impl $crate::value::IntoValue for $name {
             fn into_value(
                 self,
@@ -129,7 +132,8 @@ macro_rules! enum_type {
                 }
             }
 
-            /// Returns the raw value.
+            /// Returns the stored number: the variant's value, or the one
+            /// `Other` holds.
             #[must_use]
             pub const fn $to(self) -> $int {
                 match self {

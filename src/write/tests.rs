@@ -12,7 +12,7 @@ use crate::test_util::files::contains;
 use crate::test_util::internal::exif_with;
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};
-use crate::{ExifReader, ExifWriter, Strip};
+use crate::{ExifReader, ExifWriter, Strip, tag};
 
 fn read(data: &[u8]) -> Exif {
     let (exif, diagnostics) = ExifReader::new()
@@ -76,12 +76,12 @@ fn byte_order_can_be_changed_on_write() {
     let options = ExifWriter::new().byte_order(ByteOrder::BigEndian);
     let back = read(&options.encode(&exif).unwrap());
     assert_eq!(back.byte_order(), ByteOrder::BigEndian);
-    assert_eq!(back.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
+    assert_eq!(back.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(6)));
 }
 
 #[test]
 fn byte_text_follows_a_change_of_byte_order() {
-    // UTF-16 BYTE text, as some writers store it and `user_comment` reads
+    // UTF-16 BYTE text, as some writers store it and `get` reads
     // it, written big-endian from a little-endian model.
     let exif = exif_with(&[(
         Tag::USER_COMMENT,
@@ -93,7 +93,7 @@ fn byte_text_follows_a_change_of_byte_order() {
         .read(&options.encode(&exif).unwrap())
         .unwrap();
     assert_eq!(back.byte_order(), ByteOrder::BigEndian);
-    let text = back.user_comment().unwrap().unwrap().text();
+    let text = back.get(tag::USER_COMMENT).unwrap().unwrap().text();
     assert_eq!(text.as_deref(), Some("中"));
 }
 
@@ -152,7 +152,7 @@ fn maker_note_keeps_its_offset_when_tags_are_added() {
     assert_eq!(back.maker_note_offset(), Some(original));
     assert_eq!(back.offset_schema(), None);
     assert_eq!(
-        back.get::<String>(Tag::IMAGE_DESCRIPTION)
+        back.get_tag::<String>(Tag::IMAGE_DESCRIPTION)
             .unwrap()
             .unwrap()
             .len(),
@@ -295,7 +295,7 @@ fn image_data_needs_the_source_and_stays_in_place() {
     assert_eq!(&out[100..116], &source[100..116], "strip copied in place");
     let back = read(&out);
     assert_eq!(back, exif);
-    assert_eq!(back.get::<u32>(Tag::STRIP_OFFSETS), Ok(Some(100)));
+    assert_eq!(back.get_tag::<u32>(Tag::STRIP_OFFSETS), Ok(Some(100)));
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn unwritable_entries_are_dropped() {
     exif.ifd_mut(IfdKind::Primary).normalize();
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(back.entry(Tag::new(Namespace::Main, 0xC000)).is_none());
-    assert_eq!(back.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
+    assert_eq!(back.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(6)));
 }
 
 #[test]
@@ -431,7 +431,7 @@ fn dangling_data_references_are_dropped_with_the_source() {
     let back = read(&out);
     assert!(back.entry(Tag::STRIP_OFFSETS).is_none());
     assert!(back.entry(Tag::STRIP_BYTE_COUNTS).is_none());
-    assert_eq!(back.get::<u16>(Tag::IMAGE_WIDTH), Ok(Some(4)));
+    assert_eq!(back.get_tag::<u16>(Tag::IMAGE_WIDTH), Ok(Some(4)));
 }
 
 /// An Exif block: IFD0 with one inline Orientation, then IFD1 with
@@ -800,7 +800,7 @@ mod files {
         fast.read_from(stream()).unwrap();
         assert!(counter.get() < 64 * 1024, "read {} bytes", counter.get());
 
-        exif.set(Tag::ARTIST, "exifkit").unwrap();
+        exif.set_tag(Tag::ARTIST, "exifkit").unwrap();
         counter.set(0);
         let mut streamed = Vec::new();
         ExifWriter::new()
@@ -851,7 +851,7 @@ mod files {
         assert_eq!(exif, ExifReader::new().read(&tiff).unwrap().0);
 
         let mut edited = exif.clone();
-        edited.set(Tag::ARTIST, "exifkit").unwrap();
+        edited.set_tag(Tag::ARTIST, "exifkit").unwrap();
         counter.set(0);
         let mut streamed = Vec::new();
         ExifWriter::new()
@@ -930,7 +930,7 @@ mod files {
         assert_eq!(out, tiff);
         // An edit to one of them still moves only that one.
         let mut edited = exif.clone();
-        edited.set(Tag::MODEL, "Widget 3000").unwrap();
+        edited.set_tag(Tag::MODEL, "Widget 3000").unwrap();
         let out = ExifWriter::new().source(&tiff).encode(&edited).unwrap();
         assert_eq!(ExifReader::new().read(&out).unwrap().0, edited);
     }
@@ -946,7 +946,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
         .with(LearningUsage::DataMining, LearningIntention::OptIn)
         .unwrap();
     let mut exif = camera();
-    exif.set_learning_policy(&policy).unwrap();
+    exif.set(tag::LEARNING_OPT_OUT_IN, policy.clone()).unwrap();
     let ucs2 = |order: ByteOrder| {
         let mut bytes = b"UNICODE\0".to_vec();
         for unit in [u16::from(b'h'), u16::from(b'i')] {
@@ -954,7 +954,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
         }
         Value::Undefined(bytes)
     };
-    exif.set(Tag::USER_COMMENT, ucs2(exif.byte_order()))
+    exif.set_tag(Tag::USER_COMMENT, ucs2(exif.byte_order()))
         .unwrap();
     let swapped = exif.byte_order().opposite();
     // Written in the other byte order, its SHORTs are converted (`read`
@@ -962,7 +962,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     let out = ExifWriter::new().byte_order(swapped).encode(&exif).unwrap();
     let back = read(&out);
     assert_eq!(back.byte_order(), swapped);
-    assert_eq!(back.learning_policy(), Ok(Some(policy.clone())));
+    assert_eq!(back.get(tag::LEARNING_OPT_OUT_IN), Ok(Some(policy.clone())));
     // The policy is Exif 3.1, where UTF-16 text left over is rewritten,
     // here as ASCII, rather than swapped.
     assert_eq!(
@@ -973,7 +973,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     let mut target = Exif::new();
     assert_ne!(target.byte_order(), back.byte_order());
     target.merge(&back, |_, _| true);
-    assert_eq!(target.learning_policy(), Ok(Some(policy)));
+    assert_eq!(target.get(tag::LEARNING_OPT_OUT_IN), Ok(Some(policy)));
 }
 
 #[test]
@@ -982,7 +982,13 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
 
     let le_order = ByteOrder::LittleEndian;
     let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
-    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    let text = |exif: &Exif| {
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
     // Exif 3.0's UTF-8 "é" has no byte order; Exif 2.32's UTF-16 has.
     let utf8 = Value::Undefined(b"UNICODE\0\xC3\xA9".to_vec());
     let utf16 = |order: ByteOrder| {
@@ -1030,7 +1036,13 @@ fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
     ]);
     assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
     let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
-    let text = |exif: &Exif| exif.user_comment().unwrap().unwrap().text().unwrap();
+    let text = |exif: &Exif| {
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
     assert_eq!(text(&exif), "\u{C3A9}");
     // In the same order, it is written as it is.
     let back = read(&ExifWriter::new().encode(&exif).unwrap());

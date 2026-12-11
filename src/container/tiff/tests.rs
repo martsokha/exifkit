@@ -88,7 +88,7 @@ mod blocks {
         assert_eq!(kinds(&removed), [Xmp, Iptc, Photoshop]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
-        assert_eq!(exif.get::<u32>(Tag::IMAGE_WIDTH), Ok(Some(64)));
+        assert_eq!(exif.get_tag::<u32>(Tag::IMAGE_WIDTH), Ok(Some(64)));
         assert_eq!(
             super::super::super::icc_profile(&out).unwrap().as_deref(),
             Some(&b"icc!!!"[..])
@@ -537,10 +537,12 @@ mod blocks {
         let (out, removed) = retain_blocks(&data, |b| b.range != outer).unwrap();
         assert_eq!(removed.len(), 1);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
-        assert_eq!(
-            exif.entry(Tag::XML_PACKET).map(|e| e.value()),
-            Some(&Value::Byte(b":xmpme".to_vec()))
-        );
+        // Page 2's, the only copy left.
+        let left: Vec<_> = exif
+            .copies(Tag::XML_PACKET)
+            .map(|(_, e)| e.value())
+            .collect();
+        assert_eq!(left, [&Value::Byte(b":xmpme".to_vec())]);
     }
 
     #[test]
@@ -598,7 +600,7 @@ mod blocks {
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
-            exif.get::<alloc::string::String>(Tag::MAKE)
+            exif.get_tag::<alloc::string::String>(Tag::MAKE)
                 .unwrap()
                 .as_deref(),
             Some("one")
@@ -1010,8 +1012,11 @@ mod own_file {
     /// The bytes the file's strip points at.
     fn strip_of(data: &[u8]) -> Vec<u8> {
         let exif = read(data);
-        let at = exif.get::<u32>(Tag::STRIP_OFFSETS).unwrap().unwrap();
-        let len = exif.get::<u32>(Tag::STRIP_BYTE_COUNTS).unwrap().unwrap();
+        let at = exif.get_tag::<u32>(Tag::STRIP_OFFSETS).unwrap().unwrap();
+        let len = exif
+            .get_tag::<u32>(Tag::STRIP_BYTE_COUNTS)
+            .unwrap()
+            .unwrap();
         data[at as usize..(at + len) as usize].to_vec()
     }
 
@@ -1191,10 +1196,13 @@ mod own_file {
     fn metadata_read_from_the_file_is_written() {
         let target = tiff(&[7, 8, 9]);
         let mut exif = read(&target);
-        exif.set(Tag::ARTIST, "Jane").unwrap();
+        exif.set_tag(Tag::ARTIST, "Jane").unwrap();
         let out = ExifWriter::new().write(&exif, &target).unwrap();
         assert_eq!(
-            read(&out).get::<String>(Tag::ARTIST).unwrap().as_deref(),
+            read(&out)
+                .get_tag::<String>(Tag::ARTIST)
+                .unwrap()
+                .as_deref(),
             Some("Jane")
         );
         assert_eq!(strip_of(&out), [7, 8, 9]);
@@ -1203,12 +1211,12 @@ mod own_file {
     #[test]
     fn merged_metadata_lands_on_a_reencoded_tiff() {
         let mut source = read(&tiff(&[1, 2]));
-        source.set(Tag::MAKE, "Canon").unwrap();
-        source.set(Tag::ORIENTATION, 6u16).unwrap();
+        source.set_tag(Tag::MAKE, "Canon").unwrap();
+        source.set_tag(Tag::ORIENTATION, 6u16).unwrap();
         source
-            .set(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")
+            .set_tag(Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00")
             .unwrap();
-        source.set(Tag::GPS_LATITUDE_REF, "N").unwrap();
+        source.set_tag(Tag::GPS_LATITUDE_REF, "N").unwrap();
         source
             .insert(Entry::new(
                 Tag::MAKER_NOTE,
@@ -1225,14 +1233,14 @@ mod own_file {
 
         let back = read(&out);
         assert_eq!(
-            back.get::<String>(Tag::MAKE).unwrap().as_deref(),
+            back.get_tag::<String>(Tag::MAKE).unwrap().as_deref(),
             Some("Canon")
         );
-        assert_eq!(back.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+        assert_eq!(back.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
         assert!(back.entry(Tag::DATE_TIME_ORIGINAL).is_some());
         assert!(back.ifd(IfdKind::Gps).is_some());
         assert!(back.entry(Tag::MAKER_NOTE).is_none());
-        assert_eq!(back.get::<u32>(Tag::IMAGE_WIDTH).unwrap(), Some(3));
+        assert_eq!(back.get_tag::<u32>(Tag::IMAGE_WIDTH).unwrap(), Some(3));
         assert_eq!(strip_of(&out), [7, 8, 9]);
     }
 }

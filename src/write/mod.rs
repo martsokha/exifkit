@@ -29,16 +29,18 @@ use crate::tiff::ByteOrder;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MakerNotePolicy {
-    /// Keep the MakerNote at its original offset. If that is impossible, move
-    /// it and record the move in `OffsetSchema`.
+    /// Keep the MakerNote at its original offset.
+    ///
+    /// If that is impossible, move it and record the move in `OffsetSchema`.
     #[default]
     Anchor,
     /// Keep the MakerNote at its original offset, or fail.
     RequireAnchored,
-    /// Pack the MakerNote with everything else and record the move in
-    /// `OffsetSchema`. Gives the smallest output.
+    /// Pack the MakerNote with everything else, for the smallest output.
+    ///
+    /// The move is recorded in `OffsetSchema`.
     Move,
-    /// Leave the MakerNote out.
+    /// Leave the MakerNote out of the output, with the vendor data it holds.
     Drop,
 }
 
@@ -76,12 +78,11 @@ pub enum MakerNotePolicy {
 ///
 /// ```no_run
 /// # fn main() -> exifkit::Result<()> {
-/// use exifkit::{ExifReader, ExifWriter};
-/// use exifkit::tag::Tag;
+/// use exifkit::{ExifReader, ExifWriter, tag};
 ///
 /// let data = std::fs::read("photo.jpg")?;
 /// let (mut exif, _) = ExifReader::new().read(&data)?;
-/// exif.set(Tag::ARTIST, "Jane Doe")?;
+/// exif.set(tag::ARTIST, "Jane Doe")?;
 /// // A new file: overwriting the original in place could leave it broken
 /// // if the write fails (see `write_stream` for a safe replace).
 /// std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
@@ -98,8 +99,9 @@ pub struct ExifWriter<'a> {
 }
 
 impl<'a> ExifWriter<'a> {
-    /// A writer that keeps the model's byte order, anchors the MakerNote,
-    /// preserves unreferenced bytes, and has no source.
+    /// A writer that keeps the model's byte order and anchors the MakerNote.
+    ///
+    /// It preserves unreferenced bytes and has no source.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -126,21 +128,27 @@ impl<'a> ExifWriter<'a> {
         self
     }
 
-    /// Caps for reading a file's own Exif block, which
-    /// [`ExifWriter::write`] uses as the source:
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bounds it,
-    /// stored and decoded, as for [`ExifReader`](crate::ExifReader). Default:
-    /// [`Limits::DEFAULT`](crate::Limits::DEFAULT).
+    /// Caps for reading the file's own Exif block when writing into a file.
+    ///
+    /// [`ExifWriter::write`] uses that block as the source:
+    /// [`Limits::max_metadata`] bounds it, stored and decoded, as for
+    /// [`ExifReader`]. Default: [`Limits::DEFAULT`].
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    /// [`ExifReader`]: crate::ExifReader
+    /// [`Limits::DEFAULT`]: crate::Limits::DEFAULT
     #[must_use]
     pub const fn limits(mut self, limits: crate::Limits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Whether to keep the bytes of the old Exif block that the model does
-    /// not reference: data an earlier tool unlinked but left behind, stale
-    /// padding, and vendor data only the MakerNote's own offsets reach.
-    /// Default: `true`, so a rewrite is a minimal diff of the old block.
+    /// Whether to keep bytes of the old Exif block the model does not
+    /// reference.
+    ///
+    /// Those are data an earlier tool unlinked but left behind, stale padding,
+    /// and vendor data only the MakerNote's own offsets reach. Default: `true`,
+    /// so a rewrite is a minimal diff of the old block.
     ///
     /// Either way, the data of a reference removed from the model (an
     /// unextracted thumbnail, strips) is zeroed, and so are removed values.
@@ -152,10 +160,9 @@ impl<'a> ExifWriter<'a> {
     /// the MakerNote, and some raw formats may no longer decode. Drop the
     /// MakerNote ([`MakerNotePolicy::Drop`]) when redacting.
     ///
-    /// A model whose read ran out of its allocation budget
-    /// ([`Limit::Alloc`](crate::diagnostic::Limit::Alloc)) may not know what
-    /// it referenced when read, so what was removed since: it is written as
-    /// with `false`, so that removed data cannot stay.
+    /// A model whose read ran out of its allocation budget ([`Limit::Alloc`])
+    /// may not know what it referenced when read, so what was removed since: it
+    /// is written as with `false`, so that removed data cannot stay.
     ///
     /// ```
     /// use exifkit::{ExifWriter, MakerNotePolicy};
@@ -164,27 +171,31 @@ impl<'a> ExifWriter<'a> {
     ///     .preserve_unreferenced(false)
     ///     .maker_note(MakerNotePolicy::Drop);
     /// ```
+    ///
+    /// [`Limit::Alloc`]: crate::diagnostic::Limit::Alloc
     #[must_use]
     pub const fn preserve_unreferenced(mut self, preserve: bool) -> Self {
         self.preserve_unreferenced = preserve;
         self
     }
 
-    /// The block the model was read from, for [`ExifWriter::encode`]. With
-    /// it, image data the model only references by offset (strips, tiles, an
-    /// unextracted thumbnail) is kept at its original offsets and copied
-    /// over; without it, such references cannot be written. A reference
-    /// whose data runs past the end of the source is dropped; one without a
-    /// length is kept as stored. Writing into a file uses the file's own
-    /// block unless this is set. Default: none.
+    /// The block the model was read from, for [`ExifWriter::encode`].
+    ///
+    /// With it, image data the model only references by offset (strips, tiles,
+    /// an unextracted thumbnail) is kept at its original offsets and copied
+    /// over; without it, such references cannot be written. A reference whose
+    /// data runs past the end of the source is dropped; one without a length is
+    /// kept as stored. Writing into a file uses the file's own block unless
+    /// this is set. Default: none.
     #[must_use]
     pub const fn source(mut self, source: &'a [u8]) -> Self {
         self.source = Some(source);
         self
     }
 
-    /// Encodes `exif` as a bare Exif block: the TIFF structure, without the
-    /// `Exif\0\0` a JPEG puts before it.
+    /// Encodes `exif` as a bare Exif block: its TIFF structure alone.
+    ///
+    /// The block comes without the `Exif\0\0` a JPEG puts before it.
     ///
     /// Reading the result back gives an equal model, except for what cannot
     /// be written: entries of unknown type (their size is unknown) and
@@ -192,13 +203,17 @@ impl<'a> ExifWriter<'a> {
     ///
     /// # Errors
     ///
-    /// - [`Error::Unsupported`](crate::Error::Unsupported) if the model
-    ///   references image data by offset and no source is given.
-    /// - [`Error::Malformed`](crate::Error::Malformed) if offsets the model
-    ///   keeps point outside the source.
-    /// - [`Error::TooLarge`](crate::Error::TooLarge) above 4 GiB.
+    /// - [`Error::Unsupported`] if the model references image data by offset
+    ///   and no source is given.
+    /// - [`Error::Malformed`] if offsets the model keeps point outside the
+    ///   source.
+    /// - [`Error::TooLarge`] above 4 GiB.
     /// - With [`MakerNotePolicy::RequireAnchored`], if the MakerNote cannot
     ///   stay where it was.
+    ///
+    /// [`Error::Unsupported`]: crate::Error::Unsupported
+    /// [`Error::Malformed`]: crate::Error::Malformed
+    /// [`Error::TooLarge`]: crate::Error::TooLarge
     pub fn encode(&self, exif: &Exif) -> Result<Vec<u8>> {
         plan::Plan::new(exif, self)?.serialize(self.source)
     }

@@ -13,13 +13,13 @@ fn edited() -> Exif {
         (Tag::DATE_TIME_ORIGINAL, "2024:05:01 12:00:00"),
         (Tag::DATE_TIME, "2024:05:01 12:00:00"),
     ] {
-        exif.set(tag, text).unwrap();
+        exif.set_tag(tag, text).unwrap();
     }
-    exif.set(Tag::PIXEL_X_DIMENSION, 4000u32).unwrap();
-    exif.set(Tag::PIXEL_Y_DIMENSION, 3000u32).unwrap();
-    exif.set(Tag::SUBJECT_AREA, Value::Short(vec![2000, 1500]))
+    exif.set_tag(Tag::PIXEL_X_DIMENSION, 4000u32).unwrap();
+    exif.set_tag(Tag::PIXEL_Y_DIMENSION, 3000u32).unwrap();
+    exif.set_tag(Tag::SUBJECT_AREA, Value::Short(vec![2000, 1500]))
         .unwrap();
-    exif.set(Tag::IMAGE_WIDTH, 4000u32).unwrap();
+    exif.set_tag(Tag::IMAGE_WIDTH, 4000u32).unwrap();
     exif.set_thumbnail(Some(vec![0xFF, 0xD8, 0xFF, 0xD9]));
     exif
 }
@@ -29,7 +29,7 @@ fn now() -> DateTime {
 }
 
 fn text(exif: &Exif, tag: Tag) -> Option<String> {
-    exif.get::<String>(tag).unwrap()
+    exif.get_tag::<String>(tag).unwrap()
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn an_image_edit_drops_what_describes_the_old_pixels() {
     for tag in [Tag::MAKE, Tag::IMAGE_UNIQUE_ID, Tag::DATE_TIME_ORIGINAL] {
         assert!(exif.entry(tag).is_some(), "{tag}");
     }
-    assert_eq!(exif.get::<u32>(Tag::IMAGE_WIDTH), Ok(Some(4000)));
+    assert_eq!(exif.get_tag::<u32>(Tag::IMAGE_WIDTH), Ok(Some(4000)));
 }
 
 #[test]
@@ -80,10 +80,10 @@ fn an_image_edit_with_a_size_records_it() {
     let mut exif = edited();
     exif.prepare_for_image_edit(&ImageEdit::new(now()).size(1600, 1200))
         .unwrap();
-    assert_eq!(exif.get::<u32>(Tag::PIXEL_X_DIMENSION), Ok(Some(1600)));
-    assert_eq!(exif.get::<u32>(Tag::PIXEL_Y_DIMENSION), Ok(Some(1200)));
+    assert_eq!(exif.get_tag::<u32>(Tag::PIXEL_X_DIMENSION), Ok(Some(1600)));
+    assert_eq!(exif.get_tag::<u32>(Tag::PIXEL_Y_DIMENSION), Ok(Some(1200)));
     // How the pixels are stored is the encoder's to say.
-    assert_eq!(exif.get::<u32>(Tag::IMAGE_WIDTH), Ok(Some(4000)));
+    assert_eq!(exif.get_tag::<u32>(Tag::IMAGE_WIDTH), Ok(Some(4000)));
     assert!(exif.entry(Tag::SUBJECT_AREA).is_none());
 }
 
@@ -102,12 +102,13 @@ const KEPT_ON_FAILURE: [Tag; 7] = [
 /// recorded.
 fn recorded() -> Exif {
     let mut exif = edited();
-    exif.set(Tag::SUB_SEC_TIME, "67").unwrap();
-    exif.set(Tag::OFFSET_TIME, "+01:00").unwrap();
-    exif.set(Tag::METADATA_EDITING_SOFTWARE, "Tagger 0.9")
+    exif.set_tag(Tag::SUB_SEC_TIME, "67").unwrap();
+    exif.set_tag(Tag::OFFSET_TIME, "+01:00").unwrap();
+    exif.set_tag(Tag::METADATA_EDITING_SOFTWARE, "Tagger 0.9")
         .unwrap();
-    exif.set(Tag::IMAGE_EDITING_SOFTWARE, "Painter 2").unwrap();
-    exif.set(Tag::EXIF_VERSION, "0232").unwrap();
+    exif.set_tag(Tag::IMAGE_EDITING_SOFTWARE, "Painter 2")
+        .unwrap();
+    exif.set_tag(Tag::EXIF_VERSION, "0232").unwrap();
     exif
 }
 

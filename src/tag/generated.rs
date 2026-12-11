@@ -10,424 +10,1248 @@ use crate::tiff::Type;
 
 impl Tag {
     /// `Acceleration` (0x9404), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::ACCELERATION`].
+    ///
+    /// [`tag::ACCELERATION`]: crate::tag::ACCELERATION
     pub const ACCELERATION: Self = Self::new(Namespace::Main, 0x9404);
     /// `ApertureValue` (0x9202), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::APERTURE_VALUE`].
+    ///
+    /// [`tag::APERTURE_VALUE`]: crate::tag::APERTURE_VALUE
     pub const APERTURE_VALUE: Self = Self::new(Namespace::Main, 0x9202);
     /// `Artist` (0x013B), in IFD0.
+    ///
+    /// Its typed key is [`tag::ARTIST`].
+    ///
+    /// [`tag::ARTIST`]: crate::tag::ARTIST
     pub const ARTIST: Self = Self::new(Namespace::Main, 0x013B);
     /// `BitsPerSample` (0x0102), in IFD0.
+    ///
+    /// Its typed key is [`tag::BITS_PER_SAMPLE`].
+    ///
+    /// [`tag::BITS_PER_SAMPLE`]: crate::tag::BITS_PER_SAMPLE
     pub const BITS_PER_SAMPLE: Self = Self::new(Namespace::Main, 0x0102);
     /// `BodySerialNumber` (0xA431), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::BODY_SERIAL_NUMBER`].
+    ///
+    /// [`tag::BODY_SERIAL_NUMBER`]: crate::tag::BODY_SERIAL_NUMBER
     pub const BODY_SERIAL_NUMBER: Self = Self::new(Namespace::Main, 0xA431);
     /// `BrightnessValue` (0x9203), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::BRIGHTNESS_VALUE`].
+    ///
+    /// [`tag::BRIGHTNESS_VALUE`]: crate::tag::BRIGHTNESS_VALUE
     pub const BRIGHTNESS_VALUE: Self = Self::new(Namespace::Main, 0x9203);
     /// `CameraElevationAngle` (0x9405), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CAMERA_ELEVATION_ANGLE`].
+    ///
+    /// [`tag::CAMERA_ELEVATION_ANGLE`]: crate::tag::CAMERA_ELEVATION_ANGLE
     pub const CAMERA_ELEVATION_ANGLE: Self = Self::new(Namespace::Main, 0x9405);
     /// `CameraFirmware` (0xA439), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CAMERA_FIRMWARE`].
+    ///
+    /// [`tag::CAMERA_FIRMWARE`]: crate::tag::CAMERA_FIRMWARE
     pub const CAMERA_FIRMWARE: Self = Self::new(Namespace::Main, 0xA439);
     /// `CameraOwnerName` (0xA430), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CAMERA_OWNER_NAME`].
+    ///
+    /// [`tag::CAMERA_OWNER_NAME`]: crate::tag::CAMERA_OWNER_NAME
     pub const CAMERA_OWNER_NAME: Self = Self::new(Namespace::Main, 0xA430);
     /// `CellLength` (0x0109), in IFD0.
+    ///
+    /// Its typed key is [`tag::CELL_LENGTH`].
+    ///
+    /// [`tag::CELL_LENGTH`]: crate::tag::CELL_LENGTH
     pub const CELL_LENGTH: Self = Self::new(Namespace::Main, 0x0109);
     /// `CellWidth` (0x0108), in IFD0.
+    ///
+    /// Its typed key is [`tag::CELL_WIDTH`].
+    ///
+    /// [`tag::CELL_WIDTH`]: crate::tag::CELL_WIDTH
     pub const CELL_WIDTH: Self = Self::new(Namespace::Main, 0x0108);
     /// `CFAPattern` (0xA302), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CFA_PATTERN`].
+    ///
+    /// [`tag::CFA_PATTERN`]: crate::tag::CFA_PATTERN
     pub const CFA_PATTERN: Self = Self::new(Namespace::Main, 0xA302);
     /// `ChromaticAberrationCorrection` (0xA410), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CHROMATIC_ABERRATION_CORRECTION`].
+    ///
+    /// [`tag::CHROMATIC_ABERRATION_CORRECTION`]: crate::tag::CHROMATIC_ABERRATION_CORRECTION
     pub const CHROMATIC_ABERRATION_CORRECTION: Self = Self::new(Namespace::Main, 0xA410);
     /// `ColorMap` (0x0140), in IFD0.
+    ///
+    /// Its typed key is [`tag::COLOR_MAP`].
+    ///
+    /// [`tag::COLOR_MAP`]: crate::tag::COLOR_MAP
     pub const COLOR_MAP: Self = Self::new(Namespace::Main, 0x0140);
     /// `ColorSpace` (0xA001), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::COLOR_SPACE`].
+    ///
+    /// [`tag::COLOR_SPACE`]: crate::tag::COLOR_SPACE
     pub const COLOR_SPACE: Self = Self::new(Namespace::Main, 0xA001);
     /// `ComponentsConfiguration` (0x9101), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::COMPONENTS_CONFIGURATION`].
+    ///
+    /// [`tag::COMPONENTS_CONFIGURATION`]: crate::tag::COMPONENTS_CONFIGURATION
     pub const COMPONENTS_CONFIGURATION: Self = Self::new(Namespace::Main, 0x9101);
     /// `CompositeImage` (0xA460), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::COMPOSITE_IMAGE`].
+    ///
+    /// [`tag::COMPOSITE_IMAGE`]: crate::tag::COMPOSITE_IMAGE
     pub const COMPOSITE_IMAGE: Self = Self::new(Namespace::Main, 0xA460);
     /// `CompressedBitsPerPixel` (0x9102), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::COMPRESSED_BITS_PER_PIXEL`].
+    ///
+    /// [`tag::COMPRESSED_BITS_PER_PIXEL`]: crate::tag::COMPRESSED_BITS_PER_PIXEL
     pub const COMPRESSED_BITS_PER_PIXEL: Self = Self::new(Namespace::Main, 0x9102);
     /// `Compression` (0x0103), in IFD0.
+    ///
+    /// Its typed key is [`tag::COMPRESSION`].
+    ///
+    /// [`tag::COMPRESSION`]: crate::tag::COMPRESSION
     pub const COMPRESSION: Self = Self::new(Namespace::Main, 0x0103);
     /// `Contrast` (0xA408), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CONTRAST`].
+    ///
+    /// [`tag::CONTRAST`]: crate::tag::CONTRAST
     pub const CONTRAST: Self = Self::new(Namespace::Main, 0xA408);
     /// `Copyright` (0x8298), in IFD0.
+    ///
+    /// Its typed key is [`tag::COPYRIGHT`].
+    ///
+    /// [`tag::COPYRIGHT`]: crate::tag::COPYRIGHT
     pub const COPYRIGHT: Self = Self::new(Namespace::Main, 0x8298);
     /// `CustomRendered` (0xA401), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::CUSTOM_RENDERED`].
+    ///
+    /// [`tag::CUSTOM_RENDERED`]: crate::tag::CUSTOM_RENDERED
     pub const CUSTOM_RENDERED: Self = Self::new(Namespace::Main, 0xA401);
     /// `DateTime` (0x0132), in IFD0.
+    ///
+    /// Its typed key is [`tag::DATE_TIME`].
+    ///
+    /// [`tag::DATE_TIME`]: crate::tag::DATE_TIME
     pub const DATE_TIME: Self = Self::new(Namespace::Main, 0x0132);
     /// `DateTimeDigitized` (0x9004), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DATE_TIME_DIGITIZED`].
+    ///
+    /// [`tag::DATE_TIME_DIGITIZED`]: crate::tag::DATE_TIME_DIGITIZED
     pub const DATE_TIME_DIGITIZED: Self = Self::new(Namespace::Main, 0x9004);
     /// `DateTimeOriginal` (0x9003), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DATE_TIME_ORIGINAL`].
+    ///
+    /// [`tag::DATE_TIME_ORIGINAL`]: crate::tag::DATE_TIME_ORIGINAL
     pub const DATE_TIME_ORIGINAL: Self = Self::new(Namespace::Main, 0x9003);
     /// `DevelopmentType` (0xA40D), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DEVELOPMENT_TYPE`].
+    ///
+    /// [`tag::DEVELOPMENT_TYPE`]: crate::tag::DEVELOPMENT_TYPE
     pub const DEVELOPMENT_TYPE: Self = Self::new(Namespace::Main, 0xA40D);
     /// `DevelopmentTypeDescription` (0xA40E), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DEVELOPMENT_TYPE_DESCRIPTION`].
+    ///
+    /// [`tag::DEVELOPMENT_TYPE_DESCRIPTION`]: crate::tag::DEVELOPMENT_TYPE_DESCRIPTION
     pub const DEVELOPMENT_TYPE_DESCRIPTION: Self = Self::new(Namespace::Main, 0xA40E);
     /// `DeviceSettingDescription` (0xA40B), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DEVICE_SETTING_DESCRIPTION`].
+    ///
+    /// [`tag::DEVICE_SETTING_DESCRIPTION`]: crate::tag::DEVICE_SETTING_DESCRIPTION
     pub const DEVICE_SETTING_DESCRIPTION: Self = Self::new(Namespace::Main, 0xA40B);
     /// `DigitalZoomRatio` (0xA404), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DIGITAL_ZOOM_RATIO`].
+    ///
+    /// [`tag::DIGITAL_ZOOM_RATIO`]: crate::tag::DIGITAL_ZOOM_RATIO
     pub const DIGITAL_ZOOM_RATIO: Self = Self::new(Namespace::Main, 0xA404);
     /// `DistortionCorrection` (0xA40F), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::DISTORTION_CORRECTION`].
+    ///
+    /// [`tag::DISTORTION_CORRECTION`]: crate::tag::DISTORTION_CORRECTION
     pub const DISTORTION_CORRECTION: Self = Self::new(Namespace::Main, 0xA40F);
     /// `DocumentName` (0x010D), in IFD0.
+    ///
+    /// Its typed key is [`tag::DOCUMENT_NAME`].
+    ///
+    /// [`tag::DOCUMENT_NAME`]: crate::tag::DOCUMENT_NAME
     pub const DOCUMENT_NAME: Self = Self::new(Namespace::Main, 0x010D);
     /// `DotRange` (0x0150), in IFD0.
+    ///
+    /// Its typed key is [`tag::DOT_RANGE`].
+    ///
+    /// [`tag::DOT_RANGE`]: crate::tag::DOT_RANGE
     pub const DOT_RANGE: Self = Self::new(Namespace::Main, 0x0150);
     /// `ExifIFDPointer` (0x8769), in IFD0.
     pub const EXIF_IFD_POINTER: Self = Self::new(Namespace::Main, 0x8769);
     /// `ExifVersion` (0x9000), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXIF_VERSION`].
+    ///
+    /// [`tag::EXIF_VERSION`]: crate::tag::EXIF_VERSION
     pub const EXIF_VERSION: Self = Self::new(Namespace::Main, 0x9000);
     /// `ExposureBiasValue` (0x9204), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXPOSURE_BIAS_VALUE`].
+    ///
+    /// [`tag::EXPOSURE_BIAS_VALUE`]: crate::tag::EXPOSURE_BIAS_VALUE
     pub const EXPOSURE_BIAS_VALUE: Self = Self::new(Namespace::Main, 0x9204);
     /// `ExposureIndex` (0xA215), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXPOSURE_INDEX`].
+    ///
+    /// [`tag::EXPOSURE_INDEX`]: crate::tag::EXPOSURE_INDEX
     pub const EXPOSURE_INDEX: Self = Self::new(Namespace::Main, 0xA215);
     /// `ExposureMode` (0xA402), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXPOSURE_MODE`].
+    ///
+    /// [`tag::EXPOSURE_MODE`]: crate::tag::EXPOSURE_MODE
     pub const EXPOSURE_MODE: Self = Self::new(Namespace::Main, 0xA402);
     /// `ExposureProgram` (0x8822), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXPOSURE_PROGRAM`].
+    ///
+    /// [`tag::EXPOSURE_PROGRAM`]: crate::tag::EXPOSURE_PROGRAM
     pub const EXPOSURE_PROGRAM: Self = Self::new(Namespace::Main, 0x8822);
     /// `ExposureTime` (0x829A), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::EXPOSURE_TIME`].
+    ///
+    /// [`tag::EXPOSURE_TIME`]: crate::tag::EXPOSURE_TIME
     pub const EXPOSURE_TIME: Self = Self::new(Namespace::Main, 0x829A);
     /// `ExtraSamples` (0x0152), in IFD0.
+    ///
+    /// Its typed key is [`tag::EXTRA_SAMPLES`].
+    ///
+    /// [`tag::EXTRA_SAMPLES`]: crate::tag::EXTRA_SAMPLES
     pub const EXTRA_SAMPLES: Self = Self::new(Namespace::Main, 0x0152);
     /// `FileSource` (0xA300), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FILE_SOURCE`].
+    ///
+    /// [`tag::FILE_SOURCE`]: crate::tag::FILE_SOURCE
     pub const FILE_SOURCE: Self = Self::new(Namespace::Main, 0xA300);
     /// `FillOrder` (0x010A), in IFD0.
+    ///
+    /// Its typed key is [`tag::FILL_ORDER`].
+    ///
+    /// [`tag::FILL_ORDER`]: crate::tag::FILL_ORDER
     pub const FILL_ORDER: Self = Self::new(Namespace::Main, 0x010A);
     /// `Flash` (0x9209), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FLASH`].
+    ///
+    /// [`tag::FLASH`]: crate::tag::FLASH
     pub const FLASH: Self = Self::new(Namespace::Main, 0x9209);
     /// `FlashpixVersion` (0xA000), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FLASHPIX_VERSION`].
+    ///
+    /// [`tag::FLASHPIX_VERSION`]: crate::tag::FLASHPIX_VERSION
     pub const FLASHPIX_VERSION: Self = Self::new(Namespace::Main, 0xA000);
     /// `FlashEnergy` (0xA20B), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FLASH_ENERGY`].
+    ///
+    /// [`tag::FLASH_ENERGY`]: crate::tag::FLASH_ENERGY
     pub const FLASH_ENERGY: Self = Self::new(Namespace::Main, 0xA20B);
     /// `FocalLength` (0x920A), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FOCAL_LENGTH`].
+    ///
+    /// [`tag::FOCAL_LENGTH`]: crate::tag::FOCAL_LENGTH
     pub const FOCAL_LENGTH: Self = Self::new(Namespace::Main, 0x920A);
     /// `FocalLengthIn35mmFilm` (0xA405), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FOCAL_LENGTH_IN_35MM_FILM`].
+    ///
+    /// [`tag::FOCAL_LENGTH_IN_35MM_FILM`]: crate::tag::FOCAL_LENGTH_IN_35MM_FILM
     pub const FOCAL_LENGTH_IN_35MM_FILM: Self = Self::new(Namespace::Main, 0xA405);
     /// `FocalPlaneResolutionUnit` (0xA210), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FOCAL_PLANE_RESOLUTION_UNIT`].
+    ///
+    /// [`tag::FOCAL_PLANE_RESOLUTION_UNIT`]: crate::tag::FOCAL_PLANE_RESOLUTION_UNIT
     pub const FOCAL_PLANE_RESOLUTION_UNIT: Self = Self::new(Namespace::Main, 0xA210);
     /// `FocalPlaneXResolution` (0xA20E), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FOCAL_PLANE_X_RESOLUTION`].
+    ///
+    /// [`tag::FOCAL_PLANE_X_RESOLUTION`]: crate::tag::FOCAL_PLANE_X_RESOLUTION
     pub const FOCAL_PLANE_X_RESOLUTION: Self = Self::new(Namespace::Main, 0xA20E);
     /// `FocalPlaneYResolution` (0xA20F), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::FOCAL_PLANE_Y_RESOLUTION`].
+    ///
+    /// [`tag::FOCAL_PLANE_Y_RESOLUTION`]: crate::tag::FOCAL_PLANE_Y_RESOLUTION
     pub const FOCAL_PLANE_Y_RESOLUTION: Self = Self::new(Namespace::Main, 0xA20F);
     /// `FNumber` (0x829D), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::F_NUMBER`].
+    ///
+    /// [`tag::F_NUMBER`]: crate::tag::F_NUMBER
     pub const F_NUMBER: Self = Self::new(Namespace::Main, 0x829D);
     /// `GainControl` (0xA407), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::GAIN_CONTROL`].
+    ///
+    /// [`tag::GAIN_CONTROL`]: crate::tag::GAIN_CONTROL
     pub const GAIN_CONTROL: Self = Self::new(Namespace::Main, 0xA407);
     /// `Gamma` (0xA500), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::GAMMA`].
+    ///
+    /// [`tag::GAMMA`]: crate::tag::GAMMA
     pub const GAMMA: Self = Self::new(Namespace::Main, 0xA500);
     /// `GPSAltitude` (0x0006), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_ALTITUDE`].
+    ///
+    /// [`tag::GPS_ALTITUDE`]: crate::tag::GPS_ALTITUDE
     pub const GPS_ALTITUDE: Self = Self::new(Namespace::Gps, 0x0006);
     /// `GPSAltitudeRef` (0x0005), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_ALTITUDE_REF`].
+    ///
+    /// [`tag::GPS_ALTITUDE_REF`]: crate::tag::GPS_ALTITUDE_REF
     pub const GPS_ALTITUDE_REF: Self = Self::new(Namespace::Gps, 0x0005);
     /// `GPSAreaInformation` (0x001C), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_AREA_INFORMATION`].
+    ///
+    /// [`tag::GPS_AREA_INFORMATION`]: crate::tag::GPS_AREA_INFORMATION
     pub const GPS_AREA_INFORMATION: Self = Self::new(Namespace::Gps, 0x001C);
     /// `GPSDateStamp` (0x001D), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DATE_STAMP`].
+    ///
+    /// [`tag::GPS_DATE_STAMP`]: crate::tag::GPS_DATE_STAMP
     pub const GPS_DATE_STAMP: Self = Self::new(Namespace::Gps, 0x001D);
     /// `GPSDestBearing` (0x0018), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_BEARING`].
+    ///
+    /// [`tag::GPS_DEST_BEARING`]: crate::tag::GPS_DEST_BEARING
     pub const GPS_DEST_BEARING: Self = Self::new(Namespace::Gps, 0x0018);
     /// `GPSDestBearingRef` (0x0017), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_BEARING_REF`].
+    ///
+    /// [`tag::GPS_DEST_BEARING_REF`]: crate::tag::GPS_DEST_BEARING_REF
     pub const GPS_DEST_BEARING_REF: Self = Self::new(Namespace::Gps, 0x0017);
     /// `GPSDestDistance` (0x001A), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_DISTANCE`].
+    ///
+    /// [`tag::GPS_DEST_DISTANCE`]: crate::tag::GPS_DEST_DISTANCE
     pub const GPS_DEST_DISTANCE: Self = Self::new(Namespace::Gps, 0x001A);
     /// `GPSDestDistanceRef` (0x0019), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_DISTANCE_REF`].
+    ///
+    /// [`tag::GPS_DEST_DISTANCE_REF`]: crate::tag::GPS_DEST_DISTANCE_REF
     pub const GPS_DEST_DISTANCE_REF: Self = Self::new(Namespace::Gps, 0x0019);
     /// `GPSDestLatitude` (0x0014), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_LATITUDE`].
+    ///
+    /// [`tag::GPS_DEST_LATITUDE`]: crate::tag::GPS_DEST_LATITUDE
     pub const GPS_DEST_LATITUDE: Self = Self::new(Namespace::Gps, 0x0014);
     /// `GPSDestLatitudeRef` (0x0013), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_LATITUDE_REF`].
+    ///
+    /// [`tag::GPS_DEST_LATITUDE_REF`]: crate::tag::GPS_DEST_LATITUDE_REF
     pub const GPS_DEST_LATITUDE_REF: Self = Self::new(Namespace::Gps, 0x0013);
     /// `GPSDestLongitude` (0x0016), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_LONGITUDE`].
+    ///
+    /// [`tag::GPS_DEST_LONGITUDE`]: crate::tag::GPS_DEST_LONGITUDE
     pub const GPS_DEST_LONGITUDE: Self = Self::new(Namespace::Gps, 0x0016);
     /// `GPSDestLongitudeRef` (0x0015), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DEST_LONGITUDE_REF`].
+    ///
+    /// [`tag::GPS_DEST_LONGITUDE_REF`]: crate::tag::GPS_DEST_LONGITUDE_REF
     pub const GPS_DEST_LONGITUDE_REF: Self = Self::new(Namespace::Gps, 0x0015);
     /// `GPSDifferential` (0x001E), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DIFFERENTIAL`].
+    ///
+    /// [`tag::GPS_DIFFERENTIAL`]: crate::tag::GPS_DIFFERENTIAL
     pub const GPS_DIFFERENTIAL: Self = Self::new(Namespace::Gps, 0x001E);
     /// `GPSDOP` (0x000B), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_DOP`].
+    ///
+    /// [`tag::GPS_DOP`]: crate::tag::GPS_DOP
     pub const GPS_DOP: Self = Self::new(Namespace::Gps, 0x000B);
     /// `GPSHPositioningError` (0x001F), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_H_POSITIONING_ERROR`].
+    ///
+    /// [`tag::GPS_H_POSITIONING_ERROR`]: crate::tag::GPS_H_POSITIONING_ERROR
     pub const GPS_H_POSITIONING_ERROR: Self = Self::new(Namespace::Gps, 0x001F);
     /// `GPSImgDirection` (0x0011), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_IMG_DIRECTION`].
+    ///
+    /// [`tag::GPS_IMG_DIRECTION`]: crate::tag::GPS_IMG_DIRECTION
     pub const GPS_IMG_DIRECTION: Self = Self::new(Namespace::Gps, 0x0011);
     /// `GPSImgDirectionRef` (0x0010), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_IMG_DIRECTION_REF`].
+    ///
+    /// [`tag::GPS_IMG_DIRECTION_REF`]: crate::tag::GPS_IMG_DIRECTION_REF
     pub const GPS_IMG_DIRECTION_REF: Self = Self::new(Namespace::Gps, 0x0010);
     /// `GPSInfoIFDPointer` (0x8825), in IFD0.
     pub const GPS_INFO_IFD_POINTER: Self = Self::new(Namespace::Main, 0x8825);
     /// `GPSLatitude` (0x0002), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_LATITUDE`].
+    ///
+    /// [`tag::GPS_LATITUDE`]: crate::tag::GPS_LATITUDE
     pub const GPS_LATITUDE: Self = Self::new(Namespace::Gps, 0x0002);
     /// `GPSLatitudeRef` (0x0001), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_LATITUDE_REF`].
+    ///
+    /// [`tag::GPS_LATITUDE_REF`]: crate::tag::GPS_LATITUDE_REF
     pub const GPS_LATITUDE_REF: Self = Self::new(Namespace::Gps, 0x0001);
     /// `GPSLongitude` (0x0004), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_LONGITUDE`].
+    ///
+    /// [`tag::GPS_LONGITUDE`]: crate::tag::GPS_LONGITUDE
     pub const GPS_LONGITUDE: Self = Self::new(Namespace::Gps, 0x0004);
     /// `GPSLongitudeRef` (0x0003), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_LONGITUDE_REF`].
+    ///
+    /// [`tag::GPS_LONGITUDE_REF`]: crate::tag::GPS_LONGITUDE_REF
     pub const GPS_LONGITUDE_REF: Self = Self::new(Namespace::Gps, 0x0003);
     /// `GPSMapDatum` (0x0012), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_MAP_DATUM`].
+    ///
+    /// [`tag::GPS_MAP_DATUM`]: crate::tag::GPS_MAP_DATUM
     pub const GPS_MAP_DATUM: Self = Self::new(Namespace::Gps, 0x0012);
     /// `GPSMeasureMode` (0x000A), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_MEASURE_MODE`].
+    ///
+    /// [`tag::GPS_MEASURE_MODE`]: crate::tag::GPS_MEASURE_MODE
     pub const GPS_MEASURE_MODE: Self = Self::new(Namespace::Gps, 0x000A);
     /// `GPSProcessingMethod` (0x001B), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_PROCESSING_METHOD`].
+    ///
+    /// [`tag::GPS_PROCESSING_METHOD`]: crate::tag::GPS_PROCESSING_METHOD
     pub const GPS_PROCESSING_METHOD: Self = Self::new(Namespace::Gps, 0x001B);
     /// `GPSSatellites` (0x0008), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_SATELLITES`].
+    ///
+    /// [`tag::GPS_SATELLITES`]: crate::tag::GPS_SATELLITES
     pub const GPS_SATELLITES: Self = Self::new(Namespace::Gps, 0x0008);
     /// `GPSSpeed` (0x000D), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_SPEED`].
+    ///
+    /// [`tag::GPS_SPEED`]: crate::tag::GPS_SPEED
     pub const GPS_SPEED: Self = Self::new(Namespace::Gps, 0x000D);
     /// `GPSSpeedRef` (0x000C), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_SPEED_REF`].
+    ///
+    /// [`tag::GPS_SPEED_REF`]: crate::tag::GPS_SPEED_REF
     pub const GPS_SPEED_REF: Self = Self::new(Namespace::Gps, 0x000C);
     /// `GPSStatus` (0x0009), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_STATUS`].
+    ///
+    /// [`tag::GPS_STATUS`]: crate::tag::GPS_STATUS
     pub const GPS_STATUS: Self = Self::new(Namespace::Gps, 0x0009);
     /// `GPSTimeStamp` (0x0007), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_TIME_STAMP`].
+    ///
+    /// [`tag::GPS_TIME_STAMP`]: crate::tag::GPS_TIME_STAMP
     pub const GPS_TIME_STAMP: Self = Self::new(Namespace::Gps, 0x0007);
     /// `GPSTrack` (0x000F), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_TRACK`].
+    ///
+    /// [`tag::GPS_TRACK`]: crate::tag::GPS_TRACK
     pub const GPS_TRACK: Self = Self::new(Namespace::Gps, 0x000F);
     /// `GPSTrackRef` (0x000E), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_TRACK_REF`].
+    ///
+    /// [`tag::GPS_TRACK_REF`]: crate::tag::GPS_TRACK_REF
     pub const GPS_TRACK_REF: Self = Self::new(Namespace::Gps, 0x000E);
     /// `GPSVersionID` (0x0000), in the GPS IFD.
+    ///
+    /// Its typed key is [`tag::GPS_VERSION_ID`].
+    ///
+    /// [`tag::GPS_VERSION_ID`]: crate::tag::GPS_VERSION_ID
     pub const GPS_VERSION_ID: Self = Self::new(Namespace::Gps, 0x0000);
     /// `GrayResponseCurve` (0x0123), in IFD0.
+    ///
+    /// Its typed key is [`tag::GRAY_RESPONSE_CURVE`].
+    ///
+    /// [`tag::GRAY_RESPONSE_CURVE`]: crate::tag::GRAY_RESPONSE_CURVE
     pub const GRAY_RESPONSE_CURVE: Self = Self::new(Namespace::Main, 0x0123);
     /// `GrayResponseUnit` (0x0122), in IFD0.
+    ///
+    /// Its typed key is [`tag::GRAY_RESPONSE_UNIT`].
+    ///
+    /// [`tag::GRAY_RESPONSE_UNIT`]: crate::tag::GRAY_RESPONSE_UNIT
     pub const GRAY_RESPONSE_UNIT: Self = Self::new(Namespace::Main, 0x0122);
     /// `HalftoneHints` (0x0141), in IFD0.
+    ///
+    /// Its typed key is [`tag::HALFTONE_HINTS`].
+    ///
+    /// [`tag::HALFTONE_HINTS`]: crate::tag::HALFTONE_HINTS
     pub const HALFTONE_HINTS: Self = Self::new(Namespace::Main, 0x0141);
     /// `HostComputer` (0x013C), in IFD0.
+    ///
+    /// Its typed key is [`tag::HOST_COMPUTER`].
+    ///
+    /// [`tag::HOST_COMPUTER`]: crate::tag::HOST_COMPUTER
     pub const HOST_COMPUTER: Self = Self::new(Namespace::Main, 0x013C);
     /// `Humidity` (0x9401), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::HUMIDITY`].
+    ///
+    /// [`tag::HUMIDITY`]: crate::tag::HUMIDITY
     pub const HUMIDITY: Self = Self::new(Namespace::Main, 0x9401);
     /// `ImageDescription` (0x010E), in IFD0.
+    ///
+    /// Its typed key is [`tag::IMAGE_DESCRIPTION`].
+    ///
+    /// [`tag::IMAGE_DESCRIPTION`]: crate::tag::IMAGE_DESCRIPTION
     pub const IMAGE_DESCRIPTION: Self = Self::new(Namespace::Main, 0x010E);
     /// `ImageEditingSoftware` (0xA43B), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::IMAGE_EDITING_SOFTWARE`].
+    ///
+    /// [`tag::IMAGE_EDITING_SOFTWARE`]: crate::tag::IMAGE_EDITING_SOFTWARE
     pub const IMAGE_EDITING_SOFTWARE: Self = Self::new(Namespace::Main, 0xA43B);
     /// `ImageEditor` (0xA438), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::IMAGE_EDITOR`].
+    ///
+    /// [`tag::IMAGE_EDITOR`]: crate::tag::IMAGE_EDITOR
     pub const IMAGE_EDITOR: Self = Self::new(Namespace::Main, 0xA438);
     /// `ImageLength` (0x0101), in IFD0.
+    ///
+    /// Its typed key is [`tag::IMAGE_LENGTH`].
+    ///
+    /// [`tag::IMAGE_LENGTH`]: crate::tag::IMAGE_LENGTH
     pub const IMAGE_LENGTH: Self = Self::new(Namespace::Main, 0x0101);
     /// `ImageTitle` (0xA436), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::IMAGE_TITLE`].
+    ///
+    /// [`tag::IMAGE_TITLE`]: crate::tag::IMAGE_TITLE
     pub const IMAGE_TITLE: Self = Self::new(Namespace::Main, 0xA436);
     /// `ImageUniqueID` (0xA420), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::IMAGE_UNIQUE_ID`].
+    ///
+    /// [`tag::IMAGE_UNIQUE_ID`]: crate::tag::IMAGE_UNIQUE_ID
     pub const IMAGE_UNIQUE_ID: Self = Self::new(Namespace::Main, 0xA420);
     /// `ImageWidth` (0x0100), in IFD0.
+    ///
+    /// Its typed key is [`tag::IMAGE_WIDTH`].
+    ///
+    /// [`tag::IMAGE_WIDTH`]: crate::tag::IMAGE_WIDTH
     pub const IMAGE_WIDTH: Self = Self::new(Namespace::Main, 0x0100);
     /// `InkNames` (0x014D), in IFD0.
+    ///
+    /// Its typed key is [`tag::INK_NAMES`].
+    ///
+    /// [`tag::INK_NAMES`]: crate::tag::INK_NAMES
     pub const INK_NAMES: Self = Self::new(Namespace::Main, 0x014D);
     /// `InkSet` (0x014C), in IFD0.
+    ///
+    /// Its typed key is [`tag::INK_SET`].
+    ///
+    /// [`tag::INK_SET`]: crate::tag::INK_SET
     pub const INK_SET: Self = Self::new(Namespace::Main, 0x014C);
     /// `InteroperabilityIFDPointer` (0xA005), in the Exif IFD.
     pub const INTEROPERABILITY_IFD_POINTER: Self = Self::new(Namespace::Main, 0xA005);
     /// `InteroperabilityIndex` (0x0001), in the Interoperability IFD.
+    ///
+    /// Its typed key is [`tag::INTEROPERABILITY_INDEX`].
+    ///
+    /// [`tag::INTEROPERABILITY_INDEX`]: crate::tag::INTEROPERABILITY_INDEX
     pub const INTEROPERABILITY_INDEX: Self = Self::new(Namespace::Interop, 0x0001);
     /// `InteroperabilityVersion` (0x0002), in the Interoperability IFD.
+    ///
+    /// Its typed key is [`tag::INTEROPERABILITY_VERSION`].
+    ///
+    /// [`tag::INTEROPERABILITY_VERSION`]: crate::tag::INTEROPERABILITY_VERSION
     pub const INTEROPERABILITY_VERSION: Self = Self::new(Namespace::Interop, 0x0002);
     /// `InterColorProfile` (0x8773), in IFD0.
+    ///
+    /// Its typed key is [`tag::INTER_COLOR_PROFILE`].
+    ///
+    /// [`tag::INTER_COLOR_PROFILE`]: crate::tag::INTER_COLOR_PROFILE
     pub const INTER_COLOR_PROFILE: Self = Self::new(Namespace::Main, 0x8773);
     /// `IPTCNAA` (0x83BB), in IFD0.
+    ///
+    /// Its typed key is [`tag::IPTC_NAA`].
+    ///
+    /// [`tag::IPTC_NAA`]: crate::tag::IPTC_NAA
     pub const IPTC_NAA: Self = Self::new(Namespace::Main, 0x83BB);
     /// `ISOSpeed` (0x8833), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::ISO_SPEED`].
+    ///
+    /// [`tag::ISO_SPEED`]: crate::tag::ISO_SPEED
     pub const ISO_SPEED: Self = Self::new(Namespace::Main, 0x8833);
     /// `ISOSpeedLatitudeyyy` (0x8834), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::ISO_SPEED_LATITUDE_YYY`].
+    ///
+    /// [`tag::ISO_SPEED_LATITUDE_YYY`]: crate::tag::ISO_SPEED_LATITUDE_YYY
     pub const ISO_SPEED_LATITUDE_YYY: Self = Self::new(Namespace::Main, 0x8834);
     /// `ISOSpeedLatitudezzz` (0x8835), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::ISO_SPEED_LATITUDE_ZZZ`].
+    ///
+    /// [`tag::ISO_SPEED_LATITUDE_ZZZ`]: crate::tag::ISO_SPEED_LATITUDE_ZZZ
     pub const ISO_SPEED_LATITUDE_ZZZ: Self = Self::new(Namespace::Main, 0x8835);
     /// `JPEGInterchangeFormat` (0x0201), in IFD1.
+    ///
+    /// Its typed key is [`tag::JPEG_INTERCHANGE_FORMAT`].
+    ///
+    /// [`tag::JPEG_INTERCHANGE_FORMAT`]: crate::tag::JPEG_INTERCHANGE_FORMAT
     pub const JPEG_INTERCHANGE_FORMAT: Self = Self::new(Namespace::Main, 0x0201);
     /// `JPEGInterchangeFormatLength` (0x0202), in IFD1.
+    ///
+    /// Its typed key is [`tag::JPEG_INTERCHANGE_FORMAT_LENGTH`].
+    ///
+    /// [`tag::JPEG_INTERCHANGE_FORMAT_LENGTH`]: crate::tag::JPEG_INTERCHANGE_FORMAT_LENGTH
     pub const JPEG_INTERCHANGE_FORMAT_LENGTH: Self = Self::new(Namespace::Main, 0x0202);
     /// `JPEGTables` (0x015B), in IFD0.
+    ///
+    /// Its typed key is [`tag::JPEG_TABLES`].
+    ///
+    /// [`tag::JPEG_TABLES`]: crate::tag::JPEG_TABLES
     pub const JPEG_TABLES: Self = Self::new(Namespace::Main, 0x015B);
     /// `LearningOptOutIn` (0x9287), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LEARNING_OPT_OUT_IN`].
+    ///
+    /// [`tag::LEARNING_OPT_OUT_IN`]: crate::tag::LEARNING_OPT_OUT_IN
     pub const LEARNING_OPT_OUT_IN: Self = Self::new(Namespace::Main, 0x9287);
     /// `LensMake` (0xA433), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LENS_MAKE`].
+    ///
+    /// [`tag::LENS_MAKE`]: crate::tag::LENS_MAKE
     pub const LENS_MAKE: Self = Self::new(Namespace::Main, 0xA433);
     /// `LensModel` (0xA434), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LENS_MODEL`].
+    ///
+    /// [`tag::LENS_MODEL`]: crate::tag::LENS_MODEL
     pub const LENS_MODEL: Self = Self::new(Namespace::Main, 0xA434);
     /// `LensSerialNumber` (0xA435), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LENS_SERIAL_NUMBER`].
+    ///
+    /// [`tag::LENS_SERIAL_NUMBER`]: crate::tag::LENS_SERIAL_NUMBER
     pub const LENS_SERIAL_NUMBER: Self = Self::new(Namespace::Main, 0xA435);
     /// `LensSpecification` (0xA432), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LENS_SPECIFICATION`].
+    ///
+    /// [`tag::LENS_SPECIFICATION`]: crate::tag::LENS_SPECIFICATION
     pub const LENS_SPECIFICATION: Self = Self::new(Namespace::Main, 0xA432);
     /// `LightSource` (0x9208), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::LIGHT_SOURCE`].
+    ///
+    /// [`tag::LIGHT_SOURCE`]: crate::tag::LIGHT_SOURCE
     pub const LIGHT_SOURCE: Self = Self::new(Namespace::Main, 0x9208);
     /// `Make` (0x010F), in IFD0.
+    ///
+    /// Its typed key is [`tag::MAKE`].
+    ///
+    /// [`tag::MAKE`]: crate::tag::MAKE
     pub const MAKE: Self = Self::new(Namespace::Main, 0x010F);
     /// `MakerNote` (0x927C), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::MAKER_NOTE`].
+    ///
+    /// [`tag::MAKER_NOTE`]: crate::tag::MAKER_NOTE
     pub const MAKER_NOTE: Self = Self::new(Namespace::Main, 0x927C);
     /// `MaxApertureValue` (0x9205), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::MAX_APERTURE_VALUE`].
+    ///
+    /// [`tag::MAX_APERTURE_VALUE`]: crate::tag::MAX_APERTURE_VALUE
     pub const MAX_APERTURE_VALUE: Self = Self::new(Namespace::Main, 0x9205);
     /// `MaxSampleValue` (0x0119), in IFD0.
+    ///
+    /// Its typed key is [`tag::MAX_SAMPLE_VALUE`].
+    ///
+    /// [`tag::MAX_SAMPLE_VALUE`]: crate::tag::MAX_SAMPLE_VALUE
     pub const MAX_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0119);
     /// `MetadataEditingSoftware` (0xA43C), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::METADATA_EDITING_SOFTWARE`].
+    ///
+    /// [`tag::METADATA_EDITING_SOFTWARE`]: crate::tag::METADATA_EDITING_SOFTWARE
     pub const METADATA_EDITING_SOFTWARE: Self = Self::new(Namespace::Main, 0xA43C);
     /// `MeteringMode` (0x9207), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::METERING_MODE`].
+    ///
+    /// [`tag::METERING_MODE`]: crate::tag::METERING_MODE
     pub const METERING_MODE: Self = Self::new(Namespace::Main, 0x9207);
     /// `MinSampleValue` (0x0118), in IFD0.
+    ///
+    /// Its typed key is [`tag::MIN_SAMPLE_VALUE`].
+    ///
+    /// [`tag::MIN_SAMPLE_VALUE`]: crate::tag::MIN_SAMPLE_VALUE
     pub const MIN_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0118);
     /// `Model` (0x0110), in IFD0.
+    ///
+    /// Its typed key is [`tag::MODEL`].
+    ///
+    /// [`tag::MODEL`]: crate::tag::MODEL
     pub const MODEL: Self = Self::new(Namespace::Main, 0x0110);
     /// `NewSubfileType` (0x00FE), in IFD0.
+    ///
+    /// Its typed key is [`tag::NEW_SUBFILE_TYPE`].
+    ///
+    /// [`tag::NEW_SUBFILE_TYPE`]: crate::tag::NEW_SUBFILE_TYPE
     pub const NEW_SUBFILE_TYPE: Self = Self::new(Namespace::Main, 0x00FE);
     /// `NoiseReduction` (0xA412), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::NOISE_REDUCTION`].
+    ///
+    /// [`tag::NOISE_REDUCTION`]: crate::tag::NOISE_REDUCTION
     pub const NOISE_REDUCTION: Self = Self::new(Namespace::Main, 0xA412);
     /// `NumberOfInks` (0x014E), in IFD0.
+    ///
+    /// Its typed key is [`tag::NUMBER_OF_INKS`].
+    ///
+    /// [`tag::NUMBER_OF_INKS`]: crate::tag::NUMBER_OF_INKS
     pub const NUMBER_OF_INKS: Self = Self::new(Namespace::Main, 0x014E);
     /// `OECF` (0x8828), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::OECF`].
+    ///
+    /// [`tag::OECF`]: crate::tag::OECF
     pub const OECF: Self = Self::new(Namespace::Main, 0x8828);
     /// `OffsetSchema` (0xEA1D), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::OFFSET_SCHEMA`].
+    ///
+    /// [`tag::OFFSET_SCHEMA`]: crate::tag::OFFSET_SCHEMA
     pub const OFFSET_SCHEMA: Self = Self::new(Namespace::Main, 0xEA1D);
     /// `OffsetTime` (0x9010), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::OFFSET_TIME`].
+    ///
+    /// [`tag::OFFSET_TIME`]: crate::tag::OFFSET_TIME
     pub const OFFSET_TIME: Self = Self::new(Namespace::Main, 0x9010);
     /// `OffsetTimeDigitized` (0x9012), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::OFFSET_TIME_DIGITIZED`].
+    ///
+    /// [`tag::OFFSET_TIME_DIGITIZED`]: crate::tag::OFFSET_TIME_DIGITIZED
     pub const OFFSET_TIME_DIGITIZED: Self = Self::new(Namespace::Main, 0x9012);
     /// `OffsetTimeOriginal` (0x9011), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::OFFSET_TIME_ORIGINAL`].
+    ///
+    /// [`tag::OFFSET_TIME_ORIGINAL`]: crate::tag::OFFSET_TIME_ORIGINAL
     pub const OFFSET_TIME_ORIGINAL: Self = Self::new(Namespace::Main, 0x9011);
     /// `Orientation` (0x0112), in IFD0.
+    ///
+    /// Its typed key is [`tag::ORIENTATION`].
+    ///
+    /// [`tag::ORIENTATION`]: crate::tag::ORIENTATION
     pub const ORIENTATION: Self = Self::new(Namespace::Main, 0x0112);
     /// `Padding` (0xEA1C), in IFD0.
+    ///
+    /// Its typed key is [`tag::PADDING`].
+    ///
+    /// [`tag::PADDING`]: crate::tag::PADDING
     pub const PADDING: Self = Self::new(Namespace::Main, 0xEA1C);
     /// `Photographer` (0xA437), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::PHOTOGRAPHER`].
+    ///
+    /// [`tag::PHOTOGRAPHER`]: crate::tag::PHOTOGRAPHER
     pub const PHOTOGRAPHER: Self = Self::new(Namespace::Main, 0xA437);
     /// `PhotographicSensitivity` (0x8827), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::PHOTOGRAPHIC_SENSITIVITY`].
+    ///
+    /// [`tag::PHOTOGRAPHIC_SENSITIVITY`]: crate::tag::PHOTOGRAPHIC_SENSITIVITY
     pub const PHOTOGRAPHIC_SENSITIVITY: Self = Self::new(Namespace::Main, 0x8827);
     /// `PhotometricInterpretation` (0x0106), in IFD0.
+    ///
+    /// Its typed key is [`tag::PHOTOMETRIC_INTERPRETATION`].
+    ///
+    /// [`tag::PHOTOMETRIC_INTERPRETATION`]: crate::tag::PHOTOMETRIC_INTERPRETATION
     pub const PHOTOMETRIC_INTERPRETATION: Self = Self::new(Namespace::Main, 0x0106);
     /// `Photoshop` (0x8649), in IFD0.
+    ///
+    /// Its typed key is [`tag::PHOTOSHOP`].
+    ///
+    /// [`tag::PHOTOSHOP`]: crate::tag::PHOTOSHOP
     pub const PHOTOSHOP: Self = Self::new(Namespace::Main, 0x8649);
     /// `PixelXDimension` (0xA002), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::PIXEL_X_DIMENSION`].
+    ///
+    /// [`tag::PIXEL_X_DIMENSION`]: crate::tag::PIXEL_X_DIMENSION
     pub const PIXEL_X_DIMENSION: Self = Self::new(Namespace::Main, 0xA002);
     /// `PixelYDimension` (0xA003), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::PIXEL_Y_DIMENSION`].
+    ///
+    /// [`tag::PIXEL_Y_DIMENSION`]: crate::tag::PIXEL_Y_DIMENSION
     pub const PIXEL_Y_DIMENSION: Self = Self::new(Namespace::Main, 0xA003);
     /// `PlanarConfiguration` (0x011C), in IFD0.
+    ///
+    /// Its typed key is [`tag::PLANAR_CONFIGURATION`].
+    ///
+    /// [`tag::PLANAR_CONFIGURATION`]: crate::tag::PLANAR_CONFIGURATION
     pub const PLANAR_CONFIGURATION: Self = Self::new(Namespace::Main, 0x011C);
     /// `Predictor` (0x013D), in IFD0.
+    ///
+    /// Its typed key is [`tag::PREDICTOR`].
+    ///
+    /// [`tag::PREDICTOR`]: crate::tag::PREDICTOR
     pub const PREDICTOR: Self = Self::new(Namespace::Main, 0x013D);
     /// `Pressure` (0x9402), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::PRESSURE`].
+    ///
+    /// [`tag::PRESSURE`]: crate::tag::PRESSURE
     pub const PRESSURE: Self = Self::new(Namespace::Main, 0x9402);
     /// `PrimaryChromaticities` (0x013F), in IFD0.
+    ///
+    /// Its typed key is [`tag::PRIMARY_CHROMATICITIES`].
+    ///
+    /// [`tag::PRIMARY_CHROMATICITIES`]: crate::tag::PRIMARY_CHROMATICITIES
     pub const PRIMARY_CHROMATICITIES: Self = Self::new(Namespace::Main, 0x013F);
     /// `Rating` (0x4746), in IFD0.
+    ///
+    /// Its typed key is [`tag::RATING`].
+    ///
+    /// [`tag::RATING`]: crate::tag::RATING
     pub const RATING: Self = Self::new(Namespace::Main, 0x4746);
     /// `RatingPercent` (0x4749), in IFD0.
+    ///
+    /// Its typed key is [`tag::RATING_PERCENT`].
+    ///
+    /// [`tag::RATING_PERCENT`]: crate::tag::RATING_PERCENT
     pub const RATING_PERCENT: Self = Self::new(Namespace::Main, 0x4749);
     /// `RAWDevelopingSoftware` (0xA43A), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::RAW_DEVELOPING_SOFTWARE`].
+    ///
+    /// [`tag::RAW_DEVELOPING_SOFTWARE`]: crate::tag::RAW_DEVELOPING_SOFTWARE
     pub const RAW_DEVELOPING_SOFTWARE: Self = Self::new(Namespace::Main, 0xA43A);
     /// `RecommendedExposureIndex` (0x8832), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::RECOMMENDED_EXPOSURE_INDEX`].
+    ///
+    /// [`tag::RECOMMENDED_EXPOSURE_INDEX`]: crate::tag::RECOMMENDED_EXPOSURE_INDEX
     pub const RECOMMENDED_EXPOSURE_INDEX: Self = Self::new(Namespace::Main, 0x8832);
     /// `ReferenceBlackWhite` (0x0214), in IFD0.
+    ///
+    /// Its typed key is [`tag::REFERENCE_BLACK_WHITE`].
+    ///
+    /// [`tag::REFERENCE_BLACK_WHITE`]: crate::tag::REFERENCE_BLACK_WHITE
     pub const REFERENCE_BLACK_WHITE: Self = Self::new(Namespace::Main, 0x0214);
     /// `RelatedImageFileFormat` (0x1000), in the Interoperability IFD.
+    ///
+    /// Its typed key is [`tag::RELATED_IMAGE_FILE_FORMAT`].
+    ///
+    /// [`tag::RELATED_IMAGE_FILE_FORMAT`]: crate::tag::RELATED_IMAGE_FILE_FORMAT
     pub const RELATED_IMAGE_FILE_FORMAT: Self = Self::new(Namespace::Interop, 0x1000);
     /// `RelatedImageLength` (0x1002), in the Interoperability IFD.
+    ///
+    /// Its typed key is [`tag::RELATED_IMAGE_LENGTH`].
+    ///
+    /// [`tag::RELATED_IMAGE_LENGTH`]: crate::tag::RELATED_IMAGE_LENGTH
     pub const RELATED_IMAGE_LENGTH: Self = Self::new(Namespace::Interop, 0x1002);
     /// `RelatedImageWidth` (0x1001), in the Interoperability IFD.
+    ///
+    /// Its typed key is [`tag::RELATED_IMAGE_WIDTH`].
+    ///
+    /// [`tag::RELATED_IMAGE_WIDTH`]: crate::tag::RELATED_IMAGE_WIDTH
     pub const RELATED_IMAGE_WIDTH: Self = Self::new(Namespace::Interop, 0x1001);
     /// `RelatedSoundFile` (0xA004), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::RELATED_SOUND_FILE`].
+    ///
+    /// [`tag::RELATED_SOUND_FILE`]: crate::tag::RELATED_SOUND_FILE
     pub const RELATED_SOUND_FILE: Self = Self::new(Namespace::Main, 0xA004);
     /// `ResolutionUnit` (0x0128), in IFD0.
+    ///
+    /// Its typed key is [`tag::RESOLUTION_UNIT`].
+    ///
+    /// [`tag::RESOLUTION_UNIT`]: crate::tag::RESOLUTION_UNIT
     pub const RESOLUTION_UNIT: Self = Self::new(Namespace::Main, 0x0128);
     /// `RowsPerStrip` (0x0116), in IFD0.
+    ///
+    /// Its typed key is [`tag::ROWS_PER_STRIP`].
+    ///
+    /// [`tag::ROWS_PER_STRIP`]: crate::tag::ROWS_PER_STRIP
     pub const ROWS_PER_STRIP: Self = Self::new(Namespace::Main, 0x0116);
     /// `SamplesPerPixel` (0x0115), in IFD0.
+    ///
+    /// Its typed key is [`tag::SAMPLES_PER_PIXEL`].
+    ///
+    /// [`tag::SAMPLES_PER_PIXEL`]: crate::tag::SAMPLES_PER_PIXEL
     pub const SAMPLES_PER_PIXEL: Self = Self::new(Namespace::Main, 0x0115);
     /// `SampleFormat` (0x0153), in IFD0.
+    ///
+    /// Its typed key is [`tag::SAMPLE_FORMAT`].
+    ///
+    /// [`tag::SAMPLE_FORMAT`]: crate::tag::SAMPLE_FORMAT
     pub const SAMPLE_FORMAT: Self = Self::new(Namespace::Main, 0x0153);
     /// `Saturation` (0xA409), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SATURATION`].
+    ///
+    /// [`tag::SATURATION`]: crate::tag::SATURATION
     pub const SATURATION: Self = Self::new(Namespace::Main, 0xA409);
     /// `SceneCaptureType` (0xA406), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SCENE_CAPTURE_TYPE`].
+    ///
+    /// [`tag::SCENE_CAPTURE_TYPE`]: crate::tag::SCENE_CAPTURE_TYPE
     pub const SCENE_CAPTURE_TYPE: Self = Self::new(Namespace::Main, 0xA406);
     /// `SceneType` (0xA301), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SCENE_TYPE`].
+    ///
+    /// [`tag::SCENE_TYPE`]: crate::tag::SCENE_TYPE
     pub const SCENE_TYPE: Self = Self::new(Namespace::Main, 0xA301);
     /// `SensingMethod` (0xA217), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SENSING_METHOD`].
+    ///
+    /// [`tag::SENSING_METHOD`]: crate::tag::SENSING_METHOD
     pub const SENSING_METHOD: Self = Self::new(Namespace::Main, 0xA217);
     /// `SensitivityType` (0x8830), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SENSITIVITY_TYPE`].
+    ///
+    /// [`tag::SENSITIVITY_TYPE`]: crate::tag::SENSITIVITY_TYPE
     pub const SENSITIVITY_TYPE: Self = Self::new(Namespace::Main, 0x8830);
     /// `ShadingCorrection` (0xA411), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SHADING_CORRECTION`].
+    ///
+    /// [`tag::SHADING_CORRECTION`]: crate::tag::SHADING_CORRECTION
     pub const SHADING_CORRECTION: Self = Self::new(Namespace::Main, 0xA411);
     /// `Sharpness` (0xA40A), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SHARPNESS`].
+    ///
+    /// [`tag::SHARPNESS`]: crate::tag::SHARPNESS
     pub const SHARPNESS: Self = Self::new(Namespace::Main, 0xA40A);
     /// `ShutterSpeedValue` (0x9201), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SHUTTER_SPEED_VALUE`].
+    ///
+    /// [`tag::SHUTTER_SPEED_VALUE`]: crate::tag::SHUTTER_SPEED_VALUE
     pub const SHUTTER_SPEED_VALUE: Self = Self::new(Namespace::Main, 0x9201);
     /// `Software` (0x0131), in IFD0.
+    ///
+    /// Its typed key is [`tag::SOFTWARE`].
+    ///
+    /// [`tag::SOFTWARE`]: crate::tag::SOFTWARE
     pub const SOFTWARE: Self = Self::new(Namespace::Main, 0x0131);
     /// `SourceExposureTimesOfCompositeImage` (0xA462), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SOURCE_EXPOSURE_TIMES_OF_COMPOSITE_IMAGE`].
+    ///
+    /// [`tag::SOURCE_EXPOSURE_TIMES_OF_COMPOSITE_IMAGE`]: crate::tag::SOURCE_EXPOSURE_TIMES_OF_COMPOSITE_IMAGE
     pub const SOURCE_EXPOSURE_TIMES_OF_COMPOSITE_IMAGE: Self = Self::new(Namespace::Main, 0xA462);
     /// `SourceImageNumberOfCompositeImage` (0xA461), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SOURCE_IMAGE_NUMBER_OF_COMPOSITE_IMAGE`].
+    ///
+    /// [`tag::SOURCE_IMAGE_NUMBER_OF_COMPOSITE_IMAGE`]: crate::tag::SOURCE_IMAGE_NUMBER_OF_COMPOSITE_IMAGE
     pub const SOURCE_IMAGE_NUMBER_OF_COMPOSITE_IMAGE: Self = Self::new(Namespace::Main, 0xA461);
     /// `SpatialFrequencyResponse` (0xA20C), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SPATIAL_FREQUENCY_RESPONSE`].
+    ///
+    /// [`tag::SPATIAL_FREQUENCY_RESPONSE`]: crate::tag::SPATIAL_FREQUENCY_RESPONSE
     pub const SPATIAL_FREQUENCY_RESPONSE: Self = Self::new(Namespace::Main, 0xA20C);
     /// `SpectralSensitivity` (0x8824), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SPECTRAL_SENSITIVITY`].
+    ///
+    /// [`tag::SPECTRAL_SENSITIVITY`]: crate::tag::SPECTRAL_SENSITIVITY
     pub const SPECTRAL_SENSITIVITY: Self = Self::new(Namespace::Main, 0x8824);
     /// `StandardOutputSensitivity` (0x8831), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::STANDARD_OUTPUT_SENSITIVITY`].
+    ///
+    /// [`tag::STANDARD_OUTPUT_SENSITIVITY`]: crate::tag::STANDARD_OUTPUT_SENSITIVITY
     pub const STANDARD_OUTPUT_SENSITIVITY: Self = Self::new(Namespace::Main, 0x8831);
     /// `StripByteCounts` (0x0117), in IFD0.
+    ///
+    /// Its typed key is [`tag::STRIP_BYTE_COUNTS`].
+    ///
+    /// [`tag::STRIP_BYTE_COUNTS`]: crate::tag::STRIP_BYTE_COUNTS
     pub const STRIP_BYTE_COUNTS: Self = Self::new(Namespace::Main, 0x0117);
     /// `StripOffsets` (0x0111), in IFD0.
+    ///
+    /// Its typed key is [`tag::STRIP_OFFSETS`].
+    ///
+    /// [`tag::STRIP_OFFSETS`]: crate::tag::STRIP_OFFSETS
     pub const STRIP_OFFSETS: Self = Self::new(Namespace::Main, 0x0111);
     /// `SubfileType` (0x00FF), in IFD0.
+    ///
+    /// Its typed key is [`tag::SUBFILE_TYPE`].
+    ///
+    /// [`tag::SUBFILE_TYPE`]: crate::tag::SUBFILE_TYPE
     pub const SUBFILE_TYPE: Self = Self::new(Namespace::Main, 0x00FF);
     /// `SubjectArea` (0x9214), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUBJECT_AREA`].
+    ///
+    /// [`tag::SUBJECT_AREA`]: crate::tag::SUBJECT_AREA
     pub const SUBJECT_AREA: Self = Self::new(Namespace::Main, 0x9214);
     /// `SubjectDistance` (0x9206), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUBJECT_DISTANCE`].
+    ///
+    /// [`tag::SUBJECT_DISTANCE`]: crate::tag::SUBJECT_DISTANCE
     pub const SUBJECT_DISTANCE: Self = Self::new(Namespace::Main, 0x9206);
     /// `SubjectDistanceRange` (0xA40C), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUBJECT_DISTANCE_RANGE`].
+    ///
+    /// [`tag::SUBJECT_DISTANCE_RANGE`]: crate::tag::SUBJECT_DISTANCE_RANGE
     pub const SUBJECT_DISTANCE_RANGE: Self = Self::new(Namespace::Main, 0xA40C);
     /// `SubjectLocation` (0xA214), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUBJECT_LOCATION`].
+    ///
+    /// [`tag::SUBJECT_LOCATION`]: crate::tag::SUBJECT_LOCATION
     pub const SUBJECT_LOCATION: Self = Self::new(Namespace::Main, 0xA214);
     /// `SubIFDs` (0x014A), in IFD0.
     pub const SUB_IFDS: Self = Self::new(Namespace::Main, 0x014A);
     /// `SubSecTime` (0x9290), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUB_SEC_TIME`].
+    ///
+    /// [`tag::SUB_SEC_TIME`]: crate::tag::SUB_SEC_TIME
     pub const SUB_SEC_TIME: Self = Self::new(Namespace::Main, 0x9290);
     /// `SubSecTimeDigitized` (0x9292), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUB_SEC_TIME_DIGITIZED`].
+    ///
+    /// [`tag::SUB_SEC_TIME_DIGITIZED`]: crate::tag::SUB_SEC_TIME_DIGITIZED
     pub const SUB_SEC_TIME_DIGITIZED: Self = Self::new(Namespace::Main, 0x9292);
     /// `SubSecTimeOriginal` (0x9291), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::SUB_SEC_TIME_ORIGINAL`].
+    ///
+    /// [`tag::SUB_SEC_TIME_ORIGINAL`]: crate::tag::SUB_SEC_TIME_ORIGINAL
     pub const SUB_SEC_TIME_ORIGINAL: Self = Self::new(Namespace::Main, 0x9291);
     /// `SMaxSampleValue` (0x0155), in IFD0.
+    ///
+    /// Its typed key is [`tag::S_MAX_SAMPLE_VALUE`].
+    ///
+    /// [`tag::S_MAX_SAMPLE_VALUE`]: crate::tag::S_MAX_SAMPLE_VALUE
     pub const S_MAX_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0155);
     /// `SMinSampleValue` (0x0154), in IFD0.
+    ///
+    /// Its typed key is [`tag::S_MIN_SAMPLE_VALUE`].
+    ///
+    /// [`tag::S_MIN_SAMPLE_VALUE`]: crate::tag::S_MIN_SAMPLE_VALUE
     pub const S_MIN_SAMPLE_VALUE: Self = Self::new(Namespace::Main, 0x0154);
     /// `T4Options` (0x0124), in IFD0.
+    ///
+    /// Its typed key is [`tag::T4_OPTIONS`].
+    ///
+    /// [`tag::T4_OPTIONS`]: crate::tag::T4_OPTIONS
     pub const T4_OPTIONS: Self = Self::new(Namespace::Main, 0x0124);
     /// `T6Options` (0x0125), in IFD0.
+    ///
+    /// Its typed key is [`tag::T6_OPTIONS`].
+    ///
+    /// [`tag::T6_OPTIONS`]: crate::tag::T6_OPTIONS
     pub const T6_OPTIONS: Self = Self::new(Namespace::Main, 0x0125);
     /// `Temperature` (0x9400), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::TEMPERATURE`].
+    ///
+    /// [`tag::TEMPERATURE`]: crate::tag::TEMPERATURE
     pub const TEMPERATURE: Self = Self::new(Namespace::Main, 0x9400);
     /// `Threshholding` (0x0107), in IFD0.
+    ///
+    /// Its typed key is [`tag::THRESHHOLDING`].
+    ///
+    /// [`tag::THRESHHOLDING`]: crate::tag::THRESHHOLDING
     pub const THRESHHOLDING: Self = Self::new(Namespace::Main, 0x0107);
     /// `TileByteCounts` (0x0145), in IFD0.
+    ///
+    /// Its typed key is [`tag::TILE_BYTE_COUNTS`].
+    ///
+    /// [`tag::TILE_BYTE_COUNTS`]: crate::tag::TILE_BYTE_COUNTS
     pub const TILE_BYTE_COUNTS: Self = Self::new(Namespace::Main, 0x0145);
     /// `TileLength` (0x0143), in IFD0.
+    ///
+    /// Its typed key is [`tag::TILE_LENGTH`].
+    ///
+    /// [`tag::TILE_LENGTH`]: crate::tag::TILE_LENGTH
     pub const TILE_LENGTH: Self = Self::new(Namespace::Main, 0x0143);
     /// `TileOffsets` (0x0144), in IFD0.
+    ///
+    /// Its typed key is [`tag::TILE_OFFSETS`].
+    ///
+    /// [`tag::TILE_OFFSETS`]: crate::tag::TILE_OFFSETS
     pub const TILE_OFFSETS: Self = Self::new(Namespace::Main, 0x0144);
     /// `TileWidth` (0x0142), in IFD0.
+    ///
+    /// Its typed key is [`tag::TILE_WIDTH`].
+    ///
+    /// [`tag::TILE_WIDTH`]: crate::tag::TILE_WIDTH
     pub const TILE_WIDTH: Self = Self::new(Namespace::Main, 0x0142);
     /// `TransferFunction` (0x012D), in IFD0.
+    ///
+    /// Its typed key is [`tag::TRANSFER_FUNCTION`].
+    ///
+    /// [`tag::TRANSFER_FUNCTION`]: crate::tag::TRANSFER_FUNCTION
     pub const TRANSFER_FUNCTION: Self = Self::new(Namespace::Main, 0x012D);
     /// `TransferRange` (0x0156), in IFD0.
+    ///
+    /// Its typed key is [`tag::TRANSFER_RANGE`].
+    ///
+    /// [`tag::TRANSFER_RANGE`]: crate::tag::TRANSFER_RANGE
     pub const TRANSFER_RANGE: Self = Self::new(Namespace::Main, 0x0156);
     /// `UserComment` (0x9286), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::USER_COMMENT`].
+    ///
+    /// [`tag::USER_COMMENT`]: crate::tag::USER_COMMENT
     pub const USER_COMMENT: Self = Self::new(Namespace::Main, 0x9286);
     /// `WaterDepth` (0x9403), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::WATER_DEPTH`].
+    ///
+    /// [`tag::WATER_DEPTH`]: crate::tag::WATER_DEPTH
     pub const WATER_DEPTH: Self = Self::new(Namespace::Main, 0x9403);
     /// `WhiteBalance` (0xA403), in the Exif IFD.
+    ///
+    /// Its typed key is [`tag::WHITE_BALANCE`].
+    ///
+    /// [`tag::WHITE_BALANCE`]: crate::tag::WHITE_BALANCE
     pub const WHITE_BALANCE: Self = Self::new(Namespace::Main, 0xA403);
     /// `WhitePoint` (0x013E), in IFD0.
+    ///
+    /// Its typed key is [`tag::WHITE_POINT`].
+    ///
+    /// [`tag::WHITE_POINT`]: crate::tag::WHITE_POINT
     pub const WHITE_POINT: Self = Self::new(Namespace::Main, 0x013E);
     /// `XMLPacket` (0x02BC), in IFD0.
+    ///
+    /// Its typed key is [`tag::XML_PACKET`].
+    ///
+    /// [`tag::XML_PACKET`]: crate::tag::XML_PACKET
     pub const XML_PACKET: Self = Self::new(Namespace::Main, 0x02BC);
     /// `XPAuthor` (0x9C9D), in IFD0.
+    ///
+    /// Its typed key is [`tag::XP_AUTHOR`].
+    ///
+    /// [`tag::XP_AUTHOR`]: crate::tag::XP_AUTHOR
     pub const XP_AUTHOR: Self = Self::new(Namespace::Main, 0x9C9D);
     /// `XPComment` (0x9C9C), in IFD0.
+    ///
+    /// Its typed key is [`tag::XP_COMMENT`].
+    ///
+    /// [`tag::XP_COMMENT`]: crate::tag::XP_COMMENT
     pub const XP_COMMENT: Self = Self::new(Namespace::Main, 0x9C9C);
     /// `XPKeywords` (0x9C9E), in IFD0.
+    ///
+    /// Its typed key is [`tag::XP_KEYWORDS`].
+    ///
+    /// [`tag::XP_KEYWORDS`]: crate::tag::XP_KEYWORDS
     pub const XP_KEYWORDS: Self = Self::new(Namespace::Main, 0x9C9E);
     /// `XPSubject` (0x9C9F), in IFD0.
+    ///
+    /// Its typed key is [`tag::XP_SUBJECT`].
+    ///
+    /// [`tag::XP_SUBJECT`]: crate::tag::XP_SUBJECT
     pub const XP_SUBJECT: Self = Self::new(Namespace::Main, 0x9C9F);
     /// `XPTitle` (0x9C9B), in IFD0.
+    ///
+    /// Its typed key is [`tag::XP_TITLE`].
+    ///
+    /// [`tag::XP_TITLE`]: crate::tag::XP_TITLE
     pub const XP_TITLE: Self = Self::new(Namespace::Main, 0x9C9B);
     /// `XResolution` (0x011A), in IFD0.
+    ///
+    /// Its typed key is [`tag::X_RESOLUTION`].
+    ///
+    /// [`tag::X_RESOLUTION`]: crate::tag::X_RESOLUTION
     pub const X_RESOLUTION: Self = Self::new(Namespace::Main, 0x011A);
     /// `YCbCrCoefficients` (0x0211), in IFD0.
+    ///
+    /// Its typed key is [`tag::Y_CB_CR_COEFFICIENTS`].
+    ///
+    /// [`tag::Y_CB_CR_COEFFICIENTS`]: crate::tag::Y_CB_CR_COEFFICIENTS
     pub const Y_CB_CR_COEFFICIENTS: Self = Self::new(Namespace::Main, 0x0211);
     /// `YCbCrPositioning` (0x0213), in IFD0.
+    ///
+    /// Its typed key is [`tag::Y_CB_CR_POSITIONING`].
+    ///
+    /// [`tag::Y_CB_CR_POSITIONING`]: crate::tag::Y_CB_CR_POSITIONING
     pub const Y_CB_CR_POSITIONING: Self = Self::new(Namespace::Main, 0x0213);
     /// `YCbCrSubSampling` (0x0212), in IFD0.
+    ///
+    /// Its typed key is [`tag::Y_CB_CR_SUB_SAMPLING`].
+    ///
+    /// [`tag::Y_CB_CR_SUB_SAMPLING`]: crate::tag::Y_CB_CR_SUB_SAMPLING
     pub const Y_CB_CR_SUB_SAMPLING: Self = Self::new(Namespace::Main, 0x0212);
     /// `YResolution` (0x011B), in IFD0.
+    ///
+    /// Its typed key is [`tag::Y_RESOLUTION`].
+    ///
+    /// [`tag::Y_RESOLUTION`]: crate::tag::Y_RESOLUTION
     pub const Y_RESOLUTION: Self = Self::new(Namespace::Main, 0x011B);
 }
 

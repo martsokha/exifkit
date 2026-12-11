@@ -4,8 +4,9 @@ use core::fmt;
 
 use crate::diagnostic::Limit;
 
-/// A [`Result`](core::result::Result) whose error defaults to this crate's
-/// [`Error`].
+/// A [`Result`] whose error defaults to this crate's [`Error`].
+///
+/// [`Result`]: core::result::Result
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 /// Every error this crate returns, from an unknown format to a broken file.
@@ -25,18 +26,24 @@ pub enum Error {
         /// What is unsupported, e.g. `"BigTIFF"`.
         what: &'static str,
     },
-    /// The container is valid but holds no Exif data: no Exif block, or
-    /// none left that can be read (a truncation that cut it away, reported
-    /// in strict mode as its own error). Where a file without Exif is
-    /// normal, such as freshly encoded output, treat this as an empty
-    /// [`Exif`](crate::Exif), as [`Exif::merge`](crate::Exif::merge) shows.
+    /// The container is valid but holds no Exif data.
+    ///
+    /// It has no Exif block, or none left that can be read (a truncation that
+    /// cut it away, reported in strict mode as its own error). Where a file
+    /// without Exif is normal, such as freshly encoded output, treat this as an
+    /// empty [`Exif`], as [`Exif::merge`] shows.
+    ///
+    /// [`Exif`]: crate::Exif
+    /// [`Exif::merge`]: crate::Exif::merge
     NoExif,
     /// The TIFF header (byte order, magic or IFD0 offset) is invalid.
     InvalidHeader,
     /// The input is structurally broken in a way that cannot be recovered.
     Malformed {
         /// Byte offset of the problem, with the same base as
-        /// [`Diagnostic::offset`](crate::diagnostic::Diagnostic::offset).
+        /// [`Diagnostic::offset`].
+        ///
+        /// [`Diagnostic::offset`]: crate::diagnostic::Diagnostic::offset
         offset: u64,
         /// A short description of what is wrong.
         reason: &'static str,
@@ -45,22 +52,30 @@ pub enum Error {
     LimitExceeded(Limit),
     /// An entry cannot be stored where it was put.
     InvalidEntry {
-        /// The entry's tag.
+        /// The tag of the entry that was rejected.
         tag: crate::tag::Tag,
-        /// Why it was rejected.
+        /// Why it was rejected, e.g. `"tag is computed by the writer"`.
         reason: &'static str,
     },
-    /// A value does not fit its tag: a type, count or enumeration value
-    /// the tag table does not allow. See [`Exif::set`](crate::Exif::set).
+    /// A value does not fit its tag, as the tag table defines it.
+    ///
+    /// Its type, count or enumeration value is one the tag table does not
+    /// allow. See [`Exif::set`], and [`ValueError::with_tag`] for a value read.
+    ///
+    /// [`Exif::set`]: crate::Exif::set
+    /// [`ValueError::with_tag`]: crate::value::ValueError::with_tag
     InvalidValue {
-        /// The tag being set.
+        /// The tag the value was set, or read, for.
         tag: crate::tag::Tag,
-        /// What is wrong with the value.
+        /// What is wrong with the value, such as a type the tag does not allow.
         error: crate::value::ValueError,
     },
-    /// A value could not be read as the requested type: the error of a
-    /// typed getter such as [`Exif::get`](crate::Exif::get), converted so
+    /// A value could not be read as the requested type.
+    ///
+    /// This is the error of a typed getter such as [`Exif::get`], converted so
     /// `?` works in a function returning [`Result`].
+    ///
+    /// [`Exif::get`]: crate::Exif::get
     Value(crate::value::ValueError),
     /// The encoded Exif block does not fit in the target container.
     TooLarge {
@@ -152,10 +167,10 @@ mod tests {
     #[test]
     fn a_getter_error_converts_with_question_mark() {
         fn orientation(exif: &Exif) -> Result<Option<u16>> {
-            Ok(exif.get::<u16>(Tag::ORIENTATION)?)
+            Ok(exif.get_tag::<u16>(Tag::ORIENTATION)?)
         }
         let mut exif = Exif::new();
-        exif.set(Tag::ORIENTATION, 6u16).unwrap();
+        exif.set_tag(Tag::ORIENTATION, 6u16).unwrap();
         assert!(matches!(orientation(&exif), Ok(Some(6))));
         // Two values, inserted unchecked: the getter refuses them.
         exif.insert(crate::ifd::Entry::new(
@@ -169,6 +184,6 @@ mod tests {
             Error::Value(ValueError::WrongCount { found: 2 })
         ));
         assert!(core::error::Error::source(&err).is_some());
-        assert_eq!(err.to_string(), "invalid value: expected 1 value, found 2");
+        assert_eq!(err.to_string(), "invalid value: wrong number of values: 2");
     }
 }

@@ -2,22 +2,26 @@
 //! of the image for machine learning.
 //!
 //! The value is UNDEFINED bytes holding SHORTs in the block's byte order
-//! (section 4.6.6.4.3, Figures 16 and 17): a set count `n`, then `n`
-//! `(usage, intention)` pairs. So it is read and written through
-//! [`Exif::learning_policy`] and [`Exif::set_learning_policy`], which know
-//! the byte order, rather than [`Exif::get`] and [`Exif::set`].
+//! (section 4.6.6.4.3, Figures 16 and 17): a set count `n`, then `n` `(usage,
+//! intention)` pairs. [`Exif::get`] and [`Exif::set`] read and write it with
+//! the model's byte order, through [`Decode`] and [`Encode`].
+//!
+//! [`Exif::get`]: crate::Exif::get
+//! [`Exif::set`]: crate::Exif::set
+//! [`Decode`]: crate::value::Decode
+//! [`Encode`]: crate::value::Encode
 
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::error::Result;
-use crate::exif::Exif;
-use crate::tag::{LearningIntention, LearningUsage, Tag};
+use crate::tag::{LearningIntention, LearningUsage};
 use crate::tiff::ByteOrder;
-use crate::value::{Value, ValueError};
+use crate::value::ValueError;
 
-/// A valid `LearningOptOutIn` value: an intention for all usages, then
-/// intentions for specific ones.
+/// A valid `LearningOptOutIn` value: intentions on use for machine learning.
+///
+/// It holds an intention for all usages, then intentions for specific ones.
 ///
 /// The spec makes the tag invalid unless its first set is for
 /// [`LearningUsage::All`] and no usage appears twice; this type cannot hold
@@ -69,9 +73,10 @@ impl LearningPolicy {
         }
     }
 
-    /// Adds `intention` for one specific usage. Usages compare by their
-    /// code: `LearningUsage::Other(1)` is
-    /// [`NonGenerativeTraining`](LearningUsage::NonGenerativeTraining).
+    /// Adds `intention` for one specific usage.
+    ///
+    /// Usages compare by their code: `LearningUsage::Other(1)` is
+    /// [`NonGenerativeTraining`].
     ///
     /// # Errors
     ///
@@ -79,6 +84,8 @@ impl LearningPolicy {
     /// policy already lists (the spec allows each usage once, and the
     /// catch-all only first), or one set more than the tag's SHORT count
     /// can hold.
+    ///
+    /// [`NonGenerativeTraining`]: LearningUsage::NonGenerativeTraining
     pub fn with(
         mut self,
         usage: LearningUsage,
@@ -137,7 +144,7 @@ impl LearningPolicy {
     }
 
     /// Decodes the tag's bytes, stored in `order`.
-    pub(crate) fn decode(bytes: &[u8], order: ByteOrder) -> Result<Self, ValueError> {
+    pub(crate) fn from_bytes(bytes: &[u8], order: ByteOrder) -> Result<Self, ValueError> {
         Self::check(bytes, order)?;
         let mut sets = raw_sets(bytes, order)?;
         let (_, all) = sets.next().ok_or(ValueError::Invalid)?;
@@ -150,7 +157,7 @@ impl LearningPolicy {
     }
 
     /// The tag's bytes, in `order`.
-    pub(crate) fn encode(&self, order: ByteOrder) -> Vec<u8> {
+    pub(crate) fn to_bytes(&self, order: ByteOrder) -> Vec<u8> {
         let mut out = Vec::with_capacity(6 + 4 * self.usages.len());
         // At most `MAX_USAGES` specific sets: the count fits.
         let count = u16::try_from(1 + self.usages.len()).unwrap_or(u16::MAX);
@@ -217,8 +224,9 @@ fn check_codes(mut codes: impl Iterator<Item = u16>) -> Result<(), ValueError> {
 impl TryFrom<Vec<(LearningUsage, LearningIntention)>> for LearningPolicy {
     type Error = ValueError;
 
-    /// The sets in stored order, checked against the spec's rules: the
-    /// first is for all usages, and no usage appears twice.
+    /// The sets in stored order, checked against the spec's rules.
+    ///
+    /// The first is for all usages, and no usage appears twice.
     fn try_from(sets: Vec<(LearningUsage, LearningIntention)>) -> Result<Self, ValueError> {
         Self::from_sets(sets)
     }
@@ -235,45 +243,15 @@ impl From<LearningPolicy> for Vec<(LearningUsage, LearningIntention)> {
 }
 
 impl fmt::Display for LearningPolicy {
-    /// `Opt-out; Generative AI/ML training: Opt-in`: the catch-all, then
-    /// each specific usage.
+    /// Describes the catch-all intention, then each specific usage's.
+    ///
+    /// As in `Opt-out; Generative AI/ML training: Opt-in`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.all)?;
         for (usage, intention) in &self.usages {
             write!(f, "; {usage}: {intention}")?;
         }
         Ok(())
-    }
-}
-
-impl Exif {
-    /// The `LearningOptOutIn` value, if present.
-    ///
-    /// # Errors
-    ///
-    /// [`ValueError::WrongType`] if the value is not UNDEFINED, and
-    /// [`ValueError::Invalid`] if it breaks the spec's layout or rules (the
-    /// reader reports those as
-    /// [`DiagnosticKind::InvalidValue`](crate::diagnostic::DiagnosticKind::InvalidValue)).
-    pub fn learning_policy(&self) -> Result<Option<LearningPolicy>, ValueError> {
-        let Some(entry) = self.entry(Tag::LEARNING_OPT_OUT_IN) else {
-            return Ok(None);
-        };
-        match entry.value() {
-            Value::Undefined(bytes) => LearningPolicy::decode(bytes, self.byte_order).map(Some),
-            other => Err(ValueError::WrongType { found: other.ty() }),
-        }
-    }
-
-    /// Sets `LearningOptOutIn`, in the model's byte order. Returns the
-    /// previous value.
-    ///
-    /// # Errors
-    ///
-    /// As [`Exif::set`].
-    pub fn set_learning_policy(&mut self, policy: &LearningPolicy) -> Result<Option<Value>> {
-        let bytes = policy.encode(self.byte_order);
-        self.set(Tag::LEARNING_OPT_OUT_IN, Value::Undefined(bytes))
     }
 }
 

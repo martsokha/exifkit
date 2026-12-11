@@ -52,9 +52,10 @@ impl Payload {
         }
     }
 
-    /// The payload's bytes in `data`: borrowed if they are stored as is,
-    /// else decoded, up to the default
-    /// [`Limits::max_metadata`](field@Limits::max_metadata) bytes.
+    /// The payload's bytes in `data`: borrowed if they are stored as is, else
+    /// decoded, up to the default [`Limits::max_metadata`] bytes.
+    ///
+    /// [`Limits::max_metadata`]: field@Limits::max_metadata
     pub(crate) fn read_slice(self, data: &[u8]) -> Result<Cow<'_, [u8]>> {
         if let Some(bytes) = self.stored_as_is(data) {
             return Ok(Cow::Borrowed(bytes));
@@ -63,7 +64,9 @@ impl Payload {
     }
 
     /// Reads and decodes the payload, up to the default
-    /// [`Limits::max_metadata`](field@Limits::max_metadata) bytes.
+    /// [`Limits::max_metadata`] bytes.
+    ///
+    /// [`Limits::max_metadata`]: field@Limits::max_metadata
     pub(crate) fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
         let max = Limits::DEFAULT.max_metadata;
         match self {
@@ -100,8 +103,9 @@ impl Payload {
 ///
 /// # Errors
 ///
-/// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past `max` bytes,
-/// before anything is read.
+/// [`Error::LimitExceeded`] past `max` bytes, before anything is read.
+///
+/// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
 pub(crate) fn join(input: &mut impl Input, ranges: &[Range<u64>], max: usize) -> Result<Vec<u8>> {
     let total = ranges.iter().fold(0u64, |sum, r| {
         sum.saturating_add(r.end.saturating_sub(r.start))
