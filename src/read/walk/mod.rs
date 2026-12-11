@@ -152,39 +152,62 @@ impl LayoutTracker {
             .collect();
     }
 
-    /// The layout of the source, and the origin of the MakerNote the writer
-    /// anchors, chosen among those in `ifds`, with its set's `OffsetSchema`.
-    fn finish(self, ifds: &BTreeMap<IfdKind, Ifd>) -> (SourceLayout, Option<MakerNoteOrigin>) {
-        let origin =
-            Self::choose_maker_note(&self.maker_note_candidates, ifds).map(|(ifd, range)| {
-                MakerNoteOrigin {
-                    ifd,
-                    range,
-                    offset_schema: self.offset_schemas.get(&ifd.owner()).copied(),
-                }
-            });
+    /// The layout of the source, and the MakerNotes the writer tracks, one
+    /// per set among those in `ifds`, each with its set's `OffsetSchema`.
+    fn finish(
+        self,
+        ifds: &BTreeMap<IfdKind, Ifd>,
+    ) -> (SourceLayout, BTreeMap<Owner, MakerNoteOrigin>) {
+        let maker_notes = Self::choose_maker_notes(&self.maker_note_candidates, ifds)
+            .into_iter()
+            .map(|(owner, (ifd, range))| {
+                let offset_schema = self.offset_schemas.get(&owner).copied();
+                (
+                    owner,
+                    MakerNoteOrigin {
+                        ifd,
+                        range,
+                        offset_schema,
+                    },
+                )
+            })
+            .collect();
         let layout = SourceLayout {
             len: self.len,
             free: merge_ranges(self.free),
             thumbnail: self.thumbnail_at,
             referenced: None,
         };
-        (layout, origin)
+        (layout, maker_notes)
     }
 
-    /// Picks the MakerNote the writer anchors: the Exif IFD's, else the one
-    /// in the first IFD in canonical order. The choice depends only on the
-    /// model, never on where IFDs sat in the file, so it survives a write.
-    fn choose_maker_note(
+    /// Picks the MakerNote the writer tracks in each set: the set's Exif
+    /// IFD's, else the one in its first IFD in canonical order. The choice
+    /// depends only on the model, never on where IFDs sat in the file, so it
+    /// survives a write.
+    fn choose_maker_notes(
         candidates: &BTreeMap<IfdKind, (u32, u32)>,
         ifds: &BTreeMap<IfdKind, Ifd>,
-    ) -> Option<(IfdKind, Range<u32>)> {
-        let order = |kind: &IfdKind| (u8::from(*kind != IfdKind::EXIF), kind.read_order());
-        candidates
+    ) -> BTreeMap<Owner, (IfdKind, Range<u32>)> {
+        let order = |kind: IfdKind| {
+            (
+                u8::from(kind != IfdKind::Exif(kind.owner())),
+                kind.read_order(),
+            )
+        };
+        let mut chosen: BTreeMap<Owner, (IfdKind, Range<u32>)> = BTreeMap::new();
+        for (&kind, &(at, len)) in candidates
             .iter()
             .filter(|(kind, _)| ifds.contains_key(kind))
-            .min_by_key(|(kind, _)| order(kind))
-            .map(|(&kind, &(at, len))| (kind, at..at.saturating_add(len)))
+        {
+            let better = chosen
+                .get(&kind.owner())
+                .is_none_or(|&(held, _)| order(kind) < order(held));
+            if better {
+                chosen.insert(kind.owner(), (kind, at..at.saturating_add(len)));
+            }
+        }
+        chosen
     }
 }
 
@@ -293,13 +316,13 @@ impl<'a, 'o> Walker<'a, 'o> {
         );
         let len = self.layout.len;
         let maker_notes = merge_ranges(core::mem::take(&mut self.layout.maker_notes));
-        let (mut layout, maker_note_origin) = self.layout.finish(&self.ifds);
+        let (mut layout, tracked) = self.layout.finish(&self.ifds);
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
             layout: None,
-            maker_note_origin,
+            maker_notes: tracked,
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.
@@ -660,7 +683,8 @@ impl<'a, 'o> Walker<'a, 'o> {
             return bad;
         }
         // Each IFD's first out-of-line MakerNote (the one a duplicate check
-        // keeps) is a candidate; `choose_maker_note` picks one after the walk.
+        // keeps) is a candidate; `choose_maker_notes` picks one per set after
+        // the walk.
         if tag == Tag::MAKER_NOTE
             && !ifd.entries.iter().any(|e| e.tag == Tag::MAKER_NOTE)
             && let Some(span) = &span

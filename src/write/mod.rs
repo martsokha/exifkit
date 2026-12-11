@@ -26,6 +26,10 @@ use crate::tiff::ByteOrder;
 /// the writer moves it, those offsets point at the wrong bytes and vendor
 /// tools can no longer read it. `OffsetSchema` (0xEA1D) records how far it
 /// moved, which some readers apply.
+///
+/// The policy applies to each image's MakerNote: IFD0's, and a page's or a
+/// SubIFD's in its own Exif IFD, whose move is recorded there. Of two whose
+/// bytes overlap, IFD0's keeps its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MakerNotePolicy {
@@ -208,7 +212,7 @@ impl<'a> ExifWriter<'a> {
     /// - [`Error::Malformed`] if offsets the model keeps point outside the
     ///   source.
     /// - [`Error::TooLarge`] above 4 GiB.
-    /// - With [`MakerNotePolicy::RequireAnchored`], if the MakerNote cannot
+    /// - With [`MakerNotePolicy::RequireAnchored`], if a MakerNote cannot
     ///   stay where it was.
     ///
     /// [`Error::Unsupported`]: crate::Error::Unsupported

@@ -266,6 +266,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
+  Each image's MakerNote (IFD0's, a page's, a SubIFD's) is tracked apart:
+  kept in place, or moved with the move recorded in its own Exif IFD. Of
+  two whose bytes overlap, IFD0's keeps its place. (#53)
 - Every IFD is linked from IFD0 through IFDs the model holds: a model
   built by hand with a page whose predecessor is missing, an Exif, GPS or
   Interoperability IFD whose page, IFD1 or SubIFD is, or a SubIFD whose

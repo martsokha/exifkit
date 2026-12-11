@@ -37,8 +37,13 @@ enum Data {
     Tables(Vec<IfdKind>),
     /// Offset of the thumbnail blob, known after layout.
     ThumbnailOffset,
-    /// `OffsetSchema` for a moved MakerNote: `base + (new - original)`.
-    Schema { base: i32, original: u32 },
+    /// `OffsetSchema` for the moved MakerNote in IFD `maker_note`:
+    /// `base + (new - original)`.
+    Schema {
+        base: i32,
+        original: u32,
+        maker_note: IfdKind,
+    },
 }
 
 /// One entry to write, and where its value goes.
@@ -95,15 +100,15 @@ pub(super) struct Plan<'a> {
 type PointerTag = (u16, Vec<IfdKind>);
 
 /// `at` if the source holds exactly `bytes` there (past the header) and
-/// they do not overlap `anchor`, the anchored MakerNote's range: the value
-/// is unchanged and can stay where it was. A value in the anchor's range
-/// moves instead, as the MakerNote written there need not match the
+/// they do not overlap `anchors`, the anchored MakerNotes' ranges: the
+/// value is unchanged and can stay where it was. A value in an anchor's
+/// range moves instead, as the MakerNote written there need not match the
 /// source.
 fn pinned_at(
     source: Option<&dyn Source>,
     at: Option<u32>,
     bytes: &[u8],
-    anchor: Option<&Range<u64>>,
+    anchors: &[Range<u64>],
 ) -> Option<u64> {
     let at = at?;
     if (at as usize) < Header::LEN || bytes.len() <= 4 {
@@ -111,7 +116,7 @@ fn pinned_at(
     }
     let start = u64::from(at);
     let end = start.checked_add(u64::try_from(bytes.len()).ok()?)?;
-    if anchor.is_some_and(|anchor| overlaps(&(start..end), anchor)) {
+    if anchors.iter().any(|anchor| overlaps(&(start..end), anchor)) {
         return None;
     }
     (*source?.get(start..end)? == *bytes).then_some(start)
@@ -226,7 +231,7 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
             let mut free = layout.free.clone();
             free.extend_from_slice(referenced);
             let mut free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
-            free.extend(exif.maker_note_origin.as_ref().map(|o| o.range.clone()));
+            free.extend(exif.maker_notes.values().map(|o| o.range.clone()));
             let block = Header::LEN as u32..layout.len;
             subtract(core::slice::from_ref(&block), &merge_ranges(free))
                 .iter()
@@ -253,37 +258,48 @@ fn references_data(exif: &Exif) -> bool {
     })
 }
 
-/// The MakerNote the writer tracks, and what happens to it: whether it
-/// keeps its source offset, and the `OffsetSchema` that tells readers how
-/// far it moved.
+/// A MakerNote the writer tracks, and what happens to it: whether it keeps
+/// its source offset, and the `OffsetSchema` that tells readers how far it
+/// moved.
 struct MakerNotePlan {
-    /// The IFD holding the MakerNote written: the one read from the source
-    /// (tracked), or for a model built by hand the first that has one
-    /// (located); `None` without one, or when it is dropped.
-    ifd: Option<IfdKind>,
+    /// The IFD holding it.
+    ifd: IfdKind,
     /// Its source range, when it keeps its offset.
     anchor: Option<Range<u64>>,
-    /// The `OffsetSchema` to write in the Exif IFD of the MakerNote's set,
-    /// if any.
+    /// The `OffsetSchema` to write in the Exif IFD of its set, if any.
     schema: Option<Data>,
 }
 
 impl MakerNotePlan {
-    /// The Exif IFD the `OffsetSchema` goes in: that of the MakerNote's set,
-    /// as a page's MakerNote is described in the page's Exif IFD.
+    /// The Exif IFD its `OffsetSchema` goes in: its set's, as a page's
+    /// MakerNote is described in the page's Exif IFD.
     fn schema_ifd(&self) -> Option<IfdKind> {
         self.schema.as_ref()?;
-        Some(IfdKind::Exif(self.ifd?.owner()))
+        Some(IfdKind::Exif(self.ifd.owner()))
     }
+}
 
-    /// Decides where the MakerNote goes, as the writer's
-    /// [`MakerNotePolicy`] says. It can keep its offset only past the
-    /// header and clear of `reserved` (sorted and merged).
+/// What happens to every MakerNote the reader tracked, one per set, IFD0's
+/// first. Another MakerNote (a duplicate, or one in a model built by hand,
+/// which has no source offset) is an ordinary value.
+#[derive(Default)]
+struct MakerNotes {
+    plans: Vec<MakerNotePlan>,
+    /// The source ranges of those that keep their offsets.
+    anchors: Vec<Range<u64>>,
+}
+
+impl MakerNotes {
+    /// Decides where each MakerNote goes, as the writer's
+    /// [`MakerNotePolicy`] says. One can keep its offset only past the
+    /// header, clear of `reserved` (sorted and merged) and of the MakerNotes
+    /// anchored before it: of two that overlap in the source, the first set's
+    /// keeps its place.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] with [`MakerNotePolicy::RequireAnchored`] if
-    /// a MakerNote read from the source cannot keep its offset.
+    /// one cannot keep its offset.
     fn new(cx: Context<'_>, reserved: &[Range<u64>]) -> Result<Self> {
         let Context {
             exif,
@@ -291,73 +307,88 @@ impl MakerNotePlan {
             order,
             ..
         } = cx;
-        // The MakerNote the reader tracked, in the IFD it came from. Other
-        // MakerNote entries (duplicates elsewhere) are ordinary values.
-        let tracked = exif.maker_note_origin.as_ref();
-        let maker_note = tracked
-            .map(|o| o.ifd)
-            .or_else(|| {
-                // A model built by hand: its MakerNote has no original offset,
-                // so it is only located, never anchored.
-                [IfdKind::EXIF, IfdKind::Primary].into_iter().find(|&kind| {
-                    exif.ifd(kind)
-                        .is_some_and(|ifd| ifd.entry(Tag::MAKER_NOTE).is_some())
-                })
-            })
-            .and_then(|kind| Some((kind, exif.ifd(kind)?.entry(Tag::MAKER_NOTE)?)));
-        let maker_note = maker_note.filter(|_| options.maker_note != MakerNotePolicy::Drop);
-        let maker_note_len = maker_note
-            .and_then(|(_, e)| e.value().encoded_len())
-            .unwrap_or(0);
-        let original = tracked.map(|o| o.range.start);
-        let offset_schema = tracked.and_then(|o| o.offset_schema);
-        let anchor_range =
-            original.map(|m| u64::from(m)..u64::from(m).saturating_add(maker_note_len));
-        let can_anchor = maker_note.is_some()
-            && maker_note_len > 4
-            && anchor_range.as_ref().is_some_and(|r| {
-                r.start >= Header::LEN as u64
-                    && r.end <= u64::from(u32::MAX)
-                    && !any_overlap(reserved, r)
-            });
-        let anchored = match options.maker_note {
-            MakerNotePolicy::Anchor => can_anchor,
-            MakerNotePolicy::RequireAnchored => {
-                if !can_anchor && maker_note.is_some() && original.is_some() {
+        if options.maker_note == MakerNotePolicy::Drop {
+            return Ok(Self::default());
+        }
+        let mut this = Self::default();
+        for origin in exif.maker_notes.values() {
+            let Some(entry) = exif
+                .ifd(origin.ifd)
+                .and_then(|ifd| ifd.entry(Tag::MAKER_NOTE))
+            else {
+                continue;
+            };
+            let len = entry.value().encoded_len().unwrap_or(0);
+            let start = u64::from(origin.range.start);
+            let range = start..start.saturating_add(len);
+            let can_anchor = len > 4
+                && range.start >= Header::LEN as u64
+                && range.end <= u64::from(u32::MAX)
+                && !any_overlap(reserved, &range)
+                && !this.anchors.iter().any(|anchor| overlaps(anchor, &range));
+            let anchored = match options.maker_note {
+                MakerNotePolicy::Anchor => can_anchor,
+                MakerNotePolicy::RequireAnchored if !can_anchor => {
                     return Err(Error::Unsupported {
                         what: "the MakerNote cannot keep its original offset",
                     });
                 }
-                can_anchor
+                MakerNotePolicy::RequireAnchored => true,
+                MakerNotePolicy::Move | MakerNotePolicy::Drop => false,
+            };
+            if len <= 4 {
+                // Inline: it has no offset to keep or describe.
+                continue;
             }
-            MakerNotePolicy::Move | MakerNotePolicy::Drop => false,
-        };
+            // OffsetSchema: unchanged when anchored, updated when moved.
+            let schema = if anchored {
+                origin
+                    .offset_schema
+                    .map(|value| Data::Bytes(order.u32_bytes(value.cast_unsigned()).to_vec()))
+            } else {
+                Some(Data::Schema {
+                    base: origin.offset_schema.unwrap_or(0),
+                    original: origin.range.start,
+                    maker_note: origin.ifd,
+                })
+            };
+            if anchored {
+                this.anchors.push(range.clone());
+            }
+            this.plans.push(MakerNotePlan {
+                ifd: origin.ifd,
+                anchor: anchored.then_some(range),
+                schema,
+            });
+        }
+        Ok(this)
+    }
 
-        // OffsetSchema: unchanged when anchored, updated when moved, and
-        // dropped when there is no MakerNote it could describe.
-        let schema = match (maker_note, original, anchored) {
-            _ if maker_note_len <= 4 => None,
-            (Some(_), Some(_), true) => offset_schema
-                .map(|value| Data::Bytes(order.u32_bytes(value.cast_unsigned()).to_vec())),
-            (Some(_), Some(m), false) => Some(Data::Schema {
-                base: offset_schema.unwrap_or(0),
-                original: m,
-            }),
-            _ => None,
-        };
-        Ok(Self {
-            ifd: maker_note.map(|(kind, _)| kind),
-            anchor: anchor_range.filter(|_| anchored),
-            schema,
-        })
+    /// The plan of the MakerNote in IFD `kind`, if it holds a tracked one.
+    fn of(&self, kind: IfdKind) -> Option<&MakerNotePlan> {
+        self.plans.iter().find(|plan| plan.ifd == kind)
+    }
+
+    /// The `OffsetSchema` to write in IFD `kind`, if one goes there.
+    fn schema_in(&self, kind: IfdKind) -> Option<&Data> {
+        self.plans
+            .iter()
+            .find(|plan| plan.schema_ifd() == Some(kind))?
+            .schema
+            .as_ref()
+    }
+
+    /// The Exif IFDs an `OffsetSchema` goes in.
+    fn schema_ifds(&self) -> impl Iterator<Item = IfdKind> + '_ {
+        self.plans.iter().filter_map(MakerNotePlan::schema_ifd)
     }
 }
 
 /// The IFDs to write, in write order: the model's, IFD1 for a thumbnail,
-/// the Exif IFD for `OffsetSchema` (`schema_ifd`), and the parents the
+/// the Exif IFDs for `OffsetSchema` (`schema_ifds`), and the parents the
 /// writer makes up for them, which [`Exif::unlinked`] limits to IFD0 and an
 /// Interoperability IFD's Exif IFD (IFD1 is the thumbnail's).
-fn written_ifds(exif: &Exif, schema_ifd: Option<IfdKind>) -> Vec<IfdKind> {
+fn written_ifds(exif: &Exif, schema_ifds: impl Iterator<Item = IfdKind>) -> Vec<IfdKind> {
     let mut by_rank: BTreeMap<Rank, IfdKind> = BTreeMap::new();
     let mut add = |kind: IfdKind| {
         let mut next = Some(kind);
@@ -375,7 +406,7 @@ fn written_ifds(exif: &Exif, schema_ifd: Option<IfdKind>) -> Vec<IfdKind> {
     if exif.thumbnail().is_some() {
         add(IfdKind::Thumbnail);
     }
-    if let Some(kind) = schema_ifd {
+    for kind in schema_ifds {
         add(kind);
     }
     by_rank.into_values().collect()
@@ -415,7 +446,7 @@ fn pointer_tags(exif: &Exif, written: &[IfdKind]) -> BTreeMap<Rank, Vec<PointerT
 fn node(
     cx: Context<'_>,
     kind: IfdKind,
-    maker_note: &MakerNotePlan,
+    maker_notes: &MakerNotes,
     pointers: Vec<PointerTag>,
 ) -> Result<Node> {
     let mut entries = Vec::new();
@@ -423,7 +454,7 @@ fn node(
         entries.extend(
             ifd.entries()
                 .iter()
-                .filter_map(|entry| written_value(cx, ifd, entry, maker_note)),
+                .filter_map(|entry| written_value(cx, ifd, entry, maker_notes)),
         );
     }
     for (id, children) in pointers {
@@ -447,9 +478,7 @@ fn node(
             Data::Bytes(cx.order.u32_bytes(len).to_vec()),
         ));
     }
-    if maker_note.schema_ifd() == Some(kind)
-        && let Some(schema) = &maker_note.schema
-    {
+    if let Some(schema) = maker_notes.schema_in(kind) {
         entries.push(Out::new(
             Tag::OFFSET_SCHEMA.id(),
             Type::SLong,
@@ -473,7 +502,7 @@ fn written_value(
     cx: Context<'_>,
     ifd: &Ifd,
     entry: &Entry,
-    maker_note: &MakerNotePlan,
+    maker_notes: &MakerNotes,
 ) -> Option<Out> {
     let kind = ifd.kind();
     let tag = entry.tag();
@@ -501,9 +530,8 @@ fn written_value(
         // Text rewritten as UTF-8 may have changed length.
         count = u32::try_from(bytes.len()).ok()?;
     }
-    if maker_note.ifd == Some(kind)
-        && tag == Tag::MAKER_NOTE
-        && let Some(anchor) = &maker_note.anchor
+    if tag == Tag::MAKER_NOTE
+        && let Some(anchor) = maker_notes.of(kind).and_then(|plan| plan.anchor.as_ref())
     {
         return Some(Out::new(
             tag.id(),
@@ -519,7 +547,7 @@ fn written_value(
         cx.layout_source(),
         entry.source(),
         &bytes,
-        maker_note.anchor.as_ref(),
+        &maker_notes.anchors,
     );
     let data = match pinned {
         Some(at) => Data::Copied(at),
@@ -554,20 +582,20 @@ impl<'a> Plan<'a> {
         }
         let cx = Context::new(exif, options, source);
         let reserved = reserved_ranges(cx)?;
-        let maker_note = MakerNotePlan::new(cx, &reserved)?;
+        let maker_notes = MakerNotes::new(cx, &reserved)?;
 
-        let written = written_ifds(exif, maker_note.schema_ifd());
+        let written = written_ifds(exif, maker_notes.schema_ifds());
         let mut pointers = pointer_tags(exif, &written);
         let nodes = written
             .iter()
             .map(|&kind| {
                 let children = pointers.remove(&kind.write_rank()).unwrap_or_default();
-                node(cx, kind, &maker_note, children)
+                node(cx, kind, &maker_notes, children)
             })
             .collect::<Result<Vec<_>>>()?;
         let thumbnail = exif.thumbnail().map(|jpeg| {
             let at = cx.source_layout.and_then(|l| l.thumbnail);
-            let pinned = pinned_at(cx.layout_source(), at, jpeg, maker_note.anchor.as_ref());
+            let pinned = pinned_at(cx.layout_source(), at, jpeg, &maker_notes.anchors);
             (pinned, jpeg)
         });
 
@@ -591,7 +619,7 @@ impl<'a> Plan<'a> {
             len: 0,
             magic: Header::TIFF,
         };
-        plan.place(&maker_note, thumbnail)?;
+        plan.place(&maker_notes, thumbnail)?;
         Ok(plan)
     }
 
@@ -606,14 +634,15 @@ impl<'a> Plan<'a> {
     /// [`Error::internal`] if the layout is inconsistent.
     fn place(
         &mut self,
-        maker_note: &MakerNotePlan,
+        maker_notes: &MakerNotes,
         thumbnail: Option<(Option<u64>, &'a [u8])>,
     ) -> Result<()> {
         let mut reserved = self.copies.clone();
-        reserved.extend(maker_note.anchor.clone());
+        reserved.extend(maker_notes.anchors.iter().cloned());
         let mut allocator = Allocator::new(reserved);
         let mut tables = BTreeMap::new();
-        let mut maker_note_at = None;
+        // Where each tracked MakerNote went, by its IFD.
+        let mut maker_note_at = BTreeMap::new();
         for node in &mut self.nodes {
             node.at = allocator.alloc(table_len(node.entries.len() as u64));
             tables.insert(node.kind, node.at);
@@ -624,8 +653,8 @@ impl<'a> Plan<'a> {
                         Data::Anchored(_, at) | Data::Copied(at) => at,
                         _ => allocator.alloc(len),
                     };
-                    if maker_note.ifd == Some(node.kind) && entry.id == Tag::MAKER_NOTE.id() {
-                        maker_note_at = Some(entry.at);
+                    if entry.id == Tag::MAKER_NOTE.id() && maker_notes.of(node.kind).is_some() {
+                        maker_note_at.insert(node.kind, entry.at);
                     }
                 }
             }
@@ -658,8 +687,12 @@ impl<'a> Plan<'a> {
                 // `OffsetSchema` gets its value now that the moved
                 // MakerNote's place is known, so a value that does not fit
                 // fails `encoded_len` as it fails `encode`.
-                &Data::Schema { base, original } => {
-                    let new = maker_note_at.ok_or(Error::internal())?;
+                &Data::Schema {
+                    base,
+                    original,
+                    maker_note,
+                } => {
+                    let new = *maker_note_at.get(&maker_note).ok_or(Error::internal())?;
                     vec![schema_value(base, original, new)?.cast_unsigned()]
                 }
                 Data::Bytes(_) | Data::Anchored(..) | Data::Copied(_) => continue,

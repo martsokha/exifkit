@@ -16,7 +16,7 @@ use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, MakerNoteOrigin};
-use crate::ifd::{Entry, IfdKind};
+use crate::ifd::{Entry, IfdKind, Owner};
 use crate::read::{Budget, ExifReader, ImageDataScan};
 use crate::tag::Tag;
 use crate::tiff::{ByteOrder, Header};
@@ -236,11 +236,12 @@ pub(crate) fn join(
                 Some((_, note, range)) => {
                     let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
                     if exif.ifd_mut(IfdKind::EXIF).insert(entry).is_ok() {
-                        exif.maker_note_origin = Some(MakerNoteOrigin {
+                        let origin = MakerNoteOrigin {
                             ifd: IfdKind::EXIF,
                             range,
                             offset_schema: None,
-                        });
+                        };
+                        exif.maker_notes.insert(Owner::Primary, origin);
                     }
                 }
             },
@@ -258,12 +259,13 @@ pub(crate) fn join(
 /// returns the kinds moved. One of a kind `exif` already has is left out, with
 /// every IFD under it (they are its own, not the one kept's), and `duplicate`
 /// called for it. Its SubIFDs are numbered after those `exif` has, and their
-/// Exif, GPS and Interoperability IFDs, the parent links, the MakerNote's IFD
-/// and the IFDs `diagnostics` (the block's) name with them, so two blocks'
-/// `SubIFD 0`s stay apart. Values whose bytes depend on the byte order are left
-/// in `other`'s, for [`join`] to convert; a MakerNote in another byte order
-/// than `exif`'s, whose IFD cannot be, is left out, as a `CMT3` one is. A
-/// MakerNote kept keeps its origin, unless `exif` already tracks one.
+/// Exif, GPS and Interoperability IFDs, the parent links, the tracked
+/// MakerNotes' IFDs and the IFDs `diagnostics` (the block's) name with them, so
+/// two blocks' `SubIFD 0`s stay apart. Values whose bytes depend on the byte
+/// order are left in `other`'s, for [`join`] to convert; a MakerNote in another
+/// byte order than `exif`'s, whose IFD cannot be, is left out, as a `CMT3` one
+/// is. A MakerNote kept keeps its origin, unless `exif` already tracks one in
+/// its set.
 fn adopt(
     exif: &mut Exif,
     other: Exif,
@@ -283,13 +285,15 @@ fn adopt(
     let renumber = |kind: IfdKind| kind.map_sub_ifd(|n| n.saturating_add(first_free));
     diagnostics.remap(renumber);
     let same_order = other.byte_order() == exif.byte_order();
-    let origin = other
-        .maker_note_origin
+    let origins: Vec<MakerNoteOrigin> = other
+        .maker_notes
+        .into_values()
         .filter(|_| same_order)
         .map(|origin| MakerNoteOrigin {
             ifd: renumber(origin.ifd),
             ..origin
-        });
+        })
+        .collect();
     // Each IFD's parent, to find what is under one left out.
     let parents: Vec<(IfdKind, Option<IfdKind>)> = other
         .ifds
@@ -338,10 +342,8 @@ fn adopt(
         let kind = ifd.kind;
         *exif.ifd_mut(kind) = ifd;
     }
-    if exif.maker_note_origin.is_none()
-        && let Some(origin) = origin.filter(|o| adopted.contains(&o.ifd))
-    {
-        exif.maker_note_origin = Some(origin);
+    for origin in origins.into_iter().filter(|o| adopted.contains(&o.ifd)) {
+        exif.maker_notes.entry(origin.ifd.owner()).or_insert(origin);
     }
     adopted
 }

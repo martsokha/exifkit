@@ -594,3 +594,42 @@ fn a_sub_ifds_own_exif_ifd_follows_it_when_renumbered() {
     assert!(own.entry(Tag::EXPOSURE_TIME).is_some());
     assert_eq!(own.parent(), Some(IfdKind::SubIfd(1)));
 }
+
+#[test]
+fn a_blocks_maker_note_in_another_set_is_tracked_too() {
+    use crate::exif::MakerNoteOrigin;
+    use crate::ifd::Owner;
+    use crate::value::Value;
+    let origin = |ifd, start| MakerNoteOrigin {
+        ifd,
+        range: start..start + 9,
+        offset_schema: None,
+    };
+    let note = || Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![7; 9]));
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::SubIfd(0));
+    exif.ifd_mut(IfdKind::EXIF).insert(note()).unwrap();
+    exif.maker_notes
+        .insert(Owner::Primary, origin(IfdKind::EXIF, 8));
+    // Another block's SubIFD 0, whose MakerNote is its own set's.
+    let mut other = Exif::new();
+    other.ifd_mut(IfdKind::SubIfd(0)).insert(note()).unwrap();
+    other
+        .maker_notes
+        .insert(Owner::SubIfd(0), origin(IfdKind::SubIfd(0), 40));
+    adopt(&mut exif, other, &mut Diagnostics::default(), || {
+        panic!("nothing is a duplicate")
+    });
+    let tracked: Vec<_> = exif
+        .maker_notes
+        .iter()
+        .map(|(&owner, o)| (owner, o.ifd, o.range.start))
+        .collect();
+    assert_eq!(
+        tracked,
+        [
+            (Owner::Primary, IfdKind::EXIF, 8),
+            (Owner::SubIfd(1), IfdKind::SubIfd(1), 40)
+        ]
+    );
+}

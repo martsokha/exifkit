@@ -1,6 +1,7 @@
 //! The Exif model: its IFDs, the thumbnail, and where things sat in the
 //! block it was read from.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
@@ -30,8 +31,10 @@ pub struct Exif {
     pub(crate) thumbnail: Option<Vec<u8>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) layout: Option<SourceLayout>,
+    /// The MakerNote the reader tracked in each set, by the set's owner: a
+    /// page's or a SubIFD's moves, and is described, apart from IFD0's.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) maker_note_origin: Option<MakerNoteOrigin>,
+    pub(crate) maker_notes: BTreeMap<Owner, MakerNoteOrigin>,
 }
 
 /// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
@@ -101,9 +104,9 @@ pub(crate) struct SourceLayout {
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
 }
 
-/// Where the MakerNote the reader tracked sat, relative to the TIFF header
+/// Where a MakerNote the reader tracked sat, relative to the TIFF header
 /// its internal offsets count from, and how far an earlier writer had moved
-/// it.
+/// it: one per set, as each set's Exif IFD has its own `OffsetSchema`.
 ///
 /// Unlike [`SourceLayout`], this holds wherever the model is written: it
 /// describes the MakerNote's own offsets, not the block. A writer keeps the
@@ -115,7 +118,8 @@ pub(crate) struct MakerNoteOrigin {
     pub(crate) ifd: IfdKind,
     /// Where its data sat.
     pub(crate) range: core::ops::Range<u32>,
-    /// The source's `OffsetSchema`: how far an earlier writer moved it.
+    /// Its set's `OffsetSchema` in the source: how far an earlier writer
+    /// moved it.
     pub(crate) offset_schema: Option<i32>,
 }
 
@@ -179,7 +183,7 @@ impl Exif {
             ifds: Vec::new(),
             thumbnail: None,
             layout: None,
-            maker_note_origin: None,
+            maker_notes: BTreeMap::new(),
         }
     }
 
@@ -446,20 +450,20 @@ impl Exif {
         self.thumbnail.as_deref()
     }
 
-    /// Returns the TIFF-relative offset of the MakerNote data in the source,
-    /// as the reader recorded it.
+    /// Returns the TIFF-relative offset of the first tracked MakerNote's
+    /// data in the source (IFD0's set's first), as the reader recorded it.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn maker_note_offset(&self) -> Option<u32> {
-        Some(self.maker_note_origin.as_ref()?.range.start)
+        Some(self.maker_notes.values().next()?.range.start)
     }
 
-    /// Returns the source's `OffsetSchema` (0xEA1D): how far an earlier
-    /// writer moved the MakerNote.
+    /// Returns the first tracked MakerNote's `OffsetSchema` (0xEA1D) in the
+    /// source: how far an earlier writer moved it.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn offset_schema(&self) -> Option<i32> {
-        self.maker_note_origin.as_ref()?.offset_schema
+        self.maker_notes.values().next()?.offset_schema
     }
 
     /// Returns the IFD of the given kind, creating it if it is missing.

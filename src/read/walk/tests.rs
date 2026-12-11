@@ -879,6 +879,117 @@ fn each_set_keeps_its_own_offset_schema() {
     assert_eq!(exif.offset_schema(), Some(100));
 }
 
+/// IFD0 → its Exif IFD, and IFD1 → its own Exif IFD, each with a MakerNote
+/// and an `OffsetSchema` (100 and 200). With `shared`, both MakerNotes
+/// point at the same bytes.
+fn two_maker_notes(shared: bool) -> Vec<u8> {
+    const SLONG: u16 = 9;
+    let mut t = Tiff::new();
+    let note0 = t.blob(&[7; 9]);
+    let note1 = if shared { note0 } else { t.blob(&[8; 9]) };
+    let exif0 = t.ifd(&[(0x927C, UNDEFINED, 9, note0), (0xEA1D, SLONG, 1, 100)], 0);
+    let exif1 = t.ifd(&[(0x927C, UNDEFINED, 9, note1), (0xEA1D, SLONG, 1, 200)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    t.root(ifd0)
+}
+
+/// Each tracked MakerNote's IFD, source offset and `OffsetSchema`, by set.
+fn tracked(exif: &Exif) -> Vec<(Owner, IfdKind, u32, Option<i32>)> {
+    exif.maker_notes
+        .iter()
+        .map(|(&owner, o)| (owner, o.ifd, o.range.start, o.offset_schema))
+        .collect()
+}
+
+/// The `OffsetSchema` written in IFD `kind` of `data`, as `back` (read from
+/// it) places that IFD, from the bytes: the reader keeps it out of the model.
+fn written_schema(data: &[u8], back: &Exif, kind: IfdKind) -> Option<i32> {
+    let view = crate::tiff::View::new(data, ByteOrder::LittleEndian);
+    let raw = crate::tiff::RawIfd::parse(view, back.ifd(kind)?.offset()?)?;
+    let entry = raw.entries().find(|e| e.tag == 0xEA1D)?;
+    let at = usize::try_from(entry.offset()).ok()? + 8;
+    Some(i32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+#[test]
+fn each_set_tracks_its_own_maker_note() {
+    let (exif, diagnostics) = read(&two_maker_notes(false));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let [(o0, k0, _, s0), (o1, k1, _, s1)] = tracked(&exif)[..] else {
+        panic!("{:?}", tracked(&exif));
+    };
+    assert_eq!((o0, k0, s0), (Owner::Primary, IfdKind::EXIF, Some(100)));
+    assert_eq!(
+        (o1, k1, s1),
+        (Owner::Thumbnail, IfdKind::Exif(Owner::Thumbnail), Some(200))
+    );
+}
+
+#[test]
+fn an_edit_in_place_keeps_every_maker_note_and_schema() {
+    let data = two_maker_notes(false);
+    let (mut exif, _) = read(&data);
+    exif.set(tag::ARTIST, "exifkit").unwrap();
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    assert_eq!(tracked(&back), tracked(&exif));
+    // Each set's schema is written in its own Exif IFD.
+    let page = IfdKind::Exif(Owner::Thumbnail);
+    assert_eq!(written_schema(&out, &back, IfdKind::EXIF), Some(100));
+    assert_eq!(written_schema(&out, &back, page), Some(200));
+}
+
+#[test]
+fn moved_maker_notes_each_record_their_own_move() {
+    let (exif, _) = read(&two_maker_notes(false));
+    let options = ExifWriter::new().maker_note(crate::MakerNotePolicy::Move);
+    let once = options.encode(&exif).unwrap();
+    let (back, diagnostics) = read(&once);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let before = tracked(&exif);
+    let after = tracked(&back);
+    assert_eq!(after.len(), 2);
+    for ((owner, kind, from, base), (owner2, kind2, to, schema)) in before.into_iter().zip(after) {
+        assert_eq!((owner, kind), (owner2, kind2));
+        let moved = i64::from(to) - i64::from(from);
+        assert_eq!(
+            schema.map(i64::from),
+            Some(i64::from(base.unwrap()) + moved),
+            "{owner:?}"
+        );
+    }
+    assert_eq!(options.encode(&back).unwrap(), once, "and is stable");
+}
+
+#[test]
+fn of_two_maker_notes_sharing_bytes_the_first_sets_keeps_its_place() {
+    let data = two_maker_notes(true);
+    let (exif, _) = read(&data);
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    let before = tracked(&exif);
+    let after = tracked(&back);
+    // IFD0's keeps its offset and schema; IFD1's moves, and says so.
+    assert_eq!(after[0], before[0]);
+    let (_, _, from, base) = before[1];
+    let (_, _, to, schema) = after[1];
+    assert_ne!(to, from);
+    let moved = i64::from(to) - i64::from(from);
+    assert_eq!(
+        schema.map(i64::from),
+        Some(i64::from(base.unwrap()) + moved)
+    );
+    // Required to keep its place, IFD1's cannot.
+    let strict = ExifWriter::new()
+        .source(&data)
+        .maker_note(crate::MakerNotePolicy::RequireAnchored);
+    assert!(matches!(
+        strict.encode(&exif),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
 #[test]
 fn a_pages_maker_note_has_its_schema_in_the_pages_exif_ifd() {
     // The only MakerNote is the page's: moved, its schema goes in the
