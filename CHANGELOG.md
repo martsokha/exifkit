@@ -30,11 +30,12 @@ TIFF 6.0.
 
 - `ExifReader` reads a file in memory (`read`) or from any `Read + Seek`
   (`read_from`), reading only the metadata: a TIFF or raw file is walked in
-  place, and a JPEG is read from its headers alone unless its Exif comes
-  after the image data (`ImageDataScan`).
+  place. A JPEG's image data is scanned for a later Exif segment only when
+  no Exif comes before it; `ImageDataScan` can make that always or never.
 - Malformed input never panics. Problems come back as `Diagnostics` beside
-  a partial result, at offsets into the file, and `ExifReader::strict`
-  turns errors into an `Error` instead.
+  a partial result, at offsets into the file (none for a block the file
+  keeps compressed or encoded, which has no place in it), and
+  `ExifReader::strict` turns errors into an `Error` instead.
 - `Limits` caps IFD nesting, IFDs, entries, SubIFDs, allocation and the
   size of any metadata block, so memory use stays bounded on hostile files.
 - Diagnostics cover misplaced, mistyped and repeated tags, corrupt and
@@ -92,16 +93,20 @@ TIFF 6.0.
 
 - `ExifWriter` writes into a file in memory (`write`) or between streams
   (`write_stream`), and encodes bare blocks (`encode`).
-- A write is a minimal diff of the file's own Exif block: unchanged values,
-  the MakerNote and data exifkit does not understand keep their offsets.
-  ExifTool reads an edited file like the original, apart from the edit.
+- A write is a minimal diff of the file's own Exif block: unchanged values
+  and data exifkit does not understand keep their offsets, and so does the
+  MakerNote, where it can. ExifTool reads an edited file like the original,
+  apart from the edit.
 - Removed values, and the data of removed references, are zeroed.
   `ExifWriter::preserve_unreferenced(false)` zeroes every byte the model
   does not reference, for redaction.
-- `MakerNotePolicy` decides what happens to the MakerNote, and
-  `OffsetSchema` records how far it moved.
+- `MakerNotePolicy` decides what happens to the MakerNote: by default it
+  keeps its offset if it can and moves otherwise, with `OffsetSchema`
+  recording how far, since some readers cannot find a moved MakerNote;
+  `RequireAnchored` refuses to move it, and `Drop` leaves it out.
 - Writing in the other byte order converts the numbers inside UNDEFINED
-  values too.
+  values too, for the tags whose layout the tag table knows; an unknown
+  tag's bytes are copied as they are.
 - Each format stays consistent: JPEG's APP1 size limit and MPF index, PNG
   CRCs, WebP's `VP8X` header, JPEG XL's JPEG reconstruction data, and HEIF
   item locations, references and box sizes.
@@ -114,7 +119,8 @@ TIFF 6.0.
   JPEG XL, HEIF or TIFF file, and `container::retain_blocks` removes those a
   predicate rejects. `BlockKind::is_rendering` keeps what the image needs
   to render.
-- `container::remove_exif` removes only the Exif data.
+- `container::remove_exif` removes only the Exif data, from every format
+  but TIFF (whose Exif is its structure) and Canon CR3.
 - Each has a stream version that reads only what it needs.
 
 #### Integrations

@@ -131,10 +131,15 @@ breaking change bumps the minor version. To release:
    ```bash
    cargo publish --dry-run
    ```
-3. Merge, then tag the merge commit and push the tag:
+3. Merge, then tag the merge commit on GitHub's `main`, not whatever is
+   checked out locally, and push the tag (`X.Y.Z` being the new version):
    ```bash
-   git tag v0.1.0 && git push origin v0.1.0
+   git fetch origin
+   git tag vX.Y.Z origin/main
+   git push origin vX.Y.Z
    ```
+   If `main` has moved on since the merge, tag the merge commit's SHA
+   instead. Publishing to crates.io cannot be undone.
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, publishes
 to crates.io with the `CARGO_TOKEN` secret, then creates the GitHub release.

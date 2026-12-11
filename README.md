@@ -83,7 +83,7 @@ the defaults off and pick formats (see [Feature flags](#feature-flags)):
 
 ```toml
 [dependencies]
-exifkit = { version = "0.1", default-features = false, features = ["std", "jpeg", "png"] }
+exifkit = { version = "0.1", default-features = false, features = ["std", "jpeg", "png", "webp"] }
 ```
 
 ## Usage
@@ -93,7 +93,8 @@ use exifkit::{ExifReader, ExifWriter, Strip, tag};
 use exifkit::tag::Orientation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // JPEG, TIFF, PNG, WebP, HEIF, JPEG XL or Canon CR3; the format is detected.
+    // JPEG, TIFF, PNG, WebP, HEIF or JPEG XL; the format is detected. (Canon
+    // CR3 is read too, but not written.)
     // `ExifReader::read_from` takes any `Read + Seek` and reads only the metadata.
     let data = std::fs::read("photo.jpg")?;
     let (exif, diagnostics) = ExifReader::new().read(&data)?;
