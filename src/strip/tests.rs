@@ -17,17 +17,17 @@ fn photo() -> Exif {
         (Tag::IMAGE_DESCRIPTION, "A cat"),
         (Tag::GPS_LATITUDE_REF, "N"),
     ] {
-        exif.set(tag, value).unwrap();
+        exif.set_tag(tag, value).unwrap();
     }
-    exif.set(Tag::ORIENTATION, 6u16).unwrap();
-    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+    exif.set_tag(Tag::ORIENTATION, 6u16).unwrap();
+    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
         .unwrap();
-    exif.set(
+    exif.set_tag(
         Tag::LEARNING_OPT_OUT_IN,
         Value::Undefined(alloc::vec![0, 1, 0, 1]),
     )
     .unwrap();
-    exif.set(Tag::EXPOSURE_TIME, crate::value::Rational::new(1, 250))
+    exif.set_tag(Tag::EXPOSURE_TIME, crate::value::Rational::new(1, 250))
         .unwrap();
     // An unknown tag in IFD0 and one in the GPS IFD.
     exif.insert(Entry::new(

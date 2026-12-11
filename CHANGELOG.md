@@ -110,11 +110,33 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Version::new(2, 30)`), so versions order as decimals.
   `container::Format::detect` tells a file's format from its first bytes.
   (#16)
-- Typed access: `Exif::get` through `FromValue`, and `Exif::set` through
-  `IntoValue`, which picks the field type from the tag table and checks the
-  value. UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`. A
+- Typed access through typed keys: the `tag` module has a `TagOf<T>` for
+  every known tag, named as its `Tag` constant, with the type its value
+  reads and writes as
+  (`tag::ORIENTATION` is an `Orientation`, `tag::USER_COMMENT` an
+  `EncodedText`, `tag::LENS_SPECIFICATION` a `[Rational; 4]`), generated
+  from the tag table. `Exif::get` and `Exif::set` take one, so a value of
+  the wrong type does not compile, and `TagOf::new` makes one for any other
+  tag. Values decode and encode with the model's `value::Context` (byte
+  order, `UNICODE` form) through `Decode` and `Encode`, which every
+  `FromValue` and `IntoValue` type gets, so encoded text, `Copyright`,
+  `CfaPattern` and `LearningPolicy` are read like any value. `Exif::set`
+  picks the field type from the tag table and checks the value, and takes
+  what stands for one (`&str` for text, a whole number for a rational).
+  UTF-8 text and Exif 3.0+ tags raise `ExifVersion` to `"0300"`. A
   getter's `ValueError` converts to `Error::Value`, so `?` works in a
-  function returning `exifkit::Result`. (#16)
+  function returning `exifkit::Result`, and `ValueError::with_tag` makes
+  it an `Error::InvalidValue` naming the tag. (#16, #48)
+- Every lookup names where it looks, so what is read is what is edited:
+  `Exif::get` and `Exif::entry` read the IFD the spec places a tag in,
+  where `Exif::set` and `Exif::insert` write it, and never another IFD.
+  A misplaced copy, or another image's (IFD1, a later page), is read with
+  `Exif::get_in`, or found with `Exif::copies` and read with
+  `Exif::decode`. `Exif::remove` removes every copy, as `copies` lists
+  them, and `Exif::remove_in` one IFD's, without creating it. Lookups and
+  removals take a `Tag` or a typed key alike (`exif.entry(tag::ARTIST)`). The values made of several tags (`DateTime`, `Gps`,
+  `Exif::exposure_time` and `f_number`) read the main image: IFD0 and the
+  Exif IFD. (#48)
 - `Value::strings` returns every string an ASCII or UTF-8 value holds,
   where TIFF lets one value hold several separated by NUL
   (`"Jane Roe\0Ann Lee\0"`); `Value::text` returns only the first. Empty
@@ -153,9 +175,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `set`, by setting `ExifVersion` or by `merge`, rewrites its UTF-16
   `UNICODE` text as UTF-8; text a NUL would cut short is refused.
 - Exif 3.1's typed values: `LearningPolicy` for `LearningOptOutIn`
-  (`LearningUsage`, `LearningIntention`), through
-  `Exif::learning_policy` and `set_learning_policy` since its SHORTs are
-  in the block's byte order, and `DevelopmentType`
+  (`LearningUsage`, `LearningIntention`), its SHORTs in the block's byte
+  order, and `DevelopmentType`
   (`DevelopmentCharacteristic`, `DevelopmentDifference`). A
   `LearningOptOutIn` that breaks the spec's rules is reported as
   `DiagnosticKind::InvalidValue` and kept. (#16)
@@ -164,9 +185,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   (whether it fired, `FlashReturn`, `FlashMode`, no flash function,
   red-eye reduction, and the reserved bits), `ComponentsConfiguration`
   (`ColorComponent` per byte), `YCbCrSubSampling` (4:2:2, 4:2:0 or the
-  two numbers) and `CfaPattern` (`CfaColor` per filter), the last through
-  `Exif::cfa_pattern` and `set_cfa_pattern` since its sizes are in the
-  block's byte order (sizes written in the other byte order, as Nikon
+  two numbers) and `CfaPattern` (`CfaColor` per filter), its sizes in
+  the block's byte order (sizes written in the other byte order, as Nikon
   does, are read too, and setting the pattern again writes them in the
   block's order). A `Flash` entry displays decoded (`Flash: Flash fired;
   Auto mode`).
@@ -205,7 +225,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   IFDs, the MakerNote, unknown IFD0 tags), keeping the target's own
   orientation, color and resolution, and never lowering its `ExifVersion`
   (a copied UTF-8 value raises it, as `set` does): read a re-encoded file,
-  merge the original's metadata into it, and write. (#14)
+  merge the original's metadata into it, and write. A tag of IFD0 or the
+  Exif IFD goes where the spec places it, as `set` puts it, so `get` reads
+  it, and the target's misplaced copy goes. (#14, #48)
 
 #### Writing
 

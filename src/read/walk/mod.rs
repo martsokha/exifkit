@@ -209,9 +209,11 @@ pub(super) struct Walker<'a, 'o> {
 }
 
 /// What the walks of one file may still spend: IFDs to read and bytes to
-/// decode, as [`Limits`](crate::Limits) allow. A file whose Exif data is in
-/// several blocks (a Canon CR3's) shares one across their walks, so its
-/// limits hold for the file, not for each block.
+/// decode, as [`Limits`] allow. A file whose Exif data is in several blocks (a
+/// Canon CR3's) shares one across their walks, so its limits hold for the file,
+/// not for each block.
+///
+/// [`Limits`]: crate::Limits
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Budget {
     /// IFDs left to read.
@@ -850,12 +852,13 @@ impl<'a, 'o> Walker<'a, 'o> {
     }
 
     /// Extracts the IFD1 JPEG thumbnail. If it cannot be extracted, the
-    /// reference tags are kept as ordinary entries so nothing is lost. A
-    /// JPEG whose bytes overlap the IFD's own strips or tiles is the page's
-    /// image data (an old-style JPEG page), not a thumbnail: it is not
-    /// extracted, as with
-    /// [`load_thumbnail(false)`](crate::ExifReader::load_thumbnail), and
-    /// nothing is reported, charged or accounted for.
+    /// reference tags are kept as ordinary entries so nothing is lost. A JPEG
+    /// whose bytes overlap the IFD's own strips or tiles is the page's image
+    /// data (an old-style JPEG page), not a thumbnail: it is not extracted, as
+    /// with [`load_thumbnail(false)`], and nothing is reported, charged or
+    /// accounted for.
+    ///
+    /// [`load_thumbnail(false)`]: crate::ExifReader::load_thumbnail
     fn thumbnail(&mut self, ifd: &mut Ifd, refs: ThumbnailRefs) {
         let ThumbnailRefs { offset, length } = refs;
         if let (Some((Some(at), _)), Some((Some(len), _))) = (&offset, &length)

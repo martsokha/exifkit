@@ -58,7 +58,7 @@ fn merges_subsec_and_offset() {
     assert_eq!(dt.subsec.map(SubSec::nanos), Some(120_000_000));
     assert_eq!(exif.date_time(), Ok(None));
     assert_eq!(
-        exif.get::<DateTime>(Tag::DATE_TIME_ORIGINAL)
+        exif.get_tag::<DateTime>(Tag::DATE_TIME_ORIGINAL)
             .unwrap()
             .unwrap()
             .offset,

@@ -86,10 +86,12 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
         self.input
     }
 
-    /// Finds the metadata blocks in Canon's `uuid` box: IFD0 (`CMT1`) is
-    /// the block read first, and the Exif IFD, MakerNote, GPS IFD and
-    /// thumbnail its [`parts`](Located::parts). A box the file ends inside
-    /// is reported as truncated, and read as far as it goes.
+    /// Finds the metadata blocks in Canon's `uuid` box: IFD0 (`CMT1`) is the
+    /// block read first, and the Exif IFD, MakerNote, GPS IFD and thumbnail its
+    /// [`parts`]. A box the file ends inside is reported as truncated, and read
+    /// as far as it goes.
+    ///
+    /// [`parts`]: Located::parts
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
         let mut located = Located::new(Format::Cr3, None, Encoding::Raw);
         let len = self.input.len()?.unwrap_or(u64::MAX);
@@ -169,8 +171,9 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
 ///
 /// # Errors
 ///
-/// [`Error::LimitExceeded`] for a part over
-/// [`Limits::max_metadata`](field@crate::Limits::max_metadata).
+/// [`Error::LimitExceeded`] for a part over [`Limits::max_metadata`].
+///
+/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
 pub(crate) fn join(
     reader: &ExifReader,
     input: &mut impl Input,

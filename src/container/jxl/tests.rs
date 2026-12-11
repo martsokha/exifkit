@@ -300,7 +300,7 @@ fn a_cut_exif_box_is_read_as_far_as_it_goes() {
     );
     let (exif, diagnostics) = crate::ExifReader::new().read(cut).unwrap();
     assert_eq!(
-        exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+        exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
         Some(6)
     );
     assert_eq!(

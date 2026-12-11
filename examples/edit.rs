@@ -9,9 +9,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 
 use anyhow::{Context, Result};
-use exifkit::tag::Tag;
 use exifkit::value::DateTime;
-use exifkit::{ExifReader, ExifWriter};
+use exifkit::{ExifReader, ExifWriter, tag};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -23,8 +22,8 @@ fn main() -> Result<()> {
     let (mut exif, _) = ExifReader::new()
         .read_from(BufReader::new(file))
         .with_context(|| format!("reading Exif from {path}"))?;
-    exif.set(Tag::ARTIST, artist.as_str())?;
-    exif.set(Tag::COPYRIGHT, format!("© {artist}").as_str())?;
+    exif.set(tag::ARTIST, artist.as_str())?;
+    exif.set(tag::COPYRIGHT, format!("© {artist}").as_str())?;
     // Now, in the system's time zone: `DateTime`, `OffsetTime` and
     // `SubSecTime` get the wall-clock time, its offset and its fraction.
     let now = DateTime::try_from(jiff::ZonedDateTime::now())?;

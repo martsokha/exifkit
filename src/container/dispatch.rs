@@ -71,10 +71,12 @@ pub(crate) trait Container<'a, I: Input + 'a>: Sized {
         })
     }
 
-    /// Whether [`Self::blocks`] already marks every Exif block but the one
-    /// a reader takes [`BlockKind::DuplicateExif`](super::BlockKind::DuplicateExif),
-    /// as HEIF's does: its Exif items are chosen as the reader chooses, and
-    /// one item's data can be several blocks.
+    /// Whether [`Self::blocks`] already marks every Exif block but the one a
+    /// reader takes [`BlockKind::DuplicateExif`], as HEIF's does: its Exif
+    /// items are chosen as the reader chooses, and one item's data can be
+    /// several blocks.
+    ///
+    /// [`BlockKind::DuplicateExif`]: super::BlockKind::DuplicateExif
     fn marks_duplicate_exif(&self) -> bool {
         false
     }

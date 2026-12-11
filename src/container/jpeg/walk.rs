@@ -145,16 +145,18 @@ pub(super) struct ExifHeader {
     /// Where the TIFF block starts in the file.
     pub(super) tiff: u64,
     /// Whether what comes before the TIFF block is anything but
-    /// [`EXIF_HEADER`](crate::tiff::EXIF_HEADER), the APP1 header the
-    /// standard gives: another form some writers use (**quirk**), or
-    /// nothing.
+    /// [`EXIF_HEADER`], the APP1 header the standard gives: another form some
+    /// writers use (**quirk**), or nothing.
+    ///
+    /// [`EXIF_HEADER`]: crate::tiff::EXIF_HEADER
     pub(super) non_standard: bool,
 }
 
 impl ExifHeader {
-    /// Recognizes the header of the APP1 payload at `payload` from its
-    /// first 8 bytes, `head`, as [`tiff_start`](crate::tiff::tiff_start)
-    /// does for every format.
+    /// Recognizes the header of the APP1 payload at `payload` from its first 8
+    /// bytes, `head`, as [`tiff_start`] does for every format.
+    ///
+    /// [`tiff_start`]: crate::tiff::tiff_start
     fn parse(payload: u64, head: [u8; 8]) -> Option<Self> {
         let skip = crate::tiff::tiff_start(&head)?;
         Some(Self {

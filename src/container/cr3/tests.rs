@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::diagnostic::{DiagnosticKind, Limit};
+use crate::tag;
 use crate::tag::Tag;
 use crate::test_util::files::{EMPTY_TIFF, ORIENTED_TIFF, bx};
 
@@ -88,7 +89,7 @@ fn reads_every_block_into_one_model() {
     let data = all();
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
     assert_eq!(
         exif.ifd(IfdKind::Exif)
             .unwrap()
@@ -371,7 +372,7 @@ fn duplicates_and_byte_text_are_converted_too() {
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
         &crate::value::Value::Byte(converted)
     );
-    let text = exif.user_comment().unwrap().unwrap().text();
+    let text = exif.get(tag::USER_COMMENT).unwrap().unwrap().text();
     assert_eq!(text.as_deref(), Some("中"));
 }
 

@@ -12,13 +12,14 @@ use crate::value::{EncodedText, Rational, SRational, Value, ValueError};
 
 /// Converts a Rust value into the [`Value`] a tag expects, picking its type.
 ///
-/// The tag's table entry picks the field type: an integer becomes the
-/// tag's preferred integer type (or a RATIONAL `n/1` for rational-only
-/// tags), and text becomes ASCII when it is ASCII and the tag allows it,
-/// else UTF-8. [`Exif::set`](crate::Exif::set) then checks the result
-/// against the table.
+/// The tag's table entry picks the field type: an integer becomes the tag's
+/// preferred integer type (or a RATIONAL `n/1` for rational-only tags), and
+/// text becomes ASCII when it is ASCII and the tag allows it, else UTF-8.
+/// [`Exif::set`] then checks the result against the table.
+///
+/// [`Exif::set`]: crate::Exif::set
 pub trait IntoValue {
-    /// Converts the value for `tag`.
+    /// Converts the value into a `Value` of a type the `tag` allows.
     ///
     /// # Errors
     ///
@@ -195,12 +196,14 @@ direct_impls!(Rational => Rational, SRational => SRational, f32 => Float, f64 =>
 /// Text: ASCII when it is ASCII and the tag allows ASCII, else UTF-8. An
 /// UNDEFINED-only tag (such as `ExifVersion`) gets the bytes as they are,
 /// except the encoded-text tags (`UserComment`, `GPSProcessingMethod`,
-/// `GPSAreaInformation`), which get [`EncodedText::new`]: the `ASCII`
-/// prefix for ASCII text, else the `UNICODE` prefix and UTF-8, as Exif 3.0
-/// defines it ([`Exif::set`](crate::Exif::set) then raises the model to
-/// 3.0). Text holding a NUL, trailing ones included, is refused with
-/// [`ValueError::Invalid`], but for an UNDEFINED-only tag that is not
-/// encoded text, whose bytes are taken as they are.
+/// `GPSAreaInformation`), which get [`EncodedText::new`]: the `ASCII` prefix
+/// for ASCII text, else the `UNICODE` prefix and UTF-8, as Exif 3.0 defines it
+/// ([`Exif::set`] then raises the model to 3.0). Text holding a NUL, trailing
+/// ones included, is refused with [`ValueError::Invalid`], but for an
+/// UNDEFINED-only tag that is not encoded text, whose bytes are taken as they
+/// are.
+///
+/// [`Exif::set`]: crate::Exif::set
 impl IntoValue for &str {
     fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
         let info = tag.info();
@@ -254,8 +257,9 @@ impl IntoValue for &String {
     }
 }
 
-/// A [`Value`] passes through unchanged; [`Exif::set`](crate::Exif::set)
-/// still checks it.
+/// A [`Value`] passes through unchanged; [`Exif::set`] still checks it.
+///
+/// [`Exif::set`]: crate::Exif::set
 impl IntoValue for Value {
     fn into_value(self, _: Tag) -> Result<Value, ValueError> {
         Ok(self)

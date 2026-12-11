@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use super::Exif;
 use crate::ifd::{Entry, IfdKind};
+use crate::tag;
 use crate::tag::{Namespace, Tag, Version};
 use crate::value::{AltitudeDatum, Value};
 
@@ -75,7 +76,7 @@ fn merge_copies_what_is_not_the_files() {
         ]
     );
     assert_eq!(
-        exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+        exif.get_tag::<String>(Tag::MAKE).unwrap().as_deref(),
         Some("Canon")
     );
 }
@@ -114,37 +115,51 @@ fn strip_keeps_a_pages_image_data_in_ifd1() {
 #[test]
 fn merge_fills_gaps_in_how_to_show_the_image() {
     let mut other = Exif::new();
-    other.set(Tag::ORIENTATION, 6u16).unwrap();
+    other.set_tag(Tag::ORIENTATION, 6u16).unwrap();
     other
-        .set(Tag::X_RESOLUTION, crate::value::Rational::new(300, 1))
+        .set_tag(Tag::X_RESOLUTION, crate::value::Rational::new(300, 1))
         .unwrap();
-    other.set(Tag::MAKE, "Canon").unwrap();
+    other.set_tag(Tag::MAKE, "Canon").unwrap();
     let mut exif = Exif::new();
     // The re-encoder rotated the pixels and said so.
-    exif.set(Tag::ORIENTATION, 1u16).unwrap();
-    exif.set(Tag::MAKE, "Encoder").unwrap();
+    exif.set_tag(Tag::ORIENTATION, 1u16).unwrap();
+    exif.set_tag(Tag::MAKE, "Encoder").unwrap();
 
     // The resolution and Make; not the orientation.
     assert_eq!(exif.merge(&other, |_, _| true), 2);
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
     assert!(exif.entry(Tag::X_RESOLUTION).is_some());
     assert_eq!(
-        exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+        exif.get_tag::<String>(Tag::MAKE).unwrap().as_deref(),
         Some("Canon")
     );
 }
 
 #[test]
-fn merge_keeps_the_targets_image_tag_from_its_exif_ifd() {
+fn merge_replaces_a_misplaced_image_tag() {
     let mut other = Exif::new();
-    other.set(Tag::ORIENTATION, 6u16).unwrap();
+    other.set_tag(Tag::ORIENTATION, 6u16).unwrap();
     let mut exif = Exif::new();
-    // Misplaced, as some writers do, but readable.
+    // Misplaced in the Exif IFD, where `get` does not read it: a gap, which
+    // the donor's value fills where the spec places it.
     exif.ifd_mut(IfdKind::Exif)
         .insert(short(Tag::ORIENTATION, 1))
         .unwrap();
+    assert_eq!(exif.merge(&other, |_, _| true), 1);
+    assert_eq!(
+        exif.get(tag::ORIENTATION),
+        Ok(Some(crate::tag::Orientation::Rotate90))
+    );
+    let copies: Vec<_> = exif.copies(Tag::ORIENTATION).map(|(k, _)| k).collect();
+    assert_eq!(copies, [IfdKind::Primary]);
+    // One where the spec places it stays the target's.
+    let mut exif = Exif::new();
+    exif.set_tag(Tag::ORIENTATION, 1u16).unwrap();
     assert_eq!(exif.merge(&other, |_, _| true), 0);
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(1));
+    assert_eq!(
+        exif.get(tag::ORIENTATION),
+        Ok(Some(crate::tag::Orientation::Normal))
+    );
 }
 
 #[test]
@@ -155,10 +170,10 @@ fn merge_replaces_the_targets_value_where_it_is() {
         .insert(Entry::new(Tag::MAKE, Value::Ascii(b"Canon".to_vec())))
         .unwrap();
     let mut exif = Exif::new();
-    exif.set(Tag::MAKE, "Sony").unwrap();
+    exif.set_tag(Tag::MAKE, "Sony").unwrap();
     assert_eq!(exif.merge(&other, |_, _| true), 1);
     assert_eq!(
-        exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+        exif.get_tag::<String>(Tag::MAKE).unwrap().as_deref(),
         Some("Canon")
     );
     assert!(
@@ -168,7 +183,7 @@ fn merge_replaces_the_targets_value_where_it_is() {
 
     // A target holding it twice keeps one.
     let mut exif = Exif::new();
-    exif.set(Tag::MAKE, "Sony").unwrap();
+    exif.set_tag(Tag::MAKE, "Sony").unwrap();
     exif.ifd_mut(IfdKind::Exif)
         .insert(Entry::new(Tag::MAKE, Value::Ascii(b"Nikon".to_vec())))
         .unwrap();
@@ -180,7 +195,7 @@ fn merge_replaces_the_targets_value_where_it_is() {
         .collect();
     assert_eq!(makes, [(IfdKind::Primary, Tag::MAKE)]);
     assert_eq!(
-        exif.get::<String>(Tag::MAKE).unwrap().as_deref(),
+        exif.get_tag::<String>(Tag::MAKE).unwrap().as_deref(),
         Some("Canon")
     );
 }
@@ -245,7 +260,7 @@ fn merge_keeps_one_copy_in_the_spec_ifd() {
         .collect();
     assert_eq!(dates, [IfdKind::Exif]);
     assert_eq!(
-        exif.get::<String>(Tag::DATE_TIME_ORIGINAL)
+        exif.get_tag::<String>(Tag::DATE_TIME_ORIGINAL)
             .unwrap()
             .as_deref(),
         Some("2024:05:01 12:00:00")
@@ -274,7 +289,7 @@ fn a_misplaced_exif_version_does_not_count_for_writing() {
             Value::Undefined(b"0300".to_vec()),
         ))
         .unwrap();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     let declared = exif
         .ifd(IfdKind::Exif)
         .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
@@ -287,7 +302,7 @@ fn merge_never_lowers_exif_version() {
     let version = |exif: &Exif| exif.exif_version();
     // The target has UTF-8 text, so it declares 3.0.
     let mut exif = Exif::new();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(version(&exif), Some(Version::new(3, 0)));
     let mut other = Exif::new();
     other
@@ -459,14 +474,14 @@ fn copied_unicode_text_follows_the_donors_version() {
     let mut exif = with_altitude(b"0232", 0);
     exif.merge(&with_comment(b"0300", b"UNICODE\0\xC3\xA9"), not_version);
     assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
-    let comment = exif.user_comment().unwrap().unwrap();
+    let comment = exif.get(tag::USER_COMMENT).unwrap().unwrap();
     assert_eq!(comment.text().as_deref(), Some("é"));
     // A 2.32 donor's UTF-16 "中" (bytes that are also UTF-8 "-N")
     // does not.
     let mut exif = with_altitude(b"0232", 0);
     exif.merge(&with_comment(b"0232", b"UNICODE\0\x2D\x4E"), not_version);
     assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
-    let comment = exif.user_comment().unwrap().unwrap();
+    let comment = exif.get(tag::USER_COMMENT).unwrap().unwrap();
     assert_eq!(comment.text().as_deref(), Some("中"));
 }
 
@@ -490,7 +505,7 @@ const UTF8_ZHONG: &[u8] = b"UNICODE\0\xE4\xB8\xAD";
 fn comment(exif: &Exif) -> (&Value, Option<String>) {
     (
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
-        exif.user_comment().unwrap().unwrap().text(),
+        exif.get(tag::USER_COMMENT).unwrap().unwrap().text(),
     )
 }
 
@@ -508,7 +523,7 @@ fn raising_the_version_across_3_0_makes_unicode_text_utf8() {
         ))
         .unwrap();
     assert_eq!(comment(&exif).1.as_deref(), Some("中"));
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
     let utf8 = Value::Undefined(UTF8_ZHONG.to_vec());
     assert_eq!(comment(&exif), (&utf8, Some("中".into())));
@@ -524,7 +539,7 @@ fn raising_the_version_across_3_0_makes_unicode_text_utf8() {
     // The value set is the caller's: bytes that are UTF-8 raise the
     // version and stay as they are.
     let mut exif = with_comment(b"0232", b"ASCII\0\0\0x");
-    exif.set(Tag::USER_COMMENT, Value::Undefined(LEGACY_ZHONG.to_vec()))
+    exif.set_tag(Tag::USER_COMMENT, Value::Undefined(LEGACY_ZHONG.to_vec()))
         .unwrap();
     assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
     assert_eq!(
@@ -533,7 +548,7 @@ fn raising_the_version_across_3_0_makes_unicode_text_utf8() {
     );
     // Text that does not decode whole stays.
     let mut cut = with_comment(b"0232", b"UNICODE\0H\0\0\0i\0");
-    cut.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    cut.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(
         cut.entry(Tag::USER_COMMENT).unwrap().value(),
         &Value::Undefined(b"UNICODE\0H\0\0\0i\0".to_vec())
@@ -547,7 +562,7 @@ fn merge_makes_legacy_unicode_text_utf8_in_a_3_0_result() {
     // The target's own, retained into a 3.0 result.
     let mut exif = with_comment(b"0232", LEGACY_ZHONG);
     let mut donor = Exif::new();
-    donor.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    donor.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     exif.merge(&donor, all);
     assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
     assert_eq!(comment(&exif), (&utf8, Some("中".into())));
@@ -578,14 +593,14 @@ fn setting_exif_version_across_3_0_migrates_the_model() {
             Value::Undefined(LEGACY_ZHONG.to_vec()),
         ))
         .unwrap();
-    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
         .unwrap();
     assert_eq!(comment(&exif), (&utf8, Some("中".into())));
     assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![3])));
     // Within a form, nothing changes.
     for (from, to) in [(&b"0300"[..], &b"0310"[..]), (b"0220", b"0232")] {
         let mut exif = with_comment(from, LEGACY_ZHONG);
-        exif.set(Tag::EXIF_VERSION, Value::Undefined(to.to_vec()))
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(to.to_vec()))
             .unwrap();
         assert_eq!(comment(&exif).0, &Value::Undefined(LEGACY_ZHONG.to_vec()));
     }
@@ -602,7 +617,7 @@ fn byte_text_is_made_utf8_keeping_its_type() {
         ))
         .unwrap();
     assert_eq!(comment(&exif).1.as_deref(), Some("中"));
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(
         comment(&exif),
         (&Value::Byte(UTF8_ZHONG.to_vec()), Some("中".into()))
@@ -633,7 +648,7 @@ fn merge_makes_a_3_0_donors_utf16_text_utf8_across_byte_orders() {
 
 #[test]
 fn merge_converts_byte_text_across_byte_orders() {
-    // BYTE text, as some writers store it and `user_comment` reads it,
+    // BYTE text, as some writers store it and `get` reads it,
     // from a big-endian donor into a little-endian model.
     let mut donor = Exif::new();
     donor.byte_order = crate::tiff::ByteOrder::BigEndian;
@@ -712,7 +727,7 @@ fn requiring_3_0_rewrites_a_nonconforming_declaration() {
             Value::Ascii(b"0310\0".to_vec()),
         ))
         .unwrap();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
 
     // A conforming one stays.
@@ -720,7 +735,7 @@ fn requiring_3_0_rewrites_a_nonconforming_declaration() {
     exif.ifd_mut(IfdKind::Exif)
         .insert(version(b"0310"))
         .unwrap();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
 }
 
@@ -756,7 +771,7 @@ fn sea_level(exif: &Exif) -> (f64, AltitudeDatum) {
 fn raising_the_version_across_3_0_remaps_the_altitude_ref() {
     let mut exif = with_altitude(b"0232", 1);
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
     assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![3])));
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
@@ -766,13 +781,13 @@ fn raising_the_version_across_3_0_remaps_the_altitude_ref() {
     exif.ifd_mut(IfdKind::Gps)
         .insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::ascii("1")))
         .unwrap();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(altitude_ref(&exif), Some(&Value::ascii("3")));
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
 
     // Already 3.0: 1 is below the ellipsoid, and stays.
     let mut exif = with_altitude(b"0300", 1);
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![1])));
 }
 
@@ -780,7 +795,7 @@ fn raising_the_version_across_3_0_remaps_the_altitude_ref() {
 fn merge_remaps_an_altitude_ref_written_before_3_0() {
     let title = || {
         let mut exif = Exif::new();
-        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
         exif
     };
     let all = |_: IfdKind, _: &Entry| true;
@@ -823,7 +838,7 @@ fn requiring_3_0_keeps_a_higher_version_ifd0_declares() {
         exif.ifd_mut(IfdKind::Primary)
             .insert(Entry::new(Tag::EXIF_VERSION, misplaced))
             .unwrap();
-        exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+        exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
         assert_eq!(declared(&exif), Some(&Value::Undefined(b"0310".to_vec())));
         assert_eq!(exif.exif_version(), Some(Version::new(3, 10)));
     }
@@ -834,7 +849,7 @@ fn raising_the_version_across_3_0_keeps_an_altitude_without_a_reference_at_sea_l
     let mut exif = with_altitude(b"0232", 0);
     exif.ifd_mut(IfdKind::Gps).remove(Tag::GPS_ALTITUDE_REF);
     assert_eq!(sea_level(&exif), (10.0, AltitudeDatum::SeaLevel));
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(altitude_ref(&exif), Some(&Value::Byte(vec![2])));
     assert_eq!(sea_level(&exif), (10.0, AltitudeDatum::SeaLevel));
 
@@ -846,7 +861,7 @@ fn raising_the_version_across_3_0_keeps_an_altitude_without_a_reference_at_sea_l
     exif.ifd_mut(IfdKind::Gps)
         .insert(Entry::new(Tag::GPS_LATITUDE_REF, Value::ascii("N")))
         .unwrap();
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(altitude_ref(&exif), None);
 }
 
@@ -860,7 +875,7 @@ fn a_padded_ascii_altitude_ref_is_remapped() {
         ))
         .unwrap();
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
-    exif.set(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
     assert_eq!(altitude_ref(&exif), Some(&Value::Ascii(b"3\0\0".to_vec())));
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
 }
@@ -893,13 +908,15 @@ fn merge_takes_the_donors_main_image_version() {
             .is_none_or(|ifd| ifd.entry(Tag::EXIF_VERSION).is_none())
     );
 
-    // A target declaring its version in IFD0 only gets it there.
+    // A target declaring its version in IFD0 only gets it in the Exif IFD,
+    // where the spec places it, and its misplaced copy goes.
     let mut exif = Exif::new();
     exif.ifd_mut(IfdKind::Primary)
         .insert(version(b"0220"))
         .unwrap();
     assert_eq!(exif.merge(&other, |_, _| true), 1);
-    assert_eq!(declared(&exif), None);
+    assert_eq!(declared(&exif), Some(&Value::Undefined(b"0232".to_vec())));
+    assert_eq!(exif.copies(Tag::EXIF_VERSION).count(), 1);
     assert_eq!(exif.exif_version(), Some(Version::new(2, 32)));
 
     // `keep` is asked about it.
@@ -917,4 +934,218 @@ fn the_altitude_ref_follows_the_main_images_version() {
         .insert(version(b"0300"))
         .unwrap();
     assert_eq!(sea_level(&exif), (-10.0, AltitudeDatum::SeaLevel));
+}
+
+mod typed {
+    use alloc::string::{String, ToString};
+    use alloc::vec;
+
+    use super::*;
+    use crate::tag::{Orientation, TagOf};
+    use crate::tiff::ByteOrder;
+    use crate::value::{Copyright, Rational, TextEncoding, ValueError};
+
+    /// A comment misplaced in IFD0, as some writers leave one.
+    fn misplaced_comment() -> Exif {
+        let mut exif = Exif::new();
+        let comment = Value::Undefined(b"ASCII\0\0\0Jane Roe".to_vec());
+        exif.ifd_mut(IfdKind::Primary)
+            .insert(Entry::new(Tag::USER_COMMENT, comment))
+            .unwrap();
+        exif
+    }
+
+    #[test]
+    fn reads_the_home_ifd_only() {
+        let exif = misplaced_comment();
+        assert_eq!(exif.get(tag::USER_COMMENT), Ok(None));
+        assert!(exif.entry(Tag::USER_COMMENT).is_none());
+        let found = exif
+            .get_in(IfdKind::Primary, tag::USER_COMMENT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.text().as_deref(), Some("Jane Roe"));
+        let copies: Vec<_> = exif.copies(Tag::USER_COMMENT).map(|(k, _)| k).collect();
+        assert_eq!(copies, [IfdKind::Primary]);
+    }
+
+    #[test]
+    fn another_images_value_is_not_the_main_images() {
+        // Only the thumbnail (IFD1) has an orientation.
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::Thumbnail)
+            .insert(short(Tag::ORIENTATION, 6))
+            .unwrap();
+        assert_eq!(exif.get(tag::ORIENTATION), Ok(None));
+        assert_eq!(
+            exif.get_in(IfdKind::Thumbnail, tag::ORIENTATION),
+            Ok(Some(Orientation::Rotate90))
+        );
+    }
+
+    #[test]
+    fn a_walk_decodes_what_it_will_edit() {
+        let mut exif = misplaced_comment();
+        let scanned: Vec<(IfdKind, String)> = exif
+            .entries()
+            .filter_map(|(ifd, entry)| {
+                let text = exif.decode(entry, tag::USER_COMMENT).unwrap()?;
+                Some((ifd, text.text()?))
+            })
+            .collect();
+        assert_eq!(scanned, [(IfdKind::Primary, "Jane Roe".into())]);
+        // Another tag's entry decodes as nothing.
+        exif.set(tag::ARTIST, "Ann").unwrap();
+        let artist = exif.entry(Tag::ARTIST).unwrap();
+        assert_eq!(exif.decode(artist, tag::USER_COMMENT), Ok(None));
+        for (ifd, _) in &scanned {
+            exif.ifd_mut(*ifd).remove(Tag::USER_COMMENT);
+        }
+        assert_eq!(exif.copies(Tag::USER_COMMENT).count(), 0);
+    }
+
+    #[test]
+    fn decoding_takes_the_models_context() {
+        // UTF-16 text in a big-endian model: the byte order is the model's.
+        let mut exif = Exif::new();
+        exif.byte_order = ByteOrder::BigEndian;
+        exif.ifd_mut(IfdKind::Exif)
+            .insert(Entry::new(
+                Tag::USER_COMMENT,
+                Value::Undefined(b"UNICODE\0\0O\0K".to_vec()),
+            ))
+            .unwrap();
+        let text = exif.get(tag::USER_COMMENT).unwrap().unwrap();
+        assert_eq!(text.encoding(), TextEncoding::Unicode);
+        assert_eq!(text.text().as_deref(), Some("OK"));
+    }
+
+    #[test]
+    fn set_takes_what_stands_for_a_value() {
+        let mut exif = Exif::new();
+        exif.set(tag::ARTIST, "Jane Roe").unwrap();
+        exif.set(tag::X_RESOLUTION, 300).unwrap();
+        exif.set(tag::IMAGE_WIDTH, 640).unwrap();
+        exif.set(tag::COPYRIGHT, "Jane Roe").unwrap();
+        exif.set(tag::USER_COMMENT, "hello").unwrap();
+        exif.set(tag::LENS_SPECIFICATION, [Rational::new(24, 1); 4])
+            .unwrap();
+        assert_eq!(exif.get(tag::ARTIST), Ok(Some("Jane Roe".into())));
+        assert_eq!(exif.get(tag::X_RESOLUTION), Ok(Some(Rational::new(300, 1))));
+        assert_eq!(exif.get(tag::IMAGE_WIDTH), Ok(Some(640)));
+        assert_eq!(
+            exif.get(tag::COPYRIGHT),
+            Ok(Some(Copyright {
+                photographer: Some("Jane Roe".into()),
+                editor: None,
+            }))
+        );
+        assert_eq!(
+            exif.get(tag::USER_COMMENT).unwrap().map(|t| t.text()),
+            Some(Some("hello".into()))
+        );
+        assert_eq!(
+            exif.get(tag::LENS_SPECIFICATION),
+            Ok(Some([Rational::new(24, 1); 4]))
+        );
+    }
+
+    #[test]
+    fn a_fixed_count_reads_as_an_array() {
+        let mut exif = Exif::new();
+        // Three values where the spec gives four.
+        exif.insert(Entry::new(
+            Tag::LENS_SPECIFICATION,
+            Value::Rational(vec![Rational::new(1, 1); 3]),
+        ))
+        .unwrap();
+        assert_eq!(
+            exif.get(tag::LENS_SPECIFICATION),
+            Err(ValueError::WrongCount { found: 3 })
+        );
+        // The raw value is still there.
+        assert_eq!(
+            exif.get(TagOf::<Value>::new(Tag::LENS_SPECIFICATION))
+                .unwrap()
+                .unwrap()
+                .count(),
+            3
+        );
+        exif.set(tag::EXIF_VERSION, *b"0232").unwrap();
+        assert_eq!(exif.get(tag::EXIF_VERSION), Ok(Some(*b"0232")));
+    }
+
+    #[test]
+    fn copyright_reads_as_stored_and_writes_back_the_same() {
+        let stored = |bytes: &[u8]| {
+            let mut exif = Exif::new();
+            exif.insert(Entry::new(Tag::COPYRIGHT, Value::Ascii(bytes.to_vec())))
+                .unwrap();
+            exif
+        };
+        // Not trimmed, so setting it back writes the same bytes.
+        let mut exif = stored(b"Jane Roe \0 Ann\0");
+        let copyright = exif.get(tag::COPYRIGHT).unwrap().unwrap();
+        assert_eq!(copyright.photographer.as_deref(), Some("Jane Roe "));
+        assert_eq!(copyright.editor.as_deref(), Some(" Ann"));
+        exif.set(tag::COPYRIGHT, copyright).unwrap();
+        assert_eq!(
+            exif.entry(Tag::COPYRIGHT).unwrap().value(),
+            &Value::Ascii(b"Jane Roe \0 Ann\0".to_vec())
+        );
+        // The spec's single space is no photographer.
+        let editor_only = stored(b" \0Ann\0").get(tag::COPYRIGHT).unwrap().unwrap();
+        assert_eq!(editor_only.photographer, None);
+        // A Latin-1 sign is refused rather than replaced; the raw value
+        // still has it.
+        let latin = stored(b"\xA9 Jane\0");
+        assert_eq!(latin.get(tag::COPYRIGHT), Err(ValueError::InvalidText));
+        assert!(
+            latin
+                .get(TagOf::<Value>::new(Tag::COPYRIGHT))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn lookups_and_removals_take_a_key_or_a_tag() {
+        let mut exif = misplaced_comment();
+        exif.set(tag::USER_COMMENT, "home").unwrap();
+        assert_eq!(exif.entry(tag::USER_COMMENT), exif.entry(Tag::USER_COMMENT));
+        assert_eq!(exif.copies(tag::USER_COMMENT).count(), 2);
+        let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
+        assert!(ifd0.entry(tag::USER_COMMENT).is_some());
+        // One IFD's copy goes; the other stays.
+        assert!(
+            exif.remove_in(IfdKind::Primary, tag::USER_COMMENT)
+                .is_some()
+        );
+        let left: Vec<_> = exif.copies(Tag::USER_COMMENT).map(|(k, _)| k).collect();
+        assert_eq!(left, [IfdKind::Exif]);
+        // Every copy goes.
+        assert!(exif.remove(tag::USER_COMMENT).is_some());
+        assert_eq!(exif.copies(Tag::USER_COMMENT).count(), 0);
+    }
+
+    #[test]
+    fn remove_in_does_not_create_an_ifd() {
+        let mut exif = Exif::new();
+        assert_eq!(exif.remove_in(IfdKind::Gps, Tag::GPS_LATITUDE), None);
+        assert!(exif.ifd(IfdKind::Gps).is_none());
+        // Duplicates in that IFD go with it.
+        exif.ifd_mut(IfdKind::Primary)
+            .duplicates
+            .push(Entry::new(Tag::MAKE, Value::ascii("old")));
+        exif.set(tag::MAKE, "Canon").unwrap();
+        assert!(exif.remove_in(IfdKind::Primary, tag::MAKE).is_some());
+        assert!(exif.ifd(IfdKind::Primary).unwrap().duplicates().is_empty());
+    }
+
+    #[test]
+    fn keys_compare_with_tags() {
+        assert_eq!(tag::ORIENTATION, Tag::ORIENTATION);
+        assert_eq!(Tag::from(tag::ORIENTATION), Tag::ORIENTATION);
+        assert_eq!(tag::ORIENTATION.to_string(), "Orientation");
+    }
 }

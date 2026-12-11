@@ -1,22 +1,47 @@
-//! Tag identity, the static tag table, and the typed values of enum tags.
+//! Tags: their identity, typed keys, the tag table and enum values.
 //!
 //! [`Tag`] has a constant for every tag of Exif 3.1, TIFF 6.0 and DNG, and
 //! [`Tag::info`] describes it: name, IFD, field types and count. Enumerated
 //! tags such as `Orientation` have a typed value, like [`Orientation`].
 //!
+//! This module also has a typed key, a [`TagOf`], for every tag but the
+//! pointers, named as the tag's constant: [`tag::ORIENTATION`] is the
+//! [`Tag::ORIENTATION`] whose value reads and writes as an [`Orientation`].
+//! [`Exif::get`] and [`Exif::set`] take one.
+//!
+//! ```
+//! use exifkit::Exif;
+//! use exifkit::tag::{self, Orientation};
+//!
+//! let mut exif = Exif::new();
+//! exif.set(tag::ARTIST, "Jane Roe")?;
+//! exif.set(tag::ORIENTATION, Orientation::Rotate90)?;
+//! assert_eq!(exif.get(tag::ORIENTATION)?, Some(Orientation::Rotate90));
+//! # Ok::<(), exifkit::Error>(())
+//! ```
+//!
 //! The table lives in `data/tags.toml`. `cargo xtask codegen` turns it into
-//! `generated.rs` and `enums.rs`, which are committed and must not be edited.
+//! `generated.rs`, `enums.rs` and `keys.rs`, which are committed and must not
+//! be edited.
+//!
+//! [`tag::ORIENTATION`]: ORIENTATION
+//! [`Exif::get`]: crate::Exif::get
+//! [`Exif::set`]: crate::Exif::set
 
 #[macro_use]
 mod macros;
 
 mod enums;
 mod generated;
+mod key;
+mod keys;
 
 use core::fmt;
 
 pub use self::enums::*;
 use self::generated::{NAMES, TAGS};
+pub use self::key::TagOf;
+pub use self::keys::*;
 use crate::ifd::IfdKind;
 use crate::tiff::Type;
 use crate::value::{Value, ValueError};
@@ -33,7 +58,9 @@ use crate::value::{Value, ValueError};
 pub enum Namespace {
     /// Tags of IFD0, IFD1, the Exif IFD and SubIFDs.
     Main,
-    /// Tags of the GPS IFD.
+    /// Tags of the GPS IFD, whose ids overlap those of [`Main`].
+    ///
+    /// [`Main`]: Self::Main
     Gps,
     /// Tags of the Interoperability IFD.
     Interop,
@@ -58,13 +85,13 @@ impl Tag {
         Self { ns, id }
     }
 
-    /// Returns the namespace.
+    /// Returns the namespace the tag's id belongs to.
     #[must_use]
     pub const fn namespace(self) -> Namespace {
         self.ns
     }
 
-    /// Returns the numeric id.
+    /// Returns the tag's numeric id within its namespace.
     #[must_use]
     pub const fn id(self) -> u16 {
         self.id
@@ -157,11 +184,11 @@ impl core::error::Error for UnknownTag {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Count {
-    /// Any number of values.
+    /// Any number of values: every count, zero included, is allowed.
     Any,
-    /// Exactly this many values.
+    /// Exactly this many values, such as 1 for `Orientation`.
     Fixed(u32),
-    /// One of these counts.
+    /// One of these counts, such as 2, 3 or 4 for `SubjectArea`.
     OneOf(&'static [u32]),
 }
 
@@ -189,17 +216,19 @@ pub enum Role {
     DataOffset,
     /// The length of image or thumbnail data. Computed by the writer.
     DataLength,
-    /// The vendor MakerNote blob, placed as
-    /// [`MakerNotePolicy`](crate::MakerNotePolicy) says.
+    /// The vendor MakerNote blob, placed as [`MakerNotePolicy`] says.
+    ///
+    /// [`MakerNotePolicy`]: crate::MakerNotePolicy
     MakerNote,
     /// Another value the writer computes, such as `OffsetSchema`.
     Computed,
 }
 
 impl Role {
-    /// Whether the tag holds the offset or length of image data (strips,
-    /// tiles, the thumbnail), which the writer keeps consistent with the
-    /// data it copies.
+    /// Whether the tag holds the offset or length of image data.
+    ///
+    /// The data is strips, tiles or the thumbnail; the writer keeps these tags
+    /// consistent with the data it copies.
     #[must_use]
     pub const fn is_data_reference(self) -> bool {
         matches!(self, Self::DataOffset | Self::DataLength)
@@ -212,48 +241,61 @@ impl Role {
 pub enum Origin {
     /// TIFF 6.0 or its technical notes.
     Tiff,
-    /// TIFF/EP (ISO 12234-2).
+    /// TIFF/EP (ISO 12234-2): TIFF for electronic still photography.
     TiffEp,
-    /// CIPA DC-008 (Exif).
+    /// CIPA DC-008 (Exif): the Exchangeable image file format.
     Exif,
-    /// Adobe DNG.
+    /// Adobe DNG: the Digital Negative raw image format.
     Dng,
     /// Adobe, outside DNG (for example XMP in TIFF).
     Adobe,
     /// Microsoft (Windows Photo tags, `OffsetSchema`, `Padding`).
     Microsoft,
-    /// Any other source.
+    /// Any other source, such as `InteroperabilityVersion`'s.
     Other,
 }
 
-/// What a tag is about, as the tag table records it: the groups a caller
-/// keeps or removes together. A redacted field takes its whole group with it,
-/// or the rest of the group could rebuild it.
+/// What a tag is about: the groups a caller keeps or removes together.
 ///
-/// [`Exif::strip`](crate::Exif::strip) removes categories by name; with
-/// [`Exif::retain`](crate::Exif::retain) any other combination is a filter.
-/// Unknown tags have no category.
+/// The tag table records it. A redacted field takes its whole group with it, or
+/// the rest of the group could rebuild it.
+///
+/// [`Exif::strip`] removes categories by name; with [`Exif::retain`] any other
+/// combination is a filter. Unknown tags have no category.
+///
+/// [`Exif::strip`]: crate::Exif::strip
+/// [`Exif::retain`]: crate::Exif::retain
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Category {
-    /// How this file stores the pixels: size, samples, compression, strips
-    /// and tiles, palette, YCbCr layout, the thumbnail's data. Re-encoding
-    /// the image changes them, so they belong to the file, not the photo.
+    /// How this file stores the pixels, the thumbnail's data included.
+    ///
+    /// Size, samples, compression, strips and tiles, palette, YCbCr layout.
+    /// Re-encoding the image changes them, so they belong to the file, not the
+    /// photo.
     Layout,
-    /// How to show the pixels, whatever their encoding: orientation,
-    /// resolution, color space and profile, white point, gamma.
+    /// How to show the pixels, whatever their encoding.
+    ///
+    /// Orientation, resolution, color space and profile, white point, gamma.
     Image,
-    /// How the photo was taken: exposure, focus, flash, scene, sensor and
-    /// the conditions at the time (temperature, depth and so on), and the
-    /// image's unique id.
+    /// How the photo was taken, and the image's unique id.
+    ///
+    /// Exposure, focus, flash, scene, sensor and the conditions at the time
+    /// (temperature, depth and so on).
     Capture,
-    /// What made or edited the image: camera and lens make, model and serial
-    /// numbers, firmware, the software that wrote it and the host computer.
+    /// What made or edited the image: the camera, lens and software.
+    ///
+    /// Camera and lens make, model and serial numbers, firmware, the software
+    /// that wrote it and the host computer.
     Device,
-    /// When: `DateTime`, `DateTimeOriginal`, `DateTimeDigitized` and their
-    /// time zones and fractions of a second. GPS time is
-    /// [`Location`](Self::Location), as part of the GPS fix.
+    /// When the image was taken, digitized and last changed.
+    ///
+    /// `DateTime`, `DateTimeOriginal`, `DateTimeDigitized` and their time zones
+    /// and fractions of a second. GPS time is [`Location`], as part of the GPS
+    /// fix.
+    ///
+    /// [`Location`]: Self::Location
     Time,
     /// Where: every GPS tag, the GPS date and time included.
     Location,
@@ -261,16 +303,20 @@ pub enum Category {
     Person,
     /// The copyright notice and the opt-out from machine learning.
     Rights,
-    /// What people wrote about the image: titles, descriptions, comments,
-    /// keywords, ratings, the document name and a related sound file.
+    /// What people wrote about the image.
+    ///
+    /// Titles, descriptions, comments, keywords, ratings, the document name and
+    /// a related sound file.
     Description,
-    /// Metadata in another format, carried in a TIFF tag: XMP, IPTC and
-    /// Photoshop image resources.
+    /// Metadata in another format, carried in a TIFF tag.
+    ///
+    /// XMP, IPTC and Photoshop image resources.
     Embedded,
-    /// The vendor's MakerNote.
+    /// The vendor's MakerNote: camera-specific data in its own format.
     Vendor,
-    /// What holds the rest together: IFD pointers, version tags, the
-    /// interoperability IFD, padding and `OffsetSchema`.
+    /// What holds the rest together: IFD pointers, version tags, padding.
+    ///
+    /// Also the interoperability IFD and `OffsetSchema`.
     Structure,
 }
 
@@ -296,76 +342,94 @@ pub(crate) enum Layout {
     ExposureTimes,
     /// An 8-byte character code, then the text: UCS-2 units if the code is
     /// `UNICODE` (with a NUL or, as some writers do, a space after it) in a
-    /// model before Exif 3.0, which made it UTF-8 (see
-    /// [`UnicodeForm`](crate::value::UnicodeForm)).
+    /// model before Exif 3.0, which made it UTF-8 (see [`UnicodeForm`]).
+    ///
+    /// [`UnicodeForm`]: crate::value::UnicodeForm
     Text,
 }
 
-/// How a tag is to be handled when software edits the image: its rank in
-/// Exif Annex H (Tables 63-67), which the spec gives as guidance.
+/// How a tag is to be handled when software edits the image.
 ///
-/// [`Exif::prepare_for_metadata_edit`](crate::Exif::prepare_for_metadata_edit)
-/// and [`Exif::prepare_for_image_edit`](crate::Exif::prepare_for_image_edit)
-/// apply it.
-/// Tags Annex H does not list (TIFF tags outside Exif, DNG, vendor and
-/// unknown tags) have none.
+/// Its rank in Exif Annex H (Tables 63-67), which the spec gives as guidance.
+///
+/// [`Exif::prepare_for_metadata_edit`] and [`Exif::prepare_for_image_edit`]
+/// apply it. Tags Annex H does not list (TIFF tags outside Exif, DNG, vendor
+/// and unknown tags) have none.
+///
+/// [`Exif::prepare_for_metadata_edit`]: crate::Exif::prepare_for_metadata_edit
+/// [`Exif::prepare_for_image_edit`]: crate::Exif::prepare_for_image_edit
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Rank {
-    /// Update 0: updated when the image structure changes (size, color
-    /// space, the time of the last edit).
+    /// Update 0: updated when the image structure changes.
+    ///
+    /// Covers the size, the color space and the time of the last edit.
     Update0,
-    /// Update 1: may be updated whether or not the image changes
-    /// (descriptions, copyright, the editor and editing software).
+    /// Update 1: may be updated whether or not the image changes.
+    ///
+    /// Covers descriptions, copyright, the editor and editing software.
     Update1,
     /// Freeze 0: never deleted or updated (`ImageUniqueID`).
     Freeze0,
-    /// Freeze 1: deleted only in special cases, such as protecting a
-    /// person's safety or privacy (capture settings, make and model).
+    /// Freeze 1: deleted only in special cases.
+    ///
+    /// Special cases include protecting a person's safety or privacy. Covers
+    /// capture settings, make and model.
     Freeze1,
-    /// Freeze 2: corrected if wrong, added if empty, deleted in special
-    /// cases (capture time, location, lens, owner).
+    /// Freeze 2: corrected if wrong, added if empty, deleted in special cases.
+    ///
+    /// Covers the capture time, location, lens and owner.
     Freeze2,
 }
 
-/// What a tag's numbers are in, so they can be shown with their unit
-/// ([`Entry`](crate::ifd::Entry)'s `Display`: `ExposureTime: 1/250 s`).
+/// What a tag's numbers are in, so they can be shown with their unit.
+///
+/// As [`Entry`]'s `Display` does: `ExposureTime: 1/250 s`.
 ///
 /// Units a reference tag picks (`GPSSpeedRef`, `ResolutionUnit`, …) are not
 /// recorded: the value alone cannot be read without its reference.
+///
+/// [`Entry`]: crate::ifd::Entry
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Unit {
     /// Seconds, shown as a fraction below a quarter second: `1/250 s`.
     Seconds,
-    /// An f-number: `f/7.1`.
+    /// An f-number, the focal length over the aperture: `f/7.1`.
     FNumber,
-    /// Millimeters: `50 mm`.
+    /// Millimeters, as for `FocalLength`: `50 mm`.
     Millimeters,
-    /// Meters: `12.5 m`.
+    /// Meters, as for `SubjectDistance` and `GPSAltitude`: `12.5 m`.
     Meters,
     /// Exposure values (APEX), signed: `+0.7 EV`.
     Ev,
-    /// Degrees of angle: `90°`.
+    /// Degrees of angle, as for `CameraElevationAngle`: `90°`.
     Degrees,
-    /// Degrees Celsius: `21.5 °C`.
+    /// Degrees Celsius, as for `Temperature`: `21.5 °C`.
     Celsius,
-    /// Percent: `40 %`.
+    /// Percent, as for `Humidity`: `40 %`.
     Percent,
-    /// Hectopascals: `1013 hPa`.
+    /// Hectopascals, as for `Pressure`: `1013 hPa`.
     Hectopascals,
-    /// Milligals: `980 mGal`.
+    /// Milligals, as for `Acceleration`: `980 mGal`.
     Milligals,
-    /// `LensSpecification`'s four rationals, focal lengths then f-numbers:
-    /// `24-70 mm f/2.8`.
+    /// `LensSpecification`'s focal lengths and f-numbers: `24-70 mm f/2.8`.
+    ///
+    /// Four rationals: the focal lengths, then the f-numbers.
     Lens,
-    /// An APEX time value, shown as the exposure time it stands for:
-    /// `1/250 s`. See [`apex::exposure_time`](crate::value::apex::exposure_time).
+    /// An APEX time value, shown as the exposure time it stands for: `1/250 s`.
+    ///
+    /// See [`apex::exposure_time`].
+    ///
+    /// [`apex::exposure_time`]: crate::value::apex::exposure_time
     ApexShutterSpeed,
-    /// An APEX aperture value, shown as the f-number it stands for:
-    /// `f/7.1`. See [`apex::f_number`](crate::value::apex::f_number).
+    /// An APEX aperture value, shown as the f-number it stands for: `f/7.1`.
+    ///
+    /// See [`apex::f_number`].
+    ///
+    /// [`apex::f_number`]: crate::value::apex::f_number
     ApexAperture,
 }
 
@@ -377,15 +441,16 @@ pub enum Unit {
 /// decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
-    /// Major version.
+    /// Major version: 2 in 2.32, 3 in 3.0.
     pub major: u8,
     /// Minor version, in hundredths from 0 to 99: 2.3 has 30.
     pub minor: u8,
 }
 
 impl Version {
-    /// Creates a version; `minor` is in hundredths, from 0 to 99
-    /// (`Version::new(2, 30)` is 2.3).
+    /// Creates a version from its major and minor numbers.
+    ///
+    /// `minor` is in hundredths, from 0 to 99 (`Version::new(2, 30)` is 2.3).
     #[must_use]
     pub const fn new(major: u8, minor: u8) -> Self {
         Self { major, minor }
@@ -438,16 +503,18 @@ impl fmt::Display for Version {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StringKind {
-    /// ASCII only.
+    /// ASCII only: the tag allows no UTF-8 type.
     Ascii,
     /// ASCII or, since Exif 3.0, UTF-8.
     AsciiOrUtf8,
-    /// UTF-8 only.
+    /// UTF-8 only: the tag allows no ASCII type.
     Utf8,
 }
 
-/// Static description of a known tag: name, IFD, types, count, role and
-/// what it is about. [`Tag::info`] looks one up; [`Tag::all`] lists them.
+/// Static description of a known tag, as the tag table records it.
+///
+/// Its name, IFD, types, count, role and what it is about. [`Tag::info`] looks
+/// one up; [`Tag::all`] lists them.
 #[derive(Debug, Clone, Copy)]
 pub struct TagInfo {
     tag: Tag,
@@ -468,7 +535,7 @@ pub struct TagInfo {
 }
 
 impl TagInfo {
-    /// Returns the tag.
+    /// Returns the tag this entry describes.
     #[must_use]
     pub const fn tag(&self) -> Tag {
         self.tag
@@ -529,9 +596,12 @@ impl TagInfo {
         self.category
     }
 
-    /// Whether the tag can identify a person (removed by
-    /// [`Strip::PERSONAL`](crate::Strip::PERSONAL)), whatever its category:
-    /// serial numbers are [`Category::Device`] and personal, for example.
+    /// Whether the tag can identify a person, whatever its category.
+    ///
+    /// [`Strip::PERSONAL`] removes such tags: serial numbers are
+    /// [`Category::Device`] and personal, for example.
+    ///
+    /// [`Strip::PERSONAL`]: crate::Strip::PERSONAL
     #[must_use]
     pub const fn is_personal(&self) -> bool {
         self.personal
@@ -555,8 +625,9 @@ impl TagInfo {
         self.unit
     }
 
-    /// Returns the named values of a tag that holds an enumeration, with
-    /// their descriptions; none for other tags.
+    /// Returns the named values of a tag that holds an enumeration.
+    ///
+    /// Each comes with its description; other tags have none.
     pub fn values(&self) -> impl ExactSizeIterator<Item = (u16, &'static str)> + use<> {
         self.values.iter().copied()
     }

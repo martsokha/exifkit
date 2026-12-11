@@ -21,9 +21,11 @@ Read, edit and write Exif metadata in pure Rust.
 - **Read and write in every common container**: JPEG, TIFF, PNG, WebP,
   HEIF/HEIC/AVIF and JPEG XL, and read Canon CR3. Only the metadata is
   rewritten.
-- **Typed and checked**: `exif.set(Tag::ORIENTATION, Orientation::Rotate90)`
-  picks the field type from the tag table and rejects values the spec does
-  not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed. Exif 3.1's
+- **Typed and checked**: every tag has a typed key, so
+  `exif.set(tag::ORIENTATION, Orientation::Rotate90)` takes only an
+  `Orientation`, picks the field type from the tag table and rejects values
+  the spec does not allow. Reads and writes address the IFD the spec places
+  a tag in, so what is read is what is edited; text becomes ASCII or Exif 3.0 UTF-8 as needed. Exif 3.1's
   `LearningOptOutIn` and `DevelopmentType` have types of their own
   (`LearningPolicy`, `DevelopmentType`), checked against the spec's rules,
   and so do the packed values `Flash`, `ComponentsConfiguration`,
@@ -72,8 +74,8 @@ Read, edit and write Exif metadata in pure Rust.
 ## Usage
 
 ```rust,no_run
-use exifkit::{ExifReader, ExifWriter, Strip};
-use exifkit::tag::{Orientation, Tag};
+use exifkit::{ExifReader, ExifWriter, Strip, tag};
+use exifkit::tag::Orientation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // JPEG, TIFF, PNG, WebP or JPEG XL; the format is detected.
@@ -81,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = std::fs::read("photo.jpg")?;
     let (exif, diagnostics) = ExifReader::new().read(&data)?;
 
-    let orientation: Option<Orientation> = exif.get(Tag::ORIENTATION)?;
+    let orientation: Option<Orientation> = exif.get(tag::ORIENTATION)?;
     let taken = exif.date_time_original()?; // DateTimeOriginal + sub-seconds + offset
     let position = exif.gps().coordinates()?; // decimal degrees
 
@@ -97,8 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Edit and write back. Only the Exif data changes: image data, the
     // MakerNote and everything exifkit does not understand stay as they were.
     let mut exif = exif;
-    exif.set(Tag::ARTIST, "Jane Doe")?; // checked against the tag table
-    exif.set(Tag::ORIENTATION, Orientation::Normal)?;
+    exif.set(tag::ARTIST, "Jane Doe")?; // checked against the tag table
+    exif.set(tag::ORIENTATION, Orientation::Normal)?;
     exif.strip(Strip::LOCATION | Strip::PERSONAL); // the GPS IFD, names, serial numbers
     std::fs::write("photo-edited.jpg", ExifWriter::new().write(&exif, &data)?)?;
     Ok(())

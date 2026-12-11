@@ -36,17 +36,18 @@ impl ExifWriter<'_> {
     ///
     /// Memory stays bounded by the metadata: a block this build cannot decode
     /// fails before it is read; one stored over its share of
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) is refused;
-    /// a compressed one is decompressed as it is read, output capped the same
-    /// way.
+    /// [`Limits::max_metadata`] is refused; a compressed one is decompressed as
+    /// it is read, output capped the same way.
     ///
     /// # Errors
     ///
     /// When the block cannot serve, the write fails rather than silently giving
-    /// a different file: [`Error::Unsupported`](crate::Error::Unsupported) if
-    /// this build cannot decode it,
-    /// [`Error::LimitExceeded`](crate::Error::LimitExceeded) past the cap, or
-    /// the decoding error.
+    /// a different file: [`Error::Unsupported`] if this build cannot decode it,
+    /// [`Error::LimitExceeded`] past the cap, or the decoding error.
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    /// [`Error::Unsupported`]: crate::Error::Unsupported
+    /// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
     fn own_source<'i>(
         &self,
         input: &'i mut impl Input,

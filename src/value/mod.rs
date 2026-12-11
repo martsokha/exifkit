@@ -1,8 +1,8 @@
 //! Tag values: exactly as stored, typed, and converted to and from Rust.
 //!
 //! A [`Value`] holds an entry's data with its field type. [`FromValue`] reads
-//! it as a Rust type, and [`IntoValue`] builds one for
-//! [`Exif::set`](crate::Exif::set), which checks it against the tag table.
+//! it as a Rust type, and [`IntoValue`] builds one for [`Exif::set`], which
+//! checks it against the tag table.
 //!
 //! Some values span several tags or need decoding, and have a type of their
 //! own: [`DateTime`] joins a date with its sub-seconds and UTC offset,
@@ -11,6 +11,8 @@
 //! other character-coded tags, and [`Flash`], [`ComponentsConfiguration`],
 //! [`YCbCrSubSampling`] and [`CfaPattern`] split values packed into bits,
 //! bytes or SHORTs.
+//!
+//! [`Exif::set`]: crate::Exif::set
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -23,6 +25,7 @@ pub mod apex;
 mod cfa;
 mod components;
 mod datetime;
+mod decode;
 mod development;
 mod flash;
 #[cfg(feature = "serde")]
@@ -40,6 +43,7 @@ mod units;
 pub use self::cfa::CfaPattern;
 pub use self::components::{ComponentsConfiguration, YCbCrSubSampling};
 pub use self::datetime::{DateTime, Offset, SubSec};
+pub use self::decode::{Context, Decode, Encode, IntoKeyValue};
 pub use self::development::DevelopmentType;
 pub use self::flash::{Flash, FlashMode, FlashReturn};
 pub use self::gps::{
@@ -60,9 +64,9 @@ macro_rules! rational {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
         pub struct $name {
-            /// Numerator.
+            /// The numerator: the value is `num` divided by `den`.
             pub num: $int,
-            /// Denominator.
+            /// The denominator, as stored: it may be zero.
             pub den: $int,
         }
 
@@ -112,40 +116,42 @@ rational! {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Value {
-    /// BYTE values.
+    /// BYTE values: 8-bit unsigned integers.
     Byte(Vec<u8>),
-    /// ASCII text, as stored.
+    /// ASCII text, as stored: the bytes with any NUL terminator.
     Ascii(Vec<u8>),
-    /// SHORT values.
+    /// SHORT values: 16-bit unsigned integers.
     Short(Vec<u16>),
-    /// LONG values.
+    /// LONG values: 32-bit unsigned integers.
     Long(Vec<u32>),
-    /// RATIONAL values.
+    /// RATIONAL values: unsigned 32-bit numerator over denominator.
     Rational(Vec<Rational>),
-    /// SBYTE values.
+    /// SBYTE values: 8-bit signed integers.
     SByte(Vec<i8>),
     /// UNDEFINED bytes, interpreted by the tag.
     Undefined(Vec<u8>),
-    /// SSHORT values.
+    /// SSHORT values: 16-bit signed integers.
     SShort(Vec<i16>),
-    /// SLONG values.
+    /// SLONG values: 32-bit signed integers.
     SLong(Vec<i32>),
-    /// SRATIONAL values.
+    /// SRATIONAL values: signed 32-bit numerator over denominator.
     SRational(Vec<SRational>),
-    /// FLOAT values.
+    /// FLOAT values: 32-bit IEEE 754 floating point.
     Float(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f32>),
-    /// DOUBLE values.
+    /// DOUBLE values: 64-bit IEEE 754 floating point.
     Double(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f64>),
     /// IFD offsets (type 13) on a tag that is not a known pointer.
     Ifd(Vec<u32>),
     /// UTF-8 text (Exif 3.0), as stored.
     Utf8(Vec<u8>),
-    /// An entry of a type this crate does not know. Its size, and so its
-    /// data, cannot be determined; the raw 4-byte value field is kept.
+    /// An entry of a field type this crate does not know.
+    ///
+    /// Its size, and so its data, cannot be determined; the raw 4-byte value
+    /// field is kept.
     Unknown {
-        /// Field-type id.
+        /// The entry's field-type id, which this crate does not know.
         type_id: u16,
-        /// Number of values.
+        /// The number of values the entry declares.
         count: u32,
         /// The entry's 4-byte value-or-offset field.
         field: [u8; 4],
@@ -270,8 +276,9 @@ impl Value {
         }
     }
 
-    /// For text values, returns the text before the first NUL, if it is
-    /// valid UTF-8 (which all ASCII is).
+    /// For text values, returns the text before the first NUL, if valid UTF-8.
+    ///
+    /// All ASCII is valid UTF-8.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         self.text_bytes()
@@ -423,6 +430,8 @@ fn write_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 }
 
 impl fmt::Display for Value {
+    /// Formats the value for display: text, bytes as hex, or a list.
+    ///
     /// Formats text as every string it holds, separated by `, `, as
     /// [`Value::strings`] returns them, with control characters escaped
     /// (`\n`, `\u{1b}`). UNDEFINED bytes show as hex, or as
@@ -466,9 +475,11 @@ pub enum ValueError {
         /// The stored type, or `None` if it is unknown.
         found: Option<Type>,
     },
-    /// The requested type needs exactly one value.
+    /// The requested type needs another number of values.
+    ///
+    /// One for a scalar, `N` for an array `[T; N]`.
     WrongCount {
-        /// The number of stored values.
+        /// The number of values stored, which the requested type does not take.
         found: usize,
     },
     /// The value does not fit in the requested type, or is not one the
@@ -476,15 +487,16 @@ pub enum ValueError {
     OutOfRange,
     /// The tag does not allow this number of values.
     CountNotAllowed {
-        /// The number of values given.
+        /// The number of values given, which the tag does not allow.
         found: usize,
     },
-    /// The text is not valid UTF-8.
+    /// The text is not valid UTF-8, so it cannot be read as a string.
     InvalidText,
     /// The date and time has no UTC offset, so it names no instant.
     NoOffset,
-    /// The value does not follow the format the tag defines (for example a
-    /// malformed date, or a rational with a zero denominator).
+    /// The value does not follow the format the tag defines.
+    ///
+    /// For example a malformed date, or a rational with a zero denominator.
     Invalid,
 }
 
@@ -493,13 +505,37 @@ impl fmt::Display for ValueError {
         match self {
             Self::WrongType { found: Some(ty) } => write!(f, "unexpected type {ty}"),
             Self::WrongType { found: None } => f.write_str("unknown type"),
-            Self::WrongCount { found } => write!(f, "expected 1 value, found {found}"),
+            Self::WrongCount { found } => write!(f, "wrong number of values: {found}"),
             Self::CountNotAllowed { found } => write!(f, "the tag does not allow {found} values"),
             Self::OutOfRange => f.write_str("value out of range"),
             Self::InvalidText => f.write_str("text is not valid UTF-8"),
             Self::NoOffset => f.write_str("the date and time has no UTC offset"),
             Self::Invalid => f.write_str("value does not follow the tag's format"),
         }
+    }
+}
+
+impl ValueError {
+    /// Wraps this error as [`Error::InvalidValue`] for `tag`.
+    ///
+    /// Use it to report a value that does not fit with the tag it was read or
+    /// written for.
+    ///
+    /// ```
+    /// use exifkit::tag::{self, Tag};
+    /// use exifkit::{Error, Exif};
+    ///
+    /// let exif = Exif::new();
+    /// let make = exif
+    ///     .get(tag::MAKE)
+    ///     .map_err(|e| e.with_tag(Tag::MAKE))?;
+    /// # Ok::<(), Error>(())
+    /// ```
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    #[must_use]
+    pub const fn with_tag(self, tag: crate::tag::Tag) -> crate::Error {
+        crate::Error::InvalidValue { tag, error: self }
     }
 }
 
@@ -510,7 +546,7 @@ impl core::error::Error for ValueError {}
 /// Conversions never lose information: a LONG converts to `u16` only if it
 /// fits, and a RATIONAL never converts to a float implicitly.
 pub trait FromValue: Sized {
-    /// Converts the value.
+    /// Converts the value to `Self` without loss, or fails on a mismatch.
     ///
     /// # Errors
     ///
@@ -560,6 +596,15 @@ impl Value {
     /// The error for a value of a type a conversion does not take.
     fn wrong_type(&self) -> ValueError {
         ValueError::WrongType { found: self.ty() }
+    }
+
+    /// The bytes of an UNDEFINED value, or of a BYTE one, as some writers store
+    /// opaque data; [`ValueError::WrongType`] for another type.
+    pub(crate) fn opaque_bytes(&self) -> Result<&[u8], ValueError> {
+        match self {
+            Self::Undefined(bytes) | Self::Byte(bytes) => Ok(bytes),
+            _ => Err(self.wrong_type()),
+        }
     }
 
     /// All unsigned integer values widened to `u32`, read in place; `None`
@@ -642,6 +687,36 @@ impl FromValue for i32 {
 impl FromValue for Vec<u32> {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         value.unsigned()
+    }
+}
+
+impl FromValue for Vec<u8> {
+    fn from_value(value: &Value) -> Result<Self, ValueError> {
+        if let Ok(bytes) = value.opaque_bytes() {
+            return Ok(bytes.to_vec());
+        }
+        value
+            .unsigned_iter()
+            .ok_or_else(|| value.wrong_type())?
+            .map(|v| u8::try_from(v).map_err(|_| ValueError::OutOfRange))
+            .collect()
+    }
+}
+
+/// Exactly `N` values, as the `Vec` of them converts; another count is refused
+/// before anything is converted.
+impl<T, const N: usize> FromValue for [T; N]
+where
+    Vec<T>: FromValue,
+{
+    fn from_value(value: &Value) -> Result<Self, ValueError> {
+        let found = value.count();
+        if found != N {
+            return Err(ValueError::WrongCount { found });
+        }
+        Vec::<T>::from_value(value)?
+            .try_into()
+            .map_err(|_| ValueError::WrongCount { found })
     }
 }
 

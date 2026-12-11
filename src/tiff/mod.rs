@@ -1,10 +1,12 @@
 //! The TIFF building blocks Exif is made of: byte order and field types.
 //!
-//! Exif data is a TIFF structure. Its [`ByteOrder`] is chosen by the file
-//! (`II` or `MM`), and every entry has a field [`Type`], which sets how its
-//! value is stored. Both show up in the model, for example in
-//! [`Exif::byte_order`](crate::Exif::byte_order) and
-//! [`Value::ty`](crate::value::Value::ty).
+//! Exif data is a TIFF structure. Its [`ByteOrder`] is chosen by the file (`II`
+//! or `MM`), and every entry has a field [`Type`], which sets how its value is
+//! stored. Both show up in the model, for example in [`Exif::byte_order`] and
+//! [`Value::ty`].
+//!
+//! [`Exif::byte_order`]: crate::Exif::byte_order
+//! [`Value::ty`]: crate::value::Value::ty
 
 mod raw;
 mod view;
@@ -19,14 +21,14 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ByteOrder {
-    /// `II`: little-endian (Intel).
+    /// `II`: little-endian (Intel), the least significant byte first.
     LittleEndian,
-    /// `MM`: big-endian (Motorola).
+    /// `MM`: big-endian (Motorola), the most significant byte first.
     BigEndian,
 }
 
 impl ByteOrder {
-    /// The other byte order.
+    /// The other byte order: big-endian for little-endian, and back.
     ///
     /// ```
     /// use exifkit::tiff::ByteOrder;
@@ -108,23 +110,23 @@ impl ByteOrder {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Type {
-    /// 1: 8-bit unsigned integer.
+    /// 1: BYTE, an 8-bit unsigned integer per component.
     Byte,
     /// 2: 7-bit ASCII text, NUL-terminated.
     Ascii,
-    /// 3: 16-bit unsigned integer.
+    /// 3: SHORT, a 16-bit unsigned integer per component.
     Short,
-    /// 4: 32-bit unsigned integer.
+    /// 4: LONG, a 32-bit unsigned integer per component.
     Long,
     /// 5: two `Long`s, numerator then denominator.
     Rational,
-    /// 6: 8-bit signed integer.
+    /// 6: SBYTE, an 8-bit signed integer per component.
     SByte,
     /// 7: 8-bit byte whose meaning depends on the tag.
     Undefined,
-    /// 8: 16-bit signed integer.
+    /// 8: SSHORT, a 16-bit signed integer per component.
     SShort,
-    /// 9: 32-bit signed integer.
+    /// 9: SLONG, a 32-bit signed integer per component.
     SLong,
     /// 10: two `SLong`s, numerator then denominator.
     SRational,

@@ -1,9 +1,10 @@
 //! The IFDs of the Exif model, their entries, and which IFD is which.
 //!
-//! An [`Exif`](crate::Exif) is a tree of [`Ifd`]s: IFD0 and IFD1 for the image
-//! and its thumbnail, the Exif, GPS and Interoperability IFDs, further pages
-//! and SubIFDs. [`IfdKind`] names each, and each holds [`Entry`]s sorted by
-//! tag id.
+//! An [`Exif`] is a tree of [`Ifd`]s: IFD0 and IFD1 for the image and its
+//! thumbnail, the Exif, GPS and Interoperability IFDs, further pages and
+//! SubIFDs. [`IfdKind`] names each, and each holds [`Entry`]s sorted by tag id.
+//!
+//! [`Exif`]: crate::Exif
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,9 +19,9 @@ use crate::value::{Flash, FromValue, RawCopyright, Strings, Value, write_text};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum IfdKind {
-    /// IFD0: the primary image.
+    /// IFD0: the primary image, first in the IFD0 chain.
     Primary,
-    /// IFD1: the thumbnail.
+    /// IFD1: the thumbnail, after IFD0 in the IFD0 chain.
     Thumbnail,
     /// IFD2 and later in the IFD0 chain (multi-page TIFF). Holds the chain index.
     Chain(u16),
@@ -28,7 +29,9 @@ pub enum IfdKind {
     Exif,
     /// The GPS IFD, pointed to by `GPSInfoIFDPointer` (0x8825).
     Gps,
-    /// The Interoperability IFD, pointed to by `InteroperabilityIFDPointer` (0xA005).
+    /// The Interoperability IFD, pointed to by tag 0xA005.
+    ///
+    /// The tag is `InteroperabilityIFDPointer`.
     Interop,
     /// A SubIFD, pointed to by `SubIFDs` (0x014A). Holds its index.
     SubIfd(u16),
@@ -75,7 +78,7 @@ impl PartialEq for Entry {
 impl Eq for Entry {}
 
 impl Entry {
-    /// Creates an entry.
+    /// Creates an entry for `tag` holding `value`, without validating it.
     #[must_use]
     pub const fn new(tag: Tag, value: Value) -> Self {
         Self {
@@ -95,25 +98,26 @@ impl Entry {
         u32::try_from(at.start).ok()
     }
 
-    /// Returns the tag.
+    /// Returns the tag that identifies this entry within its IFD.
     #[must_use]
     pub const fn tag(&self) -> Tag {
         self.tag
     }
 
-    /// Returns the value.
+    /// Returns the value as stored, with its type and count; not decoded.
     #[must_use]
     pub const fn value(&self) -> &Value {
         &self.value
     }
 
-    /// The value for people to read: an enumerated value described
-    /// (`Rotate 90 CW`), a `Flash` value decoded ([`Flash`]'s `Display`),
-    /// a number in its [`Unit`](crate::tag::Unit)
-    /// (`1/250 s`, `f/7.1`, APEX values converted), anything else as
-    /// [`Value`] shows it. Text shows every string the value holds,
-    /// separated by `, ` (see [`Value::strings`]), with control characters
-    /// escaped. `Copyright` shows its parts: `Jane Roe; editor: Ann Lee`.
+    /// The value for people to read: described, decoded or with its unit.
+    ///
+    /// An enumerated value is described (`Rotate 90 CW`), a `Flash` value
+    /// decoded ([`Flash`]'s `Display`), a number shown in its [`Unit`] (`1/250
+    /// s`, `f/7.1`, APEX values converted), anything else as [`Value`] shows
+    /// it. Text shows every string the value holds, separated by `, ` (see
+    /// [`Value::strings`]), with control characters escaped. `Copyright` shows
+    /// its parts: `Jane Roe; editor: Ann Lee`.
     ///
     /// ```
     /// use exifkit::ifd::Entry;
@@ -124,6 +128,8 @@ impl Entry {
     /// assert_eq!(entry.display_value().to_string(), "f/7.1");
     /// assert_eq!(entry.to_string(), "FNumber: f/7.1");
     /// ```
+    ///
+    /// [`Unit`]: crate::tag::Unit
     #[must_use]
     pub const fn display_value(&self) -> DisplayValue<'_> {
         DisplayValue(self)
@@ -137,8 +143,9 @@ impl Entry {
 }
 
 impl fmt::Display for Entry {
-    /// Formats as `Name: value`, the value as [`Entry::display_value`]
-    /// shows it: `Orientation: Rotate 90 CW`, `ExposureTime: 1/250 s`.
+    /// Formats as `Name: value`, using [`Entry::display_value`].
+    ///
+    /// For example `Orientation: Rotate 90 CW` or `ExposureTime: 1/250 s`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.tag, self.display_value())
     }
@@ -310,7 +317,7 @@ impl PartialEq for Ifd {
 impl Eq for Ifd {}
 
 impl Ifd {
-    /// Creates an empty IFD.
+    /// Creates an empty IFD of `kind`, under the parent that kind usually has.
     #[must_use]
     pub const fn new(kind: IfdKind) -> Self {
         Self {
@@ -322,7 +329,7 @@ impl Ifd {
         }
     }
 
-    /// Returns which IFD this is.
+    /// Returns which IFD this is: IFD0, the Exif IFD, a SubIFD and so on.
     #[must_use]
     pub const fn kind(&self) -> IfdKind {
         self.kind
@@ -334,8 +341,10 @@ impl Ifd {
         self.kind.namespace()
     }
 
-    /// Returns the IFD whose pointer tag leads here (`ExifIFDPointer`,
-    /// `SubIFDs`, …), or `None` for IFDs in the IFD0 chain.
+    /// Returns the IFD whose pointer tag leads here, if any.
+    ///
+    /// The pointer tag is `ExifIFDPointer`, `SubIFDs` and so on; IFDs in the
+    /// IFD0 chain have none, and give `None`.
     #[must_use]
     pub const fn parent(&self) -> Option<IfdKind> {
         self.parent
@@ -353,16 +362,19 @@ impl Ifd {
         &self.entries
     }
 
-    /// Returns entries whose tag appeared more than once in the source IFD,
-    /// after the first occurrence. They are kept so nothing is lost.
+    /// Returns the entries whose tag already appeared in the source IFD.
+    ///
+    /// That is every occurrence of a tag after the first. They are kept so
+    /// nothing is lost.
     #[must_use]
     pub fn duplicates(&self) -> &[Entry] {
         &self.duplicates
     }
 
-    /// Returns the entry for `tag`, if present.
+    /// Returns this IFD's entry for `tag`, a `Tag` or a typed key, if present.
     #[must_use]
-    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
+    pub fn entry(&self, tag: impl Into<Tag>) -> Option<&Entry> {
+        let tag = tag.into();
         self.entries
             .binary_search_by_key(&tag, |e| e.tag)
             .ok()
@@ -427,22 +439,28 @@ impl Ifd {
 
     /// Removes and returns the entry for `tag`. Duplicates of the tag are
     /// removed too.
-    pub fn remove(&mut self, tag: Tag) -> Option<Entry> {
+    pub fn remove(&mut self, tag: impl Into<Tag>) -> Option<Entry> {
+        let tag = tag.into();
         self.duplicates.retain(|e| e.tag != tag);
         let index = self.entries.binary_search_by_key(&tag, |e| e.tag).ok()?;
         Some(self.entries.remove(index))
     }
 
-    /// Drops the duplicate entries kept from the source. The writer does
-    /// this anyway, since a TIFF IFD holds each tag once.
+    /// Drops the duplicate entries kept from the source.
+    ///
+    /// The writer does this anyway, since a TIFF IFD holds each tag once.
     pub fn clear_duplicates(&mut self) {
         self.duplicates.clear();
     }
 
     /// Keeps only the entries for which `keep` returns `true`, duplicates
-    /// included, and returns how many were removed. Every entry is offered,
-    /// the offsets and lengths of image data included; unlike
-    /// [`Exif::retain`](crate::Exif::retain), which keeps those.
+    /// included.
+    ///
+    /// Returns how many were removed. Every entry is offered, the offsets and
+    /// lengths of image data included; unlike [`Exif::retain`], which keeps
+    /// those.
+    ///
+    /// [`Exif::retain`]: crate::Exif::retain
     pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) -> usize {
         let before = self.entries.len() + self.duplicates.len();
         self.entries.retain(&mut keep);

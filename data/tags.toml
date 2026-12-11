@@ -32,6 +32,11 @@
 #   origin    tiff | tiff-ep | exif | dng | adobe | microsoft | other  [exif]
 #   since     Exif version that introduced the tag, recorded for 2.3 and later.
 #   enum      Name of an [[enum]] the value is drawn from.
+#   value     The Rust type the tag's typed key (`exifkit::tag`) reads and
+#             writes, when it is not the one its types, count, enum and layout
+#             give: a type of `exifkit::value` of its own, such as Flash or
+#             Copyright. (The text, cfa and counted-pairs layouts give
+#             EncodedText, CfaPattern and LearningPolicy.)
 #   category  What the tag is about (required); see `Category` in src/tag/mod.rs:
 #             layout | image | capture | device | time | location | person
 #             | rights | description | embedded | vendor | structure
@@ -384,7 +389,7 @@ values = [
 
 [[enum]]
 name = "DevelopmentDifference"
-part_of = { tag = "DevelopmentType", field = "difference from the factory default (low byte)", bits = 8 }
+part_of = { tag = "DevelopmentType", field = "factory-default difference (low byte)", bits = 8 }
 values = [
     { value = 1, variant = "FactoryDefault", desc = "Not different from the factory default" },
     { value = 2, variant = "Different", desc = "Different from the factory default" },
@@ -946,6 +951,7 @@ count = 2
 origin = "tiff"
 category = "layout"
 rank = "update-0"
+value = "YCbCrSubSampling"
 
 [[tag]]
 name = "YCbCrPositioning"
@@ -1000,6 +1006,7 @@ count = "any"
 origin = "tiff"
 category = "rights"
 rank = "update-1"
+value = "Copyright"
 
 [[tag]]
 name = "IPTCNAA"
@@ -1302,6 +1309,7 @@ types = ["undefined"]
 count = 4
 category = "layout"
 rank = "update-0"
+value = "ComponentsConfiguration"
 
 [[tag]]
 name = "CompressedBitsPerPixel"
@@ -1401,6 +1409,7 @@ types = ["short"]
 count = 1
 category = "capture"
 rank = "freeze-1"
+value = "Flash"
 
 [[tag]]
 name = "FocalLength"
@@ -1844,6 +1853,7 @@ count = 1
 since = "3.1"
 category = "capture"
 rank = "freeze-1"
+value = "DevelopmentType"
 
 [[tag]]
 name = "DevelopmentTypeDescription"

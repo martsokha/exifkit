@@ -35,8 +35,12 @@ pub fn f_number(av: f64) -> f64 {
 }
 
 impl Exif {
-    /// The exposure time in seconds: `ExposureTime`, else converted from
-    /// `ShutterSpeedValue`.
+    /// The exposure time in seconds: `ExposureTime` or `ShutterSpeedValue`.
+    ///
+    /// `ExposureTime` if present, else converted from `ShutterSpeedValue`. Each
+    /// is read from the main image: the IFD the spec places it in, else the
+    /// other of IFD0 and the Exif IFD (never the thumbnail's IFD1, a SubIFD or
+    /// a later page).
     ///
     /// # Errors
     ///
@@ -47,6 +51,8 @@ impl Exif {
     }
 
     /// The f-number: `FNumber`, else converted from `ApertureValue`.
+    ///
+    /// Each is read from the main image as for [`Exif::exposure_time`].
     ///
     /// # Errors
     ///
@@ -61,10 +67,10 @@ impl Exif {
         apex: Tag,
         convert: fn(f64) -> f64,
     ) -> Result<Option<f64>, ValueError> {
-        if let Some(entry) = self.entry(tag) {
+        if let Some(entry) = self.main_entry(tag) {
             return entry.value().real().map(Some);
         }
-        self.entry(apex)
+        self.main_entry(apex)
             .map(|entry| entry.value().real().map(convert))
             .transpose()
     }
@@ -79,18 +85,20 @@ mod tests {
     fn apex_values_fall_back() {
         let mut exif = Exif::new();
         assert_eq!(exif.exposure_time(), Ok(None));
-        exif.set(Tag::SHUTTER_SPEED_VALUE, SRational::new(8, 1))
+        exif.set_tag(Tag::SHUTTER_SPEED_VALUE, SRational::new(8, 1))
             .unwrap();
-        exif.set(Tag::APERTURE_VALUE, Rational::new(5, 1)).unwrap();
+        exif.set_tag(Tag::APERTURE_VALUE, Rational::new(5, 1))
+            .unwrap();
         assert_eq!(exif.exposure_time(), Ok(Some(1.0 / 256.0)));
         let f = exif.f_number().unwrap().unwrap();
         assert!((f - 5.656_854_249_492_381).abs() < 1e-12);
         // The direct tags win.
-        exif.set(Tag::EXPOSURE_TIME, Rational::new(1, 250)).unwrap();
-        exif.set(Tag::F_NUMBER, Rational::new(71, 10)).unwrap();
+        exif.set_tag(Tag::EXPOSURE_TIME, Rational::new(1, 250))
+            .unwrap();
+        exif.set_tag(Tag::F_NUMBER, Rational::new(71, 10)).unwrap();
         assert_eq!(exif.exposure_time(), Ok(Some(0.004)));
         assert_eq!(exif.f_number(), Ok(Some(7.1)));
-        exif.set(Tag::F_NUMBER, Rational::new(71, 0)).unwrap();
+        exif.set_tag(Tag::F_NUMBER, Rational::new(71, 0)).unwrap();
         assert_eq!(exif.f_number(), Err(ValueError::Invalid));
     }
 }

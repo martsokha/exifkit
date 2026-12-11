@@ -83,7 +83,7 @@ mod read {
         let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
         assert!(diagnostics.is_empty());
         assert_eq!(
-            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
             Some(6)
         );
         #[cfg(feature = "std")]
@@ -227,7 +227,7 @@ mod read {
         let cut = &data[..meta_end - 1];
         let check = |(exif, diagnostics): (crate::Exif, Diagnostics)| {
             assert_eq!(
-                exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
                 Some(6)
             );
             assert!(
@@ -277,7 +277,7 @@ mod read {
             let data = heif(vec![Item::new(2, b"Exif", &payload).split(pieces)]).build();
             let (exif, _) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
             assert_eq!(
-                exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
                 Some(6)
             );
         }
@@ -348,7 +348,7 @@ mod read {
         let mut stream = crate::test_util::streams::CountedStream::new(&data);
         let (exif, _) = crate::ExifReader::new().read_from(&mut stream).unwrap();
         assert_eq!(
-            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
             Some(6)
         );
         assert!(
@@ -865,7 +865,7 @@ mod write {
             assert_eq!(&written[4..10], skipped, "{preserve}");
             let (back, _) = crate::ExifReader::new().read(&out).unwrap();
             assert_eq!(
-                back.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                back.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
                 Some(6)
             );
         }
@@ -1105,7 +1105,10 @@ mod blocks {
         assert_eq!(kinds(&blocks(&out).unwrap()), [Icc, Exif]);
         let (exif, diagnostics) = crate::ExifReader::new().read(&out).unwrap();
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+        assert_eq!(
+            exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION),
+            Ok(Some(6))
+        );
     }
 
     #[test]

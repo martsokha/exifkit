@@ -18,7 +18,7 @@ use exifkit::value::{
     CfaPattern, ComponentsConfiguration, Direction, Flash, FlashMode, FlashReturn, NorthReference,
     Speed, SpeedUnit, YCbCrSubSampling,
 };
-use exifkit::{Exif, ExifReader};
+use exifkit::{Exif, ExifReader, tag};
 
 mod common;
 
@@ -32,7 +32,7 @@ fn sample(path: &str) -> Option<Exif> {
 fn flash() {
     // ExifTool: "Auto, Fired".
     if let Some(exif) = sample("exif-py/tests/resources/jpg/Sony_DSLR-A200.jpg") {
-        let flash = exif.get::<Flash>(Tag::FLASH).unwrap().unwrap();
+        let flash = exif.get(tag::FLASH).unwrap().unwrap();
         assert!(flash.fired);
         assert_eq!(flash.mode, FlashMode::Auto);
         assert_eq!(flash.return_light, FlashReturn::NoDetection);
@@ -44,18 +44,18 @@ fn flash() {
     }
     // ExifTool: "Unknown (0x26f1)": reserved bits, kept.
     if let Some(exif) = sample("exif-py/tests/resources/jpg/long_description.jpg") {
-        let flash = exif.get::<Flash>(Tag::FLASH).unwrap().unwrap();
+        let flash = exif.get(tag::FLASH).unwrap().unwrap();
         assert_eq!(flash.reserved, 0x2680);
         assert_eq!(flash.to_u16(), 0x26F1);
     }
     // ExifTool: "No Flash" (0).
     if let Some(exif) = sample("exiftool/t/images/Nikon.nef") {
-        let flash = exif.get::<Flash>(Tag::FLASH).unwrap().unwrap();
+        let flash = exif.get(tag::FLASH).unwrap().unwrap();
         assert_eq!(flash, Flash::default());
     }
     // ExifTool: "Off, Did not fire" (0x10).
     if let Some(exif) = sample("exif-py/tests/resources/jpg/hdr/iphone_hdr_YES.jpg") {
-        let flash = exif.get::<Flash>(Tag::FLASH).unwrap().unwrap();
+        let flash = exif.get(tag::FLASH).unwrap().unwrap();
         assert!(!flash.fired);
         assert_eq!(flash.mode, FlashMode::CompulsorySuppression);
         assert_eq!(
@@ -69,10 +69,7 @@ fn flash() {
 fn components_and_subsampling() {
     // ExifTool: "Y, Cb, Cr, -" and "YCbCr4:2:2 (2 1)".
     if let Some(exif) = sample("exif-py/tests/resources/jpg/Sony_DSLR-A200.jpg") {
-        let components = exif
-            .get::<ComponentsConfiguration>(Tag::COMPONENTS_CONFIGURATION)
-            .unwrap()
-            .unwrap();
+        let components = exif.get(tag::COMPONENTS_CONFIGURATION).unwrap().unwrap();
         use ColorComponent::{Absent, Cb, Cr, Y};
         assert_eq!(components, ComponentsConfiguration([Y, Cb, Cr, Absent]));
         assert_eq!(components.to_string(), "Y, Cb, Cr, -");
@@ -102,7 +99,7 @@ fn components_and_subsampling() {
 fn cfa_pattern() {
     // ExifTool: "[Green,Red][Blue,Green]", sizes in the block's byte order.
     if let Some(exif) = sample("little_exif/issue_tests/resources/issue_000021/dsc22921.jpg") {
-        let pattern = exif.cfa_pattern().unwrap().unwrap();
+        let pattern = exif.get(tag::CFA_PATTERN).unwrap().unwrap();
         use CfaColor::{Blue, Green, Red};
         assert_eq!(
             pattern,
@@ -112,7 +109,7 @@ fn cfa_pattern() {
     // ExifTool: "[Blue,Green][Green,Red]", sizes big-endian in a
     // little-endian block.
     if let Some(exif) = sample("exiftool/t/images/Nikon.nef") {
-        let pattern = exif.cfa_pattern().unwrap().unwrap();
+        let pattern = exif.get(tag::CFA_PATTERN).unwrap().unwrap();
         assert_eq!(pattern.to_string(), "[Blue, Green] [Green, Red]");
     }
 }

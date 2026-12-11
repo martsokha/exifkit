@@ -79,20 +79,23 @@ use crate::read::ImageDataScan;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Format {
-    /// JPEG (JFIF or Exif).
+    /// JPEG (JFIF or Exif), with Exif in an APP1 segment.
     Jpeg,
     /// TIFF, including TIFF-based raw files such as DNG.
     Tiff,
-    /// PNG.
+    /// PNG, with Exif in an `eXIf` chunk or a legacy raw-profile text chunk.
     Png,
-    /// WebP.
+    /// WebP, a RIFF file with Exif in an `EXIF` chunk.
     WebP,
-    /// HEIF, HEIC or AVIF.
+    /// HEIF, HEIC or AVIF: ISOBMFF files with Exif in an `Exif` item.
     Heif,
     /// JPEG XL, a bare codestream or the container.
     Jxl,
-    /// Canon CR3 raw, read only: its Exif data is in four TIFF blocks, which
-    /// [`ExifReader`](crate::ExifReader) joins.
+    /// Canon CR3 raw, which this crate reads but does not write.
+    ///
+    /// Its Exif data is in four TIFF blocks, which [`ExifReader`] joins.
+    ///
+    /// [`ExifReader`]: crate::ExifReader
     Cr3,
 }
 

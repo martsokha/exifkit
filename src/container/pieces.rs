@@ -21,12 +21,13 @@ pub(crate) enum Piece {
     /// New bytes.
     Bytes(Vec<u8>),
     /// A JPEG's MPF segment from its marker, copied with the offsets of the
-    /// images it indexes moved by `moved` and the primary image's size
-    /// grown by `grown` as it is written (see
-    /// [`patch_mpf`](super::jpeg::patch_mpf)): a plan then holds the
-    /// change, never the patched bytes, so many patched segments cost no
-    /// memory until each is written, one at a time. The segment keeps its
-    /// length; one that cannot be parsed is copied as it is.
+    /// images it indexes moved by `moved` and the primary image's size grown by
+    /// `grown` as it is written (see [`patch_mpf`]): a plan then holds the
+    /// change, never the patched bytes, so many patched segments cost no memory
+    /// until each is written, one at a time. The segment keeps its length; one
+    /// that cannot be parsed is copied as it is.
+    ///
+    /// [`patch_mpf`]: super::jpeg::patch_mpf
     #[cfg(feature = "jpeg")]
     Mpf {
         range: Range<u64>,

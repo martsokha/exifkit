@@ -89,7 +89,7 @@ mod locate {
         );
         let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
         assert_eq!(
-            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
             Some(6)
         );
         // A chunk header the file ends inside, likewise.

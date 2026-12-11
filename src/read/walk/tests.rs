@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::tag::Orientation;
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
-use crate::{ExifReader, ExifWriter, Limits};
+use crate::{ExifReader, ExifWriter, Limits, tag};
 
 /// Builds little-endian TIFF blocks. Children are written before parents,
 /// so offsets are known when the parent is written; only IFD0 is patched in.
@@ -107,20 +107,20 @@ fn reads_a_well_formed_block() {
     let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
     assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Gps]);
 
-    assert_eq!(exif.get::<String>(Tag::MAKE), Ok(Some("Canon".into())));
+    assert_eq!(exif.get_tag::<String>(Tag::MAKE), Ok(Some("Canon".into())));
     assert_eq!(
-        exif.get::<Orientation>(Tag::ORIENTATION),
+        exif.get_tag::<Orientation>(Tag::ORIENTATION),
         Ok(Some(Orientation::Rotate90))
     );
     assert_eq!(
-        exif.get::<Rational>(Tag::EXPOSURE_TIME),
+        exif.get_tag::<Rational>(Tag::EXPOSURE_TIME),
         Ok(Some(Rational::new(1, 250)))
     );
     assert_eq!(
-        exif.get::<String>(Tag::GPS_LATITUDE_REF),
+        exif.get_tag::<String>(Tag::GPS_LATITUDE_REF),
         Ok(Some("N".into()))
     );
-    assert_eq!(exif.get::<u16>(Tag::FLASH), Ok(None));
+    assert_eq!(exif.get_tag::<u16>(Tag::FLASH), Ok(None));
 
     // Pointer tags are structure, not entries.
     assert!(exif.entry(Tag::EXIF_IFD_POINTER).is_none());
@@ -140,7 +140,7 @@ fn big_endian() {
     ];
     let (exif, diagnostics) = read(&data);
     assert!(diagnostics.is_empty());
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(3)));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(3)));
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn out_of_bounds_value_is_dropped() {
         Severity::Error
     );
     assert!(exif.entry(Tag::MAKE).is_none());
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(1)));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
 
     let strict = ExifReader::new().strict(true).read(&data);
     assert!(matches!(
@@ -223,7 +223,7 @@ fn unknown_type_is_kept_and_does_not_abort() {
     let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1), (0xC000, 99, 3, 0xDEAD_BEEF)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::UnknownType(99)]);
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(1)));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
     let unknown = exif.entry(Tag::new(Namespace::Main, 0xC000)).unwrap();
     assert!(matches!(
         unknown.value(),
@@ -250,7 +250,7 @@ fn invalid_first_entry_means_a_corrupt_ifd() {
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::CorruptIfd]);
     assert!(exif.ifd(IfdKind::Gps).is_none());
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(1)));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn utf8_type_is_supported() {
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let value = exif.get::<String>(Tag::DEVELOPMENT_TYPE_DESCRIPTION);
+    let value = exif.get_tag::<String>(Tag::DEVELOPMENT_TYPE_DESCRIPTION);
     assert_eq!(value, Ok(Some("Ünïcode".into())));
 }
 
@@ -409,12 +409,12 @@ fn unsorted_and_duplicate_entries() {
     let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
     let ids: Vec<u16> = ifd0.entries().iter().map(|e| e.tag().id()).collect();
     assert_eq!(ids, [0x0100, 0x0112]);
-    assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(1)));
+    assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
     assert_eq!(ifd0.duplicates().len(), 1);
 }
 
 #[test]
-fn misplaced_tag_is_still_found() {
+fn misplaced_tag_is_kept_where_it_was_found() {
     let mut t = Tiff::new();
     let exposure = t.blob(&[1, 0, 0, 0, 60, 0, 0, 0]);
     let ifd0 = t.ifd(&[(0x829A, RATIONAL, 1, exposure)], 0);
@@ -425,10 +425,15 @@ fn misplaced_tag_is_still_found() {
             expected: IfdKind::Exif
         }]
     );
+    // Not where the spec places it, so not read as if it were: it is read
+    // where it is.
+    assert_eq!(exif.get(tag::EXPOSURE_TIME), Ok(None));
     assert_eq!(
-        exif.get::<Rational>(Tag::EXPOSURE_TIME),
+        exif.get_in(IfdKind::Primary, tag::EXPOSURE_TIME),
         Ok(Some(Rational::new(1, 60)))
     );
+    let copies: Vec<_> = exif.copies(Tag::EXPOSURE_TIME).map(|(k, _)| k).collect();
+    assert_eq!(copies, [IfdKind::Primary]);
 }
 
 #[test]
@@ -451,7 +456,7 @@ fn type_and_count_mismatches_keep_the_value() {
     );
     // A LONG orientation still converts losslessly.
     assert_eq!(
-        exif.get::<Orientation>(Tag::ORIENTATION),
+        exif.get_tag::<Orientation>(Tag::ORIENTATION),
         Ok(Some(Orientation::Rotate90))
     );
 }

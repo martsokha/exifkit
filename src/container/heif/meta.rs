@@ -167,16 +167,18 @@ impl Location {
 }
 
 impl Meta {
-    /// Reads and parses the `meta` box `b` of `input`, and where a walk
-    /// stopped at a broken box, if one did: of its children, or of theirs.
-    /// What comes before is read. Only the children parsed are read, within
-    /// the default [`Limits::max_metadata`](field@crate::Limits::max_metadata)
-    /// together; `idat`, which may hold image data, is not.
+    /// Reads and parses the `meta` box `b` of `input`, and where a walk stopped
+    /// at a broken box, if one did: of its children, or of theirs. What comes
+    /// before is read. Only the children parsed are read, within the default
+    /// [`Limits::max_metadata`] together; `idat`, which may hold image data, is
+    /// not.
     ///
     /// # Errors
     ///
     /// [`Error::LimitExceeded`] for children larger than that, and
     /// [`Error::Malformed`] for a child whose fields cannot be read.
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
     pub(super) fn read(input: &mut impl Input, b: BmffBox) -> Result<(Self, Option<u64>)> {
         // A full box (version and flags first), but for QuickTime's form,
         // which starts with its children.

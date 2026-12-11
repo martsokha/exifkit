@@ -32,7 +32,7 @@ fn reads_every_container() {
 
     for data in [&jpeg[..], ORIENTED_TIFF, &webp] {
         let (exif, diagnostics) = read_both(&ExifReader::new(), data).unwrap();
-        assert_eq!(exif.get::<u16>(Tag::ORIENTATION), Ok(Some(6)));
+        assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(6)));
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }
@@ -44,7 +44,10 @@ fn exif_after_the_scan_is_read_and_removed() {
     let mut data = alloc::vec![0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0x12, 0xFF, 0x00, 0x34];
     data.extend_from_slice(&jpeg_with(&[b"Exif\0\0", ORIENTED_TIFF].concat())[2..]);
     let (exif, diagnostics) = read_both(&ExifReader::new(), &data).unwrap();
-    assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+    assert_eq!(
+        exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION),
+        Ok(Some(6))
+    );
     // The APP1 segment follows SOI and the 8-byte scan.
     assert_eq!(
         diagnostics.listed(),
@@ -64,7 +67,10 @@ fn exif_after_the_scan_is_read_and_removed() {
 fn reads_a_bare_block_with_or_without_its_jpeg_header() {
     let prefixed = [b"Exif\0\0", ORIENTED_TIFF].concat();
     let (exif, diagnostics) = read_both(&ExifReader::new(), ORIENTED_TIFF).unwrap();
-    assert_eq!(exif.get::<u16>(crate::tag::Tag::ORIENTATION), Ok(Some(6)));
+    assert_eq!(
+        exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION),
+        Ok(Some(6))
+    );
     assert!(diagnostics.is_empty());
     assert_eq!(
         read_both(&ExifReader::new(), &prefixed).unwrap(),

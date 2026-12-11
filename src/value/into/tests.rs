@@ -9,7 +9,7 @@ use crate::tag::{FileSource, Orientation, Tag};
 use crate::value::{
     Copyright, DateTime, EncodedText, Offset, Rational, SubSec, UnicodeForm, Value, ValueError,
 };
-use crate::{ExifReader, ExifWriter};
+use crate::{ExifReader, ExifWriter, tag};
 
 fn exif_version(exif: &Exif) -> Option<Vec<u8>> {
     match exif.ifd(IfdKind::Exif)?.entry(Tag::EXIF_VERSION)?.value() {
@@ -28,13 +28,14 @@ fn invalid(result: Result<Option<Value>>) -> Option<ValueError> {
 #[test]
 fn integers_take_the_tags_type() {
     let mut exif = Exif::new();
-    exif.set(Tag::ORIENTATION, Orientation::Rotate180).unwrap();
+    exif.set_tag(Tag::ORIENTATION, Orientation::Rotate180)
+        .unwrap();
     assert_eq!(
         exif.entry(Tag::ORIENTATION).unwrap().value(),
         &Value::Short(vec![3])
     );
     // The table's preferred type first: ImageWidth prefers LONG.
-    exif.set(Tag::IMAGE_WIDTH, 640u32).unwrap();
+    exif.set_tag(Tag::IMAGE_WIDTH, 640u32).unwrap();
     assert_eq!(
         exif.entry(Tag::IMAGE_WIDTH).unwrap().value(),
         &Value::Long(vec![640])
@@ -42,28 +43,28 @@ fn integers_take_the_tags_type() {
     // A preferred type the value does not fit is passed over: SubjectArea is
     // SHORT only, so a big value has nowhere to go.
     assert_eq!(
-        invalid(exif.set(Tag::SUBJECT_AREA, [70_000u32, 1])),
+        invalid(exif.set_tag(Tag::SUBJECT_AREA, [70_000u32, 1])),
         Some(ValueError::OutOfRange)
     );
     // A rational-only tag takes n/1.
-    exif.set(Tag::X_RESOLUTION, 300u16).unwrap();
+    exif.set_tag(Tag::X_RESOLUTION, 300u16).unwrap();
     assert_eq!(
         exif.entry(Tag::X_RESOLUTION).unwrap().value(),
         &Value::Rational(vec![Rational::new(300, 1)])
     );
     // A single-byte UNDEFINED enum.
-    exif.set(Tag::FILE_SOURCE, FileSource::Dsc).unwrap();
+    exif.set_tag(Tag::FILE_SOURCE, FileSource::Dsc).unwrap();
     assert_eq!(
         exif.entry(Tag::FILE_SOURCE).unwrap().value(),
         &Value::Undefined(vec![3])
     );
     assert_eq!(
-        exif.get::<FileSource>(Tag::FILE_SOURCE).unwrap(),
+        exif.get_tag::<FileSource>(Tag::FILE_SOURCE).unwrap(),
         Some(FileSource::Dsc)
     );
     // Too big for SHORT, and SHORT is all Orientation allows.
     assert_eq!(
-        invalid(exif.set(Tag::ORIENTATION, 70_000u32)),
+        invalid(exif.set_tag(Tag::ORIENTATION, 70_000u32)),
         Some(ValueError::OutOfRange)
     );
 }
@@ -73,28 +74,28 @@ fn unsigned_integers_take_a_signed_only_type() {
     use crate::value::SRational;
 
     let mut exif = Exif::new();
-    exif.set(Tag::TEMPERATURE, 20u8).unwrap();
+    exif.set_tag(Tag::TEMPERATURE, 20u8).unwrap();
     assert_eq!(
         exif.entry(Tag::TEMPERATURE).unwrap().value(),
         &Value::SRational(vec![SRational::new(20, 1)])
     );
-    exif.set(Tag::EXPOSURE_BIAS_VALUE, 1u32).unwrap();
+    exif.set_tag(Tag::EXPOSURE_BIAS_VALUE, 1u32).unwrap();
     assert_eq!(
         exif.entry(Tag::EXPOSURE_BIAS_VALUE).unwrap().value(),
         &Value::SRational(vec![SRational::new(1, 1)])
     );
     // As the signed value would.
     let mut signed = Exif::new();
-    signed.set(Tag::TEMPERATURE, 20i32).unwrap();
+    signed.set_tag(Tag::TEMPERATURE, 20i32).unwrap();
     assert_eq!(signed.entry(Tag::TEMPERATURE), exif.entry(Tag::TEMPERATURE));
     // Too big for SRATIONAL's i32.
     assert_eq!(
-        invalid(exif.set(Tag::TEMPERATURE, u32::MAX)),
+        invalid(exif.set_tag(Tag::TEMPERATURE, u32::MAX)),
         Some(ValueError::OutOfRange)
     );
     // A tag taking no integer still refuses one.
     assert!(matches!(
-        invalid(exif.set(Tag::ARTIST, 1u8)),
+        invalid(exif.set_tag(Tag::ARTIST, 1u8)),
         Some(ValueError::WrongType { .. })
     ));
 }
@@ -110,7 +111,7 @@ fn encoded_text_cannot_contain_nul() {
         // A trailing NUL, too, ASCII or not: a string is not padded.
         for text in ["a\0b", "hi\0", "é\0"] {
             assert_eq!(
-                invalid(exif.set(tag, text)),
+                invalid(exif.set_tag(tag, text)),
                 Some(ValueError::Invalid),
                 "{tag} {text:?}"
             );
@@ -119,7 +120,7 @@ fn encoded_text_cannot_contain_nul() {
     }
     // Bytes given as they are stay unchecked.
     let raw = b"ASCII\0\0\0a\0b".to_vec();
-    exif.set(Tag::USER_COMMENT, Value::Undefined(raw.clone()))
+    exif.set_tag(Tag::USER_COMMENT, Value::Undefined(raw.clone()))
         .unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
@@ -132,19 +133,19 @@ fn values_are_checked_against_the_table() {
     let mut exif = Exif::new();
     // Not a defined enumeration value.
     assert_eq!(
-        invalid(exif.set(Tag::ORIENTATION, 42u16)),
+        invalid(exif.set_tag(Tag::ORIENTATION, 42u16)),
         Some(ValueError::OutOfRange)
     );
     assert_eq!(
-        invalid(exif.set(Tag::FILE_SOURCE, 9u8)),
+        invalid(exif.set_tag(Tag::FILE_SOURCE, 9u8)),
         Some(ValueError::OutOfRange)
     );
     // GPSLatitude is three rationals.
     assert_eq!(
-        invalid(exif.set(Tag::GPS_LATITUDE, Rational::new(1, 1))),
+        invalid(exif.set_tag(Tag::GPS_LATITUDE, Rational::new(1, 1))),
         Some(ValueError::CountNotAllowed { found: 1 })
     );
-    exif.set(
+    exif.set_tag(
         Tag::GPS_LATITUDE,
         [
             Rational::new(50, 1),
@@ -155,31 +156,31 @@ fn values_are_checked_against_the_table() {
     .unwrap();
     // A float never becomes a rational implicitly.
     assert!(matches!(
-        invalid(exif.set(Tag::EXPOSURE_TIME, 0.004f64)),
+        invalid(exif.set_tag(Tag::EXPOSURE_TIME, 0.004f64)),
         Some(ValueError::WrongType { .. })
     ));
     // A raw Value is checked too.
     assert!(matches!(
-        invalid(exif.set(Tag::ORIENTATION, Value::Long(vec![1]))),
+        invalid(exif.set_tag(Tag::ORIENTATION, Value::Long(vec![1]))),
         Some(ValueError::WrongType { .. })
     ));
     // Computed tags are refused, as by insert.
     assert!(matches!(
-        exif.set(Tag::STRIP_OFFSETS, 8u32),
+        exif.set_tag(Tag::STRIP_OFFSETS, 8u32),
         Err(Error::InvalidEntry { .. })
     ));
     // Failures leave the model alone.
     assert!(exif.entry(Tag::ORIENTATION).is_none());
     // Unknown tags are stored unchecked.
     let unknown = Tag::new(crate::tag::Namespace::Main, 0xC0DE);
-    exif.set(unknown, 7u16).unwrap();
+    exif.set_tag(unknown, 7u16).unwrap();
     assert_eq!(exif.entry(unknown).unwrap().value(), &Value::Short(vec![7]));
 }
 
 #[test]
 fn text_picks_ascii_or_utf8_and_raises_the_version() {
     let mut exif = Exif::new();
-    exif.set(Tag::ARTIST, "Jane Doe").unwrap();
+    exif.set_tag(Tag::ARTIST, "Jane Doe").unwrap();
     assert_eq!(
         exif.entry(Tag::ARTIST).unwrap().value(),
         &Value::ascii("Jane Doe")
@@ -191,7 +192,7 @@ fn text_picks_ascii_or_utf8_and_raises_the_version() {
             Value::Undefined(b"0232".to_vec()),
         ))
         .unwrap();
-    let previous = exif.set(Tag::ARTIST, "Олена").unwrap();
+    let previous = exif.set_tag(Tag::ARTIST, "Олена").unwrap();
     assert_eq!(previous, Some(Value::ascii("Jane Doe")));
     assert_eq!(
         exif.entry(Tag::ARTIST).unwrap().value(),
@@ -200,26 +201,27 @@ fn text_picks_ascii_or_utf8_and_raises_the_version() {
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
     // Serial numbers are ASCII only, even in Exif 3.1.
     assert!(matches!(
-        invalid(exif.set(Tag::BODY_SERIAL_NUMBER, "№1")),
+        invalid(exif.set_tag(Tag::BODY_SERIAL_NUMBER, "№1")),
         Some(ValueError::WrongType { .. })
     ));
     // NUL would end the string early.
     assert_eq!(
-        invalid(exif.set(Tag::ARTIST, "a\0b")),
+        invalid(exif.set_tag(Tag::ARTIST, "a\0b")),
         Some(ValueError::Invalid)
     );
     // An UNDEFINED tag takes the bytes as they are.
-    exif.set(Tag::EXIF_VERSION, "0310").unwrap();
+    exif.set_tag(Tag::EXIF_VERSION, "0310").unwrap();
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0310"[..]));
     // A later version is never lowered.
-    exif.set(Tag::IMAGE_DESCRIPTION, "Café").unwrap();
+    exif.set_tag(Tag::IMAGE_DESCRIPTION, "Café").unwrap();
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0310"[..]));
 }
 
 #[test]
 fn exif_3_tags_raise_the_version() {
     let mut exif = Exif::new();
-    exif.set(Tag::DEVELOPMENT_TYPE_DESCRIPTION, "raw").unwrap();
+    exif.set_tag(Tag::DEVELOPMENT_TYPE_DESCRIPTION, "raw")
+        .unwrap();
     // UTF-8 is the only type this tag allows, ASCII text or not.
     assert_eq!(
         exif.entry(Tag::DEVELOPMENT_TYPE_DESCRIPTION)
@@ -277,7 +279,7 @@ fn date_times_are_the_main_images() {
         }
         // Another page's companions are not the main image's.
         let plain = DateTime::parse("2026:01:30 12:34:56").unwrap().unwrap();
-        exif.set(Tag::DATE_TIME, plain).unwrap();
+        exif.set_tag(Tag::DATE_TIME, plain).unwrap();
         assert_eq!(exif.date_time().unwrap(), Some(plain), "{page}");
         // Setting the main image's time leaves the page's alone.
         exif.set_date_time(plain).unwrap();
@@ -291,7 +293,7 @@ fn date_times_are_the_main_images() {
             );
         }
         // The main image's own companions go.
-        exif.set(Tag::SUB_SEC_TIME, "5").unwrap();
+        exif.set_tag(Tag::SUB_SEC_TIME, "5").unwrap();
         exif.set_date_time(plain).unwrap();
         assert!(
             exif.ifd(IfdKind::Exif)
@@ -323,43 +325,47 @@ fn encoded_text_and_copyright_round_trip() {
     for mut model in [Exif::new(), big_endian] {
         for text in ["hello", "привіт 👋"] {
             model
-                .set(Tag::USER_COMMENT, EncodedText::new(text))
+                .set_tag(Tag::USER_COMMENT, EncodedText::new(text))
                 .unwrap();
-            let back = model.user_comment().unwrap().unwrap();
+            let back = model.get(tag::USER_COMMENT).unwrap().unwrap();
             assert_eq!(back.text().as_deref(), Some(text));
         }
     }
     let mut exif = Exif::new();
     // Plain text gets the ASCII prefix, so the getter reads it back.
-    exif.set(Tag::USER_COMMENT, "hi").unwrap();
+    exif.set_tag(Tag::USER_COMMENT, "hi").unwrap();
     assert_eq!(
-        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("hi")
     );
     assert_eq!(exif_version(&exif), None);
     // ExifVersion still takes the bytes as they are.
-    exif.set(Tag::EXIF_VERSION, "0300").unwrap();
+    exif.set_tag(Tag::EXIF_VERSION, "0300").unwrap();
     let copyright = Copyright {
         photographer: None,
         editor: Some("Editor".to_string()),
     };
-    exif.set(Tag::COPYRIGHT, copyright.clone()).unwrap();
+    exif.set_tag(Tag::COPYRIGHT, copyright.clone()).unwrap();
     assert_eq!(
         exif.entry(Tag::COPYRIGHT).unwrap().value(),
         &Value::Ascii(b" \0Editor\0".to_vec())
     );
-    assert_eq!(exif.copyright().unwrap(), Some(copyright));
+    assert_eq!(exif.get(tag::COPYRIGHT).unwrap(), Some(copyright));
     // "©" needs UTF-8, which Exif 3.0 allows for Copyright.
     let copyright = Copyright {
         photographer: Some("© 2026 Олена".to_string()),
         editor: Some("Editor".to_string()),
     };
-    exif.set(Tag::COPYRIGHT, copyright.clone()).unwrap();
+    exif.set_tag(Tag::COPYRIGHT, copyright.clone()).unwrap();
     assert!(matches!(
         exif.entry(Tag::COPYRIGHT).unwrap().value(),
         Value::Utf8(_)
     ));
-    assert_eq!(exif.copyright().unwrap(), Some(copyright));
+    assert_eq!(exif.get(tag::COPYRIGHT).unwrap(), Some(copyright));
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
 }
 
@@ -368,10 +374,10 @@ fn unicode_user_comments_are_utf8_and_raise_the_version() {
     for text in ["é…", "Ā", "中"] {
         let mut set_typed = Exif::new();
         set_typed
-            .set(Tag::USER_COMMENT, EncodedText::new(text))
+            .set_tag(Tag::USER_COMMENT, EncodedText::new(text))
             .unwrap();
         let mut set_str = Exif::new();
-        set_str.set(Tag::USER_COMMENT, text).unwrap();
+        set_str.set_tag(Tag::USER_COMMENT, text).unwrap();
         for exif in [set_typed, set_str] {
             let mut expected = b"UNICODE\0".to_vec();
             expected.extend_from_slice(text.as_bytes());
@@ -380,20 +386,24 @@ fn unicode_user_comments_are_utf8_and_raise_the_version() {
                 &Value::Undefined(expected)
             );
             assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
-            let back = exif.user_comment().unwrap().unwrap();
+            let back = exif.get(tag::USER_COMMENT).unwrap().unwrap();
             assert_eq!(back.text().as_deref(), Some(text));
         }
     }
     // UTF-16 given as bytes is not UTF-8 text: the version stays.
     let mut exif = Exif::new();
-    exif.set(
+    exif.set_tag(
         Tag::USER_COMMENT,
         Value::Undefined(b"UNICODE\0H\0i\0".to_vec()),
     )
     .unwrap();
     assert_eq!(exif_version(&exif), None);
     assert_eq!(
-        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("Hi")
     );
 }
@@ -410,16 +420,20 @@ fn parsed_utf16_text_is_set_as_utf8() {
     )
     .unwrap();
     let mut exif = Exif::new();
-    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
         .unwrap();
-    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    exif.set_tag(Tag::USER_COMMENT, parsed).unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
         &Value::Undefined("UNICODE\0中".as_bytes().to_vec())
     );
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0300"[..]));
     assert_eq!(
-        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("中")
     );
 }
@@ -435,16 +449,20 @@ fn parsed_utf16_ascii_text_is_set_as_ascii() {
     )
     .unwrap();
     let mut exif = Exif::new();
-    exif.set(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
         .unwrap();
-    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    exif.set_tag(Tag::USER_COMMENT, parsed).unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
         &Value::Undefined(b"ASCII\0\0\0Hi".to_vec())
     );
     assert_eq!(exif_version(&exif).as_deref(), Some(&b"0232"[..]));
     assert_eq!(
-        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("Hi")
     );
 }
@@ -454,20 +472,24 @@ fn encoded_text_cut_by_nul_is_refused() {
     let mut exif = Exif::new();
     let order = exif.byte_order();
     assert_eq!(
-        invalid(exif.set(Tag::USER_COMMENT, EncodedText::new("a\0b"))),
+        invalid(exif.set_tag(Tag::USER_COMMENT, EncodedText::new("a\0b"))),
         Some(ValueError::Invalid)
     );
     assert!(exif.entry(Tag::USER_COMMENT).is_none());
     // A parsed value with trailing padding round-trips.
     let padded = b"ASCII\0\0\0hi\0\0\0".to_vec();
     let parsed = EncodedText::parse(&padded, order, UnicodeForm::Utf16).unwrap();
-    exif.set(Tag::USER_COMMENT, parsed).unwrap();
+    exif.set_tag(Tag::USER_COMMENT, parsed).unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
         &Value::Undefined(padded)
     );
     assert_eq!(
-        exif.user_comment().unwrap().unwrap().text().as_deref(),
+        exif.get(tag::USER_COMMENT)
+            .unwrap()
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("hi")
     );
 }
@@ -475,10 +497,11 @@ fn encoded_text_cut_by_nul_is_refused() {
 #[test]
 fn set_values_survive_writing() {
     let mut exif = Exif::new();
-    exif.set(Tag::ARTIST, "Олена").unwrap();
-    exif.set(Tag::ORIENTATION, Orientation::Rotate180).unwrap();
-    exif.set(Tag::X_RESOLUTION, 72u32).unwrap();
-    exif.set(Tag::SUBJECT_AREA, [10u16, 20, 30]).unwrap();
+    exif.set_tag(Tag::ARTIST, "Олена").unwrap();
+    exif.set_tag(Tag::ORIENTATION, Orientation::Rotate180)
+        .unwrap();
+    exif.set_tag(Tag::X_RESOLUTION, 72u32).unwrap();
+    exif.set_tag(Tag::SUBJECT_AREA, [10u16, 20, 30]).unwrap();
     let (back, diagnostics) = ExifReader::new()
         .read(&ExifWriter::new().encode(&exif).unwrap())
         .unwrap();

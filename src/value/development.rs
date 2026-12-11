@@ -6,9 +6,10 @@ use core::fmt;
 use crate::tag::{DevelopmentCharacteristic, DevelopmentDifference, Tag};
 use crate::value::{FromValue, IntoValue, Value, ValueError};
 
-/// A `DevelopmentType` value (section 4.6.6.7.47, Figure 26): one SHORT,
-/// its high byte the development characteristic, its low byte the
-/// difference from the factory default.
+/// A `DevelopmentType` value: the development characteristic and difference.
+///
+/// Section 4.6.6.7.47, Figure 26: one SHORT, its high byte the development
+/// characteristic, its low byte the difference from the factory default.
 ///
 /// ```
 /// use exifkit::tag::{DevelopmentCharacteristic, DevelopmentDifference};
@@ -41,8 +42,9 @@ impl DevelopmentType {
         }
     }
 
-    /// The stored value: the characteristic in the high byte, the
-    /// difference in the low byte.
+    /// The stored SHORT, with the characteristic in its high byte.
+    ///
+    /// The difference is in the low byte.
     #[must_use]
     pub const fn to_u16(self) -> u16 {
         u16::from_be_bytes([self.characteristic.to_u8(), self.difference.to_u8()])
@@ -78,6 +80,8 @@ impl IntoValue for DevelopmentType {
 }
 
 impl fmt::Display for DevelopmentType {
+    /// Formats the characteristic and the difference, separated by `; `.
+    ///
     /// `Faithful reproduction of the captured scene; Not different from
     /// the factory default`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -112,13 +116,13 @@ mod tests {
     fn it_is_set_and_read_as_a_short() {
         let mut exif = Exif::new();
         let value = DevelopmentType::from_u16(0x0101);
-        exif.set(Tag::DEVELOPMENT_TYPE, value).unwrap();
+        exif.set_tag(Tag::DEVELOPMENT_TYPE, value).unwrap();
         assert_eq!(
             exif.entry(Tag::DEVELOPMENT_TYPE).unwrap().value(),
             &Value::Short(alloc::vec![0x0101])
         );
         assert_eq!(
-            exif.get::<DevelopmentType>(Tag::DEVELOPMENT_TYPE),
+            exif.get_tag::<DevelopmentType>(Tag::DEVELOPMENT_TYPE),
             Ok(Some(value))
         );
         assert_eq!(

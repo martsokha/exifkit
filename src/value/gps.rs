@@ -1,14 +1,16 @@
 //! Typed GPS access: coordinates in decimal degrees, altitude with its datum,
 //! and the other measurements with the unit or reference their tags give.
 //!
-//! [`Exif::gps`](crate::Exif::gps) gives a [`Gps`] view of the GPS IFD:
-//! latitude and longitude signed by hemisphere, the altitude with the
-//! surface it is measured from, speed and distance with their units,
-//! directions with the north they are measured from, and the receiver's
-//! status, measurement mode and differential correction.
+//! [`Exif::gps`] gives a [`Gps`] view of the GPS IFD: latitude and longitude
+//! signed by hemisphere, the altitude with the surface it is measured from,
+//! speed and distance with their units, directions with the north they are
+//! measured from, and the receiver's status, measurement mode and differential
+//! correction.
+//!
+//! [`Exif::gps`]: crate::Exif::gps
 
 use crate::exif::Exif;
-use crate::tag::{GpsDifferential, Tag, Version};
+use crate::tag::{GpsDifferential, Tag, TagOf, Version};
 use crate::value::{Rational, Value, ValueError};
 
 /// Which surface an altitude is measured from: sea level or the ellipsoid.
@@ -18,7 +20,7 @@ use crate::value::{Rational, Value, ValueError};
 pub enum AltitudeDatum {
     /// The ellipsoidal surface of the geodetic system (what GNSS reports).
     Ellipsoid,
-    /// Mean sea level.
+    /// Mean sea level: `GPSAltitudeRef` 2 or 3, or 0 or 1 before Exif 3.0.
     SeaLevel,
 }
 
@@ -38,11 +40,11 @@ pub struct Altitude {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SpeedUnit {
-    /// Kilometers per hour (`K`).
+    /// Kilometers per hour, stored as the letter `K`.
     KilometersPerHour,
-    /// Miles per hour (`M`).
+    /// Miles per hour, stored as the letter `M`.
     MilesPerHour,
-    /// Knots (`N`).
+    /// Knots (nautical miles per hour), stored as the letter `N`.
     Knots,
 }
 
@@ -50,23 +52,24 @@ pub enum SpeedUnit {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Speed {
-    /// The speed, in `unit`.
+    /// The speed, in `unit`, not converted to another unit.
     #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
     pub value: f64,
-    /// The unit `value` is in.
+    /// The unit `value` is in: kilometers per hour, miles per hour or knots.
     pub unit: SpeedUnit,
 }
 
-/// The north a direction is measured from: `GPSTrackRef`,
-/// `GPSImgDirectionRef` and `GPSDestBearingRef` (sections 4.6.7.1.15,
-/// 4.6.7.1.17 and 4.6.7.1.24).
+/// The north a direction is measured from: true or magnetic.
+///
+/// `GPSTrackRef`, `GPSImgDirectionRef` and `GPSDestBearingRef` (sections
+/// 4.6.7.1.15, 4.6.7.1.17 and 4.6.7.1.24).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum NorthReference {
-    /// True north (`T`).
+    /// True north, stored as the letter `T`.
     True,
-    /// Magnetic north (`M`).
+    /// Magnetic north, stored as the letter `M`.
     Magnetic,
 }
 
@@ -75,6 +78,7 @@ pub enum NorthReference {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Direction {
     /// Degrees from `reference`, which the spec gives as 0.00 to 359.99.
+    ///
     /// The range is not checked, as for [`Gps::latitude`].
     #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
     pub degrees: f64,
@@ -87,34 +91,35 @@ pub struct Direction {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DistanceUnit {
-    /// Kilometers (`K`).
+    /// Kilometers, stored as the letter `K`.
     Kilometers,
-    /// Miles (`M`).
+    /// Miles (statute miles), stored as the letter `M`.
     Miles,
-    /// Nautical miles (`N`).
+    /// Nautical miles, stored as the letter `N`.
     NauticalMiles,
 }
 
-/// A distance, in its unit.
+/// A GPS distance, such as to the destination point, in its unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Distance {
-    /// The distance, in `unit`.
+    /// The distance, in `unit`, not converted to another unit.
     #[cfg_attr(feature = "serde", serde(with = "super::floats::one"))]
     pub value: f64,
-    /// The unit `value` is in.
+    /// The unit `value` is in: kilometers, miles or nautical miles.
     pub unit: DistanceUnit,
 }
 
-/// The status of the GPS receiver when the image was recorded:
+/// The status of the GPS receiver when the image was recorded.
+///
 /// `GPSStatus` (section 4.6.7.1.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum GpsStatus {
-    /// Measurement in progress (`A`).
+    /// Measurement in progress, stored as the letter `A`.
     InProgress,
-    /// Measurement interrupted (`V`).
+    /// Measurement interrupted, stored as the letter `V`.
     Interrupted,
     /// A letter the spec reserves, as stored.
     Other(u8),
@@ -257,8 +262,9 @@ impl Gps<'_> {
         Ok(Some(Speed { value, unit }))
     }
 
-    /// The direction the GPS receiver moves in: `GPSTrack` from the north
-    /// `GPSTrackRef` gives.
+    /// The direction the GPS receiver moves in: `GPSTrack`.
+    ///
+    /// Measured from the north `GPSTrackRef` gives.
     ///
     /// A missing `GPSTrackRef` is treated as true north (the spec's
     /// default).
@@ -272,8 +278,9 @@ impl Gps<'_> {
         self.direction(Tag::GPS_TRACK, Tag::GPS_TRACK_REF)
     }
 
-    /// The direction the image was captured in: `GPSImgDirection` from the
-    /// north `GPSImgDirectionRef` gives.
+    /// The direction the image was captured in: `GPSImgDirection`.
+    ///
+    /// Measured from the north `GPSImgDirectionRef` gives.
     ///
     /// A missing `GPSImgDirectionRef` is treated as true north (the spec's
     /// default).
@@ -285,8 +292,9 @@ impl Gps<'_> {
         self.direction(Tag::GPS_IMG_DIRECTION, Tag::GPS_IMG_DIRECTION_REF)
     }
 
-    /// The bearing to the destination point: `GPSDestBearing` from the
-    /// north `GPSDestBearingRef` gives.
+    /// The bearing to the destination point: `GPSDestBearing`.
+    ///
+    /// Measured from the north `GPSDestBearingRef` gives.
     ///
     /// A missing `GPSDestBearingRef` is treated as true north (the spec's
     /// default).
@@ -298,8 +306,9 @@ impl Gps<'_> {
         self.direction(Tag::GPS_DEST_BEARING, Tag::GPS_DEST_BEARING_REF)
     }
 
-    /// The distance to the destination point: `GPSDestDistance` in the
-    /// unit `GPSDestDistanceRef` gives.
+    /// The distance to the destination point: `GPSDestDistance`.
+    ///
+    /// In the unit `GPSDestDistanceRef` gives.
     ///
     /// A missing `GPSDestDistanceRef` is treated as kilometers (the spec's
     /// default).
@@ -326,8 +335,9 @@ impl Gps<'_> {
         Ok(Some(Distance { value, unit }))
     }
 
-    /// The status of the GPS receiver: `GPSStatus`. Empty text counts as
-    /// none, and a letter the spec reserves is kept as
+    /// The status of the GPS receiver: `GPSStatus`.
+    ///
+    /// Empty text counts as none, and a letter the spec reserves is kept as
     /// [`GpsStatus::Other`].
     ///
     /// # Errors
@@ -344,8 +354,9 @@ impl Gps<'_> {
         )
     }
 
-    /// The GPS measurement mode: `GPSMeasureMode`. Empty text counts as
-    /// none, and a code the spec reserves is kept as
+    /// The GPS measurement mode: `GPSMeasureMode`.
+    ///
+    /// Empty text counts as none, and a code the spec reserves is kept as
     /// [`GpsMeasureMode::Other`].
     ///
     /// # Errors
@@ -363,6 +374,7 @@ impl Gps<'_> {
     }
 
     /// Whether differential correction was applied: `GPSDifferential`.
+    ///
     /// Values the spec does not define are kept as
     /// [`GpsDifferential::Other`].
     ///
@@ -370,7 +382,7 @@ impl Gps<'_> {
     ///
     /// Fails if the value is not one unsigned integer that fits a SHORT.
     pub fn differential(self) -> Result<Option<GpsDifferential>, ValueError> {
-        self.exif.get(Tag::GPS_DIFFERENTIAL)
+        self.exif.get(crate::tag::GPS_DIFFERENTIAL)
     }
 
     /// Altitude and the datum it is measured from.
@@ -437,7 +449,10 @@ impl Gps<'_> {
         positive: u8,
         negative: u8,
     ) -> Result<Option<f64>, ValueError> {
-        let Some(dms) = self.exif.get::<alloc::vec::Vec<Rational>>(tag)? else {
+        let Some(dms) = self
+            .exif
+            .get(TagOf::<alloc::vec::Vec<Rational>>::new(tag))?
+        else {
             return Ok(None);
         };
         let [d, m, s] = dms.as_slice() else {
@@ -473,7 +488,7 @@ impl Gps<'_> {
     /// denominator.
     fn real(self, tag: Tag) -> Result<Option<f64>, ValueError> {
         self.exif
-            .get::<Rational>(tag)?
+            .get(TagOf::<Rational>::new(tag))?
             .map(|r| r.to_f64().ok_or(ValueError::Invalid))
             .transpose()
     }
@@ -913,7 +928,7 @@ mod tests {
         use alloc::string::ToString;
 
         let mut exif = Exif::new();
-        exif.set(Tag::GPS_DIFFERENTIAL, GpsDifferential::Corrected)
+        exif.set_tag(Tag::GPS_DIFFERENTIAL, GpsDifferential::Corrected)
             .unwrap();
         let entry = exif.entry(Tag::GPS_DIFFERENTIAL).unwrap();
         assert_eq!(entry.value(), &Value::Short(vec![1]));
@@ -922,9 +937,9 @@ mod tests {
             "GPSDifferential: Differential correction applied"
         );
         // As for every tag with an enum, reserved values are refused.
-        assert!(exif.set(Tag::GPS_DIFFERENTIAL, 2u16).is_err());
+        assert!(exif.set_tag(Tag::GPS_DIFFERENTIAL, 2u16).is_err());
         assert!(
-            exif.set(Tag::GPS_DIFFERENTIAL, GpsDifferential::Other(2))
+            exif.set_tag(Tag::GPS_DIFFERENTIAL, GpsDifferential::Other(2))
                 .is_err()
         );
     }

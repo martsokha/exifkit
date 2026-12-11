@@ -58,7 +58,7 @@ mod locate {
         );
         let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
         assert_eq!(
-            exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+            exif.get_tag::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
             Some(6)
         );
         assert_eq!(

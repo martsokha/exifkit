@@ -1,7 +1,10 @@
 use alloc::string::ToString;
 
 use super::*;
-use crate::tag::{LearningIntention as I, LearningUsage as U};
+use crate::exif::Exif;
+use crate::tag;
+use crate::tag::{LearningIntention as I, LearningUsage as U, Tag};
+use crate::value::Value;
 
 fn figure_17() -> LearningPolicy {
     LearningPolicy::new(I::Unspecified)
@@ -15,12 +18,15 @@ fn figure_17() -> LearningPolicy {
 fn figure_17_round_trips_in_both_byte_orders() {
     let policy = figure_17();
     for order in [ByteOrder::BigEndian, ByteOrder::LittleEndian] {
-        let bytes = policy.encode(order);
+        let bytes = policy.to_bytes(order);
         assert_eq!(bytes.len(), 2 + 4 * 3);
-        assert_eq!(LearningPolicy::decode(&bytes, order), Ok(policy.clone()));
+        assert_eq!(
+            LearningPolicy::from_bytes(&bytes, order),
+            Ok(policy.clone())
+        );
     }
     assert_eq!(
-        policy.encode(ByteOrder::BigEndian),
+        policy.to_bytes(ByteOrder::BigEndian),
         [0, 3, 0, 0, 0, 2, 0, 1, 0, 1, 0, 4, 0, 0]
     );
     assert_eq!(policy.intention(U::NonGenerativeTraining), I::OptIn);
@@ -47,7 +53,7 @@ fn the_spec_rules_are_enforced() {
     ];
     for bytes in invalid {
         assert_eq!(
-            LearningPolicy::decode(bytes, be),
+            LearningPolicy::from_bytes(bytes, be),
             Err(ValueError::Invalid),
             "{bytes:?}"
         );
@@ -59,7 +65,7 @@ fn the_spec_rules_are_enforced() {
     );
     assert!(LearningPolicy::try_from(alloc::vec![(U::DataMining, I::OptIn)]).is_err());
     // Reserved values are kept.
-    let reserved = LearningPolicy::decode(&[0, 2, 0, 0, 0, 7, 0, 9, 0, 1], be).unwrap();
+    let reserved = LearningPolicy::from_bytes(&[0, 2, 0, 0, 0, 7, 0, 9, 0, 1], be).unwrap();
     assert_eq!(reserved.default_intention(), I::Other(7));
     assert_eq!(reserved.usages(), [(U::Other(9), I::OptIn)]);
 }
@@ -74,14 +80,14 @@ fn the_largest_policy_decodes_quickly() {
         bytes.extend_from_slice(&usage.to_be_bytes());
         bytes.extend_from_slice(&[0, 1]);
     }
-    let policy = LearningPolicy::decode(&bytes, ByteOrder::BigEndian).unwrap();
+    let policy = LearningPolicy::from_bytes(&bytes, ByteOrder::BigEndian).unwrap();
     assert_eq!(policy.usages().len(), usize::from(u16::MAX) - 1);
-    assert_eq!(policy.encode(ByteOrder::BigEndian), bytes);
+    assert_eq!(policy.to_bytes(ByteOrder::BigEndian), bytes);
     // The same with one usage twice is refused.
     let last = bytes.len() - 4;
     bytes[last..last + 2].copy_from_slice(&7u16.to_be_bytes());
     assert_eq!(
-        LearningPolicy::decode(&bytes, ByteOrder::BigEndian),
+        LearningPolicy::from_bytes(&bytes, ByteOrder::BigEndian),
         Err(ValueError::Invalid)
     );
 }
@@ -126,10 +132,10 @@ fn a_policy_holds_no_more_sets_than_its_count_can_say() {
     );
     // One fewer is the most there can be, and it round-trips.
     let most = LearningPolicy::try_from(every[..every.len() - 1].to_vec()).unwrap();
-    let bytes = most.encode(ByteOrder::LittleEndian);
+    let bytes = most.to_bytes(ByteOrder::LittleEndian);
     assert_eq!(bytes[..2], u16::MAX.to_le_bytes());
     assert_eq!(
-        LearningPolicy::decode(&bytes, ByteOrder::LittleEndian),
+        LearningPolicy::from_bytes(&bytes, ByteOrder::LittleEndian),
         Ok(most.clone())
     );
     assert_eq!(
@@ -141,12 +147,12 @@ fn a_policy_holds_no_more_sets_than_its_count_can_say() {
 #[test]
 fn the_model_reads_and_writes_it_in_its_byte_order() {
     let mut exif = Exif::new();
-    exif.set_learning_policy(&figure_17()).unwrap();
-    assert_eq!(exif.learning_policy(), Ok(Some(figure_17())));
-    exif.set(
+    exif.set(tag::LEARNING_OPT_OUT_IN, figure_17()).unwrap();
+    assert_eq!(exif.get(tag::LEARNING_OPT_OUT_IN), Ok(Some(figure_17())));
+    exif.set_tag(
         Tag::LEARNING_OPT_OUT_IN,
         Value::Undefined(alloc::vec![0, 0]),
     )
     .unwrap();
-    assert_eq!(exif.learning_policy(), Err(ValueError::Invalid));
+    assert_eq!(exif.get(tag::LEARNING_OPT_OUT_IN), Err(ValueError::Invalid));
 }

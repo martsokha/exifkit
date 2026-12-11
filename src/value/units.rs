@@ -1,5 +1,7 @@
-//! Values shown with their units: what [`Entry`](crate::ifd::Entry)'s
-//! `Display` writes for a tag the table gives a [`Unit`].
+//! Values shown with their units: what [`Entry`]'s `Display` writes for a tag
+//! the table gives a [`Unit`].
+//!
+//! [`Entry`]: crate::ifd::Entry
 
 use alloc::format;
 use core::fmt;

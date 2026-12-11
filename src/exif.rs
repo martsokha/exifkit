@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::tag::{Namespace, Tag, Version};
+use crate::tag::{Namespace, Tag, TagOf, Version};
 use crate::tiff::ByteOrder;
-use crate::value::{FromValue, IntoValue, UnicodeForm, Value, ValueError};
+use crate::value::{Context, Decode, Encode, IntoKeyValue, UnicodeForm, Value, ValueError};
 
 /// Exif metadata: a tree of IFDs and their entries, with typed access.
 ///
@@ -16,9 +16,11 @@ use crate::value::{FromValue, IntoValue, UnicodeForm, Value, ValueError};
 /// layout, not content, and is ignored.
 ///
 /// With `serde`, the content is serialized: byte order, IFDs and thumbnail.
-/// Where things sat in the source is not, so a model read back writes like
-/// a model built in code: a MakerNote that moved is not tracked, and a TIFF
-/// file takes it only through [`merge`](Self::merge).
+/// Where things sat in the source is not, so a model read back writes like a
+/// model built in code: a MakerNote that moved is not tracked, and a TIFF file
+/// takes it only through [`merge`].
+///
+/// [`merge`]: Self::merge
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "ExifRepr"))]
@@ -137,13 +139,14 @@ pub(crate) struct SourceLayout {
     pub(crate) len: u32,
     pub(crate) free: Vec<core::ops::Range<u32>>,
     pub(crate) thumbnail: Option<u32>,
-    /// The ranges the model's offset/length pairs referenced when it was
-    /// read ([`Exif::referenced`]): a range no longer referenced when
-    /// writing is freed, however its reference was removed. `None` if they
-    /// were not recorded (past the reader's allocation budget): what was
-    /// removed is then unknown, so the writer keeps only what the model
-    /// references, as with
-    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced).
+    /// The ranges the model's offset/length pairs referenced when it was read
+    /// ([`Exif::referenced`]): a range no longer referenced when writing is
+    /// freed, however its reference was removed. `None` if they were not
+    /// recorded (past the reader's allocation budget): what was removed is then
+    /// unknown, so the writer keeps only what the model references, as with
+    /// [`ExifWriter::preserve_unreferenced(false)`].
+    ///
+    /// [`ExifWriter::preserve_unreferenced(false)`]: crate::ExifWriter::preserve_unreferenced
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
 }
 
@@ -223,8 +226,11 @@ impl Exif {
         }
     }
 
-    /// The byte order the block was read in. An
-    /// [`ExifWriter`](crate::ExifWriter) keeps it unless told otherwise.
+    /// The byte order the block was read in.
+    ///
+    /// An [`ExifWriter`] keeps it unless told otherwise.
+    ///
+    /// [`ExifWriter`]: crate::ExifWriter
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
         self.byte_order
@@ -245,21 +251,41 @@ impl Exif {
             .and_then(|i| self.ifds.get(i))
     }
 
-    /// Returns the entry for `tag`.
+    /// Returns the entry for `tag` in the IFD the spec places it in.
     ///
-    /// Looks in the IFD the spec places the tag in first, then in every other
-    /// IFD of the same namespace, since real files misplace tags.
+    /// That is IFD0 for an unknown tag of the main namespace, and where
+    /// [`Exif::set`] and [`Exif::insert`] put it.
+    ///
+    /// A copy elsewhere (misplaced, which the reader reports as
+    /// [`MisplacedTag`], or another image's, in IFD1 or a later page) is not
+    /// looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
+    ///
+    /// `tag` is a [`Tag`] or a typed key such as [`tag::ARTIST`]: every lookup
+    /// and removal takes either. What each one covers:
+    ///
+    /// - the home copy: [`Exif::entry`], [`Exif::get`], [`Exif::set`];
+    /// - one named IFD's copy: [`Exif::get_in`], [`Exif::remove_in`];
+    /// - every copy: [`Exif::copies`], [`Exif::remove`].
+    ///
+    /// [`MisplacedTag`]: crate::diagnostic::DiagnosticKind::MisplacedTag
+    /// [`tag::ARTIST`]: crate::tag::ARTIST
     #[must_use]
-    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
-        if let Some(info) = tag.info()
-            && let Some(entry) = self.ifd(info.ifd()).and_then(|ifd| ifd.entry(tag))
-        {
-            return Some(entry);
-        }
+    pub fn entry(&self, tag: impl Into<Tag>) -> Option<&Entry> {
+        let tag = tag.into();
+        self.ifd(home(tag))?.entry(tag)
+    }
+
+    /// Every entry for `tag`, in every IFD of its namespace, with its IFD.
+    ///
+    /// That is the home IFD's and every other copy: what [`Exif::remove`]
+    /// removes. A tag an IFD repeats gives the copy it keeps (see
+    /// [`Ifd::duplicates`]).
+    pub fn copies(&self, tag: impl Into<Tag>) -> impl Iterator<Item = (IfdKind, &Entry)> {
+        let tag = tag.into();
         self.ifds
             .iter()
-            .filter(|ifd| ifd.namespace() == tag.namespace())
-            .find_map(|ifd| ifd.entry(tag))
+            .filter(move |ifd| ifd.namespace() == tag.namespace())
+            .filter_map(move |ifd| Some((ifd.kind, ifd.entry(tag)?)))
     }
 
     /// Returns the main image's entry for `tag`, from IFD0 or the Exif IFD
@@ -289,13 +315,75 @@ impl Exif {
         }
     }
 
-    /// Returns the value of `tag` converted to `T`, or `None` if absent.
+    /// Returns the value of `key` in the IFD the spec places its tag in.
+    ///
+    /// The entry is the one [`Exif::entry`] finds; `None` if absent.
+    ///
+    /// No other IFD is looked in: a misplaced copy, or another image's, is read
+    /// with [`Exif::get_in`], or found with [`Exif::copies`] and read with
+    /// [`Exif::decode`].
+    ///
+    /// ```
+    /// use exifkit::ifd::{Entry, IfdKind};
+    /// use exifkit::tag::Tag;
+    /// use exifkit::value::Value;
+    /// use exifkit::{Exif, tag};
+    ///
+    /// // A comment misplaced in IFD0, not in the Exif IFD.
+    /// let mut exif = Exif::new();
+    /// let comment = Value::Undefined(b"ASCII\0\0\0hello".to_vec());
+    /// exif.ifd_mut(IfdKind::Primary).insert(Entry::new(Tag::USER_COMMENT, comment))?;
+    /// assert!(exif.get(tag::USER_COMMENT)?.is_none());
+    /// let found = exif.get_in(IfdKind::Primary, tag::USER_COMMENT)?.unwrap();
+    /// assert_eq!(found.text().as_deref(), Some("hello"));
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
-    /// Fails if the stored value cannot be converted to `T` losslessly.
-    pub fn get<T: FromValue>(&self, tag: Tag) -> Result<Option<T>, ValueError> {
-        self.entry(tag).map(|e| T::from_value(&e.value)).transpose()
+    /// A [`ValueError`] if the value does not decode as a `T`.
+    pub fn get<T: Decode>(&self, key: TagOf<T>) -> Result<Option<T>, ValueError> {
+        self.get_in(home(key.tag()), key)
+    }
+
+    /// Returns the value of `key` in the IFD `ifd`, and nowhere else.
+    ///
+    /// `None` if absent.
+    ///
+    /// # Errors
+    ///
+    /// A [`ValueError`] if the value does not decode as a `T`.
+    pub fn get_in<T: Decode>(&self, ifd: IfdKind, key: TagOf<T>) -> Result<Option<T>, ValueError> {
+        self.ifd(ifd)
+            .and_then(|ifd| ifd.entry(key.tag()))
+            .map(|entry| T::decode(entry.value(), self.context()))
+            .transpose()
+    }
+
+    /// Decodes `entry` as `key`'s value; `None` if it is another tag's.
+    ///
+    /// The entry is one found by [`Exif::entries`], [`Exif::copies`] or an
+    /// [`Ifd`] of this model.
+    ///
+    /// # Errors
+    ///
+    /// A [`ValueError`] if the value does not decode as a `T`.
+    pub fn decode<T: Decode>(&self, entry: &Entry, key: TagOf<T>) -> Result<Option<T>, ValueError> {
+        if entry.tag() != key.tag() {
+            return Ok(None);
+        }
+        T::decode(entry.value(), self.context()).map(Some)
+    }
+
+    /// What reading and writing a value of this model needs.
+    ///
+    /// That is its byte order, and the form its `UNICODE` text takes.
+    #[must_use]
+    pub fn context(&self) -> Context {
+        Context::new(
+            self.byte_order,
+            UnicodeForm::of_version(self.exif_version()),
+        )
     }
 
     /// Iterates over every entry with the IFD it is in.
@@ -347,8 +435,10 @@ impl Exif {
         Some(self.ifds.remove(index))
     }
 
-    /// Inserts an entry into the IFD the spec places its tag in (IFD0 for
-    /// unknown tags of the main namespace), replacing any previous value.
+    /// Inserts an entry into the IFD the spec places its tag in.
+    ///
+    /// That is IFD0 for unknown tags of the main namespace. Any previous value
+    /// is replaced.
     ///
     /// # Errors
     ///
@@ -357,9 +447,13 @@ impl Exif {
         self.ifd_mut(home(entry.tag)).insert(entry)
     }
 
-    /// Removes `tag` from every IFD of its namespace, returning the first
-    /// value found.
-    pub fn remove(&mut self, tag: Tag) -> Option<Entry> {
+    /// Removes every copy of `tag`, and returns the first one found.
+    ///
+    /// That is every copy [`Exif::copies`] lists, in every IFD of the tag's
+    /// namespace, not only the home copy [`Exif::entry`] reads: what a
+    /// redaction wants. To remove one IFD's copy, use [`Exif::remove_in`].
+    pub fn remove(&mut self, tag: impl Into<Tag>) -> Option<Entry> {
+        let tag = tag.into();
         let mut removed = None;
         for ifd in self
             .ifds
@@ -372,33 +466,49 @@ impl Exif {
         removed
     }
 
-    /// Sets a tag to a typed value, in the IFD the spec places it in, and
-    /// returns the previous value.
+    /// Removes `tag` from the IFD `ifd` alone, and returns it.
     ///
-    /// The value is converted with [`IntoValue`] and checked against the
-    /// tag table: allowed type, count, and for enumerations a defined
-    /// value. Text needing UTF-8 (a UTF-8 string, or encoded text with
-    /// the `UNICODE` prefix and UTF-8 text, as Exif 3.0 defines it) and
-    /// tags introduced in Exif 3.0 raise `ExifVersion` to `"0300"` (adding
-    /// it if missing), since older readers do not expect them. Raising it
-    /// across 3.0, so or by setting `ExifVersion`, rewrites a
-    /// `GPSAltitudeRef` of 0 or 1 (sea level before
-    /// 3.0) as 2 or 3, which mean sea level since, and the main image's
-    /// other encoded text with the `UNICODE` code from UTF-16 to UTF-8, or
-    /// to the `ASCII` code for ASCII text (text that does not decode whole
-    /// stays as it is). Unknown tags are
-    /// stored unchecked. To store a non-conforming value on purpose, use
-    /// [`Exif::insert`].
+    /// The tag's duplicates in that IFD go too; other IFDs' copies stay. A
+    /// missing IFD is left missing, where [`Exif::ifd_mut`] would create it.
+    pub fn remove_in(&mut self, ifd: IfdKind, tag: impl Into<Tag>) -> Option<Entry> {
+        let index = self.ifds.binary_search_by_key(&ifd, |own| own.kind).ok()?;
+        self.ifds.get_mut(index)?.remove(tag)
+    }
+
+    /// Sets `key` to `value` in its tag's IFD and returns the previous value.
+    ///
+    /// The IFD is the one the spec places the tag in, where [`Exif::get`] reads
+    /// it. The value is encoded ([`Encode`]) and checked against the tag table:
+    /// allowed type, count, and for enumerations a defined value. Text needing
+    /// UTF-8 (a UTF-8 string, or encoded text with the `UNICODE` prefix and
+    /// UTF-8 text, as Exif 3.0 defines it) and tags introduced in Exif 3.0
+    /// raise `ExifVersion` to `"0300"` (adding it if missing), since older
+    /// readers do not expect them. Raising it across 3.0, so or by setting
+    /// `ExifVersion`, rewrites a `GPSAltitudeRef` of 0 or 1 (sea level before
+    /// 3.0) as 2 or 3, which mean sea level since, and the main image's other
+    /// encoded text with the `UNICODE` code from UTF-16 to UTF-8, or to the
+    /// `ASCII` code for ASCII text (text that does not decode whole stays as it
+    /// is). Unknown tags are stored unchecked. To store a non-conforming value
+    /// on purpose, use [`Exif::insert`].
     ///
     /// ```
-    /// use exifkit::Exif;
-    /// use exifkit::tag::{Orientation, Tag};
+    /// use exifkit::tag::Orientation;
+    /// use exifkit::{Exif, tag};
     ///
     /// let mut exif = Exif::new();
-    /// exif.set(Tag::ARTIST, "Jane Doe")?;
-    /// exif.set(Tag::ORIENTATION, Orientation::Rotate180)?;
-    /// exif.set(Tag::X_RESOLUTION, 300u32)?; // RATIONAL 300/1
-    /// assert!(exif.set(Tag::ORIENTATION, 42u16).is_err()); // not a defined value
+    /// exif.set(tag::ARTIST, "Jane Doe")?;
+    /// exif.set(tag::ORIENTATION, Orientation::Rotate180)?;
+    /// exif.set(tag::X_RESOLUTION, 300)?; // RATIONAL 300/1
+    /// // Not a defined value:
+    /// assert!(exif.set(tag::ORIENTATION, Orientation::Other(42)).is_err());
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    ///
+    /// A value of another type does not compile:
+    ///
+    /// ```compile_fail
+    /// # let mut exif = exifkit::Exif::new();
+    /// exif.set(exifkit::tag::ORIENTATION, 6u16)?;
     /// # Ok::<(), exifkit::Error>(())
     /// ```
     ///
@@ -407,10 +517,26 @@ impl Exif {
     /// - [`Error::InvalidValue`] if the value does not fit the tag.
     /// - [`Error::InvalidEntry`] for tags the writer computes (pointers,
     ///   data offsets and lengths).
-    pub fn set<T: IntoValue>(&mut self, tag: Tag, value: T) -> Result<Option<Value>> {
-        let value = Self::checked(tag, value)?;
-        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag, UnicodeForm::Utf8);
+    pub fn set<T: Encode>(
+        &mut self,
+        key: TagOf<T>,
+        value: impl IntoKeyValue<T>,
+    ) -> Result<Option<Value>> {
+        self.set_tag(key.tag(), value.into_key_value())
+    }
+
+    /// [`Exif::get`] for a tag known only at run time.
+    #[cfg(test)]
+    pub(crate) fn get_tag<T: Decode>(&self, tag: Tag) -> Result<Option<T>, ValueError> {
+        self.get(TagOf::new(tag))
+    }
+
+    /// [`Exif::set`] for a tag known only at run time.
+    pub(crate) fn set_tag(&mut self, tag: Tag, value: impl Encode) -> Result<Option<Value>> {
         let before = self.exif_version();
+        let cx = Context::new(self.byte_order, UnicodeForm::of_version(before));
+        let value = Self::checked(cx, tag, value)?;
+        let v3 = tag != Tag::EXIF_VERSION && value.needs_v3(tag, UnicodeForm::Utf8);
         let previous = self.insert(Entry::new(tag, value))?;
         if v3 {
             self.require_version_3();
@@ -425,16 +551,16 @@ impl Exif {
         Ok(previous.map(Entry::into_value))
     }
 
-    /// `value` converted for `tag` and checked against the tag table, as
-    /// [`Exif::set`] stores it: an edit setting several tags checks them
-    /// all first, so a failure changes nothing.
+    /// `value` converted for `tag`, in a model of context `cx`, and checked
+    /// against the tag table, as [`Exif::set`] stores it: an edit setting
+    /// several tags checks them all first, so a failure changes nothing.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidValue`] if the value does not fit the tag.
-    pub(crate) fn checked<T: IntoValue>(tag: Tag, value: T) -> Result<Value> {
+    pub(crate) fn checked(cx: Context, tag: Tag, value: impl Encode) -> Result<Value> {
         let invalid = |error| Error::InvalidValue { tag, error };
-        let value = value.into_value(tag).map_err(invalid)?;
+        let value = value.encode(tag, cx).map_err(invalid)?;
         if let Some(info) = tag.info() {
             info.check(&value).map_err(invalid)?;
         }
@@ -511,15 +637,16 @@ impl Exif {
         }
     }
 
-    /// Rewrites the main image's encoded text (`UserComment` and the GPS
-    /// text tags, in IFD0, the Exif IFD and the GPS IFD, duplicates
-    /// included) that has the `UNICODE` code and was written before Exif
-    /// 3.0, from UTF-16 to UTF-8, as 3.0 defines it, or to the `ASCII` code
-    /// for ASCII text, as [`EncodedText::new`](crate::value::EncodedText::new)
-    /// encodes it. Called when the
-    /// model's version is raised across 3.0. `legacy` says, for an entry's
-    /// IFD and tag and whether it is a duplicate, whether it was written
-    /// before 3.0. Text that does not decode whole stays as it is.
+    /// Rewrites the main image's encoded text (`UserComment` and the GPS text
+    /// tags, in IFD0, the Exif IFD and the GPS IFD, duplicates included) that
+    /// has the `UNICODE` code and was written before Exif 3.0, from UTF-16 to
+    /// UTF-8, as 3.0 defines it, or to the `ASCII` code for ASCII text, as
+    /// [`EncodedText::new`] encodes it. Called when the model's version is
+    /// raised across 3.0. `legacy` says, for an entry's IFD and tag and whether
+    /// it is a duplicate, whether it was written before 3.0. Text that does not
+    /// decode whole stays as it is.
+    ///
+    /// [`EncodedText::new`]: crate::value::EncodedText::new
     fn transcode_legacy_text(&mut self, mut legacy: impl FnMut(IfdKind, Tag, bool) -> bool) {
         let order = self.byte_order;
         for ifd in self
@@ -547,24 +674,23 @@ impl Exif {
         }
     }
 
-    /// Keeps only the entries for which `keep` returns `true`, in every IFD,
-    /// and returns how many were removed. `keep` gets the IFD each entry is
-    /// in.
+    /// Keeps only the entries for which `keep` returns `true`, in every IFD.
     ///
-    /// The offsets and lengths of image data (`StripOffsets`,
-    /// `TileByteCounts`, the thumbnail's `JPEGInterchangeFormat` and the
-    /// like) are kept without asking `keep`: without them the image cannot
-    /// be found. Remove one with [`Ifd::remove`], or the thumbnail with
-    /// [`strip`](Self::strip). Emptied IFDs stay.
+    /// Returns how many were removed. `keep` gets the IFD each entry is in.
+    ///
+    /// The offsets and lengths of image data (`StripOffsets`, `TileByteCounts`,
+    /// the thumbnail's `JPEGInterchangeFormat` and the like) are kept without
+    /// asking `keep`: without them the image cannot be found. Remove one with
+    /// [`Ifd::remove`], or the thumbnail with [`strip`]. Emptied IFDs stay.
     ///
     /// ```
-    /// use exifkit::Exif;
-    /// use exifkit::tag::{Category, Tag};
+    /// use exifkit::tag::{Category, Orientation, Tag};
+    /// use exifkit::{Exif, tag};
     ///
     /// let mut exif = Exif::new();
-    /// exif.set(Tag::MAKE, "Canon")?;
-    /// exif.set(Tag::ARTIST, "Jane Doe")?;
-    /// exif.set(Tag::ORIENTATION, 1u16)?;
+    /// exif.set(tag::MAKE, "Canon")?;
+    /// exif.set(tag::ARTIST, "Jane Doe")?;
+    /// exif.set(tag::ORIENTATION, Orientation::Normal)?;
     ///
     /// // Keep only what the image needs to be shown.
     /// let removed = exif.retain(|_, entry| {
@@ -574,6 +700,8 @@ impl Exif {
     /// assert!(exif.entry(Tag::ORIENTATION).is_some());
     /// # Ok::<(), exifkit::Error>(())
     /// ```
+    ///
+    /// [`strip`]: Self::strip
     pub fn retain(&mut self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
         self.ifds
             .iter_mut()
@@ -584,19 +712,21 @@ impl Exif {
             .sum()
     }
 
-    /// Copies `other`'s metadata into this model, for which `keep` returns
-    /// `true`, replacing entries with the same tag. Returns how many entries
-    /// were copied.
+    /// Copies the entries of `other` that `keep` accepts into this model.
     ///
-    /// IFD0 and the Exif IFD take the same tags. A known tag is replaced
-    /// where the target has it, whichever of the two `other` had it in,
-    /// preferring the IFD the spec places it in; one the target lacks goes
-    /// in that IFD. Lookups return the copied value.
+    /// Entries with the same tag are replaced. Returns how many entries were
+    /// copied.
     ///
-    /// How to show the image ([`Category::Image`](crate::tag::Category::Image):
-    /// orientation, color profile and space, resolution) only fills gaps: a
-    /// re-encoder that rotated the pixels or converted their colors wrote its
-    /// own values, and they stay.
+    /// IFD0 and the Exif IFD take the same tags. A known tag goes in the IFD
+    /// the spec places it in, whichever of the two `other` had it in, as
+    /// [`set`] puts it, and the target's copy in the other of the two
+    /// (misplaced) goes: [`get`] returns the copied value.
+    ///
+    /// How to show the image ([`Category::Image`]: orientation, color profile
+    /// and space, resolution) only fills gaps: a re-encoder that rotated the
+    /// pixels or converted their colors wrote its own values, and they stay. A
+    /// gap is a tag the target lacks where the spec places it, where [`get`]
+    /// reads it; a misplaced copy, which `get` does not read, is replaced.
     ///
     /// This carries metadata onto a file whose image data is new, such as a
     /// re-encoded image: read the new file, merge the old one's metadata into
@@ -606,30 +736,29 @@ impl Exif {
     ///
     /// - only IFD0 and the Exif, GPS and Interoperability IFDs are copied
     ///   (IFD1 and later IFDs are other images);
-    /// - [`Category::Layout`](crate::tag::Category::Layout) tags, and tags
-    ///   the writer computes, belong to the file;
+    /// - [`Category::Layout`] tags, and tags the writer computes, belong to the
+    ///   file;
     /// - the MakerNote, whose internal offsets point into its own file;
     /// - unknown tags in IFD0, which may describe how the pixels are stored.
     ///
     /// The thumbnail is not copied either.
     ///
-    /// A higher `ExifVersion` is copied, as UNDEFINED four digits; a lower
-    /// one is not. Each model's version is its main image's (the Exif
-    /// IFD's, else IFD0's). A `GPSAltitudeRef` of 0 or 1 written before Exif 3.0,
-    /// the target's or a copied one, becomes 2 or 3 if the result declares
-    /// 3.0 or higher: 3.0 redefined 0 and 1 as ellipsoidal height. A
-    /// copied `GPSAltitude` whose donor has no reference gets the donor's
-    /// default written out, so its datum stays the donor's. A copied value
-    /// only Exif 3.0 can hold raises the result to 3.0, as
-    /// [`set`](Self::set) does: UTF-8 text, a 3.0 tag, and a 3.0 donor's
-    /// ellipsoidal altitude (reference 0 or 1, or none). Encoded text with
-    /// the `UNICODE` prefix is UTF-8 from a donor at 3.0 or higher and
-    /// UTF-16 from one below ([`UnicodeForm`]); in a result at 3.0 or
-    /// higher, UTF-16 text, the target's from before 3.0 or a copied one
-    /// from a donor below 3.0, is rewritten as UTF-8, as
-    /// [`set`](Self::set) does when it raises the version. So is a 3.0
-    /// donor's text that is not UTF-8 (read as UTF-16) when the byte orders
-    /// differ, rather than swapped, which raises the result to 3.0 too.
+    /// A higher `ExifVersion` is copied, as UNDEFINED four digits; a lower one
+    /// is not. Each model's version is its main image's (the Exif IFD's, else
+    /// IFD0's). A `GPSAltitudeRef` of 0 or 1 written before Exif 3.0, the
+    /// target's or a copied one, becomes 2 or 3 if the result declares 3.0 or
+    /// higher: 3.0 redefined 0 and 1 as ellipsoidal height. A copied
+    /// `GPSAltitude` whose donor has no reference gets the donor's default
+    /// written out, so its datum stays the donor's. A copied value only Exif
+    /// 3.0 can hold raises the result to 3.0, as [`set`] does: UTF-8 text, a
+    /// 3.0 tag, and a 3.0 donor's ellipsoidal altitude (reference 0 or 1, or
+    /// none). Encoded text with the `UNICODE` prefix is UTF-8 from a donor at
+    /// 3.0 or higher and UTF-16 from one below ([`UnicodeForm`]); in a result
+    /// at 3.0 or higher, UTF-16 text, the target's from before 3.0 or a copied
+    /// one from a donor below 3.0, is rewritten as UTF-8, as [`set`] does when
+    /// it raises the version. So is a 3.0 donor's text that is not UTF-8 (read
+    /// as UTF-16) when the byte orders differ, rather than swapped, which
+    /// raises the result to 3.0 too.
     ///
     /// A re-encoder often writes no Exif at all, so the new file may have
     /// none: start from an empty model then.
@@ -651,6 +780,11 @@ impl Exif {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// [`set`]: Self::set
+    /// [`get`]: Self::get
+    /// [`Category::Image`]: crate::tag::Category::Image
+    /// [`Category::Layout`]: crate::tag::Category::Layout
     pub fn merge(&mut self, other: &Self, mut keep: impl FnMut(IfdKind, &Entry) -> bool) -> usize {
         // Whose `GPSAltitudeRef` the result holds, and under which version
         // it was written: Exif 3.0 changed what 0 and 1 mean.
@@ -681,7 +815,7 @@ impl Exif {
                 // A fresh entry: the donor's offsets mean nothing here.
                 let mut value = entry.value.clone();
                 value.reorder(entry.tag, other.byte_order, self.byte_order, donor_unicode);
-                let to = self.merge_target(kind, entry.tag);
+                let to = Self::merge_target(kind, entry.tag);
                 // Read after the conversion: the donor's UTF-16 text left in
                 // a 3.0 model may have been rewritten as UTF-8.
                 let v3 = value.needs_v3(entry.tag, donor_unicode);
@@ -744,12 +878,13 @@ impl Exif {
         copied
     }
 
-    /// Copies the donor's `ExifVersion` for [`merge`](Self::merge), if
-    /// `keep` takes it and it is higher: the main image's of each
-    /// ([`Exif::exif_version`]), so one misplaced in IFD0 beside the Exif
-    /// IFD's does not count. It goes in as the spec writes it, UNDEFINED
-    /// four digits, where the target declares its own. Returns whether it
-    /// was copied.
+    /// Copies the donor's `ExifVersion` for [`merge`], if `keep` takes it and
+    /// it is higher: the main image's of each ([`Exif::exif_version`]), so one
+    /// misplaced in IFD0 beside the Exif IFD's does not count. It goes in as
+    /// the spec writes it, UNDEFINED four digits, where the target declares its
+    /// own. Returns whether it was copied.
+    ///
+    /// [`merge`]: Self::merge
     fn merge_version(
         &mut self,
         other: &Self,
@@ -770,15 +905,17 @@ impl Exif {
         if self.exif_version().is_some_and(|own| own >= theirs) || !keep(kind, entry) {
             return false;
         }
-        let to = self.merge_target(kind, Tag::EXIF_VERSION);
+        let to = Self::merge_target(kind, Tag::EXIF_VERSION);
         let copy = Entry::new(Tag::EXIF_VERSION, Value::Undefined(digits.to_vec()));
         self.merge_insert(to, copy)
     }
 
-    /// Inserts a copy [`merge`](Self::merge) made into the IFD `to`, and
-    /// removes the target's own value: its duplicates of the tag in `to`,
-    /// and the tag in the other of IFD0 and the Exif IFD, which take the
-    /// same tags, so lookups see the copy. Returns whether it was inserted.
+    /// Inserts a copy [`merge`] made into the IFD `to`, and removes the
+    /// target's own value: its duplicates of the tag in `to`, and the tag in
+    /// the other of IFD0 and the Exif IFD, which take the same tags, so lookups
+    /// see the copy. Returns whether it was inserted.
+    ///
+    /// [`merge`]: Self::merge
     fn merge_insert(&mut self, to: IfdKind, copy: Entry) -> bool {
         let tag = copy.tag;
         let ifd = self.ifd_mut(to);
@@ -798,10 +935,12 @@ impl Exif {
         true
     }
 
-    /// Whether [`merge`](Self::merge) may copy `entry`, from the donor's IFD
-    /// `kind`, into this model: never what belongs to the file holding the
-    /// pixels. `ExifVersion` is decided apart, by
-    /// [`merge_version`](Self::merge_version).
+    /// Whether [`merge`] may copy `entry`, from the donor's IFD `kind`, into
+    /// this model: never what belongs to the file holding the pixels.
+    /// `ExifVersion` is decided apart, by [`merge_version`].
+    ///
+    /// [`merge`]: Self::merge
+    /// [`merge_version`]: Self::merge_version
     fn mergeable(&self, kind: IfdKind, entry: &Entry) -> bool {
         use crate::tag::{Category, Role};
 
@@ -809,41 +948,31 @@ impl Exif {
             Some(info) if info.role() != Role::Value => false,
             Some(info) => match info.category() {
                 Category::Layout => false,
-                // How to show the image is the target's, if it says,
-                // in IFD0 or the Exif IFD (IFD1 is another image).
-                Category::Image => PRIMARY_AND_EXIF
-                    .iter()
-                    .all(|&k| self.ifd(k).is_none_or(|own| own.entry(entry.tag).is_none())),
+                // How to show the image is the target's, if it says where
+                // the spec places it, as `get` reads it.
+                Category::Image => self.entry(entry.tag).is_none(),
                 _ => true,
             },
             None => kind != IfdKind::Primary,
         }
     }
 
-    /// The IFD [`merge`](Self::merge) puts a copy of `tag`, from the donor's
-    /// IFD `kind`, in. IFD0 and the Exif IFD take the same tags. A known tag
-    /// goes where the target has it, preferring the IFD the spec places it
-    /// in, and there if the target has it in neither: lookups see the copy,
-    /// and `ExifVersion` stays where the version guard reads it.
-    fn merge_target(&self, kind: IfdKind, tag: Tag) -> IfdKind {
-        match tag.info() {
-            Some(info)
-                if PRIMARY_AND_EXIF.contains(&kind) && PRIMARY_AND_EXIF.contains(&info.ifd()) =>
-            {
-                let home = info.ifd();
-                let away = if home == IfdKind::Primary {
-                    IfdKind::Exif
-                } else {
-                    IfdKind::Primary
-                };
-                let holds = |k| self.ifd(k).is_some_and(|own| own.entry(tag).is_some());
-                if !holds(home) && holds(away) {
-                    away
-                } else {
-                    home
-                }
-            }
-            _ => kind,
+    /// The IFD [`merge`] puts a copy of `tag`, from the donor's IFD `kind`, in.
+    /// IFD0 and the Exif IFD take the same tags: a known tag of either goes in
+    /// the one the spec places it in, where [`get`] reads it and the version
+    /// guard reads `ExifVersion`. Any other goes where the donor had it.
+    ///
+    /// [`merge`]: Self::merge
+    /// [`get`]: Self::get
+    fn merge_target(kind: IfdKind, tag: Tag) -> IfdKind {
+        let home = home(tag);
+        if tag.info().is_some()
+            && PRIMARY_AND_EXIF.contains(&kind)
+            && PRIMARY_AND_EXIF.contains(&home)
+        {
+            home
+        } else {
+            kind
         }
     }
 
@@ -857,9 +986,11 @@ impl Exif {
         version_of(entry.value())
     }
 
-    /// Sets or removes the IFD1 JPEG thumbnail. Setting one creates IFD1 if
-    /// it is missing, since the thumbnail is referenced from there; removing
-    /// one leaves IFD1 and its other tags alone.
+    /// Sets or removes the IFD1 JPEG thumbnail.
+    ///
+    /// Setting one creates IFD1 if it is missing, since the thumbnail is
+    /// referenced from there; removing one leaves IFD1 and its other tags
+    /// alone.
     pub fn set_thumbnail(&mut self, jpeg: Option<Vec<u8>>) {
         if jpeg.is_some() {
             self.ifd_mut(IfdKind::Thumbnail);
