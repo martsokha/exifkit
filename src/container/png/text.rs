@@ -184,7 +184,7 @@ impl<'a, I: Input> Probe<'a, I> {
                 Err(err) => return malformed(err),
             }
         }
-        let skip = crate::tiff::exif_prefix(&head).map_or(0, |(len, _)| len);
+        let skip = crate::tiff::tiff_start(&head).unwrap_or(0);
         let tiff = head.get(skip..).unwrap_or_default();
         Ok(Some(tiff.first_chunk::<4>().is_some_and(|&magic| {
             crate::tiff::Header::sniff(magic).is_some()

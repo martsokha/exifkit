@@ -45,8 +45,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   TIFF block: `Exif\0\0`, and `Exif\0` with any byte or `Exif` followed
   directly by a TIFF header, reported as `NonStandardExifHeader`. In a PNG,
   WebP or JPEG XL payload any of them is reported, as those formats have
-  none. One rule tells TIFF, ORF and RW2 headers apart everywhere: ORF
-  `IIRS` and RW2 only little-endian, as cameras write them.
+  none. A JPEG APP1 holding a TIFF block with no header before it is Exif
+  too, reported the same way, and read, listed, replaced and removed like
+  any other (#35). One rule tells TIFF, ORF and RW2 headers apart
+  everywhere: ORF `IIRS` and RW2 only little-endian, as cameras write them.
 - A JPEG, PNG, WebP or JPEG XL file cut short is read as far as it goes, a
   JPEG XL `Exif` box included, and the truncation is reported once; in a
   TIFF, each value past the end is dropped and reported as `OutOfBounds`. A
