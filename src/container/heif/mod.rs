@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use self::meta::{Infe, Meta};
+use super::blocks::{Block, BlockKind};
 use super::bmff::Boxes;
 use super::dispatch::Container;
 use super::extras::payload::Payload;
@@ -26,6 +27,16 @@ use crate::read::ImageDataScan;
 
 /// The content type of an XMP item.
 const XMP_CONTENT_TYPE: &[u8] = b"application/rdf+xml";
+
+/// A metadata item, as [`Heif::items`] lists it.
+struct Item {
+    id: u32,
+    kind: BlockKind,
+    /// The file ranges of its data, or of its `infe` box when its data is
+    /// not in the file (built from other items, or in another file) or
+    /// empty.
+    ranges: Vec<Range<u64>>,
+}
 
 /// HEIF: Exif and XMP as items, the ICC profile as a property.
 pub(crate) struct Heif<'a, I> {
@@ -62,6 +73,72 @@ impl<I: Input> Heif<'_, I> {
             }
         }
         Ok((None, walk.broken()))
+    }
+
+    /// The file's `meta` box, or `None` without one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::meta`], and [`Error::Malformed`] for a file cut short
+    /// or a broken box.
+    fn whole_meta(&mut self) -> Result<Option<Meta>> {
+        match self.meta()? {
+            (_, Some(at)) => Err(Error::malformed(at, "truncated HEIF box")),
+            (meta, None) => Ok(meta),
+        }
+    }
+
+    /// The metadata items of `meta`, in `iinf` order: the Exif items (the
+    /// one a reader takes [`BlockKind::Exif`], the others
+    /// [`BlockKind::DuplicateExif`]), the XMP items, and the other `mime`
+    /// and `uri ` items. Image items and the like make up the image, so
+    /// they are not listed.
+    fn items(&mut self, meta: &Meta) -> Result<Vec<Item>> {
+        let len = self.input.known_len()?;
+        let (taken, _) = choose(meta, |e| &e.kind == b"Exif");
+        let taken = taken.map(|e| e.id);
+        let mut items = Vec::new();
+        for e in meta.iinf.iter().flat_map(|iinf| &iinf.entries) {
+            let kind = match &e.kind {
+                b"Exif" if Some(e.id) == taken => BlockKind::Exif,
+                b"Exif" => BlockKind::DuplicateExif,
+                b"mime" if e.content_type == XMP_CONTENT_TYPE => BlockKind::Xmp,
+                b"mime" | b"uri " => BlockKind::HeifItem(e.kind),
+                _ => continue,
+            };
+            let mut ranges: Vec<Range<u64>> = meta
+                .location(e.id)
+                .and_then(|location| meta.extents(location, len).ok())
+                .unwrap_or_default();
+            ranges.retain(|r| !r.is_empty());
+            if ranges.is_empty() {
+                ranges.push(e.b.start..e.b.end);
+            }
+            items.push(Item {
+                id: e.id,
+                kind,
+                ranges,
+            });
+        }
+        Ok(items)
+    }
+
+    /// The ICC profiles of `meta`: every `colr` property of type `prof` or
+    /// `rICC`, whole.
+    fn profiles(&mut self, meta: &Meta) -> Result<Vec<Range<u64>>> {
+        let mut out = Vec::new();
+        for property in meta.iprp.iter().flat_map(|iprp| &iprp.properties) {
+            if &property.kind == b"colr"
+                && property.len() >= 4
+                && matches!(
+                    self.input.array::<4>(property.data.start)?.as_ref(),
+                    Some(b"prof" | b"rICC")
+                )
+            {
+                out.push(property.start..property.end);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -154,6 +231,110 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
         let located = self.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
         let tiff = options.block_for(exif, self.input, &located)?;
         write::splice(self.input, Some(tiff), options.preserve_unreferenced)
+    }
+
+    /// The metadata blocks of a HEIF file: each metadata item's data, one
+    /// block per extent ([`Heif::items`]), and each ICC profile, a `colr`
+    /// property. Only the `meta` box is read.
+    fn blocks(&mut self) -> Result<Vec<Block>> {
+        let Some(meta) = self.whole_meta()? else {
+            return Ok(Vec::new());
+        };
+        let mut blocks: Vec<Block> = self
+            .items(&meta)?
+            .into_iter()
+            .flat_map(|item| {
+                let kind = item.kind;
+                item.ranges
+                    .into_iter()
+                    .map(move |range| Block { kind, range })
+            })
+            .collect();
+        blocks.extend(self.profiles(&meta)?.into_iter().map(|range| Block {
+            kind: BlockKind::Icc,
+            range,
+        }));
+        blocks.sort_by_key(|b| (b.range.start, b.range.end));
+        Ok(blocks)
+    }
+
+    fn marks_duplicate_exif(&self) -> bool {
+        true
+    }
+
+    /// An item goes whole: every block of an item one of whose blocks goes.
+    fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
+        let Some(meta) = self.whole_meta()? else {
+            return Ok(());
+        };
+        // The listed blocks by range, sorted, so each extent is found
+        // without a scan of them all.
+        let mut by_range: Vec<(u64, u64, usize)> = listed
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.range.start, b.range.end, i))
+            .collect();
+        by_range.sort_unstable();
+        let indexes = |r: &Range<u64>| {
+            let key = (r.start, r.end);
+            let from = by_range.partition_point(|&(s, e, _)| (s, e) < key);
+            by_range
+                .get(from..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(move |&&(s, e, _)| (s, e) == key)
+                .map(|&(_, _, i)| i)
+        };
+        for item in self.items(&meta)? {
+            let goes = item
+                .ranges
+                .iter()
+                .flat_map(indexes)
+                .any(|i| gone.get(i).copied().unwrap_or(false));
+            if goes {
+                for i in item.ranges.iter().flat_map(indexes) {
+                    if let Some(g) = gone.get_mut(i) {
+                        *g = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the items whose blocks are `removed`, with their entries and
+    /// their data, as removing Exif does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for an ICC profile, a property the items share
+    /// through `ipma` indexes, which the image needs to render; and the
+    /// errors of [`write::remove_items`].
+    fn remove_blocks(&mut self, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        if removed.iter().any(|b| b.kind == BlockKind::Icc) {
+            return Err(Error::Unsupported {
+                what: "removing a HEIF ICC profile (a colr property)",
+            });
+        }
+        let Some(meta) = self.whole_meta()? else {
+            return Ok(super::pieces::Edits::default().apply(self.input.known_len()?));
+        };
+        let mut gone: Vec<(u64, u64)> = removed
+            .iter()
+            .map(|b| (b.range.start, b.range.end))
+            .collect();
+        gone.sort_unstable();
+        let ids = self
+            .items(&meta)?
+            .into_iter()
+            .filter(|item| {
+                item.ranges
+                    .iter()
+                    .any(|r| gone.binary_search(&(r.start, r.end)).is_ok())
+            })
+            .map(|item| item.id)
+            .collect();
+        write::remove_items(self.input, ids)
     }
 
     /// Where the XMP packet is: the `mime` item of content type

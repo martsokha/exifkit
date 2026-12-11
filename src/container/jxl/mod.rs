@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use super::blocks::{Block, BlockKind};
 use super::bmff::{self, BmffBox, BmffInput, Boxes};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
@@ -45,11 +46,51 @@ impl<I: Input> Jxl<'_, I> {
     fn exif_kind(&mut self, b: &BmffBox) -> Result<Option<Exif>> {
         Ok(match &b.kind {
             b"Exif" => Some(Exif::Plain),
-            b"brob" if b.len() >= 4 && self.input.array::<4>(b.data.start)? == Some(*b"Exif") => {
-                Some(Exif::Brotli)
-            }
+            b"brob" if self.wrapped(b)? == Some(*b"Exif") => Some(Exif::Brotli),
             _ => None,
         })
+    }
+
+    /// The boxes of the container form of a JPEG XL file of `len` bytes, all
+    /// of them whole.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] for a file that does not start with the
+    /// signature box, or that ends inside a box.
+    fn container_boxes(&mut self, len: u64) -> Result<Vec<BmffBox>> {
+        if self.input.array::<12>(0)? != Some(SIGNATURE) {
+            return Err(Error::malformed(0, "not a JPEG XL file"));
+        }
+        let (boxes, broken) = Boxes::new(0..len).collect(self.input)?;
+        if let Some(at) = broken {
+            return Err(Error::malformed(at, "truncated JPEG XL box"));
+        }
+        Ok(boxes)
+    }
+
+    /// What the file's JPEG reconstruction data, among `boxes`, records:
+    /// nothing if it has none, `None` if its header cannot be read.
+    fn recorded(&mut self, boxes: &[BmffBox]) -> Result<Option<Recorded>> {
+        let Some(jbrd) = boxes.iter().find(|b| &b.kind == b"jbrd") else {
+            return Ok(Some(Recorded::default()));
+        };
+        let end = jbrd
+            .data
+            .end
+            .min(jbrd.data.start.saturating_add(JBRD_HEADER_MAX));
+        Ok(Recorded::parse(
+            &self.input.read_range(jbrd.data.start..end)?,
+        ))
+    }
+
+    /// The type of the box a `brob` box `b` compresses, if it is long
+    /// enough to say.
+    fn wrapped(&mut self, b: &BmffBox) -> Result<Option<[u8; 4]>> {
+        if b.len() < 4 {
+            return Ok(None);
+        }
+        self.input.array::<4>(b.data.start)
     }
 
     /// The size of the payload of `b`, an Exif box of `kind` (the u32
@@ -105,63 +146,66 @@ fn ftyp() -> Vec<u8> {
 /// then for each APP marker a type and a 16-bit length.
 const JBRD_HEADER_MAX: u64 = 64 * 1024;
 
-/// What JPEG reconstruction data (a `jbrd` box) says about Exif.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recorded {
-    /// No Exif APP segment: the Exif box is not part of the reconstruction
-    /// and may change size freely (a transcode of a JPEG without Exif).
-    Nothing,
+/// What JPEG reconstruction data (a `jbrd` box) records of the JPEG it
+/// rebuilds: the APP segments whose payloads come from other boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Recorded {
     /// An Exif APP segment: `djxl` rebuilds the JPEG only if the Exif box
-    /// payload has exactly this size.
-    Exif(u64),
-    /// The header could not be read.
-    Unreadable,
+    /// payload has exactly this size. Without one, the Exif box is not part
+    /// of the reconstruction and may change size freely (a transcode of a
+    /// JPEG without Exif).
+    exif: Option<u64>,
+    /// An XMP APP segment, whose payload is the `xml ` box.
+    xmp: bool,
 }
 
 impl Recorded {
-    /// Reads what JPEG reconstruction data records about Exif.
+    /// Reads what JPEG reconstruction data records, or `None` if its header
+    /// cannot be read.
     ///
     /// Reads the start of libjxl's `JPEGData` fields (`lib/jxl/jpeg/jpeg_data.cc`,
     /// bits read LSB first): the gray flag, the marker list as 6-bit
     /// `marker - 0xC0` values up to EOI, then each APP segment's type (a U32
-    /// with selectors 0, 1, 2 + 1 bit, 4 + 2 bits; Exif is 2) and 16-bit
-    /// `size - 1`. The segment size counts the marker byte, the two length
+    /// with selectors 0, 1, 2 + 1 bit, 4 + 2 bits; Exif is 2, XMP 3) and
+    /// 16-bit `size - 1`. The segment size counts the marker byte, the two length
     /// bytes and `Exif\0\0`; the box payload drops those 9 bytes and adds the
     /// 4-byte offset, so it is the stored value minus 4 (libjxl's
     /// `ExifBoxContentSize`).
-    fn parse(jbrd: &[u8]) -> Self {
+    fn parse(jbrd: &[u8]) -> Option<Self> {
         let mut bits = Bits { data: jbrd, at: 0 };
-        let parsed = (|| {
-            bits.read(1)?; // is_gray
-            let mut apps = 0usize;
-            for _ in 0..16384 {
-                let marker = bits.read(6)?.saturating_add(0xC0);
-                if marker & 0xF0 == 0xE0 {
-                    apps = apps.saturating_add(1);
-                }
-                if marker == 0xD9 {
-                    for _ in 0..apps {
-                        let kind = match bits.read(2)? {
-                            0 => 0,
-                            1 => 1,
-                            2 => bits.read(1)?.saturating_add(2),
-                            _ => bits.read(2)?.saturating_add(4),
-                        };
-                        let stored = bits.read(16)?;
-                        if kind == 2 {
-                            // Shorter than its own header: libjxl rejects it too.
-                            return Some(match stored.checked_sub(4) {
-                                Some(size) if stored >= 9 => Self::Exif(u64::from(size)),
-                                _ => Self::Unreadable,
-                            });
-                        }
+        bits.read(1)?; // is_gray
+        let mut apps = 0usize;
+        for _ in 0..16384 {
+            let marker = bits.read(6)?.saturating_add(0xC0);
+            if marker & 0xF0 == 0xE0 {
+                apps = apps.saturating_add(1);
+            }
+            if marker != 0xD9 {
+                continue;
+            }
+            let mut recorded = Self::default();
+            for _ in 0..apps {
+                let kind = match bits.read(2)? {
+                    0 => 0,
+                    1 => 1,
+                    2 => bits.read(1)?.saturating_add(2),
+                    _ => bits.read(2)?.saturating_add(4),
+                };
+                let stored = bits.read(16)?;
+                match kind {
+                    // The first, as libjxl takes it. Shorter than its own
+                    // header: libjxl rejects it too.
+                    2 if recorded.exif.is_none() => {
+                        let size = stored.checked_sub(4).filter(|_| stored >= 9)?;
+                        recorded.exif = Some(u64::from(size));
                     }
-                    return Some(Self::Nothing);
+                    3 => recorded.xmp = true,
+                    _ => {}
                 }
             }
-            None
-        })();
-        parsed.unwrap_or(Self::Unreadable)
+            return Some(recorded);
+        }
+        None
     }
 }
 
@@ -368,13 +412,7 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
             }
             return Ok(edits.apply(len));
         }
-        if self.input.array::<12>(0)? != Some(SIGNATURE) {
-            return Err(Error::malformed(0, "not a JPEG XL file"));
-        }
-        let (boxes, broken) = Boxes::new(0..len).collect(self.input)?;
-        if let Some(at) = broken {
-            return Err(Error::malformed(at, "truncated JPEG XL box"));
-        }
+        let boxes = self.container_boxes(len)?;
         let mut exif = Vec::with_capacity(boxes.len());
         for b in &boxes {
             exif.push(self.exif_kind(b)?);
@@ -383,22 +421,18 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
         // With JPEG reconstruction data that records an Exif segment, the Exif
         // payload must keep its size, or the original JPEG can no longer be
         // rebuilt (see `reconstructable`).
-        let recorded = match boxes.iter().find(|b| &b.kind == b"jbrd") {
-            Some(jbrd) => {
-                let end = jbrd
-                    .data
-                    .end
-                    .min(jbrd.data.start.saturating_add(JBRD_HEADER_MAX));
-                Recorded::parse(&self.input.read_range(jbrd.data.start..end)?)
-            }
-            None => Recorded::Nothing,
-        };
+        let recorded = self.recorded(&boxes)?;
         let existing = target.and_then(|t| Some((boxes.get(t)?, exif.get(t)?.as_ref()?)));
         let size = match (recorded, existing) {
-            (Recorded::Exif(size), _) => Some(size),
+            (
+                Some(Recorded {
+                    exif: Some(size), ..
+                }),
+                _,
+            ) => Some(size),
             // Unreadable: keep the box's current size, the safe choice. Only
             // here does a `brob` box need decompressing.
-            (Recorded::Unreadable, Some((b, kind))) => Some(self.payload_size(b, kind)?),
+            (None, Some((b, kind))) => Some(self.payload_size(b, kind)?),
             _ => None,
         };
         let new_box = match size {
@@ -424,6 +458,73 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
             edits.push(at..at, new_box);
         }
         Ok(edits.apply(len))
+    }
+
+    /// The metadata blocks of a JPEG XL file: its boxes but those that make
+    /// up the image (the signature, `ftyp`, `jxll`, `jxli`, `jxlc` and
+    /// `jxlp`), a `brob` box by the type it compresses. A bare codestream
+    /// has none. Only box headers and the first 4 bytes of a `brob` box's
+    /// payload are read.
+    fn blocks(&mut self) -> Result<Vec<Block>> {
+        if self.input.array::<2>(0)? == Some(CODESTREAM) {
+            return Ok(Vec::new());
+        }
+        let len = self.input.known_len()?;
+        let mut blocks = Vec::new();
+        for b in self.container_boxes(len)? {
+            let kind = match &b.kind {
+                b"JXL " | b"ftyp" | b"jxll" | b"jxli" | b"jxlc" | b"jxlp" => continue,
+                b"brob" => self.wrapped(&b)?.unwrap_or(*b"brob"),
+                kind => *kind,
+            };
+            blocks.push(Block {
+                kind: match &kind {
+                    b"Exif" => BlockKind::Exif,
+                    b"xml " => BlockKind::Xmp,
+                    _ => BlockKind::JxlBox(kind),
+                },
+                range: b.start..b.end,
+            });
+        }
+        Ok(blocks)
+    }
+
+    /// The JPEG reconstruction data (`jbrd`) goes with the Exif or XMP box
+    /// whose segment it records, or with either if its header cannot be
+    /// read: without that box it can no longer rebuild the JPEG. Only the
+    /// first box of each kind counts, as libjxl rebuilds from that one;
+    /// removing a later copy keeps it.
+    fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
+        let jbrd = BlockKind::JxlBox(*b"jbrd");
+        if !listed.iter().any(|b| b.kind == jbrd) {
+            return Ok(());
+        }
+        // Whether the first block of `kind` goes.
+        let gone_of = |kind: BlockKind, gone: &[bool]| {
+            listed
+                .iter()
+                .zip(gone)
+                .find(|(b, _)| b.kind == kind)
+                .is_some_and(|(_, &gone)| gone)
+        };
+        let (exif_gone, xmp_gone) = (
+            gone_of(BlockKind::Exif, gone),
+            gone_of(BlockKind::Xmp, gone),
+        );
+        if !exif_gone && !xmp_gone {
+            return Ok(());
+        }
+        let len = self.input.known_len()?;
+        let boxes = self.container_boxes(len)?;
+        let recorded = self.recorded(&boxes)?;
+        let orphaned =
+            recorded.is_none_or(|r| (exif_gone && r.exif.is_some()) || (xmp_gone && r.xmp));
+        if orphaned {
+            for (block, gone) in listed.iter().zip(gone.iter_mut()) {
+                *gone |= block.kind == jbrd;
+            }
+        }
+        Ok(())
     }
 
     /// Where the XMP packet is: the `xml ` box, or a `brob` box whose payload

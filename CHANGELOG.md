@@ -270,8 +270,19 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   they read a payload as far as it goes; a compressed one (a JPEG XL `brob`
   box, a PNG `iCCP` or compressed text chunk) cut short cannot be inflated
   and gives none, as does a TIFF value cut short.
-- `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
-  and `container::retain_blocks` removes every block a predicate does not keep.
+- `container::blocks` lists every metadata block of a JPEG, PNG, WebP,
+  JPEG XL, HEIF or TIFF file, and `container::retain_blocks` removes every
+  block a predicate does not keep. A WebP's chunks and a JPEG XL file's
+  boxes are listed but those that make up the image; a chunk or box the
+  spec does not name is `BlockKind::WebPChunk` or `BlockKind::JxlBox`, a
+  `brob` box listed by the type it compresses. Stripping a WebP keeps its
+  RIFF size and `VP8X` flags in step; a JPEG XL file's JPEG reconstruction
+  data (`jbrd`) goes with the first Exif or XMP box, whose segment it
+  records. A HEIF file's metadata items are listed one block per extent
+  (Exif, XMP, and other `mime` and `uri ` items as `BlockKind::HeifItem`),
+  and an item goes whole, with its `iinf`, `iloc`, `iref` and `ipma`
+  entries and its data, as removing Exif takes an Exif item; its ICC
+  profile, a `colr` property, is listed but stays. (#40, #41)
   Only the Exif block a reader takes is `BlockKind::Exif`; another, such as a
   second JPEG Exif segment, is `BlockKind::DuplicateExif`, so keeping Exif
   keeps no stale copy. (#33)

@@ -23,9 +23,12 @@ pub struct Block {
     /// What the block holds.
     pub kind: BlockKind,
     /// The bytes it occupies: a whole JPEG segment (marker and fill bytes
-    /// included) or PNG chunk (length, type and CRC included), a TIFF tag's
-    /// value, the entry table of a TIFF Exif or GPS IFD, the bytes after EOI
-    /// or IEND, or a thumbnail within its JFIF segment.
+    /// included), PNG chunk (length, type and CRC included), WebP chunk
+    /// (header and padding included) or JPEG XL box, an extent of a HEIF
+    /// item's data (or its `infe` box, for an item without data in the
+    /// file), a HEIF `colr` property, a TIFF tag's value, the entry table
+    /// of a TIFF Exif or GPS IFD, the bytes after EOI, IEND or the RIFF
+    /// payload, or a thumbnail within its JFIF segment.
     pub range: Range<u64>,
 }
 
@@ -35,23 +38,31 @@ pub struct Block {
 #[non_exhaustive]
 pub enum BlockKind {
     /// Exif: a JPEG APP1 Exif segment, a PNG `eXIf` chunk or legacy
-    /// raw-profile text chunk, or a TIFF Exif or GPS IFD. Only the block a
-    /// reader takes is listed as Exif; the others are
+    /// raw-profile text chunk, a WebP `EXIF` chunk, a JPEG XL `Exif` box
+    /// (or `brob` box compressing one), a HEIF Exif item's data, or a TIFF
+    /// Exif or GPS IFD. Only the
+    /// block a reader takes is listed as Exif; the others are
     /// [`DuplicateExif`](Self::DuplicateExif).
     Exif,
     /// An Exif block a reader does not take, beside the one it does: a
-    /// second JPEG Exif segment (before or after the scan), or a PNG Exif
-    /// chunk or raw profile other than the one read. A reader reports it
+    /// second JPEG Exif segment (before or after the scan), a PNG Exif
+    /// chunk or raw profile other than the one read, a second WebP `EXIF`
+    /// chunk or JPEG XL Exif box, or a HEIF Exif item other than the one
+    /// read. A reader reports it
     /// as [`DiagnosticKind::DuplicateExif`](crate::diagnostic::DiagnosticKind::DuplicateExif),
     /// and writing Exif removes it.
     DuplicateExif,
     /// An XMP packet: a JPEG APP1 XMP segment, a PNG `iTXt`
-    /// `XML:com.adobe.xmp` chunk or legacy raw profile, TIFF tag 0x02BC.
+    /// `XML:com.adobe.xmp` chunk or legacy raw profile, a WebP `XMP ` chunk,
+    /// a JPEG XL `xml ` box (or `brob` box compressing one), a HEIF `mime`
+    /// item of type `application/rdf+xml`, TIFF tag 0x02BC.
     Xmp,
     /// A JPEG APP1 Extended XMP segment, holding part of a large packet.
     ExtendedXmp,
-    /// An ICC color profile: JPEG APP2 `ICC_PROFILE`, PNG `iCCP`, TIFF tag
-    /// 0x8773. Needed to render the colors.
+    /// An ICC color profile: JPEG APP2 `ICC_PROFILE`, PNG `iCCP`, WebP
+    /// `ICCP`, a HEIF `colr` property of type `prof` or `rICC`, TIFF tag
+    /// 0x8773. Needed to render the colors. (A JPEG XL file's is in its
+    /// codestream, not a block of its own.)
     Icc,
     /// IPTC-NAA data: TIFF tag 0x83BB, or a PNG legacy raw profile.
     Iptc,
@@ -86,8 +97,20 @@ pub enum BlockKind {
     /// Another PNG ancillary chunk, by type. Some are needed to render the
     /// image; see [`BlockKind::is_rendering`].
     PngChunk([u8; 4]),
-    /// Bytes after the end of the image (JPEG EOI, PNG IEND): the secondary
-    /// images an MPF segment indexes, an appended video, or other data.
+    /// Another WebP chunk, by FourCC: one the WebP spec does not define,
+    /// which readers ignore.
+    WebPChunk([u8; 4]),
+    /// Another JPEG XL box, by type, a `brob` box by the type it compresses:
+    /// `jumb` (JUMBF, such as C2PA content credentials), `jbrd` (the data
+    /// that rebuilds the JPEG the file was transcoded from, which holds that
+    /// JPEG's other metadata too), or one the spec does not define.
+    JxlBox([u8; 4]),
+    /// Another HEIF metadata item, by item type: a `mime` item other than
+    /// XMP (such as C2PA content credentials), or a `uri ` item.
+    HeifItem([u8; 4]),
+    /// Bytes after the end of the image (JPEG EOI, PNG IEND, the RIFF
+    /// payload of a WebP): the secondary images an MPF segment indexes, an
+    /// appended video, or other data.
     Trailer,
 }
 
@@ -114,7 +137,10 @@ impl BlockKind {
             Self::Text => (14, 0),
             Self::Time => (15, 0),
             Self::PngChunk(fourcc) => (16, u32::from_be_bytes(fourcc)),
-            Self::Trailer => (17, 0),
+            Self::WebPChunk(fourcc) => (17, u32::from_be_bytes(fourcc)),
+            Self::JxlBox(kind) => (18, u32::from_be_bytes(kind)),
+            Self::HeifItem(kind) => (19, u32::from_be_bytes(kind)),
+            Self::Trailer => (20, 0),
         }
     }
 }
@@ -144,7 +170,8 @@ impl BlockKind {
     }
 }
 
-/// Lists every metadata block of a JPEG, PNG or TIFF file, changing nothing.
+/// Lists every metadata block of a JPEG, PNG, WebP, JPEG XL, HEIF or TIFF
+/// file, changing nothing.
 ///
 /// The blocks come in file order. What counts as one:
 ///
@@ -153,6 +180,15 @@ impl BlockKind {
 ///   bytes after EOI.
 /// - **PNG:** every ancillary chunk (critical chunks are the image itself),
 ///   and the bytes after IEND.
+/// - **WebP:** every chunk but those that make up the image (`VP8X`, the
+///   `VP8 ` or `VP8L` bitstream, `ALPH`, `ANIM` and `ANMF`), and the bytes
+///   after the RIFF payload.
+/// - **JPEG XL:** every box but those that make up the image (the
+///   signature, `ftyp`, `jxll`, `jxli`, `jxlc` and `jxlp`); a bare
+///   codestream has none.
+/// - **HEIF** (HEIC, AVIF): each metadata item's data, one block per
+///   extent: the Exif and XMP items and the other `mime` and `uri ` items
+///   (image items are the image), and each ICC profile, a `colr` property.
 /// - **TIFF:** the XMP, IPTC, Photoshop and ICC tags of every page, the
 ///   Exif IFD and the SubIFDs, and the Exif and GPS IFDs.
 ///
@@ -174,10 +210,10 @@ impl BlockKind {
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, HEIF, JPEG XL,
-/// Canon CR3 and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
-/// the container cannot be walked (a TIFF file whose SubIFD tables overlap
-/// included). With `png-legacy`, a PNG `Raw profile type APP1` chunk is
+/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for Canon CR3, a minimized
+/// HEIF file (`mini` box) and formats whose feature is disabled, or
+/// [`Error::Malformed`](crate::Error::Malformed) if the container cannot be walked (a file cut
+/// short, or a TIFF file whose SubIFD tables overlap). With `png-legacy`, a PNG `Raw profile type APP1` chunk is
 /// Exif or XMP by the start of its payload, read for all such chunks within
 /// one budget of what the default
 /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) allows one
@@ -191,7 +227,8 @@ pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
 ///
 /// Only what telling the blocks apart needs is read: segment and chunk
 /// headers and the first bytes of their payloads (in a JPEG, the scan data
-/// too, searched for markers), a TIFF file's IFDs, with `png-legacy` a
+/// too, searched for markers; in a JPEG XL file, the first 4 bytes of a
+/// `brob` box's), a TIFF file's IFDs, with `png-legacy` a
 /// PNG `Raw profile type APP1` chunk, decoded to tell Exif from XMP, and
 /// in a file with more than one Exif block, the one a reader takes.
 ///
@@ -225,7 +262,9 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
     use crate::read::ImageDataScan;
 
     let mut blocks = container.blocks()?;
-    if blocks.iter().filter(|b| b.kind == BlockKind::Exif).count() < 2 {
+    if container.marks_duplicate_exif()
+        || blocks.iter().filter(|b| b.kind == BlockKind::Exif).count() < 2
+    {
         return Ok(blocks);
     }
     let located = container.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
@@ -243,6 +282,10 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
     };
     let taken = |block: &Range<u64>| match decoded {
         Some(at) => block.start == at,
+        // A block with no TIFF bytes (an empty WebP `EXIF` chunk, say)
+        // gives an empty range where its payload ends: the block it ends,
+        // not the one that starts there.
+        None if exif.is_empty() => block.start < exif.start && exif.start <= block.end,
         None => block.start < exif.end && exif.start < block.end,
     };
     for block in blocks.iter_mut().filter(|b| b.kind == BlockKind::Exif) {
@@ -295,11 +338,24 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
 /// - A JFIF thumbnail, when its JFIF segment goes.
 /// - A JPEG's MPF segments, when the trailer holding the images they
 ///   index goes, so none points past the end of the file.
+/// - The other extents of a HEIF item, when one of its blocks goes: an
+///   item goes whole.
+/// - A JPEG XL file's JPEG reconstruction data (`jbrd`), when the Exif or
+///   XMP box whose segment it records goes: it can no longer rebuild the
+///   JPEG without it. (Removing Exif alone with
+///   [`remove_exif`](crate::container::remove_exif) keeps the JPEG
+///   rebuildable instead, by leaving an empty block of the same size.)
 ///
-/// JPEG and PNG blocks are cut out byte for byte. Only bookkeeping changes
-/// besides: a JFIF segment losing its thumbnail gets a thumbnail size of
-/// 0×0 and a new length, and every kept MPF segment gets the new offsets of
-/// the images it indexes and the primary image's new size. In a TIFF file the
+/// JPEG, PNG, WebP and JPEG XL blocks are cut out byte for byte. Only
+/// bookkeeping changes besides: a JFIF segment losing its thumbnail gets a
+/// thumbnail size of 0×0 and a new length, every kept MPF segment gets the
+/// new offsets of the images it indexes and the primary image's new size,
+/// and a WebP's RIFF header gets its new size and its `VP8X` header loses
+/// the flag of a kind of chunk (ICC, Exif, XMP) none of which is left. A
+/// HEIF item goes as removing Exif takes an Exif item: its `iinf`, `iloc`,
+/// `iref` and `ipma` entries and its data, every offset and box size past a
+/// change moved with it. A HEIF ICC profile is a property, which items
+/// share by index, so it stays: rejecting it is refused. In a TIFF file the
 /// entries behind the removed blocks are removed from their IFDs (another
 /// page's copy of the same tag stays) and the file is rewritten as
 /// [`ExifWriter::write`](crate::ExifWriter::write) does; its Exif is its
@@ -320,7 +376,9 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
 ///
 /// As [`blocks`], plus [`Error::Unsupported`](crate::Error::Unsupported) for a TIFF file whose Exif
 /// or GPS IFD `keep` would remove, or that the rewrite cannot keep whole,
-/// and the errors of reading and writing a TIFF file's metadata.
+/// a HEIF ICC profile `keep` would remove, or HEIF item data the file
+/// shares with another item or keeps elsewhere (as for writing Exif), and
+/// the errors of reading and writing a TIFF file's metadata.
 pub fn retain_blocks(
     data: &[u8],
     mut keep: impl FnMut(&Block) -> bool,
@@ -358,38 +416,21 @@ where
 }
 
 /// The pieces of the file `container` holds stripped with `keep`, and the
-/// blocks removed. `keep` sees every block, in order. A JFIF thumbnail goes
-/// with its JFIF segment, whatever `keep` says, and so do a JPEG's MPF
-/// segments when the trailer holding their images goes. A file with nothing
-/// to remove is copied as it is.
+/// blocks removed. `keep` sees every block, in order; the blocks that go
+/// with those it rejects ([`Container::dependents`]) go whatever it says. A
+/// file with nothing to remove is copied as it is.
 #[cfg(feature = "container")]
 pub(super) fn strip<'a, I: Input + 'a>(
     container: &mut impl Container<'a, I>,
     keep: &mut dyn FnMut(&Block) -> bool,
 ) -> Result<(Pieces, Vec<Block>)> {
     let listed = listed(container)?;
-    let mut gone = Vec::with_capacity(listed.len());
-    // A JFIF thumbnail lies inside its JFIF segment and goes with it. That
-    // is the only block that is part of another: two TIFF values that
-    // overlap are separate entries, each decided on its own.
-    let mut jfif_gone: Option<&Range<u64>> = None;
-    for block in &listed {
-        let rejected = !keep(block);
-        let with_parent = block.kind == BlockKind::JfifThumbnail
-            && jfif_gone.is_some_and(|jfif| block.range.end <= jfif.end);
-        if block.kind == BlockKind::Jfif {
-            jfif_gone = rejected.then_some(&block.range);
-        }
-        gone.push(rejected || with_parent);
-    }
-    let trailer_gone = listed
-        .iter()
-        .zip(&gone)
-        .any(|(block, &gone)| gone && block.kind == BlockKind::Trailer);
+    let mut gone: Vec<bool> = listed.iter().map(|block| !keep(block)).collect();
+    container.dependents(&listed, &mut gone)?;
     let removed: Vec<Block> = listed
         .iter()
         .zip(gone)
-        .filter(|(block, gone)| *gone || (trailer_gone && block.kind == BlockKind::Mpf))
+        .filter(|(_, gone)| *gone)
         .map(|(block, _)| block.clone())
         .collect();
     if removed.is_empty() {
@@ -406,19 +447,40 @@ pub(super) mod tests {
     use super::*;
     use crate::error::Error;
 
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "tiff"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif",
+        feature = "tiff"
+    ))]
     pub(in crate::container) fn kinds(blocks: &[Block]) -> Vec<BlockKind> {
         blocks.iter().map(|block| block.kind).collect()
     }
 
     /// The usual policy: what the image needs to render.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "tiff"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif",
+        feature = "tiff"
+    ))]
     pub(in crate::container) fn rendering(block: &Block) -> bool {
         block.kind.is_rendering()
     }
 
     /// The usual policy, keeping Exif.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "tiff"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif",
+        feature = "tiff"
+    ))]
     pub(in crate::container) fn with_exif(block: &Block) -> bool {
         block.kind.is_rendering() || block.kind == BlockKind::Exif
     }
@@ -432,8 +494,8 @@ pub(super) mod tests {
 
     #[test]
     fn other_formats_are_unsupported() {
-        let webp = b"RIFF\x04\0\0\0WEBP";
-        assert!(matches!(blocks(webp), Err(Error::Unsupported { .. })));
+        let cr3 = b"\0\0\0\x10ftypcrx \0\0\0\0";
+        assert!(matches!(blocks(cr3), Err(Error::Unsupported { .. })));
         assert!(matches!(blocks(b"GIF89a"), Err(Error::UnknownFormat)));
     }
 }

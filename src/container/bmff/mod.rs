@@ -236,6 +236,9 @@ pub(super) fn header(kind: [u8; 4], len: u64) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "heif")]
+pub(super) mod write;
+
 #[cfg(all(test, any(feature = "jxl", feature = "heif")))]
 mod tests {
     use alloc::vec;
