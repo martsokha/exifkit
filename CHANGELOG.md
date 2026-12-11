@@ -68,11 +68,13 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   IFD, a value, the MakerNote, strips, tiles or the thumbnail) are
   reported as `UnreferencedData { len }`, one warning per run, at its
   first non-zero byte: leftovers of an old value, stale IFDs, data hidden
-  between IFDs. Zeros and single alignment-padding bytes are not reported,
-  so the output of `ExifWriter::preserve_unreferenced(false)` reports
-  none, and `Diagnostics::unreferenced` gives the total, to check a strip
-  or skip a rewrite with nothing to clear. Telling zeros from data reads
-  at most `max_metadata` bytes; a read a limit cut short reports none.
+  between IFDs. Zeros and alignment-padding bytes are not reported, so
+  the output of `ExifWriter::preserve_unreferenced(false)` reports none,
+  and `Diagnostics::unreferenced` gives the total, to check a strip or
+  skip a rewrite with nothing to clear. Telling zeros from data reads at
+  most `max_metadata` bytes, and what is left unread is reported: a TIFF
+  with a larger zero gap reports it even after a clean write. A read a
+  limit cut short reports none, so a zero total then proves nothing.
   (#46)
 
 #### The model

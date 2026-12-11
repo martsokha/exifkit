@@ -441,7 +441,9 @@ impl<'a, 'o> Walker<'a, 'o> {
             return None;
         };
         self.visited.insert(offset, kind);
-        let table = table_len(u64::from(raw.len()));
+        // The declared table, cut to the block: a truncated IFD covers its
+        // partial last entry too.
+        let table = table_len(u64::from(raw.declared_len()));
         self.layout
             .account(u64::from(offset)..u64::from(offset) + table);
         if raw.is_truncated() {
@@ -830,9 +832,10 @@ impl<'a, 'o> Walker<'a, 'o> {
 
 /// The ranges of a block of `len` bytes nothing read covers: not the
 /// header, nor what `free` (IFDs, values), `referenced` (strips, tiles, the
-/// thumbnail) or `maker_notes` holds, each sorted and merged. A single byte
-/// that brings the next offset to a word boundary is alignment padding,
-/// which writers routinely leave, and is not counted.
+/// thumbnail) or `maker_notes` holds, each sorted and merged. The byte
+/// after something that ends at an odd offset brings the next offset to a
+/// word boundary: it is alignment padding, which writers routinely leave,
+/// and is not counted, whatever follows it.
 fn unreferenced(
     len: u32,
     free: &[Range<u32>],
@@ -843,7 +846,14 @@ fn unreferenced(
     let mut gaps = subtract(core::slice::from_ref(&block), free);
     gaps = subtract(&gaps, referenced);
     gaps = subtract(&gaps, maker_notes);
-    gaps.retain(|gap| !(gap.len() == 1 && gap.start % 2 == 1));
+    for gap in &mut gaps {
+        // A gap starts at an odd offset only after something that ended
+        // there: the header ends at 8.
+        if gap.start % 2 == 1 {
+            gap.start += 1;
+        }
+    }
+    gaps.retain(|gap| !gap.is_empty());
     gaps
 }
 

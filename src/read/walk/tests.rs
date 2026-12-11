@@ -805,6 +805,39 @@ fn a_value_ending_past_4_gib_records_its_range() {
 }
 
 #[test]
+fn alignment_padding_is_not_unreferenced_whatever_follows() {
+    // Make at 8..13, a junk padding byte at 13, then `gap`, then IFD0.
+    let block = |gap: &[u8]| {
+        let mut data = b"II*\0\0\0\0\0Canon!".to_vec();
+        data.extend_from_slice(gap);
+        let ifd0 = u32::try_from(data.len()).unwrap();
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&[0x0F, 0x01, 2, 0, 5, 0, 0, 0, 8, 0, 0, 0]);
+        data.extend_from_slice(&[0; 4]);
+        data[4..8].copy_from_slice(&ifd0.to_le_bytes());
+        read(&data).1.listed()
+    };
+    assert_eq!(block(b""), []);
+    assert_eq!(block(&[0; 4]), []);
+    // What follows the padding byte is reported, the byte itself not.
+    assert_eq!(
+        block(b"XY"),
+        [(DiagnosticKind::UnreferencedData { len: 2 }, Some(14))]
+    );
+}
+
+#[test]
+fn a_truncated_ifd_covers_its_partial_entry() {
+    // IFD0 declares two entries: Orientation, then 11 bytes of a second.
+    let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+    data.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+    data.extend_from_slice(&[0x0F, 0x01, 2, 0, 9, 0, 0, 0, 0x40, 0, 0]);
+    let (exif, diagnostics) = read(&data);
+    assert!(exif.entry(Tag::ORIENTATION).is_some());
+    assert_eq!(kinds(&diagnostics), [DiagnosticKind::Truncated]);
+}
+
+#[test]
 fn unreferenced_data_is_reported() {
     // Hidden bytes, a zero run, the Make value with a junk padding byte,
     // IFD0, then junk after it.

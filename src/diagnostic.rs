@@ -105,20 +105,26 @@ pub enum DiagnosticKind {
     /// the header, an IFD, a value, the MakerNote, strips, tiles or the
     /// thumbnail. The leftovers of an old value, or data hidden between
     /// IFDs. One is reported for each run of such bytes, at its first
-    /// non-zero byte and up to its last. Zeros hold nothing and are not
-    /// reported (to tell them apart, the reader reads the gaps, up to
-    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) bytes in
-    /// all; what it leaves unread is reported as it is), nor is a single byte that brings the next offset to a word
-    /// boundary, which is alignment padding. Data outside a MakerNote
-    /// that only the MakerNote's own offsets point at is reported: the
-    /// reader does not follow them.
+    /// non-zero byte and up to its last. Data outside a MakerNote that only
+    /// the MakerNote's own offsets point at is reported: the reader does
+    /// not follow them.
     ///
-    /// These are the bytes a write with
+    /// Not reported:
+    ///
+    /// - Zeros, which hold nothing. To tell them from data the reader reads
+    ///   the gaps, up to
+    ///   [`Limits::max_metadata`](field@crate::Limits::max_metadata) bytes
+    ///   in all; what it leaves unread is reported as it is, since it
+    ///   cannot be shown to be zeros.
+    /// - The byte after something that ends at an odd offset, which brings
+    ///   the next offset to a word boundary: alignment padding.
+    /// - Anything, when a [`Limits`](crate::Limits) field stopped the
+    ///   reader from reading everything ([`DiagnosticKind::LimitExceeded`]),
+    ///   since what it skipped would count.
+    ///
+    /// The bytes reported are those a write with
     /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
-    /// zeroes; without this diagnostic, it has none to clear. Not reported
-    /// when a [`Limits`](crate::Limits) field stopped the reader from
-    /// reading everything ([`DiagnosticKind::LimitExceeded`]), since what
-    /// it skipped would count. See [`Diagnostics::unreferenced`].
+    /// zeroes. See [`Diagnostics::unreferenced`].
     UnreferencedData {
         /// How many bytes the run holds.
         len: u32,
@@ -367,16 +373,26 @@ impl Diagnostics {
     }
 
     /// Returns how many bytes of the Exif block nothing references: the
-    /// total of every [`DiagnosticKind::UnreferencedData`]. Zero means a
-    /// write with
-    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
-    /// has nothing to clear.
+    /// total of every [`DiagnosticKind::UnreferencedData`].
+    ///
+    /// Zero means none was reported, which is not always none there: a read
+    /// a limit cut short ([`DiagnosticKind::LimitExceeded`]) reports none,
+    /// so check for that before skipping a rewrite. And a zero gap larger
+    /// than [`Limits::max_metadata`](field@crate::Limits::max_metadata) (in
+    /// a TIFF file, where the block is the whole file) is reported past
+    /// that point, even in the output of
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced).
     ///
     /// ```no_run
+    /// use exifkit::diagnostic::DiagnosticKind;
+    ///
     /// # fn main() -> exifkit::Result<()> {
     /// # let data: &[u8] = &[];
     /// let (_, diagnostics) = exifkit::ExifReader::new().read(data)?;
-    /// if diagnostics.unreferenced() > 0 {
+    /// let limited = diagnostics
+    ///     .iter()
+    ///     .any(|d| matches!(d.kind, DiagnosticKind::LimitExceeded(_)));
+    /// if limited || diagnostics.unreferenced() > 0 {
     ///     // Rewrite the block without them.
     /// }
     /// # Ok(())

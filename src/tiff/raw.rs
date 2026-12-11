@@ -50,12 +50,12 @@ impl<'a> RawIfd<'a> {
     }
 
     /// Returns the entry count stored in the IFD.
-    #[cfg(test)]
     pub(crate) const fn declared_len(&self) -> u16 {
         self.declared
     }
 
     /// Returns how many entries are actually within bounds.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn len(&self) -> u16 {
         self.available

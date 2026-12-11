@@ -697,10 +697,11 @@ fn unreferenced_bytes_can_be_left_out() {
     let (back, diagnostics) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
     assert_eq!(back, exif);
     // Nothing unreferenced is left to report, in the output; the source
-    // reports the orphan.
+    // reports the orphan, but for its first byte: it follows the
+    // odd-length thumbnail, where alignment padding goes.
     assert_eq!(diagnostics.unreferenced(), 0, "{diagnostics:?}");
     let (_, diagnostics) = ExifReader::new().read(&source).unwrap();
-    assert_eq!(diagnostics.unreferenced(), ORPHAN.len() as u64);
+    assert_eq!(diagnostics.unreferenced(), ORPHAN.len() as u64 - 1);
 }
 
 /// Writing into image files: TIFF, and JPEG and PNG streams.
