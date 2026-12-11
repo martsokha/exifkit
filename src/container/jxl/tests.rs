@@ -229,24 +229,29 @@ fn jbrd_header(apps: &[u32], exif: u32) -> Vec<u8> {
 }
 
 #[test]
-fn reads_what_reconstruction_records_about_exif() {
-    assert_eq!(Recorded::parse(&jbrd_header(&[2], 95)), Recorded::Exif(95));
+fn reads_what_reconstruction_records() {
+    let recorded = |exif, xmp| Some(Recorded { exif, xmp });
+    assert_eq!(
+        Recorded::parse(&jbrd_header(&[2], 95)),
+        recorded(Some(95), false)
+    );
     assert_eq!(
         Recorded::parse(&jbrd_header(&[1, 3, 2], 2468)),
-        Recorded::Exif(2468)
+        recorded(Some(2468), true)
     );
-    assert_eq!(Recorded::parse(&jbrd_header(&[], 0)), Recorded::Nothing);
+    assert_eq!(Recorded::parse(&jbrd_header(&[], 0)), recorded(None, false));
     assert_eq!(
         Recorded::parse(&jbrd_header(&[0, 1, 3], 0)),
-        Recorded::Nothing
+        recorded(None, true)
     );
-    assert_eq!(Recorded::parse(&[]), Recorded::Unreadable);
     assert_eq!(
-        Recorded::parse(&jbrd_header(&[1, 2], 95)[..2]),
-        Recorded::Unreadable
+        Recorded::parse(&jbrd_header(&[0, 1, 4], 0)),
+        recorded(None, false)
     );
+    assert_eq!(Recorded::parse(&[]), None);
+    assert_eq!(Recorded::parse(&jbrd_header(&[1, 2], 95)[..2]), None);
     // A segment shorter than its own header, as libjxl rejects.
-    assert_eq!(Recorded::parse(&jbrd_header(&[2], 0)), Recorded::Unreadable);
+    assert_eq!(Recorded::parse(&jbrd_header(&[2], 0)), None);
 }
 
 #[test]
@@ -392,4 +397,116 @@ fn extracts_xmp() {
         Some(&b"<x/>"[..])
     );
     assert_eq!(crate::container::xmp(&[0xFF, 0x0A]).unwrap(), None);
+}
+
+mod blocks {
+    use alloc::vec::Vec;
+
+    use super::{exif, jbrd_header};
+    use crate::container::blocks::tests::*;
+    use crate::container::{Block, BlockKind, blocks, retain_blocks};
+    use crate::test_util::files::jxl::{BROTLI_EXIF, bx, jxl};
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
+
+    const JBRD: BlockKind = BlockKind::JxlBox(*b"jbrd");
+
+    /// A JPEG XL file with every kind of block, and reconstruction data
+    /// recording `apps` (APP segment types: 2 Exif, 3 XMP).
+    fn sample(apps: &[u32]) -> Vec<u8> {
+        jxl(&[
+            bx(b"jxll", &[5]),
+            exif(0, EMPTY_TIFF),
+            bx(b"brob", &[&b"Exif"[..], BROTLI_EXIF].concat()),
+            bx(b"xml ", b"<x/>"),
+            bx(b"brob", b"jumb\x01\x02"),
+            bx(b"jbrd", &jbrd_header(apps, EMPTY_TIFF.len() as u32)),
+            bx(b"jxlc", &[0xFF, 0x0A]),
+        ])
+    }
+
+    #[test]
+    fn lists_every_box_but_the_image() {
+        use BlockKind::*;
+        let data = sample(&[2, 3]);
+        let found = blocks(&data).unwrap();
+        // A `brob` box by the type it compresses.
+        assert_eq!(
+            kinds(&found),
+            [Exif, DuplicateExif, Xmp, JxlBox(*b"jumb"), JBRD]
+        );
+        assert_eq!(&data[found[0].range.start as usize + 4..][..4], b"Exif");
+        // A bare codestream has no boxes.
+        assert!(blocks(&[0xFF, 0x0A, 1, 2]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn strips_all_but_what_renders() {
+        use BlockKind::*;
+        let data = sample(&[2, 3]);
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [Exif, DuplicateExif, Xmp, JxlBox(*b"jumb"), JBRD]
+        );
+        assert!(blocks(&out).unwrap().is_empty());
+        let image = jxl(&[bx(b"jxll", &[5]), bx(b"jxlc", &[0xFF, 0x0A])]);
+        assert_eq!(out, image);
+        // Keeping Exif: the XMP going takes the reconstruction data too.
+        let (out, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [DuplicateExif, Xmp, JxlBox(*b"jumb"), JBRD]
+        );
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
+    }
+
+    /// The blocks removed when `keep` keeps the reconstruction data and
+    /// whatever `kept` names.
+    fn removed(data: &[u8], kept: &[BlockKind]) -> Vec<BlockKind> {
+        let keep = |b: &Block| b.kind == JBRD || kept.contains(&b.kind);
+        let (out, removed) = retain_blocks(data, keep).unwrap();
+        assert!(blocks(&out).unwrap().iter().all(keep));
+        kinds(&removed)
+    }
+
+    #[test]
+    fn reconstruction_data_goes_with_the_boxes_it_needs() {
+        use BlockKind::*;
+        let jumb = JxlBox(*b"jumb");
+        // It records Exif and XMP: either going takes it.
+        let both = sample(&[2, 3]);
+        assert_eq!(removed(&both, &[Exif, Xmp]), [DuplicateExif, jumb]);
+        assert_eq!(removed(&both, &[Xmp]), [Exif, DuplicateExif, jumb, JBRD]);
+        assert_eq!(removed(&both, &[Exif]), [DuplicateExif, Xmp, jumb, JBRD]);
+        // It records only XMP: Exif can go.
+        let xmp = sample(&[3]);
+        assert_eq!(removed(&xmp, &[Xmp]), [Exif, DuplicateExif, jumb]);
+        assert_eq!(removed(&xmp, &[Exif]), [DuplicateExif, Xmp, jumb, JBRD]);
+        // It records neither (metadata added after the transcode).
+        assert_eq!(removed(&sample(&[]), &[]), [Exif, DuplicateExif, Xmp, jumb]);
+        // It cannot be read: either going takes it.
+        let unreadable = jxl(&[
+            exif(0, EMPTY_TIFF_BE),
+            bx(b"jbrd", &[]),
+            bx(b"jxlc", &[0xFF, 0x0A]),
+        ]);
+        assert_eq!(removed(&unreadable, &[]), [Exif, JBRD]);
+        assert_eq!(removed(&unreadable, &[Exif]), Vec::<BlockKind>::new());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn streams_as_in_memory() {
+        let data = sample(&[2]);
+        let from = crate::container::blocks_from(std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(from, blocks(&data).unwrap());
+        let mut out = Vec::new();
+        let removed = crate::container::retain_blocks_stream(
+            std::io::Cursor::new(&data),
+            &mut out,
+            with_exif,
+        )
+        .unwrap();
+        assert_eq!((out, removed), retain_blocks(&data, with_exif).unwrap());
+    }
 }

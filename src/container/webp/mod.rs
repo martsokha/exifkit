@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::blocks::{Block, BlockKind};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::{Edits, Pieces};
@@ -48,8 +49,21 @@ impl<I: Input> WebP<'_, I> {
 }
 
 /// `VP8X` flag bits.
+const FLAG_XMP: u8 = 0x04;
 const FLAG_EXIF: u8 = 0x08;
 const FLAG_ALPHA: u8 = 0x10;
+const FLAG_ICC: u8 = 0x20;
+
+/// The metadata chunks the `VP8X` flags announce, and their flags.
+const FLAGGED: [(&[u8; 4], u8); 3] = [
+    (b"ICCP", FLAG_ICC),
+    (b"EXIF", FLAG_EXIF),
+    (b"XMP ", FLAG_XMP),
+];
+
+/// The chunks that make up the image (its header, bitstreams, alpha and
+/// animation), which are not metadata blocks.
+const IMAGE: [&[u8; 4]; 6] = [b"VP8X", b"VP8 ", b"VP8L", b"ALPH", b"ANIM", b"ANMF"];
 
 /// A RIFF chunk as byte offsets: `start..end` covers the header, data and
 /// padding byte.
@@ -166,6 +180,44 @@ impl<I: Input> WebP<'_, I> {
         Ok((spans, riff_end))
     }
 
+    /// Pushes onto `edits` the headers kept in step with them: the `VP8X`
+    /// flags, with `set` set and `clear` cleared, and the RIFF size of the
+    /// chunks with every change pushed so far made. Changes after the RIFF
+    /// payload, which its size does not count, go after this.
+    fn headers(
+        &mut self,
+        spans: &[Span],
+        rest: u64,
+        edits: &mut Edits,
+        set: u8,
+        clear: u8,
+    ) -> Result<()> {
+        for span in spans.iter().filter(|s| &s.fourcc == b"VP8X") {
+            let flags_at = span.start.saturating_add(8);
+            if flags_at < span.end
+                && let Some([flags]) = self.input.array::<1>(flags_at)?
+            {
+                edits.push(
+                    flags_at..flags_at.saturating_add(1),
+                    Pieces::from(alloc::vec![(flags | set) & !clear]),
+                );
+            }
+        }
+        // The RIFF header, with the size of what follows it: the chunks
+        // with every change made (a header cut short has none).
+        let body = rest
+            .max(12)
+            .saturating_sub(12)
+            .saturating_add_signed(edits.shift(u64::MAX));
+        let riff_size =
+            u32::try_from(body.saturating_add(4)).map_err(|_| Error::too_large(body, u32::MAX))?;
+        let mut header = b"RIFF".to_vec();
+        header.extend_from_slice(&riff_size.to_le_bytes());
+        header.extend_from_slice(b"WEBP");
+        edits.push(0..rest.min(12), Pieces::from(header));
+        Ok(())
+    }
+
     /// Where the data of the first chunk with this FourCC (`XMP `, `ICCP`) is.
     /// As for Exif, a truncated file is read as far as it goes.
     fn chunk_range(&mut self, fourcc: &[u8; 4]) -> Result<Option<Range<u64>>> {
@@ -278,26 +330,8 @@ impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
             let payload = alloc::vec![flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]];
             edits.push(12..12, chunk(b"VP8X", payload)?);
         }
-        for span in &spans {
-            if &span.fourcc == b"EXIF" {
-                edits.remove(span.start..span.end);
-                continue;
-            }
-            let flags_at = span.start.saturating_add(8);
-            if &span.fourcc == b"VP8X"
-                && flags_at < span.end
-                && let Some([flags]) = self.input.array::<1>(flags_at)?
-            {
-                let flags = if writing {
-                    flags | FLAG_EXIF
-                } else {
-                    flags & !FLAG_EXIF
-                };
-                edits.push(
-                    flags_at..flags_at.saturating_add(1),
-                    Pieces::from(alloc::vec![flags]),
-                );
-            }
+        for span in spans.iter().filter(|s| &s.fourcc == b"EXIF") {
+            edits.remove(span.start..span.end);
         }
         if let Some(new_chunk) = new_chunk {
             // Where the old `EXIF` chunk was, or else before `XMP `, or last.
@@ -315,19 +349,66 @@ impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
             unit.extend(new_chunk);
             edits.push(at..at, unit);
         }
+        let (set, clear) = if writing {
+            (FLAG_EXIF, 0)
+        } else {
+            (0, FLAG_EXIF)
+        };
+        self.headers(&spans, rest, &mut edits, set, clear)?;
+        Ok(edits.apply(len))
+    }
 
-        // The RIFF header, with the size of what follows it: the chunks
-        // with every change made (a header cut short has none).
-        let body = rest
-            .max(12)
-            .saturating_sub(12)
-            .saturating_add_signed(edits.shift(u64::MAX));
-        let riff_size =
-            u32::try_from(body.saturating_add(4)).map_err(|_| Error::too_large(body, u32::MAX))?;
-        let mut header = b"RIFF".to_vec();
-        header.extend_from_slice(&riff_size.to_le_bytes());
-        header.extend_from_slice(b"WEBP");
-        edits.push(0..rest.min(12), Pieces::from(header));
+    /// The metadata blocks of a WebP: its chunks but those that make up the
+    /// image (`VP8X`, the bitstreams, `ALPH`, `ANIM` and `ANMF`), then the
+    /// bytes after the RIFF payload. Only chunk headers are read.
+    fn blocks(&mut self) -> Result<Vec<Block>> {
+        let len = self.input.known_len()?;
+        let (spans, rest) = self.spans(len)?;
+        let mut blocks: Vec<Block> = spans
+            .iter()
+            .filter(|span| !IMAGE.contains(&&span.fourcc))
+            .map(|span| Block {
+                kind: match &span.fourcc {
+                    b"EXIF" => BlockKind::Exif,
+                    b"XMP " => BlockKind::Xmp,
+                    b"ICCP" => BlockKind::Icc,
+                    other => BlockKind::WebPChunk(*other),
+                },
+                range: span.start..span.end,
+            })
+            .collect();
+        if rest < len {
+            blocks.push(Block {
+                kind: BlockKind::Trailer,
+                range: rest..len,
+            });
+        }
+        Ok(blocks)
+    }
+
+    /// Cuts the `removed` chunks out with their padding, clears the `VP8X`
+    /// flag of a kind of chunk (ICC, Exif, XMP) none of which is left, and
+    /// gives the RIFF header its new size. Bytes after the RIFF payload go
+    /// last, as its size does not count them.
+    fn remove_blocks(&mut self, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
+        let len = self.input.known_len()?;
+        let (spans, rest) = self.spans(len)?;
+        let gone = |span: &Span| removed.iter().any(|b| b.range.start == span.start);
+        let mut edits = Edits::default();
+        for span in spans.iter().filter(|s| gone(s)) {
+            edits.remove(span.start..span.end);
+        }
+        let mut clear = 0;
+        for (fourcc, flag) in FLAGGED {
+            let mut of_kind = spans.iter().filter(|s| &s.fourcc == fourcc);
+            if of_kind.clone().any(gone) && of_kind.all(gone) {
+                clear |= flag;
+            }
+        }
+        self.headers(&spans, rest, &mut edits, 0, clear)?;
+        if let Some(trailer) = removed.iter().find(|b| b.kind == BlockKind::Trailer) {
+            edits.remove(trailer.range.clone());
+        }
         Ok(edits.apply(len))
     }
 

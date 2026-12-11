@@ -67,8 +67,16 @@ pub(crate) trait Container<'a, I: Input + 'a>: Sized {
     /// Every metadata block, in file order.
     fn blocks(&mut self) -> Result<Vec<Block>> {
         Err(Error::Unsupported {
-            what: "listing the metadata blocks of this format (JPEG, PNG and TIFF only)",
+            what: "listing the metadata blocks of this format (JPEG, PNG, WebP, JPEG XL and TIFF only)",
         })
+    }
+
+    /// Marks in `gone` the blocks that go with those it already marks,
+    /// out of the `listed` ones [`Self::blocks`] gave, whatever the strip's
+    /// `keep` says: a block that depends on another, or one the file no
+    /// longer needs without it. The default marks none.
+    fn dependents(&mut self, _listed: &[Block], _gone: &mut [bool]) -> Result<()> {
+        Ok(())
     }
 
     /// Plans the file without the `removed` blocks, out of the `listed` ones

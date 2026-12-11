@@ -304,3 +304,139 @@ mod splice {
         );
     }
 }
+
+mod blocks {
+    use alloc::vec::Vec;
+
+    use super::super::{FLAG_ALPHA, FLAG_EXIF, FLAG_ICC, FLAG_XMP};
+    use crate::container::blocks::tests::*;
+    use crate::container::{BlockKind, blocks, retain_blocks};
+    use crate::test_util::files::webp::{chunk, webp};
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
+
+    /// An extended WebP with every kind of block, odd-sized chunks among
+    /// them, then bytes after the RIFF payload.
+    fn sample() -> Vec<u8> {
+        let flags = FLAG_ICC | FLAG_ALPHA | FLAG_EXIF | FLAG_XMP;
+        let mut data = webp(&[
+            chunk(b"VP8X", &[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            chunk(b"ICCP", b"icc"),
+            chunk(b"ALPH", &[0; 3]),
+            chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]),
+            chunk(b"EXIF", EMPTY_TIFF),
+            chunk(b"EXIF", EMPTY_TIFF_BE),
+            chunk(b"XMP ", b"<x/>"),
+            chunk(b"ZZZZ", b"odd"),
+        ]);
+        data.extend_from_slice(b"trailing");
+        data
+    }
+
+    /// The `VP8X` flags of `data`.
+    fn flags(data: &[u8]) -> u8 {
+        assert_eq!(&data[12..16], b"VP8X");
+        data[20]
+    }
+
+    /// The RIFF size of `data` is that of the chunks it holds.
+    fn assert_riff_size(data: &[u8], trailing: usize) {
+        let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        assert_eq!(size + 8 + trailing, data.len());
+    }
+
+    #[test]
+    fn lists_every_chunk_but_the_image() {
+        use BlockKind::*;
+        let data = sample();
+        let found = blocks(&data).unwrap();
+        assert_eq!(
+            kinds(&found),
+            [Icc, Exif, DuplicateExif, Xmp, WebPChunk(*b"ZZZZ"), Trailer]
+        );
+        // A chunk with its header and padding byte.
+        assert_eq!(&data[found[0].range.start as usize..][..4], b"ICCP");
+        assert_eq!(found[0].range.end - found[0].range.start, 12);
+        assert_eq!(found[5].range.end, data.len() as u64);
+    }
+
+    #[test]
+    fn strips_all_but_what_renders() {
+        use BlockKind::*;
+        let data = sample();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [Exif, DuplicateExif, Xmp, WebPChunk(*b"ZZZZ"), Trailer]
+        );
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Icc]);
+        // The flags of what is left, and the size of what is.
+        assert_eq!(flags(&out), FLAG_ICC | FLAG_ALPHA);
+        assert_riff_size(&out, 0);
+        assert!(matches!(
+            crate::ExifReader::new().read(&out),
+            Err(crate::Error::NoExif)
+        ));
+        assert_eq!(crate::container::xmp(&out).unwrap(), None);
+        assert_eq!(
+            crate::container::icc_profile(&out).unwrap().as_deref(),
+            Some(&b"icc"[..])
+        );
+    }
+
+    #[test]
+    fn keeps_the_exif_flag_while_exif_is_left() {
+        use BlockKind::*;
+        let data = sample();
+        let (out, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!(
+            kinds(&removed),
+            [DuplicateExif, Xmp, WebPChunk(*b"ZZZZ"), Trailer]
+        );
+        assert_eq!(kinds(&blocks(&out).unwrap()), [Icc, Exif]);
+        assert_eq!(flags(&out), FLAG_ICC | FLAG_ALPHA | FLAG_EXIF);
+        assert_riff_size(&out, 0);
+        let (_, diagnostics) = crate::ExifReader::new().read(&out).unwrap();
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn strips_the_profile_and_its_flag() {
+        use BlockKind::*;
+        let data = sample();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != Icc).unwrap();
+        assert_eq!(kinds(&removed), [Icc]);
+        assert_eq!(flags(&out), FLAG_ALPHA | FLAG_EXIF | FLAG_XMP);
+        assert_riff_size(&out, b"trailing".len());
+        assert_eq!(crate::container::icc_profile(&out).unwrap(), None);
+        // Only the trailer: the RIFF payload is as it was.
+        let (out, removed) = retain_blocks(&data, |b| b.kind != Trailer).unwrap();
+        assert_eq!(kinds(&removed), [Trailer]);
+        assert_eq!(out, data[..data.len() - b"trailing".len()]);
+    }
+
+    #[test]
+    fn a_simple_file_has_only_its_trailer() {
+        let mut data = webp(&[chunk(b"VP8L", &[0x2F, 0, 0, 0, 0])]);
+        assert!(blocks(&data).unwrap().is_empty());
+        data.extend_from_slice(b"x");
+        assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Trailer]);
+        let (out, _) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(out, data[..data.len() - 1]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn streams_as_in_memory() {
+        let data = sample();
+        let from = crate::container::blocks_from(std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(from, blocks(&data).unwrap());
+        let mut out = Vec::new();
+        let removed = crate::container::retain_blocks_stream(
+            std::io::Cursor::new(&data),
+            &mut out,
+            rendering,
+        )
+        .unwrap();
+        assert_eq!((out, removed), retain_blocks(&data, rendering).unwrap());
+    }
+}

@@ -200,6 +200,31 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
         Ok(blocks)
     }
 
+    /// A JFIF thumbnail goes with its JFIF segment: it lies inside it, the
+    /// only block that is part of another. The MPF segments go with the
+    /// trailer holding the images they index, so none points past the end
+    /// of the file.
+    fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
+        let mut jfif_gone: Option<&Range<u64>> = None;
+        let mut trailer_gone = false;
+        for (block, gone) in listed.iter().zip(gone.iter_mut()) {
+            match block.kind {
+                BlockKind::Jfif => jfif_gone = gone.then_some(&block.range),
+                BlockKind::JfifThumbnail => {
+                    *gone |= jfif_gone.is_some_and(|jfif| block.range.end <= jfif.end);
+                }
+                BlockKind::Trailer => trailer_gone |= *gone,
+                _ => {}
+            }
+        }
+        if trailer_gone {
+            for (block, gone) in listed.iter().zip(gone.iter_mut()) {
+                *gone |= block.kind == BlockKind::Mpf;
+            }
+        }
+        Ok(())
+    }
+
     /// The blocks are cut out byte for byte, and every kept MPF segment is
     /// patched for what the cut moves, as a write patches them. They are
     /// found among the listed blocks, so only they are read; the file is

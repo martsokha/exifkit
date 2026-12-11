@@ -55,8 +55,8 @@ Read, edit and write Exif metadata in pure Rust.
 - **Exif, XMP and ICC as stored**: `container::exif`, `xmp` and
   `icc_profile` return the raw blocks. Writing Exif preserves the others
   byte for byte.
-- **Metadata stripping**: list every metadata block of a JPEG, PNG or TIFF
-  file, and remove all but those the image needs to render. A TIFF file's
+- **Metadata stripping**: list every metadata block of a JPEG, PNG, WebP,
+  JPEG XL or TIFF file, and remove all but those the image needs to render. A TIFF file's
   Exif is its structure, so it keeps it; a strip that cannot rewrite a TIFF
   file whole refuses rather than lose data.
 - **Privacy presets**: every tag has a category (location, time, device,
