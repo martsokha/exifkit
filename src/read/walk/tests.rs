@@ -371,6 +371,9 @@ fn a_value_over_max_metadata_is_skipped_before_it_is_read() {
             (DiagnosticKind::UnsortedEntries, Some(72))
         ]
     );
+    // The skipped value's bytes are not reported as unreferenced: with a
+    // limit hit, how many there are is unknown.
+    assert_eq!(diagnostics.unreferenced(), None);
 }
 
 #[test]
@@ -866,7 +869,7 @@ fn unreferenced_data_is_reported() {
             ),
         ]
     );
-    assert_eq!(diagnostics.unreferenced(), 10);
+    assert_eq!(diagnostics.unreferenced(), Some(10));
     assert_eq!(diagnostics.first_error(), None);
     assert_eq!(
         diagnostics.iter().next().unwrap().to_string(),

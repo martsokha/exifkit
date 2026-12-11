@@ -506,7 +506,7 @@ fn the_data_of_a_removed_reference_is_freed_however_it_was_removed() {
         assert_eq!(read, exif);
         assert_eq!(
             diagnostics.unreferenced(),
-            ORPHAN.len() as u64,
+            Some(ORPHAN.len() as u64),
             "{i}: {diagnostics:?}"
         );
         assert!(diagnostics.iter().all(|d| matches!(
@@ -699,9 +699,9 @@ fn unreferenced_bytes_can_be_left_out() {
     // Nothing unreferenced is left to report, in the output; the source
     // reports the orphan, but for its first byte: it follows the
     // odd-length thumbnail, where alignment padding goes.
-    assert_eq!(diagnostics.unreferenced(), 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.unreferenced(), Some(0), "{diagnostics:?}");
     let (_, diagnostics) = ExifReader::new().read(&source).unwrap();
-    assert_eq!(diagnostics.unreferenced(), ORPHAN.len() as u64 - 1);
+    assert_eq!(diagnostics.unreferenced(), Some(ORPHAN.len() as u64 - 1));
 }
 
 /// Writing into image files: TIFF, and JPEG and PNG streams.

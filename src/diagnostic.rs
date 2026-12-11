@@ -124,7 +124,8 @@ pub enum DiagnosticKind {
     ///
     /// The bytes reported are those a write with
     /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
-    /// zeroes. See [`Diagnostics::unreferenced`].
+    /// zeroes. [`Diagnostics::unreferenced`] gives their total, or `None`
+    /// when a limit made it unknown.
     UnreferencedData {
         /// How many bytes the run holds.
         len: u32,
@@ -373,40 +374,44 @@ impl Diagnostics {
     }
 
     /// Returns how many bytes of the Exif block nothing references: the
-    /// total of every [`DiagnosticKind::UnreferencedData`].
+    /// total of every [`DiagnosticKind::UnreferencedData`]. `Some(0)` means
+    /// there are none, so a write with
+    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced)
+    /// has nothing to clear.
     ///
-    /// Zero means none was reported, which is not always none there: a read
-    /// a limit cut short ([`DiagnosticKind::LimitExceeded`]) reports none,
-    /// so check for that before skipping a rewrite. And a zero gap larger
-    /// than [`Limits::max_metadata`](field@crate::Limits::max_metadata) (in
-    /// a TIFF file, where the block is the whole file) is reported past
-    /// that point, even in the output of
-    /// [`ExifWriter::preserve_unreferenced(false)`](crate::ExifWriter::preserve_unreferenced).
+    /// `None` if a limit cut the read short
+    /// ([`DiagnosticKind::LimitExceeded`]): what it skipped is unknown, so
+    /// no `UnreferencedData` is reported, and how many bytes nothing
+    /// references is unknown too.
+    ///
+    /// What the reader cannot read to tell zeros from data counts: in a
+    /// TIFF file, where the block is the whole file, a zero gap past
+    /// [`Limits::max_metadata`](field@crate::Limits::max_metadata) counts
+    /// from that point, even in the output of a clean write.
     ///
     /// ```no_run
-    /// use exifkit::diagnostic::DiagnosticKind;
-    ///
     /// # fn main() -> exifkit::Result<()> {
     /// # let data: &[u8] = &[];
     /// let (_, diagnostics) = exifkit::ExifReader::new().read(data)?;
-    /// let limited = diagnostics
-    ///     .iter()
-    ///     .any(|d| matches!(d.kind, DiagnosticKind::LimitExceeded(_)));
-    /// if limited || diagnostics.unreferenced() > 0 {
-    ///     // Rewrite the block without them.
+    /// if diagnostics.unreferenced() != Some(0) {
+    ///     // Unreferenced bytes, or unknown: rewrite the block without them.
     /// }
     /// # Ok(())
     /// # }
     /// ```
     #[must_use]
-    pub fn unreferenced(&self) -> u64 {
-        self.0
-            .iter()
-            .map(|d| match d.kind {
-                DiagnosticKind::UnreferencedData { len } => u64::from(len),
-                _ => 0,
-            })
-            .sum()
+    pub fn unreferenced(&self) -> Option<u64> {
+        let mut total = 0u64;
+        for diagnostic in &self.0 {
+            match diagnostic.kind {
+                DiagnosticKind::LimitExceeded(_) => return None,
+                DiagnosticKind::UnreferencedData { len } => {
+                    total = total.saturating_add(u64::from(len));
+                }
+                _ => {}
+            }
+        }
+        Some(total)
     }
 }
 
