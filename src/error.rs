@@ -25,7 +25,11 @@ pub enum Error {
         /// What is unsupported, e.g. `"BigTIFF"`.
         what: &'static str,
     },
-    /// The container is valid but holds no Exif data.
+    /// The container is valid but holds no Exif data: no Exif block, or
+    /// none left that can be read (a truncation that cut it away, reported
+    /// in strict mode as its own error). Where a file without Exif is
+    /// normal, such as freshly encoded output, treat this as an empty
+    /// [`Exif`](crate::Exif), as [`Exif::merge`](crate::Exif::merge) shows.
     NoExif,
     /// The TIFF header (byte order, magic or IFD0 offset) is invalid.
     InvalidHeader,

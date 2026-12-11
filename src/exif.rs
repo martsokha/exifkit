@@ -586,7 +586,7 @@ impl Exif {
     /// own values, and they stay.
     ///
     /// This carries metadata onto a file whose image data is new, such as a
-    /// re-encoded TIFF: read the new file, merge the old one's metadata into
+    /// re-encoded image: read the new file, merge the old one's metadata into
     /// it, and write it back. What belongs to the file holding the pixels is
     /// never copied, whatever `keep` returns, so the new file stays
     /// readable:
@@ -618,14 +618,21 @@ impl Exif {
     /// donor's text that is not UTF-8 (read as UTF-16) when the byte orders
     /// differ, rather than swapped, which raises the result to 3.0 too.
     ///
+    /// A re-encoder often writes no Exif at all, so the new file may have
+    /// none: start from an empty model then.
+    ///
     /// ```no_run
     /// # fn main() -> exifkit::Result<()> {
-    /// use exifkit::{ExifReader, ExifWriter};
+    /// use exifkit::{Error, Exif, ExifReader, ExifWriter};
     ///
-    /// let original = std::fs::read("original.tif")?;
-    /// let reencoded = std::fs::read("reencoded.tif")?;
+    /// let original = std::fs::read("original.jpg")?;
+    /// let reencoded = std::fs::read("reencoded.jpg")?;
     /// let (source, _) = ExifReader::new().read(&original)?;
-    /// let (mut exif, _) = ExifReader::new().read(&reencoded)?;
+    /// let mut exif = match ExifReader::new().read(&reencoded) {
+    ///     Ok((exif, _)) => exif,
+    ///     Err(Error::NoExif) => Exif::new(),
+    ///     Err(e) => return Err(e),
+    /// };
     /// exif.merge(&source, |_, _| true);
     /// let out = ExifWriter::new().write(&exif, &reencoded)?;
     /// # Ok(())

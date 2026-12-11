@@ -131,7 +131,8 @@ impl ExifReader {
     /// # Errors
     ///
     /// [`Error::UnknownFormat`] or [`Error::Unsupported`] for a file this
-    /// build cannot read, [`Error::NoExif`] if it has no Exif data,
+    /// build cannot read, [`Error::NoExif`] if it has no Exif data (an
+    /// empty model, to a caller for whom that is normal),
     /// [`Error::InvalidHeader`] for a block whose TIFF header is invalid,
     /// [`Error::LimitExceeded`] for an Exif block stored or decoded over
     /// [`Limits::max_metadata`](field@Limits::max_metadata), or
