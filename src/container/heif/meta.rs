@@ -123,9 +123,18 @@ pub(super) struct Ipma {
     pub(super) b: BmffBox,
     pub(super) version: u8,
     pub(super) flags: u32,
-    /// Each item and its associations, as stored: an essential bit, then
-    /// the property index, in 8 bits or (flag 1) 16.
-    pub(super) entries: Vec<(u32, Vec<u16>)>,
+    /// Each item and its associations, as stored.
+    pub(super) entries: Vec<IpmaEntry>,
+}
+
+/// An item's property associations, in an `ipma` box.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct IpmaEntry {
+    /// The item's id.
+    pub(super) item: u32,
+    /// Its associations, as stored: an essential bit, then the property
+    /// index, in 8 bits or (flag 1) 16.
+    pub(super) associations: Vec<u16>,
 }
 
 impl Ipma {
@@ -147,8 +156,8 @@ impl Iprp {
                 let mask = if ipma.wide() { 0x7FFF } else { 0x7F };
                 ipma.entries
                     .iter()
-                    .filter(move |(id, _)| *id == item)
-                    .flat_map(move |(_, associations)| associations.iter().map(move |&a| a & mask))
+                    .filter(move |entry| entry.item == item)
+                    .flat_map(move |entry| entry.associations.iter().map(move |&a| a & mask))
             })
             .filter_map(|index| usize::from(index).checked_sub(1))
             .collect();
@@ -643,7 +652,10 @@ fn parse_iprp(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iprp>
                             u16::from(f.u8()?)
                         });
                     }
-                    associations.entries.push((item, indexes));
+                    associations.entries.push(IpmaEntry {
+                        item,
+                        associations: indexes,
+                    });
                 }
                 ipma.push(associations);
             }

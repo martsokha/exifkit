@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::source::Source;
+use super::value::Encoded;
 use super::{ExifWriter, MakerNotePolicy};
 use crate::container::{Piece, Pieces};
 use crate::error::{Error, Result};
@@ -523,7 +524,11 @@ fn written_value(
         return None;
     }
     // Unknown types cannot be written: their size is unknown.
-    let (ty, mut count, mut bytes) = entry.value().encode(cx.order)?;
+    let Encoded {
+        ty,
+        mut count,
+        mut bytes,
+    } = entry.value().encode(cx.order)?;
     if let Some(layout) = crate::tag::Layout::of(tag, Some(ty)) {
         let unicode = cx.exif.context_in(ifd.kind()).unicode;
         layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);

@@ -529,9 +529,18 @@ impl Ifd {
     }
 }
 
-/// Where an IFD sorts: its owner's place, the owner's index, and its place
-/// in the owner's set.
-pub(crate) type Rank = (u8, u16, u8);
+/// Where an IFD sorts, compared field by field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank {
+    /// Its owner's place among the kinds of owner (IFD0, IFD1, the chain,
+    /// SubIFDs), as the order ranks them.
+    pub(crate) owner: u8,
+    /// The owner's number: a page's or a SubIFD's, else 0.
+    pub(crate) index: u16,
+    /// Its place in the owner's set: the owner itself (0), then its Exif
+    /// (1), Interoperability (2) and GPS (3) IFDs.
+    pub(crate) member: u8,
+}
 
 impl IfdKind {
     /// IFD0's Exif IFD, the main image's.
@@ -592,7 +601,11 @@ impl IfdKind {
             Self::Gps(_) => 3,
             _ => 0,
         };
-        (owner(set), index, member)
+        Rank {
+            owner: owner(set),
+            index,
+            member,
+        }
     }
 
     /// A stable order: IFD0's set, IFD1's, the chain's, then SubIFDs'.

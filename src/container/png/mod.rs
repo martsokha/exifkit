@@ -117,9 +117,14 @@ pub(crate) struct Fallback {
     pub(crate) chosen_at: u64,
 }
 
-/// A raw profile noted by [`Png::locate_with_cap`]'s walk: the chunk, its
-/// stored CRC, and how to decode it.
-type Noted = (Chunk, Option<u32>, Encoding);
+/// A raw profile noted by [`Png::locate_with_cap`]'s walk.
+struct Noted {
+    chunk: Chunk,
+    /// Its stored CRC; `None` past the end of the file.
+    crc: Option<u32>,
+    /// How to decode it.
+    encoding: Encoding,
+}
 
 impl<I: Input> Png<'_, I> {
     /// Finds the Exif payload. `eXIf` wins over a legacy raw profile, and a
@@ -188,11 +193,19 @@ impl<I: Input> Png<'_, I> {
                 }
                 b"tEXt" | b"zTXt" | b"iTXt" => {
                     if let Some(encoding) = self.raw_profile(&chunk, &[text::EXIF_KEYWORD])? {
-                        named.push((chunk, crc, encoding));
+                        named.push(Noted {
+                            chunk,
+                            crc,
+                            encoding,
+                        });
                     } else if let Some(encoding) =
                         self.raw_profile(&chunk, &[text::APP1_KEYWORD])?
                     {
-                        app1.push((chunk, crc, encoding));
+                        app1.push(Noted {
+                            chunk,
+                            crc,
+                            encoding,
+                        });
                     }
                 }
                 _ => {}
@@ -205,8 +218,9 @@ impl<I: Input> Png<'_, I> {
             diagnostics.truncated(at);
         }
         if let Some(range) = found {
-            for (chunk, ..) in &named {
-                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.start));
+            for noted in &named {
+                diagnostics
+                    .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(noted.chunk.start));
             }
             return Ok(Located::new(Format::Png, Some(range), Encoding::Raw));
         }
@@ -237,24 +251,25 @@ impl<I: Input> Probe<'_, I> {
         // The first `Raw profile type exif` whose header is malformed.
         let mut malformed: Option<Noted> = None;
         let mut chosen: Option<Noted> = None;
-        for (chunk, crc, encoding) in named.by_ref() {
-            if self.profile_header_is_malformed(&chunk, encoding)? {
-                malformed = malformed.or(Some((chunk, crc, encoding)));
+        for noted in named.by_ref() {
+            if self.profile_header_is_malformed(&noted.chunk, noted.encoding)? {
+                malformed = malformed.or(Some(noted));
                 continue;
             }
-            chosen = Some((chunk, crc, encoding));
+            chosen = Some(noted);
             break;
         }
         if chosen.is_some() {
-            for (chunk, ..) in named {
-                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(chunk.start));
+            for noted in named {
+                diagnostics
+                    .push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(noted.chunk.start));
             }
         }
         // The first APP1 profile told Exif: the choice without a named one,
         // else the fallback should the named one turn out malformed.
         let mut exif_app1 = None;
-        for (chunk, crc, encoding) in app1 {
-            let exif = match self.is_exif_payload(&chunk, encoding) {
+        for noted in app1 {
+            let exif = match self.is_exif_payload(&noted.chunk, noted.encoding) {
                 Err(Error::LimitExceeded(_)) => true,
                 // Beside a chosen profile, an APP1 one is only a fallback:
                 // failing to tell it does not fail the read.
@@ -264,23 +279,28 @@ impl<I: Input> Probe<'_, I> {
                 exif => exif?.unwrap_or(!cfg!(feature = "png-legacy")),
             };
             if exif {
-                exif_app1 = Some((chunk, crc, encoding));
+                exif_app1 = Some(noted);
                 break;
             }
         }
-        let fallback = if let Some((chosen, ..)) = &chosen {
-            exif_app1.map(|(chunk, crc, encoding)| Fallback {
-                located: Located::new(Format::Png, Some(chunk.data.clone()), encoding)
-                    .held_by(chunk.start),
-                chunk,
-                crc,
-                chosen_at: chosen.start,
+        let fallback = if let Some(chosen) = &chosen {
+            exif_app1.map(|noted| Fallback {
+                located: Located::new(Format::Png, Some(noted.chunk.data.clone()), noted.encoding)
+                    .held_by(noted.chunk.start),
+                chunk: noted.chunk,
+                crc: noted.crc,
+                chosen_at: chosen.chunk.start,
             })
         } else {
             chosen = exif_app1;
             None
         };
-        let Some((chunk, crc, encoding)) = chosen.or(malformed) else {
+        let Some(Noted {
+            chunk,
+            crc,
+            encoding,
+        }) = chosen.or(malformed)
+        else {
             return Ok(None);
         };
         chunk.check_crc(crc, self.png.input, diagnostics)?;

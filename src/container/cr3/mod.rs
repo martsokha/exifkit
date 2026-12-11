@@ -231,9 +231,9 @@ pub(crate) fn join(
             Part::Ifd(_) => {}
             Part::MakerNote => match maker_note(&bytes) {
                 None => diagnostics.push(at(DiagnosticKind::CorruptIfd)),
-                Some((order, ..)) if order != exif.byte_order() => {}
-                Some((_, note, _)) if !budget.take(note.len()) => diagnostics.push(over_budget),
-                Some((_, note, range)) => {
+                Some(cmt3) if cmt3.order != exif.byte_order() => {}
+                Some(cmt3) if !budget.take(cmt3.note.len()) => diagnostics.push(over_budget),
+                Some(Cmt3 { note, range, .. }) => {
                     let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
                     if exif.ifd_mut(IfdKind::EXIF).insert(entry).is_ok() {
                         let origin = MakerNoteOrigin {
@@ -348,14 +348,27 @@ fn adopt(
     adopted
 }
 
-/// The MakerNote a `CMT3` block holds: its byte order, its bytes from its
-/// IFD on, and their range in the block, from which its offsets count.
-/// `None` for a block that is not a TIFF block.
-fn maker_note(block: &[u8]) -> Option<(ByteOrder, &[u8], Range<u32>)> {
+/// The MakerNote a `CMT3` block holds.
+struct Cmt3<'a> {
+    /// The block's byte order, which the MakerNote's is.
+    order: ByteOrder,
+    /// Its bytes, from its IFD on.
+    note: &'a [u8],
+    /// Their range in the block, from whose header its offsets count.
+    range: Range<u32>,
+}
+
+/// The MakerNote a `CMT3` block holds; `None` for a block that is not a
+/// TIFF block.
+fn maker_note(block: &[u8]) -> Option<Cmt3<'_>> {
     let header = Header::parse(block).ok()?;
     let note = block.get(usize::try_from(header.ifd0_offset).ok()?..)?;
     let end = u32::try_from(block.len()).ok()?;
-    Some((header.byte_order, note, header.ifd0_offset..end))
+    Some(Cmt3 {
+        order: header.byte_order,
+        note,
+        range: header.ifd0_offset..end,
+    })
 }
 
 /// The JPEG a `THMB` box payload holds: in version 0, after the version

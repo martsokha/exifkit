@@ -596,7 +596,10 @@ mod write {
         assert!(meta.iref.as_ref().unwrap().refs.iter().all(|r| r.from != 2));
         assert_eq!(
             meta.iprp.as_ref().unwrap().ipma[0].entries,
-            vec![(1, vec![1])]
+            [super::meta::IpmaEntry {
+                item: 1,
+                associations: vec![1]
+            }]
         );
         assert_eq!(item_data(&out, 1), PIXELS);
         assert_eq!(item_data(&out, 3), b"<x/>");

@@ -52,9 +52,9 @@ enum Admitted {
 struct SubIfdSlots {
     /// The number the next SubIFD gets.
     next: u16,
-    /// For each SubIFD number handed out: its parent and its index in the
-    /// parent's `SubIFDs` list. Used to renumber SubIFDs canonically.
-    slots: BTreeMap<u16, (IfdKind, u16)>,
+    /// For each SubIFD number handed out, where it hangs. Used to renumber
+    /// SubIFDs canonically.
+    slots: BTreeMap<u16, Slot>,
     /// How many SubIFD numbers each parent has been handed.
     per_parent: BTreeMap<IfdKind, usize>,
 }
@@ -75,15 +75,23 @@ impl SubIfdSlots {
         let count = self.per_parent.entry(parent).or_insert(0);
         let index = u16::try_from(*count).unwrap_or(u16::MAX);
         *count = count.saturating_add(1);
-        self.slots.insert(number, (parent, index));
+        self.slots.insert(number, Slot { parent, index });
         self.next = next;
         Some(number)
     }
 
-    /// The parent of SubIFD `number`, and its index in the parent's list.
-    fn slot(&self, number: u16) -> Option<(IfdKind, u16)> {
+    /// Where SubIFD `number` hangs.
+    fn slot(&self, number: u16) -> Option<Slot> {
         self.slots.get(&number).copied()
     }
+}
+
+/// Where a SubIFD hangs: its parent, and its index in the parent's
+/// `SubIFDs` lists.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    parent: IfdKind,
+    index: u16,
 }
 
 /// Where things sat in the source block, for the writer: the ranges the
@@ -96,8 +104,8 @@ struct LayoutTracker {
     /// The MakerNote data read, which the model references but the writer
     /// does not rewrite from it, so it is not in `free`.
     maker_notes: Vec<Range<u32>>,
-    /// Each IFD's first out-of-line MakerNote: `(offset, length)`.
-    maker_note_candidates: BTreeMap<IfdKind, (u32, u32)>,
+    /// Each IFD's first out-of-line MakerNote's range.
+    maker_note_candidates: BTreeMap<IfdKind, Range<u32>>,
     /// Each set's `OffsetSchema`, by its owner: a page's MakerNote moved
     /// apart from IFD0's, so its schema is its own.
     offset_schemas: BTreeMap<Owner, i32>,
@@ -158,20 +166,7 @@ impl LayoutTracker {
         self,
         ifds: &BTreeMap<IfdKind, Ifd>,
     ) -> (SourceLayout, BTreeMap<Owner, MakerNoteOrigin>) {
-        let maker_notes = Self::choose_maker_notes(&self.maker_note_candidates, ifds)
-            .into_iter()
-            .map(|(owner, (ifd, range))| {
-                let offset_schema = self.offset_schemas.get(&owner).copied();
-                (
-                    owner,
-                    MakerNoteOrigin {
-                        ifd,
-                        range,
-                        offset_schema,
-                    },
-                )
-            })
-            .collect();
+        let maker_notes = self.choose_maker_notes(ifds);
         let layout = SourceLayout {
             len: self.len,
             free: merge_ranges(self.free),
@@ -186,25 +181,32 @@ impl LayoutTracker {
     /// depends only on the model, never on where IFDs sat in the file, so it
     /// survives a write.
     fn choose_maker_notes(
-        candidates: &BTreeMap<IfdKind, (u32, u32)>,
+        &self,
         ifds: &BTreeMap<IfdKind, Ifd>,
-    ) -> BTreeMap<Owner, (IfdKind, Range<u32>)> {
+    ) -> BTreeMap<Owner, MakerNoteOrigin> {
         let order = |kind: IfdKind| {
             (
                 u8::from(kind != IfdKind::Exif(kind.owner())),
                 kind.read_order(),
             )
         };
-        let mut chosen: BTreeMap<Owner, (IfdKind, Range<u32>)> = BTreeMap::new();
-        for (&kind, &(at, len)) in candidates
+        let mut chosen: BTreeMap<Owner, MakerNoteOrigin> = BTreeMap::new();
+        for (&ifd, range) in self
+            .maker_note_candidates
             .iter()
             .filter(|(kind, _)| ifds.contains_key(kind))
         {
-            let better = chosen
-                .get(&kind.owner())
-                .is_none_or(|&(held, _)| order(kind) < order(held));
-            if better {
-                chosen.insert(kind.owner(), (kind, at..at.saturating_add(len)));
+            let owner = ifd.owner();
+            if chosen
+                .get(&owner)
+                .is_none_or(|held| order(ifd) < order(held.ifd))
+            {
+                let origin = MakerNoteOrigin {
+                    ifd,
+                    range: range.clone(),
+                    offset_schema: self.offset_schemas.get(&owner).copied(),
+                };
+                chosen.insert(owner, origin);
             }
         }
         chosen
@@ -372,16 +374,24 @@ impl<'a, 'o> Walker<'a, 'o> {
             let mut path = Vec::new();
             for _ in 0..=u16::MAX {
                 if let IfdKind::SubIfd(n) = kind {
-                    let Some((parent, index)) = self.sub_ifds.slot(n) else {
+                    let Some(Slot { parent, index }) = self.sub_ifds.slot(n) else {
                         break;
                     };
-                    path.push((u8::MAX, index, 0));
+                    // Past every owner's place: a step down, not a top.
+                    path.push(Rank {
+                        owner: u8::MAX,
+                        index,
+                        member: 0,
+                    });
                     kind = parent;
                 } else if let Owner::SubIfd(n) = kind.owner()
                     && kind != IfdKind::SubIfd(n)
                 {
-                    let (_, _, member) = kind.read_order();
-                    path.push((u8::MAX, 0, member));
+                    path.push(Rank {
+                        owner: u8::MAX,
+                        index: 0,
+                        member: kind.read_order().member,
+                    });
                     kind = IfdKind::SubIfd(n);
                 } else {
                     path.push(kind.read_order());
@@ -695,7 +705,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.layout
                 .maker_note_candidates
                 .entry(kind)
-                .or_insert((at, len));
+                .or_insert(at..at.saturating_add(len));
         }
         self.check(kind, tag, &value, raw.count);
         let mut entry = Entry::new(tag, value);
