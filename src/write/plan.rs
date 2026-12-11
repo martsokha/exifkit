@@ -95,21 +95,6 @@ pub(super) struct Plan<'a> {
 /// A pointer tag to write in a parent IFD: its id and the IFDs it lists.
 type PointerTag = (u16, Vec<IfdKind>);
 
-impl Exif {
-    /// The IFD whose pointer tag leads to `kind` in the written block.
-    fn written_parent(&self, kind: IfdKind) -> Option<IfdKind> {
-        match kind {
-            IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_) => kind.prev_in_chain(),
-            IfdKind::Exif(_) | IfdKind::Gps(_) | IfdKind::Interop(_) => kind.default_parent(),
-            IfdKind::SubIfd(_) => Some(
-                self.ifd(kind)
-                    .and_then(Ifd::parent)
-                    .unwrap_or(IfdKind::Primary),
-            ),
-        }
-    }
-}
-
 /// `at` if the source holds exactly `bytes` there (past the header) and
 /// they do not overlap `anchor`, the anchored MakerNote's range: the value
 /// is unchanged and can stay where it was. A value in the anchor's range
@@ -362,8 +347,9 @@ impl MakerNotePlan {
 }
 
 /// The IFDs to write, in write order: the model's, IFD1 for a thumbnail,
-/// the Exif IFD for `OffsetSchema` (`offset_schema`), and every parent they
-/// need.
+/// the Exif IFD for `OffsetSchema` (`offset_schema`), and the parents the
+/// writer makes up for them, which [`Exif::unlinked`] limits to IFD0 and an
+/// Interoperability IFD's Exif IFD (IFD1 is the thumbnail's).
 fn written_ifds(exif: &Exif, offset_schema: bool) -> Vec<IfdKind> {
     let mut by_rank: BTreeMap<Rank, IfdKind> = BTreeMap::new();
     let mut add = |kind: IfdKind| {
@@ -556,6 +542,9 @@ impl<'a> Plan<'a> {
         options: &ExifWriter<'_>,
         source: Option<&dyn Source>,
     ) -> Result<Self> {
+        if let Some(kind) = exif.unlinked() {
+            return Err(Error::UnlinkedIfd { kind });
+        }
         let cx = Context::new(exif, options, source);
         let reserved = reserved_ranges(cx)?;
         let maker_note = MakerNotePlan::new(cx, &reserved)?;

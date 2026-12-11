@@ -70,6 +70,21 @@ pub enum Error {
         /// What is wrong with the value, such as a type the tag does not allow.
         error: crate::value::ValueError,
     },
+    /// An IFD of the model hangs off one the model does not hold.
+    ///
+    /// The writer links every IFD from IFD0, so it refuses a page whose
+    /// predecessor is missing, an Exif, GPS or Interoperability IFD whose
+    /// page, IFD1 or SubIFD is, and a SubIFD whose parent is, rather than
+    /// write an empty one in its place: an empty page is a broken TIFF. Such
+    /// a model is built by hand, as with [`Exif::ifd_mut`] or
+    /// [`Exif::remove_ifd`].
+    ///
+    /// [`Exif::ifd_mut`]: crate::Exif::ifd_mut
+    /// [`Exif::remove_ifd`]: crate::Exif::remove_ifd
+    UnlinkedIfd {
+        /// The IFD the writer cannot link.
+        kind: crate::ifd::IfdKind,
+    },
     /// A value could not be read as the requested type.
     ///
     /// This is the error of a typed getter such as [`Exif::get`], converted so
@@ -102,6 +117,7 @@ impl fmt::Display for Error {
             Self::InvalidEntry { tag, reason } => write!(f, "invalid entry {tag}: {reason}"),
             Self::InvalidValue { tag, error } => write!(f, "invalid value for {tag}: {error}"),
             Self::Value(error) => write!(f, "invalid value: {error}"),
+            Self::UnlinkedIfd { kind } => write!(f, "{kind} is not linked from IFD0"),
             Self::TooLarge { size, max } => {
                 write!(
                     f,

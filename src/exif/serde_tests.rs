@@ -178,7 +178,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     );
     refused(
         ifd(json!({ "Exif": { "SubIfd": 4 } }), json!({ "SubIfd": 4 })),
-        "owner is not in the model",
+        "not linked",
     );
     refused(
         ifd(json!({ "SubIfd": 0 }), json!({ "SubIfd": 0 })),
@@ -186,7 +186,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     );
     refused(
         ifd(json!({ "SubIfd": 0 }), json!({ "Chain": 3 })),
-        "not in the model",
+        "not linked",
     );
 
     // Two SubIFDs that hang off each other.
@@ -197,7 +197,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     let err = serde_json::from_value::<Exif>(json)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("loop"), "{err}");
+    assert!(err.contains("not linked"), "{err}");
 
     // What a read gives is accepted: nested SubIFDs, and a later page.
     let mut json = serde_json::to_value(photo()).unwrap();
@@ -221,7 +221,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     serde_json::from_value::<Exif>(json).unwrap();
 
     // A page after a gap in the chain: the writer cannot link it.
-    refused(ifd(json!({ "Chain": 3 }), json!(null)), "predecessor");
+    refused(ifd(json!({ "Chain": 3 }), json!(null)), "not linked");
     let mut json = serde_json::to_value(Exif::new()).unwrap();
     json["ifds"]
         .as_array_mut()
@@ -230,7 +230,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     let err = serde_json::from_value::<Exif>(json)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("predecessor"), "{err}");
+    assert!(err.contains("not linked"), "{err}");
 }
 
 #[test]

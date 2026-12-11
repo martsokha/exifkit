@@ -1,6 +1,6 @@
 //! ExifWriter tests.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
@@ -103,6 +103,77 @@ fn missing_parents_are_created() {
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     let kinds: Vec<IfdKind> = back.ifds().iter().map(|i| i.kind()).collect();
     assert_eq!(kinds, [IfdKind::Primary, IfdKind::EXIF, IfdKind::INTEROP]);
+}
+
+#[test]
+fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
+    use crate::ifd::Owner;
+    let refused = |exif: &Exif, kind: IfdKind| {
+        let writer = ExifWriter::new();
+        for err in [
+            writer.encode(exif).unwrap_err(),
+            writer.encoded_len(exif).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::UnlinkedIfd { kind: k } if k == kind),
+                "{err:?}"
+            );
+        }
+    };
+    // A page with no pages before it: IFD1 and IFD2 would be empty pages.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Chain(3));
+    refused(&exif, IfdKind::Chain(3));
+    assert_eq!(
+        ExifWriter::new().encode(&exif).unwrap_err().to_string(),
+        "IFD3 is not linked from IFD0"
+    );
+    // A page's Exif IFD, on a file of one page.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(vec![Rational::new(1, 60)]),
+        ))
+        .unwrap();
+    refused(&exif, IfdKind::Exif(Owner::Chain(2)));
+    // And its Interoperability IFD, whose Exif IFD alone could be made up.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Interop(Owner::Chain(2)))
+        .insert(Entry::new(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98")))
+        .unwrap();
+    refused(&exif, IfdKind::Interop(Owner::Chain(2)));
+    // A SubIFD whose parent SubIFD was removed.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::SubIfd(0));
+    exif.ifd_mut(IfdKind::SubIfd(1)).parent = Some(IfdKind::SubIfd(0));
+    assert!(ExifWriter::new().encode(&exif).is_ok());
+    exif.remove_ifd(IfdKind::SubIfd(0));
+    refused(&exif, IfdKind::SubIfd(1));
+    // SubIFDs that hang off each other.
+    exif.ifd_mut(IfdKind::SubIfd(0)).parent = Some(IfdKind::SubIfd(1));
+    refused(&exif, IfdKind::SubIfd(0));
+    // With the pages before it, a page and its Exif IFD are written. IFD1
+    // is written for the thumbnail even when the model lacks it, as
+    // `remove_ifd` can leave it.
+    let mut exif = camera();
+    assert!(exif.thumbnail().is_some());
+    exif.remove_ifd(IfdKind::Thumbnail);
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+        .unwrap();
+    exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(vec![Rational::new(1, 60)]),
+        ))
+        .unwrap();
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert_eq!(back.thumbnail(), exif.thumbnail());
+    assert_eq!(
+        back.get_in(IfdKind::Exif(Owner::Chain(2)), tag::EXPOSURE_TIME),
+        Ok(Some(Rational::new(1, 60)))
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! The Exif model: its IFDs, the thumbnail, and where things sat in the
 //! block it was read from.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
@@ -51,12 +52,9 @@ struct ExifRepr {
 impl TryFrom<ExifRepr> for Exif {
     type Error = &'static str;
 
-    /// Refuses two IFDs of the same kind, a page of the IFD0 chain whose
-    /// predecessor is not in the model, an Exif, GPS or Interoperability IFD
-    /// whose owner is not, and a SubIFD whose parent is not
-    /// (IFD0 always is: the writer writes it) or that leads back to itself.
-    /// Sorts the IFDs as a read does, and gives a thumbnail its IFD1, as
-    /// [`Exif::set_thumbnail`] does.
+    /// Refuses two IFDs of the same kind, and an IFD the writer would refuse
+    /// as [`Error::UnlinkedIfd`]. Sorts the IFDs as a read does, and gives a
+    /// thumbnail its IFD1, as [`Exif::set_thumbnail`] does.
     fn try_from(mut repr: ExifRepr) -> core::result::Result<Self, Self::Error> {
         if repr.thumbnail.is_some() && !repr.ifds.iter().any(|ifd| ifd.kind == IfdKind::Thumbnail) {
             repr.ifds.push(Ifd::new(IfdKind::Thumbnail));
@@ -69,68 +67,15 @@ impl TryFrom<ExifRepr> for Exif {
         {
             return Err("two IFDs of the same kind");
         }
-        let ifds = &repr.ifds;
-        let index = |kind: IfdKind| position(ifds, kind).ok();
-        for ifd in ifds {
-            // The writer links each page to the one before it.
-            if let IfdKind::Chain(_) = ifd.kind
-                && let Some(before) = ifd.kind.prev_in_chain()
-                && index(before).is_none()
-            {
-                return Err("a chain IFD's predecessor is not in the model");
-            }
-            // And each Exif, GPS and Interop IFD to its owner (IFD0 is
-            // always written).
-            let owner = ifd.kind.owner().kind();
-            if owner != IfdKind::Primary && index(owner).is_none() {
-                return Err("an Exif, GPS or Interop IFD's owner is not in the model");
-            }
-        }
-        // Up the SubIFD parents: each must exist, and the walk must not come
-        // back to an IFD on its own path. Each IFD is walked once.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Seen {
-            No,
-            OnPath,
-            Checked,
-        }
-        let mut seen = alloc::vec![Seen::No; ifds.len()];
-        let mut path = Vec::new();
-        for start in 0..ifds.len() {
-            let mut at = start;
-            while let Some(ifd) = ifds.get(at)
-                && let IfdKind::SubIfd(_) = ifd.kind
-            {
-                match seen.get(at) {
-                    Some(Seen::Checked) => break,
-                    Some(Seen::OnPath) => return Err("SubIFD parents loop"),
-                    _ => {}
-                }
-                if let Some(slot) = seen.get_mut(at) {
-                    *slot = Seen::OnPath;
-                }
-                path.push(at);
-                match ifd.parent {
-                    Some(IfdKind::Primary) => break,
-                    parent => {
-                        at = parent
-                            .and_then(index)
-                            .ok_or("a SubIFD's parent is not in the model")?;
-                    }
-                }
-            }
-            for i in path.drain(..) {
-                if let Some(slot) = seen.get_mut(i) {
-                    *slot = Seen::Checked;
-                }
-            }
-        }
         let mut exif = Self {
             byte_order: repr.byte_order,
             ifds: repr.ifds,
             ..Self::new()
         };
         exif.set_thumbnail(repr.thumbnail);
+        if exif.unlinked().is_some() {
+            return Err("an IFD is not linked from IFD0");
+        }
         Ok(exif)
     }
 }
@@ -325,6 +270,52 @@ impl Exif {
         {
             ifd.remove(tag);
         }
+    }
+
+    /// The IFD whose pointer tag leads to `kind` in the written block.
+    pub(crate) fn written_parent(&self, kind: IfdKind) -> Option<IfdKind> {
+        match kind {
+            IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_) => kind.prev_in_chain(),
+            IfdKind::Exif(_) | IfdKind::Gps(_) | IfdKind::Interop(_) => kind.default_parent(),
+            IfdKind::SubIfd(_) => Some(
+                self.ifd(kind)
+                    .and_then(Ifd::parent)
+                    .unwrap_or(IfdKind::Primary),
+            ),
+        }
+    }
+
+    /// The first IFD the writer cannot link from IFD0, if any.
+    ///
+    /// The writer reaches each IFD through its [`written_parent`]s, and makes
+    /// up only the parents that are valid without the model's entries: IFD0,
+    /// IFD1 for a thumbnail, and the Exif IFD an Interoperability IFD hangs
+    /// off. Any other parent must be in the model, and SubIFD parents must not
+    /// loop.
+    ///
+    /// [`written_parent`]: Self::written_parent
+    pub(crate) fn unlinked(&self) -> Option<IfdKind> {
+        // The IFDs known to reach IFD0, and those on the current walk up.
+        let mut linked = BTreeSet::new();
+        let mut path = BTreeSet::new();
+        for ifd in &self.ifds {
+            let mut at = ifd.kind;
+            while at != IfdKind::Primary && !linked.contains(&at) {
+                // Only IFD0 has no parent.
+                let Some(parent) = self.written_parent(at) else {
+                    break;
+                };
+                let made_up = parent == IfdKind::Primary
+                    || (parent == IfdKind::Thumbnail && self.thumbnail.is_some())
+                    || matches!((at, parent), (IfdKind::Interop(_), IfdKind::Exif(_)));
+                if !path.insert(at) || (!made_up && self.ifd(parent).is_none()) {
+                    return Some(ifd.kind);
+                }
+                at = parent;
+            }
+            linked.append(&mut path);
+        }
+        None
     }
 
     /// Returns the value of `key` in the IFD the spec places its tag in.

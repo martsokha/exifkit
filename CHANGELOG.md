@@ -264,6 +264,13 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
+- Every IFD is linked from IFD0 through IFDs the model holds: a model
+  built by hand with a page whose predecessor is missing, an Exif, GPS or
+  Interoperability IFD whose page, IFD1 or SubIFD is, or a SubIFD whose
+  parent is, is refused with `Error::UnlinkedIfd` naming it, rather than
+  written with empty IFDs made up to link it (an empty page is a broken
+  TIFF). Only IFD0, IFD1 for a thumbnail and an Interoperability IFD's Exif
+  IFD are made up when missing. (#49)
 - A TIFF file is rewritten only from metadata read from it: a model from
   another file, or without the file's image data references, is refused
   rather than copying the image from the wrong offsets.
@@ -337,15 +344,15 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   A model serializes its content, not where things sat in the source. One
   deserialized is refused if a read could not give it and the writer could
   not place it (two IFDs of a kind, a tag in another IFD's namespace, an IFD
-  with a parent it cannot have, an Exif, GPS or Interoperability IFD whose
-  owner it lacks, a SubIFD whose parents loop), and is sorted as a read
-  leaves it. `Offset` and `SubSec` are the text the tags hold
-  (`"+09:00"`, `"05"`), and only that exact text is read back. In a text
-  format a NaN or infinite float is its bit pattern in hex, so it survives
-  with its payload; a binary format carries the float itself. An
-  `EncodedText`'s encoding must match the prefix its bytes would carry;
-  the text itself is not checked, since a read keeps bytes its encoding
-  does not allow (an `Ascii` comment with byte 255, say).
+  with a parent it cannot have, one the writer refuses as unlinked, such as
+  an Exif, GPS or Interoperability IFD whose owner it lacks or a SubIFD
+  whose parents loop), and is sorted as a read leaves it. `Offset` and
+  `SubSec` are the text the tags hold (`"+09:00"`, `"05"`), and only that
+  exact text is read back. In a text format a NaN or infinite float is its bit
+  pattern in hex, so it survives with its payload; a binary format carries the
+  float itself. An `EncodedText`'s encoding must match the prefix its bytes
+  would carry; the text itself is not checked, since a read keeps bytes its
+  encoding does not allow (an `Ascii` comment with byte 255, say).
 - `jiff`: conversions between `DateTime` and `jiff`'s `civil::DateTime`,
   `Timestamp` and `ZonedDateTime` (the last two need the offset, else
   `ValueError::NoOffset`), and between `Offset` and `tz::Offset`. A
