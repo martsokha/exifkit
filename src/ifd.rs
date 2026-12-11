@@ -371,9 +371,10 @@ impl Ifd {
         &self.duplicates
     }
 
-    /// Returns the entry for `tag`, if present.
+    /// Returns this IFD's entry for `tag`, a `Tag` or a typed key, if present.
     #[must_use]
-    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
+    pub fn entry(&self, tag: impl Into<Tag>) -> Option<&Entry> {
+        let tag = tag.into();
         self.entries
             .binary_search_by_key(&tag, |e| e.tag)
             .ok()
@@ -438,7 +439,8 @@ impl Ifd {
 
     /// Removes and returns the entry for `tag`. Duplicates of the tag are
     /// removed too.
-    pub fn remove(&mut self, tag: Tag) -> Option<Entry> {
+    pub fn remove(&mut self, tag: impl Into<Tag>) -> Option<Entry> {
+        let tag = tag.into();
         self.duplicates.retain(|e| e.tag != tag);
         let index = self.entries.binary_search_by_key(&tag, |e| e.tag).ok()?;
         Some(self.entries.remove(index))

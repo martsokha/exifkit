@@ -1109,6 +1109,40 @@ mod typed {
     }
 
     #[test]
+    fn lookups_and_removals_take_a_key_or_a_tag() {
+        let mut exif = misplaced_comment();
+        exif.set(tag::USER_COMMENT, "home").unwrap();
+        assert_eq!(exif.entry(tag::USER_COMMENT), exif.entry(Tag::USER_COMMENT));
+        assert_eq!(exif.copies(tag::USER_COMMENT).count(), 2);
+        let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
+        assert!(ifd0.entry(tag::USER_COMMENT).is_some());
+        // One IFD's copy goes; the other stays.
+        assert!(
+            exif.remove_in(IfdKind::Primary, tag::USER_COMMENT)
+                .is_some()
+        );
+        let left: Vec<_> = exif.copies(Tag::USER_COMMENT).map(|(k, _)| k).collect();
+        assert_eq!(left, [IfdKind::Exif]);
+        // Every copy goes.
+        assert!(exif.remove(tag::USER_COMMENT).is_some());
+        assert_eq!(exif.copies(Tag::USER_COMMENT).count(), 0);
+    }
+
+    #[test]
+    fn remove_in_does_not_create_an_ifd() {
+        let mut exif = Exif::new();
+        assert_eq!(exif.remove_in(IfdKind::Gps, Tag::GPS_LATITUDE), None);
+        assert!(exif.ifd(IfdKind::Gps).is_none());
+        // Duplicates in that IFD go with it.
+        exif.ifd_mut(IfdKind::Primary)
+            .duplicates
+            .push(Entry::new(Tag::MAKE, Value::ascii("old")));
+        exif.set(tag::MAKE, "Canon").unwrap();
+        assert!(exif.remove_in(IfdKind::Primary, tag::MAKE).is_some());
+        assert!(exif.ifd(IfdKind::Primary).unwrap().duplicates().is_empty());
+    }
+
+    #[test]
     fn keys_compare_with_tags() {
         assert_eq!(tag::ORIENTATION, Tag::ORIENTATION);
         assert_eq!(Tag::from(tag::ORIENTATION), Tag::ORIENTATION);

@@ -132,7 +132,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   where `Exif::set` and `Exif::insert` write it, and never another IFD.
   A misplaced copy, or another image's (IFD1, a later page), is read with
   `Exif::get_in`, or found with `Exif::copies` and read with
-  `Exif::decode`. The values made of several tags (`DateTime`, `Gps`,
+  `Exif::decode`. `Exif::remove` removes every copy, as `copies` lists
+  them, and `Exif::remove_in` one IFD's, without creating it. Lookups and
+  removals take a `Tag` or a typed key alike (`exif.entry(tag::ARTIST)`). The values made of several tags (`DateTime`, `Gps`,
   `Exif::exposure_time` and `f_number`) read the main image: IFD0 and the
   Exif IFD. (#48)
 - `Value::strings` returns every string an ASCII or UTF-8 value holds,

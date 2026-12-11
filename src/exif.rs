@@ -260,17 +260,28 @@ impl Exif {
     /// [`MisplacedTag`], or another image's, in IFD1 or a later page) is not
     /// looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
     ///
+    /// `tag` is a [`Tag`] or a typed key such as [`tag::ARTIST`]: every lookup
+    /// and removal takes either. What each one covers:
+    ///
+    /// - the home copy: [`Exif::entry`], [`Exif::get`], [`Exif::set`];
+    /// - one named IFD's copy: [`Exif::get_in`], [`Exif::remove_in`];
+    /// - every copy: [`Exif::copies`], [`Exif::remove`].
+    ///
     /// [`MisplacedTag`]: crate::diagnostic::DiagnosticKind::MisplacedTag
+    /// [`tag::ARTIST`]: crate::tag::ARTIST
     #[must_use]
-    pub fn entry(&self, tag: Tag) -> Option<&Entry> {
+    pub fn entry(&self, tag: impl Into<Tag>) -> Option<&Entry> {
+        let tag = tag.into();
         self.ifd(home(tag))?.entry(tag)
     }
 
     /// Every entry for `tag`, in every IFD of its namespace, with its IFD.
     ///
-    /// That is the home IFD's and every other copy. A tag an IFD repeats gives
-    /// the copy it keeps (see [`Ifd::duplicates`]).
-    pub fn copies(&self, tag: Tag) -> impl Iterator<Item = (IfdKind, &Entry)> {
+    /// That is the home IFD's and every other copy: what [`Exif::remove`]
+    /// removes. A tag an IFD repeats gives the copy it keeps (see
+    /// [`Ifd::duplicates`]).
+    pub fn copies(&self, tag: impl Into<Tag>) -> impl Iterator<Item = (IfdKind, &Entry)> {
+        let tag = tag.into();
         self.ifds
             .iter()
             .filter(move |ifd| ifd.namespace() == tag.namespace())
@@ -436,9 +447,13 @@ impl Exif {
         self.ifd_mut(home(entry.tag)).insert(entry)
     }
 
-    /// Removes `tag` from every IFD of its namespace, returning the first
-    /// value found.
-    pub fn remove(&mut self, tag: Tag) -> Option<Entry> {
+    /// Removes every copy of `tag`, and returns the first one found.
+    ///
+    /// That is every copy [`Exif::copies`] lists, in every IFD of the tag's
+    /// namespace, not only the home copy [`Exif::entry`] reads: what a
+    /// redaction wants. To remove one IFD's copy, use [`Exif::remove_in`].
+    pub fn remove(&mut self, tag: impl Into<Tag>) -> Option<Entry> {
+        let tag = tag.into();
         let mut removed = None;
         for ifd in self
             .ifds
@@ -449,6 +464,15 @@ impl Exif {
             removed = removed.or(entry);
         }
         removed
+    }
+
+    /// Removes `tag` from the IFD `ifd` alone, and returns it.
+    ///
+    /// The tag's duplicates in that IFD go too; other IFDs' copies stay. A
+    /// missing IFD is left missing, where [`Exif::ifd_mut`] would create it.
+    pub fn remove_in(&mut self, ifd: IfdKind, tag: impl Into<Tag>) -> Option<Entry> {
+        let index = self.ifds.binary_search_by_key(&ifd, |own| own.kind).ok()?;
+        self.ifds.get_mut(index)?.remove(tag)
     }
 
     /// Sets `key` to `value` in its tag's IFD and returns the previous value.
