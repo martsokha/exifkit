@@ -70,6 +70,8 @@ impl Target {
 
 /// Plans the file behind `input` with its Exif item holding `tiff`, or
 /// with no Exif item when `tiff` is `None`. Other Exif items are removed.
+/// The bytes an old payload's TIFF header offset skips (an Exif header,
+/// say) are kept if `keep_skipped`, else zeroed: they are not the model's.
 ///
 /// # Errors
 ///
@@ -81,7 +83,11 @@ impl Target {
 /// runs to the end of the file when one must follow it; and
 /// [`Error::TooLarge`] for an offset or box size that no longer fits its
 /// field.
-pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pieces> {
+pub(super) fn splice(
+    input: &mut impl Input,
+    tiff: Option<Vec<u8>>,
+    keep_skipped: bool,
+) -> Result<Pieces> {
     let len = input.known_len()?;
     let (top, broken) = Boxes::new(0..len).collect(input)?;
     if let Some(at) = broken {
@@ -90,6 +96,14 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     if top.iter().any(|b| &b.kind == b"mini") {
         return Err(Error::Unsupported {
             what: "a minimized HEIF file (mini box)",
+        });
+    }
+    // A fragment says where its samples are itself (`tfhd`, `trun`), an
+    // offset possibly absolute: moving data would leave it pointing at
+    // other bytes.
+    if top.iter().any(|b| &b.kind == b"moof") {
+        return Err(Error::Unsupported {
+            what: "a fragmented HEIF file (moof box)",
         });
     }
     let Some(meta_box) = top.iter().find(|b| &b.kind == b"meta") else {
@@ -164,7 +178,7 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     let target = match tiff {
         None => None,
         Some(tiff) => {
-            let payload = payload(input, old.first(), tiff)?;
+            let payload = payload(input, old.first(), tiff, keep_skipped)?;
             let target = Target {
                 id: match rewritten {
                     Some(id) => id,
@@ -265,7 +279,13 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
         .filter(|l| !is_removed(&l.id))
         .cloned()
         .collect();
-    if let Some(id) = added {
+    // The new payload's location: a new item's, or one for an item the
+    // file lists without any.
+    if let Some(id) = target
+        .as_ref()
+        .map(|t| t.id)
+        .filter(|&id| meta.location(id).is_none())
+    {
         locations.push(Location {
             id,
             method_field: 0,
@@ -457,8 +477,14 @@ fn check_freed(
 
 /// The payload of an Exif item holding `tiff`: the old one's TIFF header
 /// offset and the bytes it skips (an Exif header, say), kept so the diff
-/// stays small, or an offset of 0 for a new item.
-fn payload(input: &mut impl Input, old: Option<&Range<u64>>, tiff: Vec<u8>) -> Result<Vec<u8>> {
+/// stays small, or an offset of 0 for a new item. The skipped bytes are
+/// zeroed unless `keep_skipped`.
+fn payload(
+    input: &mut impl Input,
+    old: Option<&Range<u64>>,
+    tiff: Vec<u8>,
+    keep_skipped: bool,
+) -> Result<Vec<u8>> {
     /// The most an old payload's header may skip to be kept.
     const MAX_KEPT: u64 = 64;
     let mut out = 0u32.to_be_bytes().to_vec();
@@ -467,6 +493,9 @@ fn payload(input: &mut impl Input, old: Option<&Range<u64>>, tiff: Vec<u8>) -> R
         && start.start.saturating_sub(old.start) <= MAX_KEPT.saturating_add(4)
     {
         out = input.read_range(old.start..start.start)?;
+        if !keep_skipped {
+            out.get_mut(4..).unwrap_or_default().fill(0);
+        }
     }
     out.extend(tiff);
     Ok(out)
@@ -879,46 +908,59 @@ fn chunk_extents(input: &mut impl Input, tables: &[SampleTables]) -> Result<Vec<
                 _ => None,
             }
         };
-        // Every chunk offset table, against the same runs and sizes.
+        // Every chunk offset table's offsets, as many as it says it holds.
+        let mut offset_tables = Vec::with_capacity(track.offsets.len());
         for table in &track.offsets {
-            let (offsets, chunks) = read_table(input, table, 0)?;
-            let offset_width = if &table.kind == b"co64" { 8 } else { 4 };
-            let mut run = 0usize;
-            let mut sample = 0usize;
-            for chunk in 0..chunks {
-                let offset = field(&offsets, entry(4, offset_width, chunk, 0), offset_width)
-                    .ok_or_else(|| malformed(table))?;
-                // The run (first chunk, counting from 1, samples per chunk,
-                // description) this chunk is in: the last that starts at or
-                // before it.
-                let number = u64::try_from(chunk).unwrap_or(u64::MAX).saturating_add(1);
-                while run.saturating_add(1) < run_count
-                    && field(&runs, entry(4, 12, run.saturating_add(1), 0), 4)
-                        .is_some_and(|first| first <= number)
-                {
-                    run = run.saturating_add(1);
+            let (fields, chunks) = read_table(input, table, 0)?;
+            let width = if &table.kind == b"co64" { 8 } else { 4 };
+            let offsets = (0..chunks)
+                .map(|chunk| {
+                    field(&fields, entry(4, width, chunk, 0), width).ok_or_else(|| malformed(table))
+                })
+                .collect::<Result<Vec<u64>>>()?;
+            offset_tables.push(offsets);
+        }
+        // Each chunk's length, once for every table: the sizes of the
+        // samples its run puts in it.
+        let chunks = offset_tables.iter().map(Vec::len).max().unwrap_or(0);
+        let mut lengths = Vec::with_capacity(chunks);
+        let mut run = 0usize;
+        let mut sample = 0usize;
+        for chunk in 0..chunks {
+            // The run (first chunk, counting from 1, samples per chunk,
+            // description) this chunk is in: the last that starts at or
+            // before it.
+            let number = u64::try_from(chunk).unwrap_or(u64::MAX).saturating_add(1);
+            while run.saturating_add(1) < run_count
+                && field(&runs, entry(4, 12, run.saturating_add(1), 0), 4)
+                    .is_some_and(|first| first <= number)
+            {
+                run = run.saturating_add(1);
+            }
+            let starts =
+                field(&runs, entry(4, 12, run, 0), 4).ok_or_else(|| malformed(per_chunk))?;
+            let per = if starts <= number {
+                field(&runs, entry(4, 12, run, 4), 4).ok_or_else(|| malformed(per_chunk))?
+            } else {
+                0
+            };
+            let per = usize::try_from(per).unwrap_or(usize::MAX);
+            let len = if constant != 0 {
+                constant.saturating_mul(u64::try_from(per).unwrap_or(u64::MAX))
+            } else {
+                let mut len = 0u64;
+                for i in 0..per {
+                    let size = size_of(sample.saturating_add(i)).ok_or_else(|| malformed(sizes))?;
+                    len = len.saturating_add(size);
                 }
-                let starts =
-                    field(&runs, entry(4, 12, run, 0), 4).ok_or_else(|| malformed(per_chunk))?;
-                let per = if starts <= number {
-                    field(&runs, entry(4, 12, run, 4), 4).ok_or_else(|| malformed(per_chunk))?
-                } else {
-                    0
-                };
-                let per = usize::try_from(per).unwrap_or(usize::MAX);
-                let len = if constant != 0 {
-                    constant.saturating_mul(u64::try_from(per).unwrap_or(u64::MAX))
-                } else {
-                    let mut len = 0u64;
-                    for i in 0..per {
-                        let size =
-                            size_of(sample.saturating_add(i)).ok_or_else(|| malformed(sizes))?;
-                        len = len.saturating_add(size);
-                    }
-                    len
-                };
-                sample = sample.saturating_add(per);
-                extents.push(offset..offset.saturating_add(len));
+                len
+            };
+            sample = sample.saturating_add(per);
+            lengths.push(len);
+        }
+        for offsets in offset_tables {
+            for (offset, len) in offsets.into_iter().zip(&lengths) {
+                extents.push(offset..offset.saturating_add(*len));
             }
         }
     }

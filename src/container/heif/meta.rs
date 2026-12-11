@@ -206,27 +206,30 @@ impl Meta {
             read = read.saturating_add(child.len());
             check_metadata_len(read, crate::Limits::DEFAULT.max_metadata)?;
             let body = input.read_range(child.data.clone())?;
-            let bad = |reason| Error::malformed(child.start, reason);
+            // A box the walk cut at the end of `meta` (the file ends inside
+            // it) may not parse: it is left out, its cut already reported.
+            // One that does not parse whole is malformed.
+            let cut = walk.broken() == Some(child.start);
             match &child.kind {
                 b"pitm" => {
-                    let mut f = Fields::full(&body).ok_or(bad("malformed pitm box"))?;
-                    meta.primary = Some(f.id(f.version >= 1).ok_or(bad("malformed pitm box"))?);
+                    let id = Fields::full(&body).and_then(|mut f| f.id(f.version >= 1));
+                    meta.primary = parsed(id, cut, child.start, "malformed pitm box")?;
                 }
                 b"iinf" if meta.iinf.is_none() => {
                     let iinf = parse_iinf(&body, child.clone(), &mut nested);
-                    meta.iinf = Some(iinf.ok_or(bad("malformed iinf box"))?);
+                    meta.iinf = parsed(iinf, cut, child.start, "malformed iinf box")?;
                 }
                 b"iloc" if meta.iloc.is_none() => {
                     let iloc = parse_iloc(&body, child.clone());
-                    meta.iloc = Some(iloc.ok_or(bad("malformed iloc box"))?);
+                    meta.iloc = parsed(iloc, cut, child.start, "malformed iloc box")?;
                 }
                 b"iref" if meta.iref.is_none() => {
                     let iref = parse_iref(&body, child.clone(), &mut nested);
-                    meta.iref = Some(iref.ok_or(bad("malformed iref box"))?);
+                    meta.iref = parsed(iref, cut, child.start, "malformed iref box")?;
                 }
                 b"iprp" if meta.iprp.is_none() => {
                     let iprp = parse_iprp(&body, child.clone(), &mut nested);
-                    meta.iprp = Some(iprp.ok_or(bad("malformed iprp box"))?);
+                    meta.iprp = parsed(iprp, cut, child.start, "malformed iprp box")?;
                 }
                 _ => {}
             }
@@ -328,6 +331,16 @@ impl Meta {
                 .saturating_add(e.offset);
             (at.saturating_add(e.length) > source.end).then_some(at.min(source.end))
         })
+    }
+}
+
+/// A child of `meta`, `parsed` or not: left out if the walk `cut` it (the
+/// file ends inside it), else malformed, at `at`.
+fn parsed<T>(parsed: Option<T>, cut: bool, at: u64, reason: &'static str) -> Result<Option<T>> {
+    match parsed {
+        Some(parsed) => Ok(Some(parsed)),
+        None if cut => Ok(None),
+        None => Err(Error::malformed(at, reason)),
     }
 }
 

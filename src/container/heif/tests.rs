@@ -215,6 +215,42 @@ mod read {
     }
 
     #[test]
+    fn a_file_cut_in_its_last_meta_box_keeps_its_exif() {
+        // The Exif data is in `idat`, before `iprp`; the file ends one byte
+        // into `iprp`'s last `ipma` entry. What came before reads, and the
+        // cut is reported.
+        let mut file = heif(vec![Item::exif(2, ORIENTED_TIFF).in_idat()]);
+        file.properties = vec![bx(b"colr", b"nclx\0\x01\0\x01\0\x01\0")];
+        file.associations = vec![(1, vec![1]), (2, vec![1])];
+        let data = file.build();
+        let meta_end = meta_of(&data).b.end as usize;
+        let cut = &data[..meta_end - 1];
+        let check = |(exif, diagnostics): (crate::Exif, Diagnostics)| {
+            assert_eq!(
+                exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                Some(6)
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.kind == DiagnosticKind::TruncatedContainer)
+            );
+        };
+        check(crate::ExifReader::new().read(cut).unwrap());
+        #[cfg(feature = "std")]
+        check(
+            crate::ExifReader::new()
+                .read_from(std::io::Cursor::new(cut))
+                .unwrap(),
+        );
+        // The writer still refuses a cut `meta`.
+        assert!(matches!(
+            splice(cut, Some(EMPTY_TIFF)),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
     fn a_split_item_with_a_bad_offset_reads_as_no_exif() {
         let mut payload = 100u32.to_be_bytes().to_vec();
         payload.extend_from_slice(ORIENTED_TIFF);
@@ -786,6 +822,72 @@ mod write {
             Some(EMPTY_TIFF)
         );
         assert_eq!(item_data(&out, 2), [&[0u8; 4][..], EMPTY_TIFF].concat());
+    }
+
+    #[test]
+    fn an_exif_item_without_a_location_gets_one() {
+        // `iinf` lists the Exif item, `iloc` does not: the new payload must
+        // be found, not only appended.
+        let data = heif(vec![Item::exif(2, ORIENTED_TIFF)]).build();
+        let meta = meta_of(&data);
+        let iloc = meta.iloc.as_ref().unwrap();
+        let mut without = data.clone();
+        // The item count, after the version, flags and field sizes, made 1:
+        // item 1's entry is all there is.
+        assert!(iloc.version < 2);
+        let at = iloc.b.data.start as usize + 6;
+        assert_eq!(without[at..at + 2], [0, 2]);
+        without[at..at + 2].copy_from_slice(&[0, 1]);
+        assert!(meta_of(&without).location(2).is_none());
+        let out = splice(&without, Some(EMPTY_TIFF)).unwrap();
+        assert_eq!(
+            crate::container::exif(&out).unwrap().as_deref(),
+            Some(EMPTY_TIFF)
+        );
+    }
+
+    #[test]
+    fn redaction_zeroes_what_the_offset_skips() {
+        // A payload whose offset skips JPEG's Exif header: the diff keeps
+        // it, but redacting zeroes it, keeping the offset.
+        let mut payload = 6u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"Exif\0\0");
+        payload.extend_from_slice(ORIENTED_TIFF);
+        let data = heif(vec![Item::new(2, b"Exif", &payload)]).build();
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        for (preserve, skipped) in [(true, b"Exif\0\0"), (false, &[0u8; 6])] {
+            let out = crate::ExifWriter::new()
+                .preserve_unreferenced(preserve)
+                .write(&exif, &data)
+                .unwrap();
+            let written = item_data(&out, 2);
+            assert_eq!(written[..4], 6u32.to_be_bytes(), "{preserve}");
+            assert_eq!(&written[4..10], skipped, "{preserve}");
+            let (back, _) = crate::ExifReader::new().read(&out).unwrap();
+            assert_eq!(
+                back.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                Some(6)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fragmented_file_is_not_changed() {
+        // A fragment's offsets are its own: none could be moved with the
+        // data, so neither writing nor removing goes ahead.
+        for item in [Vec::new(), vec![Item::exif(2, ORIENTED_TIFF)]] {
+            let mut data = heif(item).build();
+            data.extend(bx(b"moof", &bx(b"mfhd", &[0; 8])));
+            data.extend(bx(b"mdat", PIXELS));
+            assert!(matches!(
+                splice(&data, Some(EMPTY_TIFF)),
+                Err(Error::Unsupported { .. })
+            ));
+            assert!(matches!(
+                crate::container::remove_exif(&data),
+                Err(Error::Unsupported { .. })
+            ));
+        }
     }
 
     #[test]

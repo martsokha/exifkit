@@ -251,9 +251,12 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   gets a new item, linked to the primary image, its data in a new `mdat`
   at the end; removing Exif removes the item, its references and its data,
   so adding and then removing it gives back the original file, byte for
-  byte but for an `iref` box that held no references before: it goes with
-  the last one. Data another item or a track also uses is never freed or
-  overwritten: such a write is refused. Edited
+  byte but for two things a removal does not undo: an `iref` box that held
+  no references before goes with the last one, and an `iloc` widened for
+  the new item (an item id past 65535, say) stays wide. Data another item
+  or a track also uses is never freed or overwritten: such a write is
+  refused, as is a fragmented file (`moof`), whose offsets are outside
+  `moov`. Edited
   files keep their pixels (libheif), open in Apple's ImageIO with the new
   values, and get no new `exiftool -validate` warnings. (#15)
 

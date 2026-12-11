@@ -58,9 +58,11 @@ pub enum MakerNotePolicy {
 ///   built from its bitstream header), and the RIFF size changes.
 /// - HEIF: the new payload takes the Exif item's place, and every offset
 ///   past it moves with the data (the other items' `iloc` entries, a
-///   track's chunk offsets) and every box around it grows. A file without
-///   an Exif item gets one, linked to the primary image, its data in a new
-///   `mdat` box at the end. Other Exif items are removed.
+///   track's chunk offsets) and every box around it gets its new size. A
+///   file without an Exif item gets one, linked to the primary image, its
+///   data in a new `mdat` box at the end. Other Exif items are removed. A
+///   fragmented file (`moof`), whose offsets are outside `moov`, is
+///   refused.
 /// - JPEG XL: a bare codestream is wrapped in a container to carry the
 ///   `Exif` box, and with JPEG reconstruction data the `Exif` box keeps its
 ///   size, so the original JPEG can still be rebuilt.
@@ -92,7 +94,7 @@ pub struct ExifWriter<'a> {
     maker_note: MakerNotePolicy,
     pub(crate) source: Option<&'a [u8]>,
     pub(crate) limits: crate::Limits,
-    preserve_unreferenced: bool,
+    pub(crate) preserve_unreferenced: bool,
 }
 
 impl<'a> ExifWriter<'a> {

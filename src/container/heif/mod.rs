@@ -144,7 +144,16 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
     }
 
     fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
-        write::splice(self.input, tiff)
+        write::splice(self.input, tiff, true)
+    }
+
+    /// As the default, but for the bytes an old payload's TIFF header
+    /// offset skips, which are zeroed when writing does not keep what the
+    /// model does not reference.
+    fn write(&mut self, exif: &crate::Exif, options: &crate::ExifWriter<'_>) -> Result<Pieces> {
+        let located = self.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
+        let tiff = options.block_for(exif, self.input, &located)?;
+        write::splice(self.input, Some(tiff), options.preserve_unreferenced)
     }
 
     /// Where the XMP packet is: the `mime` item of content type

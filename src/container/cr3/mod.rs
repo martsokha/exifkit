@@ -197,20 +197,23 @@ pub(crate) fn join(
         diagnostics.extend(more);
         walked.push((other, range.start));
     }
-    // The joined model's version: its Exif IFD's (IFD0's block's if it has
-    // one, else the Exif block's, as joining keeps the first), else IFD0's.
-    let version = match exif.ifd(IfdKind::Exif) {
-        Some(_) => exif.exif_version(),
-        None => walked
-            .iter()
-            .find_map(|(other, _)| other.exif_version())
-            .or_else(|| exif.exif_version()),
-    };
-    let unicode = UnicodeForm::of_version(version);
+    // Joined first, then converted: the joined model's version says what
+    // form its `UNICODE` text takes, a GPS block having none of its own.
+    let mut adopted = Vec::new();
     for (other, at) in walked {
-        adopt(exif, other, unicode, || {
+        let from = other.byte_order();
+        let kinds = adopt(exif, other, || {
             diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(at));
         });
+        adopted.extend(kinds.into_iter().map(|kind| (kind, from)));
+    }
+    let unicode = UnicodeForm::of_version(exif.exif_version());
+    let to = exif.byte_order();
+    for (kind, from) in adopted {
+        let ifd = exif.ifd_mut(kind);
+        for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
+            entry.value.reorder(entry.tag, from, to, unicode);
+        }
     }
     for (part, range) in parts {
         // The IFD blocks are joined; a thumbnail not wanted is not read.
@@ -252,15 +255,16 @@ pub(crate) fn join(
 }
 
 /// Moves the IFDs of `other`, read from a block of its own, into `exif`,
-/// calling `duplicate` for each of a kind `exif` already has instead. Its
-/// SubIFDs are numbered after those `exif` has, the parent links and the
-/// MakerNote's IFD with them, so two blocks' `SubIFD 0`s stay apart. Its
-/// values whose bytes depend on the byte order (a UCS-2 `UserComment`,
-/// say) are converted to `exif`'s, as [`Exif::merge`] converts them, their
-/// `UNICODE` text in the file's form `unicode`: a GPS block has no Exif
-/// version of its own. Its MakerNote keeps its origin, unless `exif`
+/// and returns the kinds moved. One of a kind `exif` already has is left
+/// out, with every IFD under it (they are its own, not the one kept's),
+/// and `duplicate` called for it. Its SubIFDs are numbered after those
+/// `exif` has, the parent links and the MakerNote's IFD with them, so two
+/// blocks' `SubIFD 0`s stay apart. Values whose bytes depend on the byte
+/// order are left in `other`'s, for [`join`] to convert; a MakerNote in
+/// another byte order than `exif`'s, whose IFD cannot be, is left out, as
+/// a `CMT3` one is. A MakerNote kept keeps its origin, unless `exif`
 /// already tracks one.
-fn adopt(exif: &mut Exif, other: Exif, unicode: UnicodeForm, mut duplicate: impl FnMut()) {
+fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKind> {
     let first_free = exif
         .ifds
         .iter()
@@ -274,21 +278,57 @@ fn adopt(exif: &mut Exif, other: Exif, unicode: UnicodeForm, mut duplicate: impl
         IfdKind::SubIfd(n) => IfdKind::SubIfd(n.saturating_add(first_free)),
         kind => kind,
     };
-    let (from, to) = (other.byte_order(), exif.byte_order());
-    let origin = other.maker_note_origin.map(|origin| MakerNoteOrigin {
-        ifd: renumber(origin.ifd),
-        ..origin
-    });
+    let same_order = other.byte_order() == exif.byte_order();
+    let origin = other
+        .maker_note_origin
+        .filter(|_| same_order)
+        .map(|origin| MakerNoteOrigin {
+            ifd: renumber(origin.ifd),
+            ..origin
+        });
+    // Each IFD's parent, to find what is under one left out.
+    let parents: Vec<(IfdKind, Option<IfdKind>)> = other
+        .ifds
+        .iter()
+        .map(|ifd| (renumber(ifd.kind), ifd.parent.map(renumber)))
+        .collect();
+    let parent_of = |kind: IfdKind| {
+        parents
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .and_then(|(_, p)| *p)
+    };
+    let mut left_out: Vec<IfdKind> = Vec::new();
+    for ifd in &other.ifds {
+        let kind = renumber(ifd.kind);
+        if exif.ifd(kind).is_some() {
+            duplicate();
+            left_out.push(kind);
+        }
+    }
+    // Under one left out: an ancestor is (a chain no longer than the IFDs,
+    // so a loop ends).
+    let under_left_out = |kind: IfdKind| {
+        let mut at = parent_of(kind);
+        for _ in 0..parents.len() {
+            match at {
+                Some(parent) if left_out.contains(&parent) => return true,
+                Some(parent) => at = parent_of(parent),
+                None => return false,
+            }
+        }
+        false
+    };
     let mut adopted = Vec::new();
     for mut ifd in other.ifds {
         ifd.kind = renumber(ifd.kind);
         ifd.parent = ifd.parent.map(renumber);
-        if exif.ifd(ifd.kind).is_some() {
-            duplicate();
+        if left_out.contains(&ifd.kind) || under_left_out(ifd.kind) {
             continue;
         }
-        for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
-            entry.value.reorder(entry.tag, from, to, unicode);
+        if !same_order {
+            ifd.entries.retain(|e| e.tag != Tag::MAKER_NOTE);
+            ifd.duplicates.retain(|e| e.tag != Tag::MAKER_NOTE);
         }
         adopted.push(ifd.kind);
         let kind = ifd.kind;
@@ -299,6 +339,7 @@ fn adopt(exif: &mut Exif, other: Exif, unicode: UnicodeForm, mut duplicate: impl
     {
         exif.maker_note_origin = Some(origin);
     }
+    adopted
 }
 
 /// The MakerNote a `CMT3` block holds: its byte order, its bytes from its

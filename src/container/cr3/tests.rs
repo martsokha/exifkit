@@ -376,6 +376,76 @@ fn duplicates_and_byte_text_are_converted_too() {
 }
 
 #[test]
+fn the_joined_models_version_decides_the_text_form() {
+    // IFD0 declares 3.0 (misplaced there), but the Exif IFD a big-endian
+    // CMT2 brings declares a version that does not parse: it is the one
+    // the joined model takes, so its text is UTF-16, and swapped.
+    let cmt1 = tiff(
+        &[(0x0112, 3, 1, [6, 0, 0, 0]), (0x9000, 7, 4, *b"0300")],
+        &[],
+    );
+    let cmt2 = tiff_be(
+        &[(0x9000, 7, 4, *b"bad!"), (0x9286, 7, 10, [0, 0, 0, 38])],
+        b"UNICODE\0AB",
+    );
+    let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
+    let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+    assert_eq!(exif.exif_version(), None);
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &crate::value::Value::Undefined(b"UNICODE\0BA".to_vec())
+    );
+}
+
+#[test]
+fn a_maker_note_tag_in_the_other_byte_order_is_left_out() {
+    // A MakerNote in CMT2 cannot be converted to IFD0's byte order: it is
+    // left out, as one in CMT3 is. In the same order it stays.
+    let entry = (0x927C, 7, 4, [1, 2, 3, 4]);
+    for (cmt2, kept) in [(tiff_be(&[entry], &[]), false), (tiff(&[entry], &[]), true)] {
+        let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &cmt2)]);
+        let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+        let ifd = exif.ifd(IfdKind::Exif).unwrap();
+        assert_eq!(ifd.entry(Tag::MAKER_NOTE).is_some(), kept, "{kept}");
+    }
+}
+
+#[test]
+fn what_is_under_a_duplicate_ifd_is_left_out_with_it() {
+    // CMT1's IFD0 points at an Exif IFD; CMT2's Exif IFD, a duplicate, has
+    // an Interop IFD under it. That one is the duplicate's, not the kept
+    // Exif IFD's, so it goes with it.
+    let exif_ifd = [
+        &[1u8, 0][..],
+        &[0x27, 0x88, 3, 0, 1, 0, 0, 0, 100, 0, 0, 0],
+        &[0; 4],
+    ]
+    .concat();
+    let cmt1 = tiff(&[(0x8769, 4, 1, [26, 0, 0, 0])], &exif_ifd);
+    let interop = [
+        &[1u8, 0][..],
+        &[1, 0, 2, 0, 4, 0, 0, 0, b'R', b'9', b'8', 0],
+        &[0; 4],
+    ]
+    .concat();
+    let cmt2 = tiff(&[(0xA005, 4, 1, [26, 0, 0, 0])], &interop);
+    let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(exif.ifd(IfdKind::Interop).is_none());
+    assert!(
+        exif.ifd(IfdKind::Exif)
+            .unwrap()
+            .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
+            .is_some()
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::DuplicateIfd)
+    );
+}
+
+#[test]
 fn the_limits_hold_for_the_file_not_each_block() {
     // Two IFDs allowed: IFD0 and the Exif IFD, not the GPS IFD.
     let limits = crate::Limits::DEFAULT.max_ifds(2);

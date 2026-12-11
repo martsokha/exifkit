@@ -650,6 +650,22 @@ fn merge_converts_byte_text_across_byte_orders() {
         comment(&exif),
         (&Value::Byte(LEGACY_ZHONG.to_vec()), Some("中".into()))
     );
+    // From a 3.0 donor, the comment alone: its text becomes UTF-8, which
+    // raises the result to 3.0, as for UNDEFINED text.
+    let mut donor = with_comment(b"0300", b"");
+    donor.byte_order = crate::tiff::ByteOrder::BigEndian;
+    donor
+        .ifd_mut(IfdKind::Exif)
+        .insert(Entry::new(
+            Tag::USER_COMMENT,
+            Value::Byte(b"UNICODE\0\x00\xE9".to_vec()),
+        ))
+        .unwrap();
+    let mut exif = Exif::new();
+    exif.merge(&donor, |_, e| e.tag() == Tag::USER_COMMENT);
+    assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
+    let utf8 = Value::Byte("UNICODE\0é".as_bytes().to_vec());
+    assert_eq!(comment(&exif), (&utf8, Some("é".into())));
 }
 
 #[test]
