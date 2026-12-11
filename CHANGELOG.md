@@ -100,7 +100,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Display`, and so `Entry::display_value`, shows every string, separated
   by `, `, with control characters escaped (`\u{1b}`), since bytes after
   the first NUL are often junk. `Entry::display_value` shows `Copyright` as
-  its parts (`Jane Roe; editor: Ann Lee`). (#31)
+  its parts (`Jane Roe; editor: Ann Lee`). (#31) `EncodedText::strings`
+  does the same for `UserComment` and the GPS text tags, whose `text`
+  stops at the first NUL too: every string, `UNICODE` text split on
+  U+0000, trailing blanks trimmed; `None` for JIS. (#45)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude,
   and the measurements their ASCII references qualify: `speed` (`Speed`,

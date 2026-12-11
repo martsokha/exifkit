@@ -26,6 +26,49 @@ fn ascii_and_undefined() {
 }
 
 #[test]
+fn strings_go_past_the_first_nul() {
+    let strings = |bytes: &[u8], unicode| {
+        EncodedText::parse(bytes, ByteOrder::LittleEndian, unicode)
+            .unwrap()
+            .strings()
+    };
+    let utf16 = |text: &str| -> Vec<u8> {
+        b"UNICODE\0"
+            .iter()
+            .copied()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    };
+    for (bytes, expected) in [
+        (
+            &b"ASCII\0\0\0Jane Roe\0Ann Lee\0"[..],
+            &["Jane Roe", "Ann Lee"][..],
+        ),
+        // Blank padding, runs of NULs, and trailing blanks on each string.
+        (b"ASCII\0\0\0Jane  \0\0Ann\0     ", &["Jane", "Ann"]),
+        (b"ASCII\0\0\0        ", &[]),
+        (b"\0\0\0\0\0\0\0\0a\0b", &["a", "b"]),
+        (b"Comment\0hidden", &["Comment", "hidden"]),
+        (b"ASCII\0\0\0a\xFF\0b", &["a\u{FFFD}", "b"]),
+    ] {
+        assert_eq!(
+            strings(bytes, UnicodeForm::Utf16).unwrap(),
+            expected,
+            "{bytes:?}"
+        );
+    }
+    let two = utf16("Jane\0\0Ann \0");
+    assert_eq!(strings(&two, UnicodeForm::Utf16).unwrap(), ["Jane", "Ann"]);
+    // In a 3.0 model, text with a NUL inside is UTF-16, as `text` reads it.
+    assert_eq!(strings(&two, UnicodeForm::Utf8).unwrap(), ["Jane", "Ann"]);
+    assert_eq!(
+        strings(b"UNICODE\0Zo\xC3\xAB\0\0", UnicodeForm::Utf8).unwrap(),
+        ["Zoë"]
+    );
+    assert_eq!(strings(b"JIS\0\0\0\0\0ab", UnicodeForm::Utf16), None);
+}
+
+#[test]
 fn unicode_byte_order() {
     let le = b"UNICODE\0H\0i\0";
     let be = b"UNICODE\0\0H\0i";
