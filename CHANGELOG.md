@@ -209,7 +209,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - A TIFF file is rewritten only from metadata read from it: a model from
   another file, or without the file's image data references, is refused
   rather than copying the image from the wrong offsets.
-- JPEG checks the 64 KiB APP1 limit and keeps the MPF index valid. PNG
+- JPEG checks the 64 KiB APP1 limit, keeps the MPF index valid, and
+  removes every Exif segment but the one it writes: a later copy, which
+  readers do not take, would keep what the model no longer holds. (#33) PNG
   recomputes CRCs. WebP converts simple files to VP8X. A raw format keeps its
   magic number. A JPEG XL file with JPEG reconstruction data keeps its Exif
   size, so `djxl` can still rebuild the original JPEG.
@@ -223,6 +225,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   and gives none, as does a TIFF value cut short.
 - `container::blocks` lists every metadata block of a JPEG, PNG or TIFF file,
   and `container::retain_blocks` removes every block a predicate does not keep.
+  Only the Exif block a reader takes is `BlockKind::Exif`; another, such as a
+  second JPEG Exif segment, is `BlockKind::DuplicateExif`, so keeping Exif
+  keeps no stale copy. (#33)
   `BlockKind::is_rendering` keeps what the image needs to render: ICC, JFIF
   without its thumbnail, Adobe, and the PNG color, transparency and animation
   chunks. A JPEG's MPF segments go with the images they index, or are

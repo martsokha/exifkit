@@ -35,8 +35,16 @@ pub struct Block {
 #[non_exhaustive]
 pub enum BlockKind {
     /// Exif: a JPEG APP1 Exif segment, a PNG `eXIf` chunk or legacy
-    /// raw-profile text chunk, or a TIFF Exif or GPS IFD.
+    /// raw-profile text chunk, or a TIFF Exif or GPS IFD. Only the block a
+    /// reader takes is listed as Exif; the others are
+    /// [`DuplicateExif`](Self::DuplicateExif).
     Exif,
+    /// An Exif block a reader does not take, beside the one it does: a
+    /// second JPEG Exif segment (before or after the scan), or a PNG Exif
+    /// chunk or raw profile other than the one read. A reader reports it
+    /// as [`DiagnosticKind::DuplicateExif`](crate::diagnostic::DiagnosticKind::DuplicateExif),
+    /// and writing Exif removes it.
+    DuplicateExif,
     /// An XMP packet: a JPEG APP1 XMP segment, a PNG `iTXt`
     /// `XML:com.adobe.xmp` chunk or legacy raw profile, TIFF tag 0x02BC.
     Xmp,
@@ -90,22 +98,23 @@ impl BlockKind {
     pub(crate) const fn sort_key(self) -> (u8, u32) {
         match self {
             Self::Exif => (0, 0),
-            Self::Xmp => (1, 0),
-            Self::ExtendedXmp => (2, 0),
-            Self::Icc => (3, 0),
-            Self::Iptc => (4, 0),
-            Self::Photoshop => (5, 0),
-            Self::Mpf => (6, 0),
-            Self::Comment => (7, 0),
-            Self::Jfif => (8, 0),
-            Self::JfifThumbnail => (9, 0),
-            Self::Jfxx => (10, 0),
-            Self::Adobe => (11, 0),
-            Self::JpegApp(n) => (12, n as u32),
-            Self::Text => (13, 0),
-            Self::Time => (14, 0),
-            Self::PngChunk(fourcc) => (15, u32::from_be_bytes(fourcc)),
-            Self::Trailer => (16, 0),
+            Self::DuplicateExif => (1, 0),
+            Self::Xmp => (2, 0),
+            Self::ExtendedXmp => (3, 0),
+            Self::Icc => (4, 0),
+            Self::Iptc => (5, 0),
+            Self::Photoshop => (6, 0),
+            Self::Mpf => (7, 0),
+            Self::Comment => (8, 0),
+            Self::Jfif => (9, 0),
+            Self::JfifThumbnail => (10, 0),
+            Self::Jfxx => (11, 0),
+            Self::Adobe => (12, 0),
+            Self::JpegApp(n) => (13, n as u32),
+            Self::Text => (14, 0),
+            Self::Time => (15, 0),
+            Self::PngChunk(fourcc) => (16, u32::from_be_bytes(fourcc)),
+            Self::Trailer => (17, 0),
         }
     }
 }
@@ -182,8 +191,9 @@ pub fn blocks(data: &[u8]) -> Result<Vec<Block>> {
 ///
 /// Only what telling the blocks apart needs is read: segment and chunk
 /// headers and the first bytes of their payloads (in a JPEG, the scan data
-/// too, searched for markers), a TIFF file's IFDs, and with `png-legacy` a
-/// PNG `Raw profile type APP1` chunk, decoded to tell Exif from XMP.
+/// too, searched for markers), a TIFF file's IFDs, with `png-legacy` a
+/// PNG `Raw profile type APP1` chunk, decoded to tell Exif from XMP, and
+/// in a file with more than one Exif block, the one a reader takes.
 ///
 /// # Errors
 ///
@@ -196,7 +206,51 @@ pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Bl
 /// [`blocks`] over any [`Input`].
 fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
     let format = Format::of(input)?;
-    dispatch!(format, input, c => c.blocks())
+    dispatch!(format, input, c => listed(&mut c))
+}
+
+/// Every metadata block of `container`'s file, each Exif block but the one
+/// a reader takes marked [`BlockKind::DuplicateExif`]. Which one that is,
+/// the reader decides: the block it reads from (a PNG raw profile that
+/// turns out malformed gives way to another), or where its format finds
+/// Exif if reading fails. A block decoded is the one that starts where it
+/// was decoded from; one stored as is, the one that holds it, an Exif
+/// header past it included. A TIFF file's Exif is all of it, so its Exif
+/// and GPS IFDs stay Exif. Without Exif to read, none is a duplicate. Only a file with more than one Exif block is read
+/// for it: a lone one is the one read.
+#[cfg(feature = "container")]
+fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Vec<Block>> {
+    use super::TiffBlock;
+    use crate::diagnostic::Diagnostics;
+    use crate::read::ImageDataScan;
+
+    let mut blocks = container.blocks()?;
+    if blocks.iter().filter(|b| b.kind == BlockKind::Exif).count() < 2 {
+        return Ok(blocks);
+    }
+    let located = container.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
+    let limits = crate::Limits::DEFAULT;
+    let decoded = match located.read_block(container.input(), &limits, &mut Diagnostics::default())
+    {
+        Ok(None) => return Ok(blocks),
+        Ok(Some(TiffBlock::Decoded { at, .. })) => Some(at),
+        Ok(Some(TiffBlock::InFile(_))) | Err(_) => None,
+    };
+    // Where the format finds Exif, not what is left of it past an Exif
+    // header: that can be nothing.
+    let Some(exif) = located.exif else {
+        return Ok(blocks);
+    };
+    let taken = |block: &Range<u64>| match decoded {
+        Some(at) => block.start == at,
+        None => block.start < exif.end && exif.start < block.end,
+    };
+    for block in blocks.iter_mut().filter(|b| b.kind == BlockKind::Exif) {
+        if !taken(&block.range) {
+            block.kind = BlockKind::DuplicateExif;
+        }
+    }
+    Ok(blocks)
 }
 
 /// Removes every metadata block that `keep` rejects, and returns the rest.
@@ -223,6 +277,10 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Keeping [`BlockKind::Exif`] keeps the Exif a reader takes. A copy it
+/// does not take, such as a second JPEG Exif segment, is
+/// [`BlockKind::DuplicateExif`], and goes unless `keep` keeps that too.
 ///
 /// In a JPEG or PNG file the image's orientation is an Exif tag, so it
 /// goes with Exif: a photo taken in portrait can then show sideways. To
@@ -309,7 +367,7 @@ pub(super) fn strip<'a, I: Input + 'a>(
     container: &mut impl Container<'a, I>,
     keep: &mut dyn FnMut(&Block) -> bool,
 ) -> Result<(Pieces, Vec<Block>)> {
-    let listed = container.blocks()?;
+    let listed = listed(container)?;
     let mut gone = Vec::with_capacity(listed.len());
     // A JFIF thumbnail lies inside its JFIF segment and goes with it. That
     // is the only block that is part of another: two TIFF values that
