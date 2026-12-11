@@ -1,4 +1,5 @@
-//! Writing Exif into a HEIF file, as a minimal diff.
+//! Writing Exif into a HEIF file, and removing items from one, as a
+//! minimal diff.
 //!
 //! The new payload takes the old one's place in the file (or in `idat`),
 //! and every byte after it moves by the change in length. So every
@@ -8,13 +9,18 @@
 //! without an Exif item gets a new one, linked to the primary item by a
 //! `cdsc` reference, its payload in a new `mdat` at the end. Removing Exif
 //! removes the item and its data, so no reader finds it and no byte of it
-//! is left. The `meta` children that change (`iinf`, `iloc`, `iref`,
-//! `ipma`) are rebuilt whole; everything else is copied.
+//! is left; so does removing any other item (XMP, say). The `meta`
+//! children that change (`iinf`, `iloc`, `iref`, `ipma`) are rebuilt whole;
+//! everything else is copied.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::meta::{Extent, Iinf, Iloc, Ipma, Location, Meta, Reference};
+use crate::container::bmff::write::{
+    be16, be32, chunk_extents, full_box, len_of, relocate_chunk_offsets, resize, sample_tables,
+    version_flags,
+};
 use crate::container::bmff::{self, BmffBox, BmffInput, Boxes};
 use crate::container::pieces::Edits;
 use crate::container::{Input, InputExt, Pieces};
@@ -68,6 +74,61 @@ impl Target {
     }
 }
 
+/// A HEIF file's top-level boxes and its `meta` box, parsed: what every
+/// edit starts from.
+struct File {
+    len: u64,
+    top: Vec<BmffBox>,
+    meta: Meta,
+}
+
+impl File {
+    /// Reads the file behind `input`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] for a file whose boxes are cut or malformed, or
+    /// which has no `meta` box; [`Error::Unsupported`] for a minimized or
+    /// fragmented file.
+    fn read(input: &mut impl Input) -> Result<Self> {
+        let len = input.known_len()?;
+        let (top, broken) = Boxes::new(0..len).collect(input)?;
+        if let Some(at) = broken {
+            return Err(Error::malformed(at, "truncated HEIF box"));
+        }
+        if top.iter().any(|b| &b.kind == b"mini") {
+            return Err(Error::Unsupported {
+                what: "a minimized HEIF file (mini box)",
+            });
+        }
+        // A fragment says where its samples are itself (`tfhd`, `trun`), an
+        // offset possibly absolute: moving data would leave it pointing at
+        // other bytes.
+        if top.iter().any(|b| &b.kind == b"moof") {
+            return Err(Error::Unsupported {
+                what: "a fragmented HEIF file (moof box)",
+            });
+        }
+        let Some(meta_box) = top.iter().find(|b| &b.kind == b"meta") else {
+            return Err(Error::malformed(0, "HEIF file without a meta box"));
+        };
+        let (meta, broken) = Meta::read(input, meta_box.clone())?;
+        if let Some(at) = broken {
+            return Err(Error::malformed(at, "truncated box in HEIF meta box"));
+        }
+        Ok(Self { len, top, meta })
+    }
+}
+
+/// A new Exif payload: the TIFF block, the item it goes in (`None` for a
+/// new one), and whether the bytes the old payload's TIFF header offset
+/// skips are kept.
+struct NewExif {
+    rewritten: Option<u32>,
+    tiff: Vec<u8>,
+    keep_skipped: bool,
+}
+
 /// Plans the file behind `input` with its Exif item holding `tiff`, or
 /// with no Exif item when `tiff` is `None`. Other Exif items are removed.
 /// The bytes an old payload's TIFF header offset skips (an Exif header,
@@ -75,58 +136,66 @@ impl Target {
 ///
 /// # Errors
 ///
-/// [`Error::Malformed`] for a file whose boxes are cut or malformed, which
-/// has no `meta` box, item information, item locations or (to add an item)
-/// primary item, or whose Exif data overlaps its structure;
-/// [`Error::Unsupported`] for Exif data the file shares with another item,
-/// builds from other items or keeps in another file, or a last box that
-/// runs to the end of the file when one must follow it; and
-/// [`Error::TooLarge`] for an offset or box size that no longer fits its
-/// field.
+/// As [`remove_items`], and [`Error::Malformed`] for a file without a
+/// primary item to link a new Exif item to.
 pub(super) fn splice(
     input: &mut impl Input,
     tiff: Option<Vec<u8>>,
     keep_skipped: bool,
 ) -> Result<Pieces> {
-    let len = input.known_len()?;
-    let (top, broken) = Boxes::new(0..len).collect(input)?;
-    if let Some(at) = broken {
-        return Err(Error::malformed(at, "truncated HEIF box"));
-    }
-    if top.iter().any(|b| &b.kind == b"mini") {
-        return Err(Error::Unsupported {
-            what: "a minimized HEIF file (mini box)",
-        });
-    }
-    // A fragment says where its samples are itself (`tfhd`, `trun`), an
-    // offset possibly absolute: moving data would leave it pointing at
-    // other bytes.
-    if top.iter().any(|b| &b.kind == b"moof") {
-        return Err(Error::Unsupported {
-            what: "a fragmented HEIF file (moof box)",
-        });
-    }
-    let Some(meta_box) = top.iter().find(|b| &b.kind == b"meta") else {
-        return Err(Error::malformed(0, "HEIF file without a meta box"));
-    };
-    let (meta, broken) = Meta::read(input, meta_box.clone())?;
-    if let Some(at) = broken {
-        return Err(Error::malformed(at, "truncated box in HEIF meta box"));
-    }
-    let (chosen, others) = super::choose(&meta, |e| &e.kind == b"Exif");
+    let file = File::read(input)?;
+    let (chosen, others) = super::choose(&file.meta, |e| &e.kind == b"Exif");
     let mut removed: Vec<u32> = others.iter().map(|e| e.id).collect();
-    let rewritten = match tiff {
-        Some(_) => chosen.map(|e| e.id),
+    let exif = match tiff {
+        Some(tiff) => Some(NewExif {
+            rewritten: chosen.map(|e| e.id),
+            tiff,
+            keep_skipped,
+        }),
         None => {
             removed.extend(chosen.map(|e| e.id));
             None
         }
     };
-    if tiff.is_none() && removed.is_empty() {
+    edit(input, &file, removed, exif)
+}
+
+/// Plans the file behind `input` without the items `ids`: their `iinf`,
+/// `iloc`, `iref` and `ipma` entries and their data go, and everything
+/// after a change moves with it.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for a file whose boxes are cut or malformed, which
+/// has no `meta` box, item information or item locations, or whose item
+/// data overlaps its structure; [`Error::Unsupported`] for a minimized or
+/// fragmented file, item data the file shares with another item or a
+/// track, builds from other items or keeps in another file, or a last box
+/// that runs to the end of the file when one must follow it; and
+/// [`Error::TooLarge`] for an offset or box size that no longer fits its
+/// field.
+pub(super) fn remove_items(input: &mut impl Input, ids: Vec<u32>) -> Result<Pieces> {
+    let file = File::read(input)?;
+    edit(input, &file, ids, None)
+}
+
+/// Plans `file`, read from `input`, without the items `removed`, and with
+/// the new Exif payload `exif`, if any.
+fn edit(
+    input: &mut impl Input,
+    file: &File,
+    mut removed: Vec<u32>,
+    exif: Option<NewExif>,
+) -> Result<Pieces> {
+    let File { len, top, meta } = file;
+    let (len, meta) = (*len, meta);
+    if exif.is_none() && removed.is_empty() {
         return Ok(Edits::default().apply(len));
     }
+    let rewritten = exif.as_ref().and_then(|e| e.rewritten);
     // Sorted, for lookups among many items.
     removed.sort_unstable();
+    removed.dedup();
     let is_removed = |id: &u32| removed.binary_search(id).is_ok();
     let (Some(iinf), Some(iloc)) = (&meta.iinf, &meta.iloc) else {
         return Err(Error::malformed(
@@ -138,7 +207,7 @@ pub(super) fn splice(
     // The data of the removed items and of the item rewritten: item data
     // no other item shares.
     let data_of = |id: u32| match meta.location(id) {
-        Some(location) => owned_extents(&meta, location, len),
+        Some(location) => owned_extents(meta, location, len),
         None => Ok(Vec::new()),
     };
     let mut cut = Vec::new();
@@ -151,7 +220,7 @@ pub(super) fn splice(
     owners.sort_unstable();
     // Top-level boxes are in file order, so these are sorted.
     let mdats: Vec<&BmffBox> = top.iter().filter(|b| &b.kind == b"mdat").collect();
-    let tables = sample_tables(input, &top)?;
+    let tables = sample_tables(input, top)?;
     let freed = [&cut[..], &old[..]].concat();
     if !freed.is_empty() {
         let mut owned = chunk_extents(input, &tables)?;
@@ -167,7 +236,7 @@ pub(super) fn splice(
                 owned.extend(extents);
             }
         }
-        check_freed(&mdats, &meta, freed, &owned)?;
+        check_freed(&mdats, meta, freed, &owned)?;
     }
 
     // The new payload: in place of the old one's first extent, the others
@@ -175,14 +244,16 @@ pub(super) fn splice(
     let mut edits = Edits::default();
     // The length of a new `mdat` at the end, if one is appended.
     let mut appended = 0;
-    let target = match tiff {
+    let target = match exif {
         None => None,
-        Some(tiff) => {
+        Some(NewExif {
+            tiff, keep_skipped, ..
+        }) => {
             let payload = payload(input, old.first(), tiff, keep_skipped)?;
             let target = Target {
                 id: match rewritten {
                     Some(id) => id,
-                    None if meta.primary.is_some() => next_id(&meta)?,
+                    None if meta.primary.is_some() => next_id(meta)?,
                     None => {
                         return Err(Error::malformed(
                             meta.b.start,
@@ -204,7 +275,7 @@ pub(super) fn splice(
                 }
                 None => {
                     cut.extend(old.iter().cloned());
-                    check_appendable(input, &top)?;
+                    check_appendable(input, top)?;
                     let mut mdat = bmff::header(*b"mdat", target.len);
                     mdat.extend(payload);
                     appended = len_of(mdat.len());
@@ -360,44 +431,6 @@ pub(super) fn splice(
     Ok(edits.apply(len))
 }
 
-/// `n` as a `u64`.
-fn len_of(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-/// `n` as a big-endian u16, saturated.
-fn be16(n: impl TryInto<u16>) -> [u8; 2] {
-    n.try_into().unwrap_or(u16::MAX).to_be_bytes()
-}
-
-/// `n` as a big-endian u32, saturated.
-fn be32(n: impl TryInto<u32>) -> [u8; 4] {
-    n.try_into().unwrap_or(u32::MAX).to_be_bytes()
-}
-
-/// `n` as a 32-bit field.
-///
-/// # Errors
-///
-/// [`Error::TooLarge`] if it does not fit.
-fn u32_field(n: u64) -> Result<u32> {
-    u32::try_from(n)
-        .map_err(|_| Error::too_large(usize::try_from(n).unwrap_or(usize::MAX), u32::MAX as usize))
-}
-
-/// The version and flags that start a full box.
-fn version_flags(version: u8, flags: u32) -> [u8; 4] {
-    ((u32::from(version) << 24) | (flags & 0x00FF_FFFF)).to_be_bytes()
-}
-
-/// A full box of `kind` holding `payload`.
-fn full_box(kind: [u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = bmff::header(kind, len_of(payload.len()).saturating_add(4));
-    out.extend_from_slice(&version_flags(version, flags));
-    out.extend_from_slice(payload);
-    out
-}
-
 /// An item id, in 32 bits if `wide`, else 16.
 fn push_id(out: &mut Vec<u8>, id: u32, wide: bool) {
     if wide {
@@ -413,7 +446,7 @@ fn push_id(out: &mut Vec<u8>, id: u32, wide: bool) {
 fn owned_extents(meta: &Meta, location: &Location, len: u64) -> Result<Vec<Range<u64>>> {
     if location.extents.iter().any(|e| e.length == 0) {
         return Err(Error::Unsupported {
-            what: "a HEIF Exif item that runs to the end of its data",
+            what: "a HEIF item that runs to the end of its data",
         });
     }
     meta.extents(location, len)
@@ -450,13 +483,13 @@ fn check_freed(
         let in_data = in_mdat || meta.idat.iter().any(|idat| inside(&idat.data, range));
         if !in_data {
             return Err(Error::Unsupported {
-                what: "HEIF Exif data outside mdat and idat",
+                what: "HEIF item data outside mdat and idat",
             });
         }
         if range.start < end {
             return Err(Error::malformed(
                 range.start,
-                "HEIF Exif data overlapping other data",
+                "HEIF item data overlapping other data",
             ));
         }
         end = range.end;
@@ -469,7 +502,7 @@ fn check_freed(
     };
     if owned.iter().any(shared) {
         return Err(Error::Unsupported {
-            what: "HEIF Exif data shared with another item or a track",
+            what: "HEIF item data shared with another item or a track",
         });
     }
     Ok(())
@@ -774,277 +807,4 @@ impl IlocLayout {
         }
         full_box(*b"iloc", self.version, self.flags, &payload)
     }
-}
-
-/// One track's sample tables: where its chunks are (`stco` or `co64`; a
-/// track should have one, and every one is kept in step), how many samples
-/// each holds (`stsc`) and their sizes (`stsz` or `stz2`).
-struct SampleTables {
-    offsets: Vec<BmffBox>,
-    per_chunk: Option<BmffBox>,
-    sizes: Option<BmffBox>,
-}
-
-/// The sample tables of every track of the file's `moov` box, if it has
-/// one, that has chunk offsets.
-fn sample_tables(input: &mut impl Input, top: &[BmffBox]) -> Result<Vec<SampleTables>> {
-    let mut tables = Vec::new();
-    for moov in top.iter().filter(|b| &b.kind == b"moov") {
-        let mut traks = Boxes::new(moov.data.clone());
-        while let Some(trak) = traks.find(input, b"trak")? {
-            let mut stbl = Some(trak);
-            for kind in [b"mdia", b"minf", b"stbl"] {
-                stbl = match stbl {
-                    Some(b) => Boxes::new(b.data).find(input, kind)?,
-                    None => break,
-                };
-            }
-            let Some(stbl) = stbl else {
-                continue;
-            };
-            let (mut offsets, mut per_chunk, mut sizes) = (Vec::new(), None, None);
-            let mut children = Boxes::new(stbl.data);
-            while let Some(child) = children.next(input)? {
-                match &child.kind {
-                    b"stco" | b"co64" => offsets.push(child),
-                    b"stsc" => per_chunk = per_chunk.or(Some(child)),
-                    b"stsz" | b"stz2" => sizes = sizes.or(Some(child)),
-                    _ => {}
-                }
-            }
-            if !offsets.is_empty() {
-                tables.push(SampleTables {
-                    offsets,
-                    per_chunk,
-                    sizes,
-                });
-            }
-        }
-    }
-    Ok(tables)
-}
-
-/// The fields of the full box `b` past its version and flags, read within
-/// the metadata cap, and its entry count, the 32 bits after the `fixed`
-/// bytes they start with: its entries follow.
-fn read_table(input: &mut impl Input, b: &BmffBox, fixed: usize) -> Result<(Vec<u8>, usize)> {
-    crate::limits::check_metadata_len(b.len(), crate::Limits::DEFAULT.max_metadata)?;
-    let mut fields = input.read_range(b.data.clone())?;
-    fields.drain(..fields.len().min(4));
-    let count = field(&fields, fixed, 4)
-        .ok_or_else(|| Error::malformed(b.start, "malformed sample table"))?;
-    Ok((fields, usize::try_from(count).unwrap_or(usize::MAX)))
-}
-
-/// The big-endian number of `width` bytes at `at` in `fields`.
-fn field(fields: &[u8], at: usize, width: usize) -> Option<u64> {
-    let bytes = fields.get(at..at.checked_add(width)?)?;
-    Some(
-        bytes
-            .iter()
-            .fold(0u64, |value, &b| (value << 8) | u64::from(b)),
-    )
-}
-
-/// Where entry `index` of a table whose entries are `size` bytes and
-/// start at `first` is, `into` bytes into it.
-fn entry(first: usize, size: usize, index: usize, into: usize) -> usize {
-    index
-        .saturating_mul(size)
-        .saturating_add(first)
-        .saturating_add(into)
-}
-
-/// The file range of every chunk of every track in `tables`: from its
-/// offset, as long as the samples it holds.
-///
-/// # Errors
-///
-/// [`Error::Unsupported`] for a track without the tables that say how long
-/// its chunks are, so what of the file it owns is unknown, and
-/// [`Error::Malformed`] for tables that do not hold their entries.
-fn chunk_extents(input: &mut impl Input, tables: &[SampleTables]) -> Result<Vec<Range<u64>>> {
-    let mut extents = Vec::new();
-    for track in tables {
-        let (Some(per_chunk), Some(sizes)) = (&track.per_chunk, &track.sizes) else {
-            return Err(Error::Unsupported {
-                what: "a HEIF track whose sample sizes are not known",
-            });
-        };
-        let malformed = |b: &BmffBox| Error::malformed(b.start, "malformed sample table");
-        // Each table's entries follow its count.
-        let (runs, run_count) = read_table(input, per_chunk, 0)?;
-        // `stsz`: one size for every sample (then no entries), or 0 and a
-        // size each; `stz2`: 3 reserved bytes and the size's width in bits.
-        let (size_fields, samples) = read_table(input, sizes, 4)?;
-        let (constant, size_bits) = match &sizes.kind {
-            b"stsz" => (
-                field(&size_fields, 0, 4).ok_or_else(|| malformed(sizes))?,
-                32,
-            ),
-            _ => (
-                0,
-                field(&size_fields, 3, 1).ok_or_else(|| malformed(sizes))?,
-            ),
-        };
-        let size_of = |sample: usize| -> Option<u64> {
-            if sample >= samples {
-                return None;
-            }
-            if constant != 0 {
-                return Some(constant);
-            }
-            match size_bits {
-                4 => field(&size_fields, entry(8, 1, sample / 2, 0), 1).map(|byte| {
-                    if sample.is_multiple_of(2) {
-                        byte >> 4
-                    } else {
-                        byte & 0x0F
-                    }
-                }),
-                8 => field(&size_fields, entry(8, 1, sample, 0), 1),
-                16 => field(&size_fields, entry(8, 2, sample, 0), 2),
-                32 => field(&size_fields, entry(8, 4, sample, 0), 4),
-                _ => None,
-            }
-        };
-        // Every chunk offset table's offsets, as many as it says it holds.
-        let mut offset_tables = Vec::with_capacity(track.offsets.len());
-        for table in &track.offsets {
-            let (fields, chunks) = read_table(input, table, 0)?;
-            let width = if &table.kind == b"co64" { 8 } else { 4 };
-            let offsets = (0..chunks)
-                .map(|chunk| {
-                    field(&fields, entry(4, width, chunk, 0), width).ok_or_else(|| malformed(table))
-                })
-                .collect::<Result<Vec<u64>>>()?;
-            offset_tables.push(offsets);
-        }
-        // Each chunk's length, once for every table: the sizes of the
-        // samples its run puts in it.
-        let chunks = offset_tables.iter().map(Vec::len).max().unwrap_or(0);
-        let mut lengths = Vec::with_capacity(chunks);
-        let mut run = 0usize;
-        let mut sample = 0usize;
-        for chunk in 0..chunks {
-            // The run (first chunk, counting from 1, samples per chunk,
-            // description) this chunk is in: the last that starts at or
-            // before it.
-            let number = u64::try_from(chunk).unwrap_or(u64::MAX).saturating_add(1);
-            while run.saturating_add(1) < run_count
-                && field(&runs, entry(4, 12, run.saturating_add(1), 0), 4)
-                    .is_some_and(|first| first <= number)
-            {
-                run = run.saturating_add(1);
-            }
-            let starts =
-                field(&runs, entry(4, 12, run, 0), 4).ok_or_else(|| malformed(per_chunk))?;
-            let per = if starts <= number {
-                field(&runs, entry(4, 12, run, 4), 4).ok_or_else(|| malformed(per_chunk))?
-            } else {
-                0
-            };
-            let per = usize::try_from(per).unwrap_or(usize::MAX);
-            let len = if constant != 0 {
-                constant.saturating_mul(u64::try_from(per).unwrap_or(u64::MAX))
-            } else {
-                let mut len = 0u64;
-                for i in 0..per {
-                    let size = size_of(sample.saturating_add(i)).ok_or_else(|| malformed(sizes))?;
-                    len = len.saturating_add(size);
-                }
-                len
-            };
-            sample = sample.saturating_add(per);
-            lengths.push(len);
-        }
-        for offsets in offset_tables {
-            for (offset, len) in offsets.into_iter().zip(&lengths) {
-                extents.push(offset..offset.saturating_add(*len));
-            }
-        }
-    }
-    Ok(extents)
-}
-
-/// The chunk offset table `table` with every offset moved as `moved` moves
-/// the bytes, or `None` if none moves.
-///
-/// # Errors
-///
-/// [`Error::TooLarge`] for a 32-bit offset (`stco`) moved past 4 GiB, and
-/// [`Error::Malformed`] for a table that does not hold its entries.
-fn relocate_chunk_offsets(
-    input: &mut impl Input,
-    table: &BmffBox,
-    moved: impl Fn(u64) -> u64,
-) -> Result<Option<Vec<u8>>> {
-    crate::limits::check_metadata_len(table.len(), crate::Limits::DEFAULT.max_metadata)?;
-    let mut bytes = input.read_range(table.start..table.end)?;
-    let malformed = || Error::malformed(table.start, "malformed chunk offset table");
-    // The header, version and flags, and entry count.
-    let entries = usize::try_from(table.data.start.saturating_sub(table.start))
-        .unwrap_or(usize::MAX)
-        .saturating_add(8);
-    let count = bytes
-        .get(entries.saturating_sub(4)..entries)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_be_bytes)
-        .ok_or_else(malformed)?;
-    let width = if &table.kind == b"co64" { 8 } else { 4 };
-    let count = usize::try_from(count).unwrap_or(usize::MAX);
-    let fields = bytes.get_mut(entries..).unwrap_or_default();
-    if fields.len() / width < count {
-        return Err(malformed());
-    }
-    let mut changed = false;
-    for field in fields.chunks_exact_mut(width).take(count) {
-        let old = field
-            .iter()
-            .fold(0u64, |value, &b| (value << 8) | u64::from(b));
-        let new = moved(old);
-        if new != old {
-            changed = true;
-            if width == 8 {
-                field.copy_from_slice(&new.to_be_bytes());
-            } else {
-                field.copy_from_slice(&u32_field(new)?.to_be_bytes());
-            }
-        }
-    }
-    Ok(changed.then_some(bytes))
-}
-
-/// The size field of box `b` for a length of `size` bytes, as an edit (its
-/// range and bytes), or `None` if it does not change: its size is the
-/// same, or 0 (it runs to the end of the file, and keeps doing so).
-///
-/// # Errors
-///
-/// [`Error::TooLarge`] for a 32-bit size that no longer fits.
-fn resize(
-    input: &mut impl Input,
-    b: &BmffBox,
-    data_len: u64,
-) -> Result<Option<(Range<u64>, Vec<u8>)>> {
-    if data_len == b.len() {
-        return Ok(None);
-    }
-    let size = b
-        .data
-        .start
-        .saturating_sub(b.start)
-        .saturating_add(data_len);
-    Ok(match input.array::<4>(b.start)?.map(u32::from_be_bytes) {
-        Some(0) | None => None,
-        // A 64-bit size follows the type.
-        Some(1) => {
-            let at = b.start.saturating_add(8);
-            Some((at..at.saturating_add(8), size.to_be_bytes().to_vec()))
-        }
-        Some(_) => Some((
-            b.start..b.start.saturating_add(4),
-            u32_field(size)?.to_be_bytes().to_vec(),
-        )),
-    })
 }
