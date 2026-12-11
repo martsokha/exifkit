@@ -174,7 +174,10 @@ impl ExifReader {
     fn read_input(&self, input: &mut impl container::Input) -> Result<(Exif, Diagnostics)> {
         let (head, len) = container::head(input)?;
         let head = head.get(..len).unwrap_or_default();
-        if let Some((skip, non_standard)) = crate::tiff::exif_prefix(head) {
+        // A bare block starts with an Exif header, standard if it is JPEG's;
+        // a TIFF header alone is a TIFF file, read below.
+        if let Some(skip) = crate::tiff::tiff_start(head).filter(|&skip| skip > 0) {
+            let non_standard = !head.get(..skip).is_some_and(crate::tiff::is_exif_header);
             let mut block = container::Skip::new(input, u64::try_from(skip).unwrap_or(u64::MAX));
             self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
             let (exif, walked) = self.walk_input(&mut block)?;

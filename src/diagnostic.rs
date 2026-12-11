@@ -86,7 +86,8 @@ pub enum DiagnosticKind {
     /// `eXIf` chunk) is used; the others are ignored.
     DuplicateExif,
     /// The Exif block has a non-standard header (for example a PNG `eXIf`
-    /// chunk starting with JPEG's `Exif\0\0`). It was read anyway.
+    /// chunk starting with JPEG's `Exif\0\0`, or a JPEG APP1 segment with
+    /// none). It was read anyway.
     NonStandardExifHeader,
     /// The Exif block comes after the image data: a PNG `eXIf` chunk after
     /// `IDAT` (valid since PNG 3rd edition), or a JPEG Exif APP1 segment

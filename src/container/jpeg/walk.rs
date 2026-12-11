@@ -144,20 +144,22 @@ impl<I: Input> Jpeg<'_, I> {
 pub(super) struct ExifHeader {
     /// Where the TIFF block starts in the file.
     pub(super) tiff: u64,
-    /// Whether the header is one of the non-standard forms
-    /// [`ExifHeader::parse`] accepts.
+    /// Whether what comes before the TIFF block is anything but
+    /// [`EXIF_HEADER`](crate::tiff::EXIF_HEADER), the APP1 header the
+    /// standard gives: another form some writers use (**quirk**), or
+    /// nothing.
     pub(super) non_standard: bool,
 }
 
 impl ExifHeader {
     /// Recognizes the header of the APP1 payload at `payload` from its
-    /// first 8 bytes, `head`, as [`exif_prefix`](crate::tiff::exif_prefix)
+    /// first 8 bytes, `head`, as [`tiff_start`](crate::tiff::tiff_start)
     /// does for every format.
     fn parse(payload: u64, head: [u8; 8]) -> Option<Self> {
-        let (header_len, non_standard) = crate::tiff::exif_prefix(&head)?;
+        let skip = crate::tiff::tiff_start(&head)?;
         Some(Self {
-            tiff: payload.saturating_add(u64::try_from(header_len).unwrap_or(u64::MAX)),
-            non_standard,
+            tiff: payload.saturating_add(u64::try_from(skip).unwrap_or(u64::MAX)),
+            non_standard: !head.get(..skip).is_some_and(crate::tiff::is_exif_header),
         })
     }
 }

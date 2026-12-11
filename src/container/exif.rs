@@ -85,8 +85,8 @@ impl TiffBlock {
 
     /// The block stored as is in `range` of `input`, past an Exif header
     /// some writers keep before it (**quirk**, any form
-    /// [`exif_prefix`](crate::tiff::exif_prefix) accepts), reported at
-    /// the start of `range` if it is there.
+    /// [`tiff_start`](crate::tiff::tiff_start) accepts), reported at the
+    /// start of `range` if it is there, as these payloads have no header.
     fn in_file(
         input: &mut impl Input,
         range: Range<u64>,
@@ -95,10 +95,11 @@ impl TiffBlock {
         let mut head = [0u8; 8];
         let available = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(8);
         let head = head.get_mut(..available.min(8)).unwrap_or_default();
-        let Some((skip, _)) = input
+        let Some(skip) = input
             .read_at(range.start, head)?
-            .then(|| crate::tiff::exif_prefix(head))
+            .then(|| crate::tiff::tiff_start(head))
             .flatten()
+            .filter(|&skip| skip > 0)
         else {
             return Ok(Self::InFile(range));
         };
@@ -111,7 +112,7 @@ impl TiffBlock {
     /// [`TiffBlock::in_file`], reported with no offset.
     #[cfg(any(feature = "jxl", feature = "png"))]
     fn decoded(mut decoded: Vec<u8>, at: u64, diagnostics: &mut Diagnostics) -> Self {
-        if let Some((skip, _)) = crate::tiff::exif_prefix(&decoded) {
+        if let Some(skip) = crate::tiff::tiff_start(&decoded).filter(|&skip| skip > 0) {
             diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
             decoded.drain(..skip.min(decoded.len()));
         }

@@ -344,20 +344,32 @@ impl Header {
 /// other formats too.
 pub(crate) const EXIF_HEADER: &[u8; 6] = b"Exif\0\0";
 
-/// The Exif header at the start of `head`, if there is one: its length,
-/// and whether it is non-standard (**quirk**): `Exif\0` and any byte, or
-/// `Exif` followed directly by a TIFF header. Eight bytes are enough.
+/// Whether `lead`, what comes before a TIFF block, is [`EXIF_HEADER`]: the
+/// standard lead of a JPEG APP1 payload and of a bare Exif block.
 #[must_use]
-pub(crate) const fn exif_prefix(head: &[u8]) -> Option<(usize, bool)> {
+pub(crate) fn is_exif_header(lead: &[u8]) -> bool {
+    lead == EXIF_HEADER
+}
+
+/// Where the TIFF block starts in the Exif payload beginning with `head`:
+/// at 0 if it begins with a valid TIFF header, else past the Exif header
+/// some writers put before it: [`EXIF_HEADER`], `Exif\0` and any byte, or
+/// `Exif` followed directly by a TIFF header. Eight bytes are enough.
+///
+/// Which lead is standard depends on the container, so each caller
+/// decides: JPEG's APP1 and a bare Exif block have [`EXIF_HEADER`], the
+/// other formats nothing.
+#[must_use]
+pub(crate) fn tiff_start(head: &[u8]) -> Option<usize> {
     match head {
-        [b'E', b'x', b'i', b'f', 0, 0, ..] => Some((EXIF_HEADER.len(), false)),
+        [b'E', b'x', b'i', b'f', 0, 0, ..] => Some(EXIF_HEADER.len()),
         [b'E', b'x', b'i', b'f', b0, b1, m0, m1, ..]
             if Header::sniff([*b0, *b1, *m0, *m1]).is_some() =>
         {
-            Some((4, true))
+            Some(4)
         }
-        [b'E', b'x', b'i', b'f', 0, _, ..] => Some((EXIF_HEADER.len(), true)),
-        _ => None,
+        [b'E', b'x', b'i', b'f', 0, _, ..] => Some(EXIF_HEADER.len()),
+        _ => Header::parse(head).is_ok().then_some(0),
     }
 }
 
@@ -415,15 +427,21 @@ mod tests {
     }
 
     #[test]
-    fn exif_prefixes() {
-        assert_eq!(exif_prefix(b"Exif\0\0II*\0"), Some((6, false)));
-        assert_eq!(exif_prefix(b"Exif\0\0"), Some((6, false)));
-        assert_eq!(exif_prefix(b"Exif\0\x01II*\0"), Some((6, true)));
-        assert_eq!(exif_prefix(b"ExifMM\0*\0\0\0\x08"), Some((4, true)));
-        assert_eq!(exif_prefix(b"ExifIIRO"), Some((4, true)));
-        assert_eq!(exif_prefix(b"ExifXX*\0"), None);
-        assert_eq!(exif_prefix(b"Exif\0"), None);
-        assert_eq!(exif_prefix(b"II*\0\x08\0\0\0"), None);
+    fn tiff_starts() {
+        assert_eq!(tiff_start(b"Exif\0\0II*\0"), Some(6));
+        assert_eq!(tiff_start(b"Exif\0\0"), Some(6));
+        assert_eq!(tiff_start(b"Exif\0\x01II*\0"), Some(6));
+        assert_eq!(tiff_start(b"ExifMM\0*\0\0\0\x08"), Some(4));
+        assert_eq!(tiff_start(b"ExifIIRO"), Some(4));
+        assert_eq!(tiff_start(b"ExifXX*\0"), None);
+        assert_eq!(tiff_start(b"Exif\0"), None);
+        // A TIFF header with nothing before it, as `Header::parse` takes it.
+        assert_eq!(tiff_start(b"II*\0\x08\0\0\0"), Some(0));
+        assert_eq!(tiff_start(b"MM\0*\0\0\0\x08"), Some(0));
+        assert_eq!(tiff_start(b"IIU\0\x18\0\0\0"), Some(0));
+        assert_eq!(tiff_start(b"II*\0\x04\0\0\0"), None);
+        assert_eq!(tiff_start(b"II*\0"), None);
+        assert_eq!(tiff_start(b"II+\0\x08\0\0\0"), None);
     }
 
     #[test]

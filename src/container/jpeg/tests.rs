@@ -77,6 +77,19 @@ mod locate {
             d.listed(),
             [(DiagnosticKind::NonStandardExifHeader, Some(6))]
         );
+        // No Exif header at all: the TIFF block starts the payload (#35).
+        for tiff in [&b"II*\0\x08\0\0\0"[..], b"MM\0*\0\0\0\x08"] {
+            let (found, d) = find(&jpeg(&[segment(APP1, tiff)]));
+            assert_eq!(found.map(|r| r.start), Some(6));
+            assert_eq!(
+                d.listed(),
+                [(DiagnosticKind::NonStandardExifHeader, Some(6))]
+            );
+        }
+        // Not a TIFF header: IFD0 would overlap it.
+        let (found, d) = find(&jpeg(&[segment(APP1, b"II*\0\x04\0\0\0")]));
+        assert_eq!(found, None);
+        assert!(d.is_empty());
     }
 
     #[test]
@@ -700,7 +713,7 @@ mod blocks {
     use crate::container::{Block, BlockKind, blocks, retain_blocks};
     use crate::test_util::files::jpeg::segment;
 
-    const SCAN: &[u8] = &[0xFF, 0xDA, 0, 3, 1, 0x12, 0xFF, 0x00, 0x34];
+    pub(super) const SCAN: &[u8] = &[0xFF, 0xDA, 0, 3, 1, 0x12, 0xFF, 0x00, 0x34];
 
     /// Every kind of block, before the scan, between two scans, and
     /// after EOI.
@@ -1146,5 +1159,98 @@ mod blocks {
             let (_, diagnostics) = crate::ExifReader::new().read(&out).unwrap();
             assert!(diagnostics.is_empty());
         }
+    }
+}
+
+/// An APP1 segment holding a TIFF block with no Exif header before it (#35).
+mod bare_tiff {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::blocks::SCAN;
+    use crate::container::blocks::tests::*;
+    use crate::container::{BlockKind, blocks, remove_exif, retain_blocks};
+    use crate::diagnostic::DiagnosticKind;
+    use crate::tag::Tag;
+    use crate::test_util::files::jpeg::segment;
+    use crate::tiff::{ByteOrder, EXIF_HEADER};
+    use crate::{Exif, ExifReader, ExifWriter};
+
+    /// A TIFF block of IFD0 with Orientation 6, in `order`.
+    fn oriented(order: ByteOrder) -> Vec<u8> {
+        let mut exif = Exif::new();
+        exif.set(Tag::ORIENTATION, 6u16).unwrap();
+        ExifWriter::new().byte_order(order).encode(&exif).unwrap()
+    }
+
+    /// A JPEG whose APP1 segments hold `payloads`.
+    fn with_app1(payloads: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8];
+        for payload in payloads {
+            data.extend(segment(0xE1, payload));
+        }
+        data.extend_from_slice(SCAN);
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        data
+    }
+
+    #[test]
+    fn is_read_as_exif() {
+        for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+            let (exif, diagnostics) = ExifReader::new()
+                .read(&with_app1(&[oriented(order)]))
+                .unwrap();
+            assert_eq!(exif.get::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
+            assert_eq!(exif.byte_order(), order);
+            // At the payload, after the marker and length.
+            assert_eq!(
+                diagnostics.listed(),
+                [(DiagnosticKind::NonStandardExifHeader, Some(6))]
+            );
+        }
+    }
+
+    #[test]
+    fn is_listed_as_exif() {
+        let tiff = oriented(ByteOrder::LittleEndian);
+        let standard = [&EXIF_HEADER[..], &tiff].concat();
+        assert_eq!(
+            kinds(&blocks(&with_app1(core::slice::from_ref(&tiff))).unwrap()),
+            [BlockKind::Exif]
+        );
+        // After a standard segment, it is the one a reader does not take.
+        assert_eq!(
+            kinds(&blocks(&with_app1(&[standard, tiff])).unwrap()),
+            [BlockKind::Exif, BlockKind::DuplicateExif]
+        );
+    }
+
+    #[test]
+    fn writing_replaces_it_with_a_standard_segment() {
+        let data = with_app1(&[oriented(ByteOrder::LittleEndian)]);
+        let (mut exif, _) = ExifReader::new().read(&data).unwrap();
+        exif.set(Tag::ORIENTATION, 8u16).unwrap();
+        let out = ExifWriter::new().write(&exif, &data).unwrap();
+        let found = blocks(&out).unwrap();
+        assert_eq!(kinds(&found), [BlockKind::Exif]);
+        let payload = found[0].range.start + 4;
+        assert!(out[payload as usize..].starts_with(EXIF_HEADER));
+        let (back, diagnostics) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(back.get::<u16>(Tag::ORIENTATION).unwrap(), Some(8));
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn removing_and_stripping_take_it_out() {
+        let data = with_app1(&[oriented(ByteOrder::LittleEndian)]);
+        let out = remove_exif(&data).unwrap();
+        assert!(blocks(&out).unwrap().is_empty());
+        assert_eq!(out, with_app1(&[]));
+        // A strip keeps it if it keeps Exif, as it does a standard segment.
+        let (kept, removed) = retain_blocks(&data, with_exif).unwrap();
+        assert_eq!((kept, removed), (data.clone(), vec![]));
+        let (stripped, removed) = retain_blocks(&data, |b| b.kind.is_rendering()).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert_eq!(stripped, with_app1(&[]));
     }
 }
