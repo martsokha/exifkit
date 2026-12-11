@@ -491,17 +491,21 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
 
     /// The JPEG reconstruction data (`jbrd`) goes with the Exif or XMP box
     /// whose segment it records, or with either if its header cannot be
-    /// read: without that box it can no longer rebuild the JPEG.
+    /// read: without that box it can no longer rebuild the JPEG. Only the
+    /// first box of each kind counts, as libjxl rebuilds from that one;
+    /// removing a later copy keeps it.
     fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
         let jbrd = BlockKind::JxlBox(*b"jbrd");
         if !listed.iter().any(|b| b.kind == jbrd) {
             return Ok(());
         }
+        // Whether the first block of `kind` goes.
         let gone_of = |kind: BlockKind, gone: &[bool]| {
             listed
                 .iter()
                 .zip(gone)
-                .any(|(b, &gone)| gone && b.kind == kind)
+                .find(|(b, _)| b.kind == kind)
+                .is_some_and(|(_, &gone)| gone)
         };
         let (exif_gone, xmp_gone) = (
             gone_of(BlockKind::Exif, gone),

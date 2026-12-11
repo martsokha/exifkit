@@ -494,6 +494,26 @@ mod blocks {
         assert_eq!(removed(&unreadable, &[Exif]), Vec::<BlockKind>::new());
     }
 
+    #[test]
+    fn only_the_first_xmp_box_holds_the_reconstruction_data() {
+        use BlockKind::*;
+        // Two `xml ` boxes, and reconstruction data recording XMP: libjxl
+        // rebuilds the JPEG from the first.
+        let data = jxl(&[
+            bx(b"xml ", b"<a/>"),
+            bx(b"xml ", b"<b/>"),
+            bx(b"jbrd", &jbrd_header(&[3], 0)),
+            bx(b"jxlc", &[0xFF, 0x0A]),
+        ]);
+        let listed = blocks(&data).unwrap();
+        let (first, second) = (listed[0].range.clone(), listed[1].range.clone());
+        // The second going keeps it; the first going takes it.
+        let (_, gone) = retain_blocks(&data, |b| b.range != second).unwrap();
+        assert_eq!(kinds(&gone), [Xmp]);
+        let (_, gone) = retain_blocks(&data, |b| b.range != first).unwrap();
+        assert_eq!(kinds(&gone), [Xmp, JBRD]);
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn streams_as_in_memory() {

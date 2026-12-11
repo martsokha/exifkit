@@ -306,6 +306,7 @@ mod splice {
 }
 
 mod blocks {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::super::{FLAG_ALPHA, FLAG_EXIF, FLAG_ICC, FLAG_XMP};
@@ -412,6 +413,19 @@ mod blocks {
         let (out, removed) = retain_blocks(&data, |b| b.kind != Trailer).unwrap();
         assert_eq!(kinds(&removed), [Trailer]);
         assert_eq!(out, data[..data.len() - b"trailing".len()]);
+    }
+
+    #[test]
+    fn strips_many_chunks() {
+        // 20 000 empty unknown chunks after the image; each is looked up
+        // among the removed ones, which must not cost a scan of them all.
+        let image = chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]);
+        let mut chunks = vec![image.clone()];
+        chunks.extend((0..20_000).map(|_| chunk(b"ZZZZ", b"")));
+        let data = webp(&chunks);
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(removed.len(), 20_000);
+        assert_eq!(out, webp(&[image]));
     }
 
     #[test]

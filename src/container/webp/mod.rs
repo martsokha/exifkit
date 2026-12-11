@@ -393,7 +393,11 @@ impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
     fn remove_blocks(&mut self, _listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
         let (spans, rest) = self.spans(len)?;
-        let gone = |span: &Span| removed.iter().any(|b| b.range.start == span.start);
+        // Looked up by start, sorted, so stripping many chunks stays
+        // linearithmic.
+        let mut starts: Vec<u64> = removed.iter().map(|b| b.range.start).collect();
+        starts.sort_unstable();
+        let gone = |span: &Span| starts.binary_search(&span.start).is_ok();
         let mut edits = Edits::default();
         for span in spans.iter().filter(|s| gone(s)) {
             edits.remove(span.start..span.end);
