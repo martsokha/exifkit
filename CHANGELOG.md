@@ -64,6 +64,17 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   raw profile) have no offset, as those bytes have no place in the file; a
   strict read failing on one reports the start of the box or chunk it was
   decoded from.
+- Bytes of the Exif block that nothing references (not the header, an
+  IFD, a value, the MakerNote, strips, tiles or the thumbnail) are
+  reported as `UnreferencedData { len }`, one warning per run, at its
+  first non-zero byte: leftovers of an old value, stale IFDs, data hidden
+  between IFDs. Zeros and alignment-padding bytes are not reported, so
+  the output of `ExifWriter::preserve_unreferenced(false)` reports none,
+  and `Diagnostics::unreferenced` gives the total, to check a strip or
+  skip a rewrite with nothing to clear: `None` when a limit cut the read
+  short, as what it skipped is unknown. Telling zeros from data reads at
+  most `max_metadata` bytes, and what is left unread is reported: a TIFF
+  with a larger zero gap reports it even after a clean write. (#46)
 
 #### The model
 
@@ -100,7 +111,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Display`, and so `Entry::display_value`, shows every string, separated
   by `, `, with control characters escaped (`\u{1b}`), since bytes after
   the first NUL are often junk. `Entry::display_value` shows `Copyright` as
-  its parts (`Jane Roe; editor: Ann Lee`). (#31)
+  its parts (`Jane Roe; editor: Ann Lee`). (#31) `EncodedText::strings`
+  does the same for `UserComment` and the GPS text tags, whose `text`
+  stops at the first NUL too: every string, `UNICODE` text split on
+  U+0000, trailing blanks trimmed; `None` for JIS. (#45)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude,
   and the measurements their ASCII references qualify: `speed` (`Speed`,

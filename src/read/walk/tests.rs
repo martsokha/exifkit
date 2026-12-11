@@ -371,6 +371,9 @@ fn a_value_over_max_metadata_is_skipped_before_it_is_read() {
             (DiagnosticKind::UnsortedEntries, Some(72))
         ]
     );
+    // The skipped value's bytes are not reported as unreferenced: with a
+    // limit hit, how many there are is unknown.
+    assert_eq!(diagnostics.unreferenced(), None);
 }
 
 #[test]
@@ -785,10 +788,97 @@ fn a_value_ending_past_4_gib_records_its_range() {
     head.extend_from_slice(&[0xBC, 0x02, 1, 0, 8, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
     head.extend_from_slice(&[0, 0, 0, 0]);
     let stream = crate::test_util::streams::Sparse::new(head, b"<x:x/>!!".to_vec(), 1 << 32);
-    let (exif, _) = ExifReader::new().read_from(stream).unwrap();
+    let (exif, diagnostics) = ExifReader::new().read_from(stream).unwrap();
     let entry = exif.entry(Tag::XML_PACKET).unwrap();
     assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
     assert_eq!(entry.at, Some(0xFFFF_FFF8..1 << 32));
+    // The gap is read only up to the metadata cap; the rest cannot be
+    // shown to be zeros, so it is reported.
+    let max = Limits::DEFAULT.max_metadata as u64;
+    let gap = 26..0xFFFF_FFF8u64;
+    assert_eq!(
+        diagnostics.listed(),
+        [(
+            DiagnosticKind::UnreferencedData {
+                len: u32::try_from(gap.end - gap.start - max).unwrap()
+            },
+            Some(gap.start + max)
+        )]
+    );
+}
+
+#[test]
+fn alignment_padding_is_not_unreferenced_whatever_follows() {
+    // Make at 8..13, a junk padding byte at 13, then `gap`, then IFD0.
+    let block = |gap: &[u8]| {
+        let mut data = b"II*\0\0\0\0\0Canon!".to_vec();
+        data.extend_from_slice(gap);
+        let ifd0 = u32::try_from(data.len()).unwrap();
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&[0x0F, 0x01, 2, 0, 5, 0, 0, 0, 8, 0, 0, 0]);
+        data.extend_from_slice(&[0; 4]);
+        data[4..8].copy_from_slice(&ifd0.to_le_bytes());
+        read(&data).1.listed()
+    };
+    assert_eq!(block(b""), []);
+    assert_eq!(block(&[0; 4]), []);
+    // What follows the padding byte is reported, the byte itself not.
+    assert_eq!(
+        block(b"XY"),
+        [(DiagnosticKind::UnreferencedData { len: 2 }, Some(14))]
+    );
+}
+
+#[test]
+fn a_truncated_ifd_covers_its_partial_entry() {
+    // IFD0 declares two entries: Orientation, then 11 bytes of a second.
+    let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
+    data.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+    data.extend_from_slice(&[0x0F, 0x01, 2, 0, 9, 0, 0, 0, 0x40, 0, 0]);
+    let (exif, diagnostics) = read(&data);
+    assert!(exif.entry(Tag::ORIENTATION).is_some());
+    assert_eq!(kinds(&diagnostics), [DiagnosticKind::Truncated]);
+}
+
+#[test]
+fn unreferenced_data_is_reported() {
+    // Hidden bytes, a zero run, the Make value with a junk padding byte,
+    // IFD0, then junk after it.
+    let mut t = Tiff::new();
+    let secret = t.blob(b"\0\0Jane Roe\0\0");
+    t.blob(&[0; 6]);
+    let make = t.blob(b"Canon");
+    // `blob` padded the odd-length value with a zero; make it junk.
+    t.0[(make + 5) as usize] = b'!';
+    let ifd0 = t.ifd(&[(0x010F, ASCII, 5, make)], 0);
+    let junk = t.blob(b"!!");
+    let data = t.root(ifd0);
+    let (exif, diagnostics) = read(&data);
+    // The secret, cut to its non-zero bytes, and the junk; not the zeros,
+    // nor the padding byte after the odd-length value.
+    assert_eq!(
+        diagnostics.listed(),
+        [
+            (
+                DiagnosticKind::UnreferencedData { len: 8 },
+                Some(u64::from(secret) + 2)
+            ),
+            (
+                DiagnosticKind::UnreferencedData { len: 2 },
+                Some(u64::from(junk))
+            ),
+        ]
+    );
+    assert_eq!(diagnostics.unreferenced(), Some(10));
+    assert_eq!(diagnostics.first_error(), None);
+    assert_eq!(
+        diagnostics.iter().next().unwrap().to_string(),
+        "data no tag references (8 bytes), at offset 10"
+    );
+    // Writing without unreferenced bytes clears them.
+    let clean = ExifWriter::new().preserve_unreferenced(false);
+    let (_, after) = read(&clean.source(&data).encode(&exif).unwrap());
+    assert!(after.is_empty(), "{after:?}");
 }
 
 #[test]

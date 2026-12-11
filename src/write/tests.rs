@@ -499,9 +499,20 @@ fn the_data_of_a_removed_reference_is_freed_however_it_was_removed() {
         remove(&mut exif);
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(!contains(&out, THUMB), "{i}: the thumbnail survived");
-        // Bytes nothing referenced stay, by default.
+        // Bytes nothing referenced stay, by default, and reading reports
+        // them.
         assert!(contains(&out, ORPHAN), "{i}: unreferenced bytes went");
-        assert_eq!(read(&out), exif);
+        let (read, diagnostics) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(read, exif);
+        assert_eq!(
+            diagnostics.unreferenced(),
+            Some(ORPHAN.len() as u64),
+            "{i}: {diagnostics:?}"
+        );
+        assert!(diagnostics.iter().all(|d| matches!(
+            d.kind,
+            crate::diagnostic::DiagnosticKind::UnreferencedData { .. }
+        )));
     }
 }
 
@@ -683,8 +694,14 @@ fn unreferenced_bytes_can_be_left_out() {
     assert!(!contains(&out, ORPHAN), "unreferenced bytes survived");
     // What the model references stays, and reads back the same.
     assert!(contains(&out, THUMB));
-    let (back, _) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
+    let (back, diagnostics) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
     assert_eq!(back, exif);
+    // Nothing unreferenced is left to report, in the output; the source
+    // reports the orphan, but for its first byte: it follows the
+    // odd-length thumbnail, where alignment padding goes.
+    assert_eq!(diagnostics.unreferenced(), Some(0), "{diagnostics:?}");
+    let (_, diagnostics) = ExifReader::new().read(&source).unwrap();
+    assert_eq!(diagnostics.unreferenced(), Some(ORPHAN.len() as u64 - 1));
 }
 
 /// Writing into image files: TIFF, and JPEG and PNG streams.

@@ -10,7 +10,7 @@ use core::ops::Range;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::ranges::merge_ranges;
+use crate::ranges::{merge_ranges, subtract};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
 use crate::tiff::{Header, RawEntry, RawIfd, View, table_len};
@@ -93,6 +93,9 @@ struct LayoutTracker {
     /// The block's length, as a TIFF offset (saturated at `u32::MAX`).
     len: u32,
     free: Vec<Range<u32>>,
+    /// The MakerNote data read, which the model references but the writer
+    /// does not rewrite from it, so it is not in `free`.
+    maker_notes: Vec<Range<u32>>,
     /// Each IFD's first out-of-line MakerNote: `(offset, length)`.
     maker_note_candidates: BTreeMap<IfdKind, (u32, u32)>,
     offset_schema: Option<i32>,
@@ -105,6 +108,7 @@ impl LayoutTracker {
         Self {
             len: u32::try_from(len).unwrap_or(u32::MAX),
             free: Vec::new(),
+            maker_notes: Vec::new(),
             maker_note_candidates: BTreeMap::new(),
             offset_schema: None,
             thumbnail_at: None,
@@ -114,11 +118,24 @@ impl LayoutTracker {
     /// Records a source range the model fully accounts for. Its ends are
     /// saturated at `u32::MAX`, as TIFF offsets.
     fn account(&mut self, span: Range<u64>) {
-        let clamp = |at: u64| u32::try_from(at).unwrap_or(u32::MAX);
-        let (start, end) = (clamp(span.start), clamp(span.end));
-        if start < end && end <= self.len {
-            self.free.push(start..end);
+        if let Some(range) = self.clamp(span) {
+            self.free.push(range);
         }
+    }
+
+    /// Records the source range of MakerNote data.
+    fn account_maker_note(&mut self, span: Range<u64>) {
+        if let Some(range) = self.clamp(span) {
+            self.maker_notes.push(range);
+        }
+    }
+
+    /// The part of `span` within the block, as TIFF offsets, if any: an
+    /// IFD cut short by the end of the block still covers what it has.
+    fn clamp(&self, span: Range<u64>) -> Option<Range<u32>> {
+        let clamp = |at: u64| u32::try_from(at).unwrap_or(u32::MAX).min(self.len);
+        let (start, end) = (clamp(span.start), clamp(span.end));
+        (start < end).then_some(start..end)
     }
 
     /// Renames the IFDs the MakerNote candidates sit in, after SubIFDs are
@@ -225,19 +242,41 @@ impl<'a, 'o> Walker<'a, 'o> {
             IfdKind::Primary,
         );
         let len = self.layout.len;
-        let layout = self.layout.into_source_layout(&self.ifds);
+        let maker_notes = merge_ranges(core::mem::take(&mut self.layout.maker_notes));
+        let mut layout = self.layout.into_source_layout(&self.ifds);
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
-            layout: Some(layout),
+            layout: None,
         };
+        // Without the references, or with data a limit left unread, what is
+        // unreferenced is unknown.
+        let limited = self
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.kind, DiagnosticKind::LimitExceeded(_)));
         if track {
             let referenced = exif.referenced(len);
-            if let Some(layout) = &mut exif.layout {
-                layout.referenced = Some(referenced);
+            // Telling zeros from data reads the gaps, as much as a block may
+            // hold, so a stream is not read whole.
+            let mut budget = self.options.limits.max_metadata;
+            let gaps = if limited {
+                Vec::new()
+            } else {
+                unreferenced(len, &layout.free, &referenced, &maker_notes)
+            };
+            for gap in gaps
+                .into_iter()
+                .filter_map(|gap| nonzero(self.reader, gap, &mut budget))
+            {
+                let len = gap.end - gap.start;
+                self.diagnostics
+                    .push(Diagnostic::new(DiagnosticKind::UnreferencedData { len }).at(gap.start));
             }
+            layout.referenced = Some(referenced);
         }
+        exif.layout = Some(layout);
         (exif, self.diagnostics)
     }
 
@@ -402,7 +441,9 @@ impl<'a, 'o> Walker<'a, 'o> {
             return None;
         };
         self.visited.insert(offset, kind);
-        let table = table_len(u64::from(raw.len()));
+        // The declared table, cut to the block: a truncated IFD covers its
+        // partial last entry too.
+        let table = table_len(u64::from(raw.declared_len()));
         self.layout
             .account(u64::from(offset)..u64::from(offset) + table);
         if raw.is_truncated() {
@@ -627,10 +668,13 @@ impl<'a, 'o> Walker<'a, 'o> {
             // source range may be reused. The MakerNote is the exception, and
             // the thumbnail is accounted for once it is read.
             if let Owner::Entry { tag, .. } = owner
-                && tag != Tag::MAKER_NOTE
                 && len > 4
             {
-                self.layout.account(span.clone());
+                if tag == Tag::MAKER_NOTE {
+                    self.layout.account_maker_note(span.clone());
+                } else {
+                    self.layout.account(span.clone());
+                }
             }
             if !self.charge(size, kind) {
                 return Err(Unread::Limit);
@@ -784,6 +828,74 @@ impl<'a, 'o> Walker<'a, 'o> {
         self.layout.account(span);
         true
     }
+}
+
+/// The ranges of a block of `len` bytes nothing read covers: not the
+/// header, nor what `free` (IFDs, values), `referenced` (strips, tiles, the
+/// thumbnail) or `maker_notes` holds, each sorted and merged. The byte
+/// after something that ends at an odd offset brings the next offset to a
+/// word boundary: it is alignment padding, which writers routinely leave,
+/// and is not counted, whatever follows it.
+fn unreferenced(
+    len: u32,
+    free: &[Range<u32>],
+    referenced: &[Range<u32>],
+    maker_notes: &[Range<u32>],
+) -> Vec<Range<u32>> {
+    let block = Header::LEN as u32..len;
+    let mut gaps = subtract(core::slice::from_ref(&block), free);
+    gaps = subtract(&gaps, referenced);
+    gaps = subtract(&gaps, maker_notes);
+    for gap in &mut gaps {
+        // A gap starts at an odd offset only after something that ended
+        // there: the header ends at 8.
+        if gap.start % 2 == 1 {
+            gap.start += 1;
+        }
+    }
+    gaps.retain(|gap| !gap.is_empty());
+    gaps
+}
+
+/// `gap` cut to its first and last non-zero bytes; `None` if it is all
+/// zeros, which hold nothing (the writer zeroes what it leaves out). At
+/// most `budget` bytes are read, and it is charged for them: what is left
+/// unread once it runs out, or cannot be read, is kept, as it cannot be
+/// shown to be zeros.
+fn nonzero(reader: View<'_>, gap: Range<u32>, budget: &mut usize) -> Option<Range<u32>> {
+    /// How many bytes are read at a time.
+    const CHUNK: u32 = 4096;
+    let mut chunk = |start: u32, end: u32| {
+        let len = usize::try_from(end - start).unwrap_or(usize::MAX);
+        *budget = budget.checked_sub(len)?;
+        reader.get(u64::from(start)..u64::from(end))
+    };
+    let mut first = None;
+    let mut at = gap.start;
+    while at < gap.end {
+        let end = at.saturating_add(CHUNK).min(gap.end);
+        let Some(bytes) = chunk(at, end) else {
+            return Some(at..gap.end);
+        };
+        if let Some(i) = bytes.iter().position(|&b| b != 0) {
+            first = Some(at + u32::try_from(i).unwrap_or(0));
+            break;
+        }
+        at = end;
+    }
+    let first = first?;
+    let mut end = gap.end;
+    while end > first {
+        let start = end.saturating_sub(CHUNK).max(first);
+        let Some(bytes) = chunk(start, end) else {
+            return Some(first..gap.end);
+        };
+        if let Some(i) = bytes.iter().rposition(|&b| b != 0) {
+            return Some(first..start + u32::try_from(i).unwrap_or(0) + 1);
+        }
+        end = start;
+    }
+    Some(first..first + 1)
 }
 
 /// The IFD1 thumbnail reference tags, held back until the IFD is done.
