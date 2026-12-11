@@ -75,10 +75,27 @@ impl Edits {
             .fold(0, |sum, (_, delta)| sum.saturating_add(delta))
     }
 
+    /// Puts the changes in the order they are made, by where they start
+    /// (two insertions at one place in the order they were added), and
+    /// drops a removal inside another, which adds nothing. [`Self::apply`]
+    /// and [`Self::relocation`] both work from it, so they agree.
+    fn normalize(&mut self) {
+        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut covered = 0u64;
+        self.0.retain(|(range, with)| {
+            let inside = with.len == 0 && range.start < covered && range.end <= covered;
+            if !inside {
+                covered = covered.max(range.end);
+            }
+            !inside
+        });
+    }
+
     /// Where the bytes of the original end up once the changes are made,
     /// indexed for many queries.
     #[cfg(feature = "heif")]
-    pub(crate) fn relocation(&self) -> Relocation {
+    pub(crate) fn relocation(&mut self) -> Relocation {
+        self.normalize();
         let change = |(range, with): &(Range<u64>, Pieces)| {
             i128::from(with.len) - i128::from(range.end.saturating_sub(range.start))
         };
@@ -116,13 +133,13 @@ impl Edits {
     /// insertion before a change that starts where it goes, and two
     /// insertions at one place in the order they were added.
     pub(crate) fn apply(mut self, len: u64) -> Pieces {
-        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        self.normalize();
         let mut out = Pieces::default();
         let mut copied_to = 0u64;
         for (range, with) in self.0 {
             debug_assert!(range.end <= len, "a change past the end");
             debug_assert!(
-                range.start >= copied_to || (with.len == 0 && range.end <= copied_to),
+                range.start >= copied_to,
                 "changes that overlap, but for a removal inside another"
             );
             out.copy(copied_to..range.start);
@@ -426,6 +443,26 @@ mod tests {
             let expected = ((end - start) as i64 + inside) as u64;
             assert_eq!(index.grown(&(start..end)), expected, "{start}..{end}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "heif")]
+    fn a_removal_inside_another_counts_once() {
+        // The same removal twice and one inside it, as `apply` makes them:
+        // once.
+        let mut list = Edits::default();
+        for range in [4..8, 4..8, 5..7] {
+            list.remove(range);
+        }
+        list.push(9..9, Pieces::from(b"xy".to_vec()));
+        let index = list.relocation();
+        assert_eq!(index.moved(8), 4);
+        assert_eq!(index.moved(9), 7);
+        // An insertion is not inside a range, removals are.
+        assert_eq!(index.grown(&(0..10)), 6);
+        let changes: [(Range<u64>, &[u8]); 4] =
+            [(4..8, b""), (4..8, b""), (5..7, b""), (9..9, b"xy")];
+        assert_eq!(edited(&changes), b"01238xy9");
     }
 
     #[test]

@@ -11,9 +11,10 @@ mod meta;
 mod write;
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use self::meta::{Infe, Meta};
-use super::bmff::{BmffInput, Boxes};
+use super::bmff::Boxes;
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::Pieces;
@@ -112,20 +113,34 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
             }
             Ok(Located::new(Format::Heif, None, Encoding::Raw))
         };
-        match extents.as_slice() {
-            [] => invalid(diagnostics),
-            [one] => match self.input.exif_tiff(one.clone())? {
-                Some(tiff) => Ok(Located::new(Format::Heif, Some(tiff), Encoding::Raw)),
-                None => invalid(diagnostics),
-            },
+        // The payload is a TIFF header offset, then the bytes it skips and
+        // the TIFF block: what is read, and limited, is the block.
+        let len_of = |r: &Range<u64>| r.end.saturating_sub(r.start);
+        let total = extents.iter().map(len_of).fold(0u64, u64::saturating_add);
+        let offset = super::extras::payload::join(self.input, &slice(&extents, 0..4), 4)?;
+        let Ok(offset) = <[u8; 4]>::try_from(offset) else {
+            return invalid(diagnostics);
+        };
+        let start = 4u64.saturating_add(u64::from(u32::from_be_bytes(offset)));
+        if start > total {
+            return invalid(diagnostics);
+        }
+        let tiff = slice(&extents, start..total);
+        Ok(match tiff.as_slice() {
+            // An empty block, where the payload ends.
+            [] => {
+                let end = extents.last().map_or(0, |e| e.end);
+                Located::new(Format::Heif, Some(end..end), Encoding::Raw)
+            }
+            [one] => Located::new(Format::Heif, Some(one.clone()), Encoding::Raw),
             [first, .., last] => {
                 let mut located =
                     Located::new(Format::Heif, Some(first.start..last.end), Encoding::Joined)
                         .held_by(item.b.start);
-                located.extents = extents;
-                Ok(located)
+                located.extents = tiff;
+                located
             }
-        }
+        })
     }
 
     fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
@@ -166,6 +181,10 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
         let Some(iprp) = &meta.iprp else {
             return Ok(None);
         };
+        let primary = meta
+            .primary
+            .map(|id| iprp.associations(id))
+            .unwrap_or_default();
         let mut first = None;
         for (index, property) in iprp.properties.iter().enumerate() {
             let is_profile = &property.kind == b"colr"
@@ -178,13 +197,30 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
                 continue;
             }
             let profile = property.data.start.saturating_add(4)..property.data.end;
-            if meta.primary.is_some_and(|id| iprp.has(id, index)) {
+            if primary.binary_search(&index).is_ok() {
                 return Ok(Some(Payload::plain(profile)));
             }
             first.get_or_insert(profile);
         }
         Ok(first.map(Payload::plain))
     }
+}
+
+/// The file ranges that hold bytes `range` of a payload stored in
+/// `extents`, joined in order.
+fn slice(extents: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for e in extents {
+        let len = e.end.saturating_sub(e.start);
+        let (from, to) = (range.start.max(at), range.end.min(at.saturating_add(len)));
+        if from < to {
+            let at_e = |n: u64| e.start.saturating_add(n.saturating_sub(at));
+            out.push(at_e(from)..at_e(to));
+        }
+        at = at.saturating_add(len);
+    }
+    out
 }
 
 /// The item to read among those `matches` accepts, and the others: the
@@ -196,9 +232,10 @@ fn choose(meta: &Meta, mut matches: impl FnMut(&Infe) -> bool) -> (Option<&Infe>
         .flat_map(|iinf| &iinf.entries)
         .filter(|e| matches(e))
         .collect();
+    let describing = meta.describing_primary();
     let chosen = found
         .iter()
-        .position(|e| meta.describes_primary(e.id))
+        .position(|e| describing.binary_search(&e.id).is_ok())
         .or((!found.is_empty()).then_some(0));
     let Some(chosen) = chosen else {
         return (None, Vec::new());

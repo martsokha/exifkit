@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::exif::{Exif, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
-use crate::tag::{Role, Tag, TagInfo};
+use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type, table_len};
 use crate::value::UnicodeForm;
 
@@ -503,9 +503,7 @@ fn written_value(
     }
     // Unknown types cannot be written: their size is unknown.
     let (ty, mut count, mut bytes) = entry.value().encode(cx.order)?;
-    if ty == Type::Undefined
-        && let Some(layout) = tag.info().and_then(TagInfo::layout)
-    {
+    if let Some(layout) = crate::tag::Layout::of(tag, Some(ty)) {
         let unicode = UnicodeForm::of_version(cx.exif.exif_version());
         layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
         // Text rewritten as UTF-8 may have changed length.

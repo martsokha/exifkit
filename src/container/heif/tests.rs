@@ -220,13 +220,31 @@ mod read {
         payload.extend_from_slice(ORIENTED_TIFF);
         let data = heif(vec![Item::new(2, b"Exif", &payload).split(2)]).build();
         assert_eq!(crate::container::exif(&data).unwrap(), None);
-        let mut diagnostics = Diagnostics::default();
-        let (located, _) = find(&data);
-        let block = located
-            .read_block(&mut Slice(&data), &crate::Limits::DEFAULT, &mut diagnostics)
-            .unwrap();
-        assert_eq!(block, None);
+        // Found when locating, as for an item in one piece.
+        let (located, diagnostics) = find(&data);
+        assert_eq!(located.exif, None);
         assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidExifOffset]);
+    }
+
+    #[test]
+    fn a_split_item_is_limited_by_its_tiff_block() {
+        // The block alone counts, as for an item in one piece: not the
+        // offset, nor the bytes it skips.
+        let mut payload = 6u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"Exif\0\0");
+        payload.extend_from_slice(ORIENTED_TIFF);
+        let limits = crate::Limits {
+            max_metadata: ORIENTED_TIFF.len(),
+            ..crate::Limits::DEFAULT
+        };
+        for pieces in [1, 2, 5] {
+            let data = heif(vec![Item::new(2, b"Exif", &payload).split(pieces)]).build();
+            let (exif, _) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
+            assert_eq!(
+                exif.get::<u16>(crate::tag::Tag::ORIENTATION).unwrap(),
+                Some(6)
+            );
+        }
     }
 
     #[test]
@@ -500,7 +518,7 @@ mod write {
         let meta = meta_of(&out);
         let item = meta.iinf.as_ref().unwrap().entries.last().unwrap();
         assert_eq!((item.id, &item.kind), (3, b"Exif"));
-        assert!(meta.describes_primary(3));
+        assert!(meta.describing_primary().contains(&3));
         // Its data is in a new `mdat` at the end; the rest moved past the
         // grown `meta`.
         let boxes = top(&out);
@@ -595,7 +613,7 @@ mod write {
         let meta = meta_of(&out);
         assert_eq!(meta.iloc.as_ref().unwrap().version, 2);
         assert_eq!(meta.iref.as_ref().unwrap().version, 1);
-        assert!(meta.describes_primary(0x1_0000));
+        assert!(meta.describing_primary().contains(&0x1_0000));
         assert_eq!(
             crate::container::exif(&out).unwrap().as_deref(),
             Some(ORIENTED_TIFF)
@@ -612,12 +630,12 @@ mod write {
             .windows(PIXELS.len())
             .position(|w| w == PIXELS)
             .unwrap() as u32;
-        let mut stco = 1u32.to_be_bytes().to_vec();
-        stco.extend_from_slice(&pixels.to_be_bytes());
-        let stbl = bx(b"stbl", &full(b"stco", 0, 0, &stco));
-        let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
         let mut with_moov = data.clone();
-        with_moov.extend(bx(b"moov", &trak));
+        with_moov.extend(moov(
+            &[(b"stco", &[pixels])],
+            1,
+            Sizes::All(PIXELS.len() as u32),
+        ));
         let out = written(&with_moov, Some(ORIENTED_TIFF));
         let moved = out.windows(PIXELS.len()).position(|w| w == PIXELS).unwrap() as u32;
         assert!(moved > pixels);
@@ -625,6 +643,149 @@ mod write {
         let at = contains_at(&out, b"stco") + 12;
         assert_eq!(&out[at..at + 4], &moved.to_be_bytes());
         assert_eq!(written(&out, None), with_moov);
+        // A track with two offset tables, as no track should have: both
+        // move.
+        let mut two = data.clone();
+        let tables: [(&[u8; 4], &[u32]); 2] = [(b"stco", &[pixels]), (b"co64", &[pixels])];
+        two.extend(moov(&tables, 1, Sizes::All(PIXELS.len() as u32)));
+        let out = written(&two, Some(ORIENTED_TIFF));
+        let moved = contains_at(&out, PIXELS) as u32;
+        let at = contains_at(&out, b"stco") + 12;
+        assert_eq!(&out[at..at + 4], &moved.to_be_bytes());
+        let at = contains_at(&out, b"co64") + 12;
+        assert_eq!(&out[at..at + 8], &u64::from(moved).to_be_bytes());
+    }
+
+    /// How a track's samples are sized.
+    enum Sizes<'a> {
+        /// One size for every sample (`stsz` without a table).
+        All(u32),
+        /// A size each (`stsz`).
+        Each(&'a [u32]),
+        /// A size each, in 8 bits (`stz2`).
+        Compact(&'a [u8]),
+        /// None: the track has no size table.
+        Missing,
+    }
+
+    /// A `moov` box with one track: chunks at `offsets` (in an `stco` or
+    /// `co64` table), `per_chunk` samples in each, sized as `sizes` says.
+    fn moov(offsets: &[(&[u8; 4], &[u32])], per_chunk: u32, sizes: Sizes<'_>) -> Vec<u8> {
+        let mut stbl = Vec::new();
+        for &(kind, at) in offsets {
+            let mut table = (at.len() as u32).to_be_bytes().to_vec();
+            for &offset in at {
+                match kind {
+                    b"co64" => table.extend_from_slice(&u64::from(offset).to_be_bytes()),
+                    _ => table.extend_from_slice(&offset.to_be_bytes()),
+                }
+            }
+            stbl.extend(full(kind, 0, 0, &table));
+        }
+        let mut stsc = 1u32.to_be_bytes().to_vec();
+        for value in [1, per_chunk, 1] {
+            stsc.extend_from_slice(&value.to_be_bytes());
+        }
+        stbl.extend(full(b"stsc", 0, 0, &stsc));
+        let samples = offsets[0].1.len() as u32 * per_chunk;
+        match sizes {
+            Sizes::All(size) => {
+                let fields = [size.to_be_bytes(), samples.to_be_bytes()].concat();
+                stbl.extend(full(b"stsz", 0, 0, &fields));
+            }
+            Sizes::Each(each) => {
+                let mut fields = [0u32.to_be_bytes(), (each.len() as u32).to_be_bytes()].concat();
+                for size in each {
+                    fields.extend_from_slice(&size.to_be_bytes());
+                }
+                stbl.extend(full(b"stsz", 0, 0, &fields));
+            }
+            Sizes::Compact(each) => {
+                let mut fields = vec![0, 0, 0, 8];
+                fields.extend_from_slice(&(each.len() as u32).to_be_bytes());
+                fields.extend_from_slice(each);
+                stbl.extend(full(b"stz2", 0, 0, &fields));
+            }
+            Sizes::Missing => {}
+        }
+        bx(
+            b"moov",
+            &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl)))),
+        )
+    }
+
+    #[test]
+    fn track_data_is_never_freed() {
+        let data = heif(vec![Item::exif(2, ORIENTED_TIFF)]).build();
+        let exif_at = meta_of(&data).location(2).unwrap().extents[0].offset as u32;
+        let pixels = contains_at(&data, PIXELS) as u32;
+        // The Exif item's payload: its offset, then the block.
+        let payload = 4 + ORIENTED_TIFF.len() as u32;
+        let refused = |moov: Vec<u8>| {
+            let mut with_moov = data.clone();
+            with_moov.extend(moov);
+            for tiff in [None, Some(EMPTY_TIFF)] {
+                let result = match tiff {
+                    Some(tiff) => splice(&with_moov, Some(tiff)),
+                    None => crate::container::remove_exif(&with_moov),
+                };
+                assert!(matches!(result, Err(Error::Unsupported { .. })), "{tiff:?}");
+            }
+        };
+        // A chunk the payload is all of, one in a second chunk's second
+        // sample, one at its last byte in a compact size table, and one in
+        // a 64-bit offset table.
+        refused(moov(&[(b"stco", &[exif_at])], 1, Sizes::All(payload)));
+        refused(moov(
+            &[(b"stco", &[pixels, exif_at - 2])],
+            2,
+            Sizes::Each(&[1, 1, 1, 3]),
+        ));
+        refused(moov(
+            &[(b"stco", &[exif_at + payload - 1])],
+            1,
+            Sizes::Compact(&[1]),
+        ));
+        refused(moov(&[(b"co64", &[exif_at + 1])], 1, Sizes::All(1)));
+        // One in a track's second offset table.
+        refused(moov(
+            &[(b"stco", &[pixels]), (b"stco", &[exif_at])],
+            1,
+            Sizes::All(1),
+        ));
+        // A track whose chunk lengths are not known.
+        refused(moov(&[(b"stco", &[pixels])], 1, Sizes::Missing));
+        // A chunk that ends where the payload starts is apart from it.
+        let mut apart = data.clone();
+        apart.extend(moov(&[(b"stco", &[exif_at - 1])], 1, Sizes::All(1)));
+        assert!(splice(&apart, Some(EMPTY_TIFF)).is_ok());
+        assert!(crate::container::remove_exif(&apart).is_ok());
+    }
+
+    #[test]
+    fn extents_cut_to_one_empty_mdat_are_removed_once() {
+        // Both extents of the Exif item point past the end of the file,
+        // where an empty `mdat` ends it: cut to it, they would remove it
+        // twice, and the new payload's offset would be 8 bytes short.
+        let mut data = heif(vec![Item::exif(2, ORIENTED_TIFF).split(2)]).build();
+        let meta = meta_of(&data);
+        let iloc = meta.iloc.as_ref().unwrap().b.clone();
+        // Past the end, once the empty `mdat` is appended.
+        let end = data.len() as u32 + 8;
+        for extent in &meta.location(2).unwrap().extents {
+            // The extent's offset and length fields, as stored.
+            let fields = [extent.offset as u32, extent.length as u32].map(u32::to_be_bytes);
+            let at =
+                contains_at(&data[iloc.start as usize..], &fields.concat()) + iloc.start as usize;
+            data[at..at + 4].copy_from_slice(&end.to_be_bytes());
+        }
+        data.extend(bx(b"mdat", b""));
+        let out = splice(&data, Some(EMPTY_TIFF)).unwrap();
+        assert_eq!(
+            crate::container::exif(&out).unwrap().as_deref(),
+            Some(EMPTY_TIFF)
+        );
+        assert_eq!(item_data(&out, 2), [&[0u8; 4][..], EMPTY_TIFF].concat());
     }
 
     #[test]

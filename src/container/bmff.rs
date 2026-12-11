@@ -200,13 +200,13 @@ pub(super) trait BmffInput: Input {
 #[cfg(any(feature = "jxl", feature = "heif"))]
 impl<I: Input + ?Sized> BmffInput for I {}
 
-/// The TIFF block of an `Exif` box or item payload held in memory (decoded
-/// or joined): a u32 offset, then the TIFF block.
+/// The TIFF block of a decompressed `Exif` box payload: a u32 offset, then
+/// the TIFF block.
 ///
 /// # Errors
 ///
 /// [`Error::Malformed`] if the offset points past the payload.
-#[cfg(any(feature = "jxl", feature = "heif"))]
+#[cfg(feature = "jxl")]
 pub(super) fn tiff_of_payload(mut out: Vec<u8>) -> Result<Vec<u8>> {
     let len = u64::try_from(out.len()).unwrap_or(u64::MAX);
     let tiff = super::Slice(&out)

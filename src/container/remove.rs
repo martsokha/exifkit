@@ -27,8 +27,10 @@ use crate::error::Result;
 /// # Errors
 ///
 /// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for TIFF (its metadata is
-/// the file's structure) and Canon CR3, or [`Error::Malformed`](crate::Error::Malformed) if the
-/// file is too broken to rewrite safely.
+/// the file's structure), Canon CR3, and a HEIF layout the writer cannot
+/// change safely (as [`ExifWriter::write`](crate::ExifWriter::write)
+/// lists), or [`Error::Malformed`](crate::Error::Malformed) if the file is
+/// too broken to rewrite safely.
 pub fn remove_exif(original: &[u8]) -> Result<alloc::vec::Vec<u8>> {
     rewrite(original, Op::RemoveExif).map(|(out, _)| out)
 }

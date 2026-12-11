@@ -135,9 +135,10 @@ pub(crate) enum Encoding {
         /// Byte offset of the text within the chunk data (after keyword and flags).
         text_offset: u32,
     },
-    /// A HEIF Exif item stored in several extents: [`Located::extents`],
-    /// joined in order, hold its payload (a u32 TIFF header offset, then
-    /// the block). [`Located::exif`] spans them.
+    /// A HEIF Exif item's TIFF block stored in several extents:
+    /// [`Located::extents`], joined in order, hold it (the item's TIFF
+    /// header offset and the bytes it skips left out). [`Located::exif`]
+    /// spans them.
     #[cfg(feature = "heif")]
     Joined,
 }
@@ -159,7 +160,7 @@ pub(crate) struct Located {
     /// `Raw profile type exif`, whose header alone was checked.
     #[cfg(feature = "png")]
     pub(crate) fallback: Option<alloc::boxed::Box<png::Fallback>>,
-    /// The extents of a payload stored in several ([`Encoding::Joined`]).
+    /// The extents of a TIFF block stored in several ([`Encoding::Joined`]).
     #[cfg(feature = "heif")]
     pub(crate) extents: alloc::vec::Vec<Range<u64>>,
     /// Where the rest of a Canon CR3 file's Exif data is: each part read on

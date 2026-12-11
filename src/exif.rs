@@ -531,14 +531,13 @@ impl Exif {
             let entries = ifd.entries.iter_mut().map(|entry| (entry, false));
             let duplicates = ifd.duplicates.iter_mut().map(|entry| (entry, true));
             for (entry, duplicate) in entries.chain(duplicates) {
-                if entry.tag.info().and_then(crate::tag::TagInfo::layout)
+                // BYTE text too, keeping its type (see `Layout::of`).
+                if crate::tag::Layout::of(entry.tag, entry.value.ty())
                     != Some(crate::tag::Layout::Text)
                     || !legacy(kind, entry.tag, duplicate)
                 {
                     continue;
                 }
-                // **quirk:** BYTE text, as some writers store it, is read
-                // as UNDEFINED is, and converted the same, keeping its type.
                 if let Value::Undefined(bytes) | Value::Byte(bytes) = &mut entry.value
                     && let Some(utf8) = crate::value::utf16_text_as_utf8(bytes, order)
                 {
@@ -681,11 +680,7 @@ impl Exif {
                 }
                 // A fresh entry: the donor's offsets mean nothing here.
                 let mut value = entry.value.clone();
-                if let Value::Undefined(bytes) = &mut value
-                    && let Some(layout) = entry.tag.info().and_then(crate::tag::TagInfo::layout)
-                {
-                    layout.reorder(bytes, other.byte_order, self.byte_order, donor_unicode);
-                }
+                value.reorder(entry.tag, other.byte_order, self.byte_order, donor_unicode);
                 let to = self.merge_target(kind, entry.tag);
                 // Read after the conversion: the donor's UTF-16 text left in
                 // a 3.0 model may have been rewritten as UTF-8.

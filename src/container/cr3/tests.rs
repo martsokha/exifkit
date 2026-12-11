@@ -231,6 +231,25 @@ fn a_cut_file_is_read_as_far_as_it_goes() {
     );
 }
 
+#[test]
+fn a_canon_box_running_past_moov_is_reported() {
+    // `moov` keeps its size; Canon's box inside it claims 10 bytes more.
+    let mut data = all();
+    let canon = data.windows(4).position(|w| w == b"uuid").unwrap() - 4;
+    let size = u32::from_be_bytes(data[canon..canon + 4].try_into().unwrap());
+    data[canon..canon + 4].copy_from_slice(&(size + 10).to_be_bytes());
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    let cut: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::TruncatedContainer)
+        .map(|d| d.offset)
+        .collect();
+    assert_eq!(cut, [Some(canon as u64)]);
+    // Its blocks, all inside `moov`, are read.
+    assert!(exif.ifd(IfdKind::Exif).is_some());
+    assert!(crate::ExifReader::new().strict(true).read(&data).is_err());
+}
+
 /// `tiff`, big-endian.
 fn tiff_be(entries: &[(u16, u16, u32, [u8; 4])], data: &[u8]) -> Vec<u8> {
     let mut out = b"MM\0*\0\0\0\x08".to_vec();
@@ -324,6 +343,36 @@ fn a_block_in_the_other_byte_order_is_converted() {
         comment.value(),
         &crate::value::Value::Undefined(b"UNICODE\0\x2d\x4e".to_vec())
     );
+}
+
+#[test]
+fn duplicates_and_byte_text_are_converted_too() {
+    // A big-endian CMT2 with the UserComment twice, out of line at 38,
+    // then once as BYTE text at 26, which the text getter reads too.
+    let ucs2 = b"UNICODE\0\x4e\x2d";
+    let entry = |ty| (0x9286, ty, 10, [0, 0, 0, 38]);
+    let twice = tiff_be(&[entry(7), entry(7)], ucs2);
+    let converted = b"UNICODE\0\x2d\x4e".to_vec();
+    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &twice)]);
+    let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+    let ifd = exif.ifd(IfdKind::Exif).unwrap();
+    let duplicate = ifd
+        .duplicates()
+        .iter()
+        .find(|e| e.tag() == Tag::USER_COMMENT);
+    assert_eq!(
+        duplicate.unwrap().value(),
+        &crate::value::Value::Undefined(converted.clone())
+    );
+    let byte = tiff_be(&[(0x9286, 1, 10, [0, 0, 0, 26])], ucs2);
+    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &byte)]);
+    let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
+    assert_eq!(
+        exif.entry(Tag::USER_COMMENT).unwrap().value(),
+        &crate::value::Value::Byte(converted)
+    );
+    let text = exif.user_comment().unwrap().unwrap().text();
+    assert_eq!(text.as_deref(), Some("中"));
 }
 
 #[test]

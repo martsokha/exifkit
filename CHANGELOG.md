@@ -216,8 +216,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   numbers inside UNDEFINED values too: `LearningOptOutIn`, `OECF`,
   `SpatialFrequencyResponse`, `CFAPattern`, `DeviceSettingDescription`,
   `SourceExposureTimesOfCompositeImage`, and UCS-2 `UserComment`,
-  `GPSProcessingMethod` and `GPSAreaInformation`. A value that does not
-  follow its tag's layout is kept as stored. (#16)
+  `GPSProcessingMethod` and `GPSAreaInformation`, that text stored as BYTE
+  too, as some writers do. A value that does not follow its tag's layout is
+  kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
 - A TIFF file is rewritten only from metadata read from it: a model from
@@ -235,7 +236,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   animated AVIF), and the size of every box around it. A file without Exif
   gets a new item, linked to the primary image, its data in a new `mdat`
   at the end; removing Exif removes the item, its references and its data,
-  so adding and then removing it gives back the original file. Edited
+  so adding and then removing it gives back the original file, byte for
+  byte but for an `iref` box that held no references before: it goes with
+  the last one. Data another item or a track also uses is never freed or
+  overwritten: such a write is refused. Edited
   files keep their pixels (libheif), open in Apple's ImageIO with the new
   values, and get no new `exiftool -validate` warnings. (#15)
 

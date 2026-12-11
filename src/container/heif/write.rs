@@ -134,7 +134,27 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     let old = rewritten.map(data_of).transpose()?.unwrap_or_default();
     let mut owners = removed.clone();
     owners.extend(rewritten);
-    check_freed(&top, &meta, &owners, [&cut[..], &old[..]].concat(), len)?;
+    owners.sort_unstable();
+    // Top-level boxes are in file order, so these are sorted.
+    let mdats: Vec<&BmffBox> = top.iter().filter(|b| &b.kind == b"mdat").collect();
+    let tables = sample_tables(input, &top)?;
+    let freed = [&cut[..], &old[..]].concat();
+    if !freed.is_empty() {
+        let mut owned = chunk_extents(input, &tables)?;
+        let others = meta
+            .iloc
+            .iter()
+            .flat_map(|iloc| &iloc.items)
+            .filter(|l| owners.binary_search(&l.id).is_err());
+        for location in others {
+            // Items in another file or built from other items own no bytes
+            // here.
+            if let Ok(extents) = meta.extents(location, len) {
+                owned.extend(extents);
+            }
+        }
+        check_freed(&mdats, &meta, freed, &owned)?;
+    }
 
     // The new payload: in place of the old one's first extent, the others
     // cut, or in a new `mdat` at the end.
@@ -182,9 +202,11 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     };
     // An `mdat` box the cut data fills goes whole, so none is left empty.
     for range in cut {
-        let whole = top
-            .iter()
-            .find(|b| &b.kind == b"mdat" && b.data == range)
+        let whole = mdats
+            .binary_search_by_key(&range.start, |b| b.data.start)
+            .ok()
+            .and_then(|i| mdats.get(i))
+            .filter(|b| b.data == range)
             .map_or(range, |b| b.start..b.end);
         edits.remove(whole);
     }
@@ -298,8 +320,8 @@ pub(super) fn splice(input: &mut impl Input, tiff: Option<Vec<u8>>) -> Result<Pi
     // is inside: neither changes a length.
     let index = edits.relocation();
     let mut patches = Vec::new();
-    for table in chunk_offset_tables(input, &top)? {
-        if let Some(bytes) = relocate_chunk_offsets(input, &table, |at| index.moved(at))? {
+    for table in tables.iter().flat_map(|t| &t.offsets) {
+        if let Some(bytes) = relocate_chunk_offsets(input, table, |at| index.moved(at))? {
             patches.push((table.start..table.end, bytes));
         }
     }
@@ -377,32 +399,35 @@ fn owned_extents(meta: &Meta, location: &Location, len: u64) -> Result<Vec<Range
     meta.extents(location, len)
 }
 
-/// Refuses to free data that is not the `owners`' alone: each range must be
-/// inside the data of a top-level `mdat` box or of `idat`, the boxes that
-/// only hold data (elsewhere, a nested box's header or size could be cut),
-/// apart from the others, and used by no other item.
+/// Refuses to free data that is not the writer's alone: each range must be
+/// inside the data of one of the `mdats` (the top-level `mdat` boxes, in
+/// order) or of `idat`, the boxes that only hold data (elsewhere, a nested
+/// box's header or size could be cut), apart from the others, and overlap
+/// none of the ranges `owned` by other items and by tracks.
 ///
 /// # Errors
 ///
 /// [`Error::Unsupported`] for a range outside `mdat` and `idat`, or one
-/// another item uses, and [`Error::Malformed`] for one that overlaps
+/// that other data shares, and [`Error::Malformed`] for one that overlaps
 /// another.
 fn check_freed(
-    top: &[BmffBox],
+    mdats: &[&BmffBox],
     meta: &Meta,
-    owners: &[u32],
     mut freed: Vec<Range<u64>>,
-    len: u64,
+    owned: &[Range<u64>],
 ) -> Result<()> {
     let inside = |outer: &Range<u64>, r: &Range<u64>| outer.start <= r.start && r.end <= outer.end;
     let overlap = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
     freed.sort_by_key(|r| (r.start, r.end));
     let mut end = 0;
     for range in &freed {
-        let in_data = meta.idat.iter().any(|idat| inside(&idat.data, range))
-            || top
-                .iter()
-                .any(|b| &b.kind == b"mdat" && inside(&b.data, range));
+        // The `mdat` it can be inside: the last that starts at or before it.
+        let in_mdat = mdats
+            .partition_point(|b| b.data.start <= range.start)
+            .checked_sub(1)
+            .and_then(|i| mdats.get(i))
+            .is_some_and(|b| inside(&b.data, range));
+        let in_data = in_mdat || meta.idat.iter().any(|idat| inside(&idat.data, range));
         if !in_data {
             return Err(Error::Unsupported {
                 what: "HEIF Exif data outside mdat and idat",
@@ -416,29 +441,16 @@ fn check_freed(
         }
         end = range.end;
     }
-    // `freed` is sorted and its ranges apart: the one a kept extent could
+    // `freed` is sorted and its ranges apart: the one an owned range could
     // overlap is the first that ends past its start.
     let shared = |e: &Range<u64>| {
         let first = freed.partition_point(|f| f.end <= e.start);
         freed.get(first).is_some_and(|f| overlap(e, f))
     };
-    let mut owners = owners.to_vec();
-    owners.sort_unstable();
-    let others = meta
-        .iloc
-        .iter()
-        .flat_map(|iloc| &iloc.items)
-        .filter(|l| owners.binary_search(&l.id).is_err());
-    for location in others {
-        // Items in another file or built from other items own no bytes here.
-        let Ok(extents) = meta.extents(location, len) else {
-            continue;
-        };
-        if extents.iter().any(shared) {
-            return Err(Error::Unsupported {
-                what: "HEIF Exif data shared with another item",
-            });
-        }
+    if owned.iter().any(shared) {
+        return Err(Error::Unsupported {
+            what: "HEIF Exif data shared with another item or a track",
+        });
     }
     Ok(())
 }
@@ -735,9 +747,18 @@ impl IlocLayout {
     }
 }
 
-/// The chunk offset tables (`stco`, `co64`) of every track of the file's
-/// `moov` box, if it has one.
-fn chunk_offset_tables(input: &mut impl Input, top: &[BmffBox]) -> Result<Vec<BmffBox>> {
+/// One track's sample tables: where its chunks are (`stco` or `co64`; a
+/// track should have one, and every one is kept in step), how many samples
+/// each holds (`stsc`) and their sizes (`stsz` or `stz2`).
+struct SampleTables {
+    offsets: Vec<BmffBox>,
+    per_chunk: Option<BmffBox>,
+    sizes: Option<BmffBox>,
+}
+
+/// The sample tables of every track of the file's `moov` box, if it has
+/// one, that has chunk offsets.
+fn sample_tables(input: &mut impl Input, top: &[BmffBox]) -> Result<Vec<SampleTables>> {
     let mut tables = Vec::new();
     for moov in top.iter().filter(|b| &b.kind == b"moov") {
         let mut traks = Boxes::new(moov.data.clone());
@@ -752,15 +773,156 @@ fn chunk_offset_tables(input: &mut impl Input, top: &[BmffBox]) -> Result<Vec<Bm
             let Some(stbl) = stbl else {
                 continue;
             };
+            let (mut offsets, mut per_chunk, mut sizes) = (Vec::new(), None, None);
             let mut children = Boxes::new(stbl.data);
             while let Some(child) = children.next(input)? {
-                if matches!(&child.kind, b"stco" | b"co64") {
-                    tables.push(child);
+                match &child.kind {
+                    b"stco" | b"co64" => offsets.push(child),
+                    b"stsc" => per_chunk = per_chunk.or(Some(child)),
+                    b"stsz" | b"stz2" => sizes = sizes.or(Some(child)),
+                    _ => {}
                 }
+            }
+            if !offsets.is_empty() {
+                tables.push(SampleTables {
+                    offsets,
+                    per_chunk,
+                    sizes,
+                });
             }
         }
     }
     Ok(tables)
+}
+
+/// The fields of the full box `b` past its version and flags, read within
+/// the metadata cap, and its entry count, the 32 bits after the `fixed`
+/// bytes they start with: its entries follow.
+fn read_table(input: &mut impl Input, b: &BmffBox, fixed: usize) -> Result<(Vec<u8>, usize)> {
+    crate::limits::check_metadata_len(b.len(), crate::Limits::DEFAULT.max_metadata)?;
+    let mut fields = input.read_range(b.data.clone())?;
+    fields.drain(..fields.len().min(4));
+    let count = field(&fields, fixed, 4)
+        .ok_or_else(|| Error::malformed(b.start, "malformed sample table"))?;
+    Ok((fields, usize::try_from(count).unwrap_or(usize::MAX)))
+}
+
+/// The big-endian number of `width` bytes at `at` in `fields`.
+fn field(fields: &[u8], at: usize, width: usize) -> Option<u64> {
+    let bytes = fields.get(at..at.checked_add(width)?)?;
+    Some(
+        bytes
+            .iter()
+            .fold(0u64, |value, &b| (value << 8) | u64::from(b)),
+    )
+}
+
+/// Where entry `index` of a table whose entries are `size` bytes and
+/// start at `first` is, `into` bytes into it.
+fn entry(first: usize, size: usize, index: usize, into: usize) -> usize {
+    index
+        .saturating_mul(size)
+        .saturating_add(first)
+        .saturating_add(into)
+}
+
+/// The file range of every chunk of every track in `tables`: from its
+/// offset, as long as the samples it holds.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] for a track without the tables that say how long
+/// its chunks are, so what of the file it owns is unknown, and
+/// [`Error::Malformed`] for tables that do not hold their entries.
+fn chunk_extents(input: &mut impl Input, tables: &[SampleTables]) -> Result<Vec<Range<u64>>> {
+    let mut extents = Vec::new();
+    for track in tables {
+        let (Some(per_chunk), Some(sizes)) = (&track.per_chunk, &track.sizes) else {
+            return Err(Error::Unsupported {
+                what: "a HEIF track whose sample sizes are not known",
+            });
+        };
+        let malformed = |b: &BmffBox| Error::malformed(b.start, "malformed sample table");
+        // Each table's entries follow its count.
+        let (runs, run_count) = read_table(input, per_chunk, 0)?;
+        // `stsz`: one size for every sample (then no entries), or 0 and a
+        // size each; `stz2`: 3 reserved bytes and the size's width in bits.
+        let (size_fields, samples) = read_table(input, sizes, 4)?;
+        let (constant, size_bits) = match &sizes.kind {
+            b"stsz" => (
+                field(&size_fields, 0, 4).ok_or_else(|| malformed(sizes))?,
+                32,
+            ),
+            _ => (
+                0,
+                field(&size_fields, 3, 1).ok_or_else(|| malformed(sizes))?,
+            ),
+        };
+        let size_of = |sample: usize| -> Option<u64> {
+            if sample >= samples {
+                return None;
+            }
+            if constant != 0 {
+                return Some(constant);
+            }
+            match size_bits {
+                4 => field(&size_fields, entry(8, 1, sample / 2, 0), 1).map(|byte| {
+                    if sample.is_multiple_of(2) {
+                        byte >> 4
+                    } else {
+                        byte & 0x0F
+                    }
+                }),
+                8 => field(&size_fields, entry(8, 1, sample, 0), 1),
+                16 => field(&size_fields, entry(8, 2, sample, 0), 2),
+                32 => field(&size_fields, entry(8, 4, sample, 0), 4),
+                _ => None,
+            }
+        };
+        // Every chunk offset table, against the same runs and sizes.
+        for table in &track.offsets {
+            let (offsets, chunks) = read_table(input, table, 0)?;
+            let offset_width = if &table.kind == b"co64" { 8 } else { 4 };
+            let mut run = 0usize;
+            let mut sample = 0usize;
+            for chunk in 0..chunks {
+                let offset = field(&offsets, entry(4, offset_width, chunk, 0), offset_width)
+                    .ok_or_else(|| malformed(table))?;
+                // The run (first chunk, counting from 1, samples per chunk,
+                // description) this chunk is in: the last that starts at or
+                // before it.
+                let number = u64::try_from(chunk).unwrap_or(u64::MAX).saturating_add(1);
+                while run.saturating_add(1) < run_count
+                    && field(&runs, entry(4, 12, run.saturating_add(1), 0), 4)
+                        .is_some_and(|first| first <= number)
+                {
+                    run = run.saturating_add(1);
+                }
+                let starts =
+                    field(&runs, entry(4, 12, run, 0), 4).ok_or_else(|| malformed(per_chunk))?;
+                let per = if starts <= number {
+                    field(&runs, entry(4, 12, run, 4), 4).ok_or_else(|| malformed(per_chunk))?
+                } else {
+                    0
+                };
+                let per = usize::try_from(per).unwrap_or(usize::MAX);
+                let len = if constant != 0 {
+                    constant.saturating_mul(u64::try_from(per).unwrap_or(u64::MAX))
+                } else {
+                    let mut len = 0u64;
+                    for i in 0..per {
+                        let size =
+                            size_of(sample.saturating_add(i)).ok_or_else(|| malformed(sizes))?;
+                        len = len.saturating_add(size);
+                    }
+                    len
+                };
+                sample = sample.saturating_add(per);
+                extents.push(offset..offset.saturating_add(len));
+            }
+        }
+    }
+    Ok(extents)
 }
 
 /// The chunk offset table `table` with every offset moved as `moved` moves

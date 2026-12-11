@@ -1,18 +1,31 @@
-//! Byte order inside UNDEFINED data: some tags store SHORTs, rationals or
-//! UTF-16 text in raw bytes, in the TIFF block's byte order. The model keeps
-//! the bytes as stored, so writing in the other byte order, or copying a
-//! value into a model of the other byte order, converts them here.
+//! Byte order inside UNDEFINED data (and BYTE text, as some writers store
+//! it): some tags store SHORTs, rationals or UTF-16 text in raw bytes, in
+//! the TIFF block's byte order. The model keeps the bytes as stored, so
+//! writing in the other byte order, or copying a value into a model of the
+//! other byte order, converts them here.
 
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::tag::Layout;
-use crate::tiff::ByteOrder;
-use crate::value::{TextEncoding, UnicodeForm, utf16_fallback_as_utf8};
+use crate::tag::{Layout, Tag, TagInfo};
+use crate::tiff::{ByteOrder, Type};
+use crate::value::{TextEncoding, UnicodeForm, Value, utf16_fallback_as_utf8};
 
 impl Layout {
-    /// Converts UNDEFINED bytes with this layout, stored in `from`, to
-    /// `to`. `unicode` is the form `UNICODE` text is in, which follows the
+    /// The layout of `tag`'s data stored as `ty`, if it has one there:
+    /// UNDEFINED data, as the spec stores it, and (**quirk**) BYTE text, as
+    /// some writers store it and the text getters read it.
+    pub(crate) fn of(tag: Tag, ty: Option<Type>) -> Option<Self> {
+        let layout = tag.info().and_then(TagInfo::layout)?;
+        match ty? {
+            Type::Undefined => Some(layout),
+            Type::Byte if layout == Self::Text => Some(layout),
+            _ => None,
+        }
+    }
+
+    /// Converts bytes with this layout ([`Layout::of`]: UNDEFINED data, or
+    /// BYTE text), stored in `from`, to `to`. `unicode` is the form `UNICODE` text is in, which follows the
     /// version of the model the bytes come from. UTF-8 text has no byte
     /// order, and UTF-16 text has its code units swapped, but in the UTF-8
     /// form (Exif 3.0 and later): there, text that is not UTF-8 is read as
@@ -150,6 +163,25 @@ impl Parser<'_> {
     fn text(&mut self) -> Option<()> {
         let len = self.bytes.get(self.at..)?.iter().position(|&b| b == 0)?;
         self.skip(len + 1)
+    }
+}
+
+impl Value {
+    /// Converts the bytes of `tag`'s value, stored in `from`, to `to`, if
+    /// its layout puts numbers or UTF-16 text in them ([`Layout::of`]);
+    /// `unicode` as [`Layout::reorder`] says.
+    pub(crate) fn reorder(
+        &mut self,
+        tag: Tag,
+        from: ByteOrder,
+        to: ByteOrder,
+        unicode: UnicodeForm,
+    ) {
+        if let Some(layout) = Layout::of(tag, self.ty())
+            && let Self::Undefined(bytes) | Self::Byte(bytes) = self
+        {
+            layout.reorder(bytes, from, to, unicode);
+        }
     }
 }
 

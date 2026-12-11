@@ -63,7 +63,11 @@ pub(super) struct Iloc {
     pub(super) base_offset_size: u8,
     /// The index size in versions 1 and 2, reserved bits in version 0.
     pub(super) index_size: u8,
+    /// The locations, in the order stored, which a rewrite keeps.
     pub(super) items: Vec<Location>,
+    /// Each location's item id and its index in `items`, sorted: a
+    /// lookup by id is a binary search however many items there are.
+    by_id: Vec<(u32, usize)>,
 }
 
 /// Where one item's data is: extents of the file (construction method
@@ -132,18 +136,25 @@ impl Ipma {
 }
 
 impl Iprp {
-    /// Whether item `item` has the property at `index` in `properties`. An
+    /// The indices in `properties` of item `item`'s properties, sorted. An
     /// association's index counts from 1, under its top bit, which says
     /// whether the property is essential.
-    pub(super) fn has(&self, item: u32, index: usize) -> bool {
-        self.ipma.iter().any(|ipma| {
-            let mask = if ipma.wide() { 0x7FFF } else { 0x7F };
-            ipma.entries
-                .iter()
-                .filter(|(id, _)| *id == item)
-                .flat_map(|(_, associations)| associations)
-                .any(|&a| usize::from(a & mask) == index.saturating_add(1))
-        })
+    pub(super) fn associations(&self, item: u32) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .ipma
+            .iter()
+            .flat_map(|ipma| {
+                let mask = if ipma.wide() { 0x7FFF } else { 0x7F };
+                ipma.entries
+                    .iter()
+                    .filter(move |(id, _)| *id == item)
+                    .flat_map(move |(_, associations)| associations.iter().map(move |&a| a & mask))
+            })
+            .filter_map(|index| usize::from(index).checked_sub(1))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
     }
 }
 
@@ -224,21 +235,32 @@ impl Meta {
         Ok((meta, broken))
     }
 
-    /// Where the item `id`'s data is.
+    /// Where the item `id`'s data is: its first location, if it has more.
     pub(super) fn location(&self, id: u32) -> Option<&Location> {
-        self.iloc.as_ref()?.items.iter().find(|l| l.id == id)
+        let iloc = self.iloc.as_ref()?;
+        let first = iloc.by_id.partition_point(|&(item, _)| item < id);
+        match iloc.by_id.get(first) {
+            Some(&(item, index)) if item == id => iloc.items.get(index),
+            _ => None,
+        }
     }
 
-    /// Whether item `from` has a `cdsc` (content describes) reference to
-    /// the primary item.
-    pub(super) fn describes_primary(&self, from: u32) -> bool {
+    /// The items that have a `cdsc` (content describes) reference to the
+    /// primary item, sorted.
+    pub(super) fn describing_primary(&self) -> Vec<u32> {
         let Some(primary) = self.primary else {
-            return false;
+            return Vec::new();
         };
-        self.iref
+        let mut items: Vec<u32> = self
+            .iref
             .iter()
             .flat_map(|iref| &iref.refs)
-            .any(|r| &r.kind == b"cdsc" && r.from == from && r.to.contains(&primary))
+            .filter(|r| &r.kind == b"cdsc" && r.to.contains(&primary))
+            .map(|r| r.from)
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        items
     }
 
     /// The file ranges of item `id`'s data, from its location, in a file
@@ -523,6 +545,10 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
             extents,
         });
     }
+    // Sorted by id, then by position: the first of an id's locations
+    // comes first.
+    let mut by_id: Vec<(u32, usize)> = items.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
+    by_id.sort_unstable();
     Some(Iloc {
         b,
         version,
@@ -532,6 +558,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         base_offset_size,
         index_size,
         items,
+        by_id,
     })
 }
 

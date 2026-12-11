@@ -80,6 +80,24 @@ fn byte_order_can_be_changed_on_write() {
 }
 
 #[test]
+fn byte_text_follows_a_change_of_byte_order() {
+    // UTF-16 BYTE text, as some writers store it and `user_comment` reads
+    // it, written big-endian from a little-endian model.
+    let exif = exif_with(&[(
+        Tag::USER_COMMENT,
+        Value::Byte(b"UNICODE\0\x2D\x4E".to_vec()),
+    )]);
+    let options = ExifWriter::new().byte_order(ByteOrder::BigEndian);
+    // Read back with its type reported as not the spec's.
+    let (back, _) = ExifReader::new()
+        .read(&options.encode(&exif).unwrap())
+        .unwrap();
+    assert_eq!(back.byte_order(), ByteOrder::BigEndian);
+    let text = back.user_comment().unwrap().unwrap().text();
+    assert_eq!(text.as_deref(), Some("中"));
+}
+
+#[test]
 fn missing_parents_are_created() {
     let exif = exif_with(&[(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98"))]);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());

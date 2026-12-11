@@ -632,6 +632,27 @@ fn merge_makes_a_3_0_donors_utf16_text_utf8_across_byte_orders() {
 }
 
 #[test]
+fn merge_converts_byte_text_across_byte_orders() {
+    // BYTE text, as some writers store it and `user_comment` reads it,
+    // from a big-endian donor into a little-endian model.
+    let mut donor = Exif::new();
+    donor.byte_order = crate::tiff::ByteOrder::BigEndian;
+    donor
+        .ifd_mut(IfdKind::Exif)
+        .insert(Entry::new(
+            Tag::USER_COMMENT,
+            Value::Byte(b"UNICODE\0\x4E\x2D".to_vec()),
+        ))
+        .unwrap();
+    let mut exif = Exif::new();
+    exif.merge(&donor, |_, _| true);
+    assert_eq!(
+        comment(&exif),
+        (&Value::Byte(LEGACY_ZHONG.to_vec()), Some("中".into()))
+    );
+}
+
+#[test]
 fn merge_ignores_a_version_another_image_declares() {
     // The target's 3.0 is IFD1's: the donor's 2.32 is still higher than
     // the main image's none.

@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::exif::{Exif, MakerNoteOrigin};
 use crate::ifd::{Entry, IfdKind};
 use crate::read::{Budget, ExifReader, ImageDataScan};
-use crate::tag::{Tag, TagInfo};
+use crate::tag::Tag;
 use crate::tiff::{ByteOrder, Header};
 use crate::value::{UnicodeForm, Value};
 
@@ -60,7 +60,8 @@ impl<I: Input> Cr3<'_, I> {
     }
 
     /// The first `uuid` box of extended type `uuid` in `range`, and where
-    /// the walk stopped at a broken box before it, if it did.
+    /// the walk stopped at a broken box, if it did: before it, or at it,
+    /// running past `range` (it is then cut at its end).
     fn find_uuid(
         &mut self,
         range: Range<u64>,
@@ -69,7 +70,7 @@ impl<I: Input> Cr3<'_, I> {
         let mut walk = Boxes::new(range);
         while let Some(b) = walk.next(self.input)? {
             if self.is_uuid(&b, uuid)? {
-                return Ok((Some(b), None));
+                return Ok((Some(b), walk.broken()));
             }
         }
         Ok((None, walk.broken()))
@@ -102,7 +103,9 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
             cut = broken;
             if let Some(canon) = canon {
                 let (found, broken) = Boxes::new(canon.data).collect(self.input)?;
-                (boxes, cut) = (found, broken);
+                boxes = found;
+                // The first break: Canon's box cut short, or one inside it.
+                cut = [cut, broken].into_iter().flatten().min();
             }
         }
         if let Some(at) = cut.or(walk.broken()) {
@@ -284,14 +287,8 @@ fn adopt(exif: &mut Exif, other: Exif, unicode: UnicodeForm, mut duplicate: impl
             duplicate();
             continue;
         }
-        if from != to {
-            for entry in &mut ifd.entries {
-                if let Value::Undefined(bytes) = &mut entry.value
-                    && let Some(layout) = entry.tag.info().and_then(TagInfo::layout)
-                {
-                    layout.reorder(bytes, from, to, unicode);
-                }
-            }
+        for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
+            entry.value.reorder(entry.tag, from, to, unicode);
         }
         adopted.push(ifd.kind);
         let kind = ifd.kind;
