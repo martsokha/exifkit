@@ -119,6 +119,18 @@ macro_rules! dispatch {
                 let mut $container = $crate::container::jxl::Jxl::open(input);
                 $body
             }
+            #[cfg(feature = "heif")]
+            $crate::container::Format::Heif => {
+                use $crate::container::dispatch::Container as _;
+                let mut $container = $crate::container::heif::Heif::open(input);
+                $body
+            }
+            #[cfg(feature = "cr3")]
+            $crate::container::Format::Cr3 => {
+                use $crate::container::dispatch::Container as _;
+                let mut $container = $crate::container::cr3::Cr3::open(input);
+                $body
+            }
             #[cfg(feature = "tiff")]
             $crate::container::Format::Tiff => {
                 use $crate::container::dispatch::Container as _;
@@ -147,7 +159,13 @@ pub(crate) enum Op<'o, 'w> {
     /// Replaces the Exif payload with a raw TIFF block, as tests do.
     #[cfg(all(
         test,
-        any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+        any(
+            feature = "jpeg",
+            feature = "png",
+            feature = "webp",
+            feature = "jxl",
+            feature = "heif"
+        )
     ))]
     Splice(Vec<u8>),
     /// Removes the Exif payload.
@@ -179,7 +197,13 @@ fn plan<'w>(input: &mut impl Input, op: Op<'_, 'w>) -> Result<Planned<'w>> {
         }
         #[cfg(all(
             test,
-            any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl")
+            any(
+            feature = "jpeg",
+            feature = "png",
+            feature = "webp",
+            feature = "jxl",
+            feature = "heif"
+        )
         ))]
         Op::Splice(tiff) => Ok((c.splice(Some(tiff))?, None, Vec::new())),
         Op::RemoveExif => Ok((c.splice(None)?, None, Vec::new())),
@@ -230,7 +254,8 @@ impl Format {
                 Format::Png => "PNG (enable the `png` feature)",
                 Format::WebP => "WebP (enable the `webp` feature)",
                 Format::Jxl => "JPEG XL (enable the `jxl` feature)",
-                Format::Heif => "HEIF is not supported yet",
+                Format::Heif => "HEIF (enable the `heif` feature)",
+                Format::Cr3 => "Canon CR3 (enable the `cr3` feature)",
             },
         }
     }

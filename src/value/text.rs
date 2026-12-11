@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exif::Exif;
-use crate::tag::{Layout, Tag, TagInfo};
+use crate::tag::{Layout, Tag};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::{IntoValue, Strings, Value, ValueError};
 
@@ -595,11 +595,12 @@ impl IntoValue for Copyright {
 
 impl Value {
     /// Whether this is encoded text for `tag` (a tag with the
-    /// [`Layout::Text`] layout) with the `UNICODE` prefix and UTF-8 text,
+    /// [`Layout::Text`] layout, stored as UNDEFINED or as BYTE, as
+    /// [`Layout::of`] takes it) with the `UNICODE` prefix and UTF-8 text,
     /// which only Exif 3.0 defines. Empty text does not count.
     pub(crate) fn is_utf8_unicode_text(&self, tag: Tag) -> bool {
-        if tag.info().and_then(TagInfo::layout) == Some(Layout::Text)
-            && let Self::Undefined(bytes) = self
+        if Layout::of(tag, self.ty()) == Some(Layout::Text)
+            && let Self::Undefined(bytes) | Self::Byte(bytes) = self
             && let Some((prefix, data)) = bytes.split_first_chunk::<8>()
             && TextEncoding::of_prefix(prefix) == TextEncoding::Unicode
         {

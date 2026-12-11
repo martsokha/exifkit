@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
-use crate::exif::{Exif, SourceLayout};
+use crate::exif::{Exif, MakerNoteOrigin, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::{merge_ranges, subtract};
 use crate::read::ExifReader;
@@ -145,17 +145,24 @@ impl LayoutTracker {
         self.maker_note_candidates = candidates.into_iter().map(|(k, v)| (remap(k), v)).collect();
     }
 
-    /// The layout of the source, with the MakerNote the writer anchors
-    /// chosen among those in `ifds`.
-    fn into_source_layout(self, ifds: &BTreeMap<IfdKind, Ifd>) -> SourceLayout {
-        SourceLayout {
+    /// The layout of the source, and the origin of the MakerNote the writer
+    /// anchors, chosen among those in `ifds`.
+    fn finish(self, ifds: &BTreeMap<IfdKind, Ifd>) -> (SourceLayout, Option<MakerNoteOrigin>) {
+        let origin =
+            Self::choose_maker_note(&self.maker_note_candidates, ifds).map(|(ifd, range)| {
+                MakerNoteOrigin {
+                    ifd,
+                    range,
+                    offset_schema: self.offset_schema,
+                }
+            });
+        let layout = SourceLayout {
             len: self.len,
-            maker_note: Self::choose_maker_note(&self.maker_note_candidates, ifds),
             free: merge_ranges(self.free),
-            offset_schema: self.offset_schema,
             thumbnail: self.thumbnail_at,
             referenced: None,
-        }
+        };
+        (layout, origin)
     }
 
     /// Picks the MakerNote the writer anchors: the Exif IFD's, else the one
@@ -189,8 +196,8 @@ pub(super) struct Walker<'a, 'o> {
     visited: BTreeMap<u32, IfdKind>,
     ifds: BTreeMap<IfdKind, Ifd>,
     stack: Vec<Task>,
-    /// The allocation budget: how many bytes the walk may decode.
-    budget: usize,
+    /// What the walk may spend: IFDs to read and bytes to decode.
+    budget: Budget,
     /// How many bytes the walk has decoded, as charged against the budget.
     allocated: usize,
     /// Set once a limit stops the walk: the allocation budget runs out, or
@@ -201,8 +208,44 @@ pub(super) struct Walker<'a, 'o> {
     layout: LayoutTracker,
 }
 
+/// What the walks of one file may still spend: IFDs to read and bytes to
+/// decode, as [`Limits`](crate::Limits) allow. A file whose Exif data is in
+/// several blocks (a Canon CR3's) shares one across their walks, so its
+/// limits hold for the file, not for each block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Budget {
+    /// IFDs left to read.
+    ifds: usize,
+    /// Bytes left to decode.
+    alloc: usize,
+}
+
+impl Budget {
+    /// The budget `options` allow for Exif data of `len` bytes.
+    pub(crate) fn new(options: &ExifReader, len: usize) -> Self {
+        Self {
+            ifds: usize::from(options.limits.max_ifds),
+            alloc: options.limits.alloc_budget(len),
+        }
+    }
+
+    /// Takes `bytes` from the bytes left to decode, or nothing (returning
+    /// `false`) if they do not fit.
+    #[cfg(feature = "cr3")]
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        match self.alloc.checked_sub(bytes) {
+            Some(left) => {
+                self.alloc = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl<'a, 'o> Walker<'a, 'o> {
-    pub(super) fn new(reader: View<'a>, options: &'o ExifReader) -> Self {
+    /// A walk of `reader` that may spend `budget`.
+    pub(super) fn new(reader: View<'a>, options: &'o ExifReader, budget: Budget) -> Self {
         Self {
             reader,
             options,
@@ -210,7 +253,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             visited: BTreeMap::new(),
             ifds: BTreeMap::new(),
             stack: Vec::new(),
-            budget: options.limits.alloc_budget(reader.len()),
+            budget,
             allocated: 0,
             stopped: false,
             sub_ifds: SubIfdSlots::default(),
@@ -219,11 +262,15 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
     }
 
-    pub(super) fn run(mut self, ifd0: u32) -> (Exif, Diagnostics) {
+    /// Walks the IFDs from the first, at `first`, read as an IFD of kind
+    /// `root`: IFD0 for a TIFF block, or another for a block that holds one
+    /// IFD on its own (a Canon CR3 file's Exif and GPS IFDs). Returns what
+    /// is left of the budget too.
+    pub(super) fn run(mut self, first: u32, root: IfdKind) -> (Exif, Diagnostics, Budget) {
         self.stack.push(Task {
-            kind: IfdKind::Primary,
-            parent: None,
-            offset: ifd0,
+            kind: root,
+            parent: root.default_parent(),
+            offset: first,
             depth: 0,
         });
         while let Some(task) = self.stack.pop() {
@@ -243,12 +290,13 @@ impl<'a, 'o> Walker<'a, 'o> {
         );
         let len = self.layout.len;
         let maker_notes = merge_ranges(core::mem::take(&mut self.layout.maker_notes));
-        let mut layout = self.layout.into_source_layout(&self.ifds);
+        let (mut layout, maker_note_origin) = self.layout.finish(&self.ifds);
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
             layout: None,
+            maker_note_origin,
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.
@@ -277,7 +325,11 @@ impl<'a, 'o> Walker<'a, 'o> {
             layout.referenced = Some(referenced);
         }
         exif.layout = Some(layout);
-        (exif, self.diagnostics)
+        let left = Budget {
+            ifds: self.budget.ifds.saturating_sub(self.visited.len()),
+            alloc: self.budget.alloc.saturating_sub(self.allocated),
+        };
+        (exif, self.diagnostics, left)
     }
 
     /// Renumbers SubIFDs densely, in tree order: by parent, then by index in
@@ -352,7 +404,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// exhausted the walk stops.
     fn charge(&mut self, bytes: usize, kind: IfdKind) -> bool {
         self.allocated = self.allocated.saturating_add(bytes);
-        if self.allocated <= self.budget {
+        if self.allocated <= self.budget.alloc {
             return true;
         }
         if !self.stopped {
@@ -428,7 +480,8 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.report_at(DiagnosticKind::Cycle, kind, offset);
             return None;
         }
-        if self.ifds.len() >= usize::from(limits.max_ifds) {
+        // Every IFD visited counts, one later found corrupt and dropped too.
+        if self.visited.len() >= self.budget.ifds {
             self.report(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Ifds)).in_ifd(kind));
             self.stopped = true;
             return None;

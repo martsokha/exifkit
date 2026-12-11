@@ -75,19 +75,71 @@ impl Edits {
             .fold(0, |sum, (_, delta)| sum.saturating_add(delta))
     }
 
+    /// Puts the changes in the order they are made, by where they start
+    /// (two insertions at one place in the order they were added), and
+    /// drops a removal inside another, which adds nothing. [`Self::apply`]
+    /// and [`Self::relocation`] both work from it, so they agree.
+    fn normalize(&mut self) {
+        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut covered = 0u64;
+        self.0.retain(|(range, with)| {
+            let inside = with.len == 0 && range.start < covered && range.end <= covered;
+            if !inside {
+                covered = covered.max(range.end);
+            }
+            !inside
+        });
+    }
+
+    /// Where the bytes of the original end up once the changes are made,
+    /// indexed for many queries.
+    #[cfg(feature = "heif")]
+    pub(crate) fn relocation(&mut self) -> Relocation {
+        self.normalize();
+        let change = |(range, with): &(Range<u64>, Pieces)| {
+            i128::from(with.len) - i128::from(range.end.saturating_sub(range.start))
+        };
+        let mut by_end: Vec<_> = self.0.iter().map(|e| (e.0.end, change(e))).collect();
+        by_end.sort_by_key(|&(end, _)| end);
+        let mut shift = 0i128;
+        let ends = by_end
+            .into_iter()
+            .map(|(end, delta)| {
+                shift += delta;
+                (end, shift)
+            })
+            .collect();
+        let mut spans: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(range, _)| !range.is_empty())
+            .map(|e| (e.0.clone(), change(e)))
+            .collect();
+        spans.sort_by_key(|(range, _)| range.start);
+        let mut grown = 0i128;
+        let spans = spans
+            .into_iter()
+            .map(|(range, delta)| {
+                grown += delta;
+                (range, grown)
+            })
+            .collect();
+        Relocation { ends, spans }
+    }
+
     /// The pieces of the `len`-byte original with the changes made. The
     /// changes must not overlap, but for a removal inside another, which
     /// adds nothing. They are made in order of where they start, an
     /// insertion before a change that starts where it goes, and two
     /// insertions at one place in the order they were added.
     pub(crate) fn apply(mut self, len: u64) -> Pieces {
-        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        self.normalize();
         let mut out = Pieces::default();
         let mut copied_to = 0u64;
         for (range, with) in self.0 {
             debug_assert!(range.end <= len, "a change past the end");
             debug_assert!(
-                range.start >= copied_to || (with.len == 0 && range.end <= copied_to),
+                range.start >= copied_to,
                 "changes that overlap, but for a removal inside another"
             );
             out.copy(copied_to..range.start);
@@ -96,6 +148,52 @@ impl Edits {
         }
         out.copy(copied_to..len);
         out
+    }
+}
+
+/// Where the bytes of a `len`-byte original end up once [`Edits`] are
+/// made: each query a binary search.
+#[cfg(feature = "heif")]
+pub(crate) struct Relocation {
+    /// Each change's end, in order, and how far the changes that end there
+    /// or before move what follows.
+    ends: Vec<(u64, i128)>,
+    /// Each non-empty change, in order (they do not overlap), and how much
+    /// it and those before it change the length.
+    spans: Vec<(Range<u64>, i128)>,
+}
+
+#[cfg(feature = "heif")]
+impl Relocation {
+    /// Where the byte of the original at `at`, outside every change, ends
+    /// up: moved by every change that ends at or before it (an insertion at
+    /// `at` goes before it).
+    pub(crate) fn moved(&self, at: u64) -> u64 {
+        let before = self.ends.partition_point(|&(end, _)| end <= at);
+        let shift = before
+            .checked_sub(1)
+            .and_then(|i| self.ends.get(i))
+            .map_or(0, |&(_, shift)| shift);
+        u64::try_from(i128::from(at) + shift).unwrap_or(0)
+    }
+
+    /// The length of `range` of the original once the changes inside it
+    /// (each a non-empty range within it) are made.
+    pub(crate) fn grown(&self, range: &Range<u64>) -> u64 {
+        let total = |n: usize| {
+            n.checked_sub(1)
+                .and_then(|i| self.spans.get(i))
+                .map_or(0, |(_, grown)| *grown)
+        };
+        let first = self.spans.partition_point(|(r, _)| r.start < range.start);
+        let past = self.spans.partition_point(|(r, _)| r.end <= range.end);
+        let delta = if first < past {
+            total(past) - total(first)
+        } else {
+            0
+        };
+        let len = i128::from(range.end.saturating_sub(range.start));
+        u64::try_from(len + delta).unwrap_or(0)
     }
 }
 
@@ -310,6 +408,61 @@ mod tests {
         let out = pieces.to_vec(&mut Slice(ORIGINAL)).unwrap();
         assert_eq!(pieces.len(), out.len() as u64);
         out
+    }
+
+    #[test]
+    #[cfg(feature = "heif")]
+    fn relocation_agrees_with_every_change() {
+        // Removals, a growth, a patch, an insertion inside and one at the end.
+        let changes: [(Range<u64>, &[u8]); 6] = [
+            (10..14, b""),
+            (20..22, b"abcdef"),
+            (30..30, b"xy"),
+            (40..43, b"123"),
+            (50..60, b""),
+            (100..100, b"tail"),
+        ];
+        let mut list = Edits::default();
+        for (range, with) in &changes {
+            list.push(range.clone(), Pieces::from(with.to_vec()));
+        }
+        let index = list.relocation();
+        let delta = |(range, with): &(Range<u64>, &[u8])| {
+            with.len() as i64 - (range.end - range.start) as i64
+        };
+        for at in 0..=100u64 {
+            let moved: i64 = changes.iter().filter(|(r, _)| r.end <= at).map(delta).sum();
+            assert_eq!(index.moved(at), (at as i64 + moved) as u64, "at {at}");
+        }
+        for (start, end) in [(0, 100), (5, 25), (14, 20), (25, 45), (45, 100), (60, 100)] {
+            let inside: i64 = changes
+                .iter()
+                .filter(|(r, _)| !r.is_empty() && start <= r.start && r.end <= end)
+                .map(delta)
+                .sum();
+            let expected = ((end - start) as i64 + inside) as u64;
+            assert_eq!(index.grown(&(start..end)), expected, "{start}..{end}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "heif")]
+    fn a_removal_inside_another_counts_once() {
+        // The same removal twice and one inside it, as `apply` makes them:
+        // once.
+        let mut list = Edits::default();
+        for range in [4..8, 4..8, 5..7] {
+            list.remove(range);
+        }
+        list.push(9..9, Pieces::from(b"xy".to_vec()));
+        let index = list.relocation();
+        assert_eq!(index.moved(8), 4);
+        assert_eq!(index.moved(9), 7);
+        // An insertion is not inside a range, removals are.
+        assert_eq!(index.grown(&(0..10)), 6);
+        let changes: [(Range<u64>, &[u8]); 4] =
+            [(4..8, b""), (4..8, b""), (5..7, b""), (9..9, b"xy")];
+        assert_eq!(edited(&changes), b"01238xy9");
     }
 
     #[test]

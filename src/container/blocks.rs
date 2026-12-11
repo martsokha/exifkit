@@ -174,8 +174,8 @@ impl BlockKind {
 ///
 /// # Errors
 ///
-/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, JPEG XL,
-/// HEIF and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
+/// [`Error::UnknownFormat`](crate::Error::UnknownFormat), [`Error::Unsupported`](crate::Error::Unsupported) for WebP, HEIF, JPEG XL,
+/// Canon CR3 and formats whose feature is disabled, or [`Error::Malformed`](crate::Error::Malformed) if
 /// the container cannot be walked (a TIFF file whose SubIFD tables overlap
 /// included). With `png-legacy`, a PNG `Raw profile type APP1` chunk is
 /// Exif or XMP by the start of its payload, read for all such chunks within

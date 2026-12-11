@@ -79,7 +79,14 @@ pub(crate) trait InputExt: Input {
     }
 
     /// Reads `N` bytes at `offset`, or `None` past the end.
-    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp", feature = "jxl"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "png",
+        feature = "webp",
+        feature = "jxl",
+        feature = "heif",
+        feature = "cr3"
+    ))]
     fn array<const N: usize>(&mut self, offset: u64) -> Result<Option<[u8; N]>> {
         let mut buf = [0u8; N];
         Ok(self.read_at(offset, &mut buf)?.then_some(buf))

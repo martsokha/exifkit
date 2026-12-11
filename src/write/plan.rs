@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::exif::{Exif, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind};
 use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
-use crate::tag::{Role, Tag, TagInfo};
+use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type, table_len};
 use crate::value::UnicodeForm;
 
@@ -186,10 +186,6 @@ struct Context<'s> {
     /// The output's byte order.
     order: ByteOrder,
     source: Option<&'s dyn Source>,
-    /// The model's layout as read. Its offsets are relative to the TIFF
-    /// start, so the MakerNote can keep its offset, and `OffsetSchema` its
-    /// meaning, whatever the source.
-    read_layout: Option<&'s SourceLayout>,
     /// The model's layout when `source` is the block it was read from: only
     /// then do the source's bytes match it, so values can keep their
     /// offsets and unreferenced bytes stay. `None` for a clean write.
@@ -198,15 +194,16 @@ struct Context<'s> {
 
 impl<'s> Context<'s> {
     fn new(exif: &'s Exif, options: &'s ExifWriter<'s>, source: Option<&'s dyn Source>) -> Self {
-        let read_layout = exif.layout.as_ref();
-        let source_layout =
-            source.and_then(|source| read_layout.filter(|l| u64::from(l.len) == source.len()));
+        let source_layout = source.and_then(|source| {
+            exif.layout
+                .as_ref()
+                .filter(|l| u64::from(l.len) == source.len())
+        });
         Self {
             exif,
             options,
             order: options.byte_order.unwrap_or(exif.byte_order()),
             source,
-            read_layout,
             source_layout,
         }
     }
@@ -246,7 +243,7 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
             let mut free = layout.free.clone();
             free.extend_from_slice(referenced);
             let mut free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
-            free.extend(layout.maker_note.as_ref().map(|(_, range)| range.clone()));
+            free.extend(exif.maker_note_origin.as_ref().map(|o| o.range.clone()));
             let block = Header::LEN as u32..layout.len;
             subtract(core::slice::from_ref(&block), &merge_ranges(free))
                 .iter()
@@ -301,14 +298,13 @@ impl MakerNotePlan {
             exif,
             options,
             order,
-            read_layout,
             ..
         } = cx;
         // The MakerNote the reader tracked, in the IFD it came from. Other
         // MakerNote entries (duplicates elsewhere) are ordinary values.
-        let tracked = read_layout.and_then(|l| l.maker_note.as_ref());
+        let tracked = exif.maker_note_origin.as_ref();
         let maker_note = tracked
-            .map(|&(kind, _)| kind)
+            .map(|o| o.ifd)
             .or_else(|| {
                 // A model built by hand: its MakerNote has no original offset,
                 // so it is only located, never anchored.
@@ -322,8 +318,8 @@ impl MakerNotePlan {
         let maker_note_len = maker_note
             .and_then(|(_, e)| e.value().encoded_len())
             .unwrap_or(0);
-        let original = tracked.map(|(_, range)| range.start);
-        let offset_schema = read_layout.and_then(|l| l.offset_schema);
+        let original = tracked.map(|o| o.range.start);
+        let offset_schema = tracked.and_then(|o| o.offset_schema);
         let anchor_range =
             original.map(|m| u64::from(m)..u64::from(m).saturating_add(maker_note_len));
         let can_anchor = maker_note.is_some()
@@ -507,9 +503,7 @@ fn written_value(
     }
     // Unknown types cannot be written: their size is unknown.
     let (ty, mut count, mut bytes) = entry.value().encode(cx.order)?;
-    if ty == Type::Undefined
-        && let Some(layout) = tag.info().and_then(TagInfo::layout)
-    {
+    if let Some(layout) = crate::tag::Layout::of(tag, Some(ty)) {
         let unicode = UnicodeForm::of_version(cx.exif.exif_version());
         layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
         // Text rewritten as UTF-8 may have changed length.
