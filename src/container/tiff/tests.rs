@@ -706,7 +706,7 @@ mod blocks {
     }
 
     #[test]
-    fn an_exif_or_gps_pointer_the_rewrite_would_drop_or_move_refuses_the_strip() {
+    fn an_exif_gps_or_interop_pointer_the_rewrite_would_drop_or_move_refuses_the_strip() {
         let version = u32::from_le_bytes(*b"0232");
         // IFD0 (XMP, Exif) at 8, IFD1 at 38 pointing at the same Exif IFD
         // at 56, the XMP at 74: the model holds that Exif IFD once, in
@@ -729,13 +729,56 @@ mod blocks {
             ],
             b"<x:x/>",
         );
-        for data in [shared, misplaced] {
+        let r98 = u32::from_le_bytes(*b"R98\0");
+        // IFD0 (XMP, Exif) at 8 and IFD1 (Exif) at 38, whose Exif IFDs at 56
+        // and 74 both point at the Interop IFD at 92, the XMP at 110: the
+        // model holds it once, in IFD0's set, so IFD1's link would go.
+        let shared_interop = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 110), (0x8769, 4, 1, 56)], 38),
+                (&[(0x8769, 4, 1, 74)], 0),
+                (&[(0xA005, 4, 1, 92)], 0),
+                (&[(0xA005, 4, 1, 92)], 0),
+                (&[(0x0001, 2, 4, r98)], 0),
+            ],
+            b"<x:x/>",
+        );
+        // IFD0 (XMP, an Interop pointer) at 8, the Interop IFD at 38: the
+        // rewrite would move it under an Exif IFD.
+        let misplaced_interop = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 56), (0xA005, 4, 1, 38)], 0),
+                (&[(0x0001, 2, 4, r98)], 0),
+            ],
+            b"<x:x/>",
+        );
+        for data in [shared, misplaced, shared_interop, misplaced_interop] {
             assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
             assert!(matches!(
                 retain_blocks(&data, with_exif_but_not_xmp),
                 Err(Error::Unsupported { what }) if what.contains("pointer")
             ));
         }
+    }
+
+    #[test]
+    fn a_pages_own_interop_ifd_is_kept() {
+        // IFD0 (XMP) at 8, IFD1 at 26 → its Exif IFD at 44 → its Interop
+        // IFD at 62, the XMP at 80: each link is where the rewrite puts it.
+        let data = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 80)], 26),
+                (&[(0x8769, 4, 1, 44)], 0),
+                (&[(0xA005, 4, 1, 62)], 0),
+                (&[(0x0001, 2, 4, u32::from_le_bytes(*b"R98\0"))], 0),
+            ],
+            b"<x:x/>",
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let interop = exif.ifd(IfdKind::Interop(Owner::Thumbnail)).unwrap();
+        assert!(interop.entry(Tag::INTEROPERABILITY_INDEX).is_some());
     }
 
     #[test]

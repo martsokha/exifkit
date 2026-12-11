@@ -293,7 +293,11 @@ fn a_long_subifd_chain_is_checked_quickly() {
     }
     let started = std::time::Instant::now();
     serde_json::from_value::<Exif>(json).unwrap();
-    assert!(started.elapsed() < core::time::Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < core::time::Duration::from_secs(1),
+        "took {elapsed:?}"
+    );
 }
 
 #[test]

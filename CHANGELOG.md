@@ -93,14 +93,16 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `Exif`: IFDs (`Ifd`, `IfdKind`) of entries (`Entry`) holding `Value`s of
   every TIFF and Exif type, including UTF-8 (129), with exact rationals and
   `Value::Unknown` for unknown types. Equality compares content, not layout.
-  SubIFDs are numbered canonically, so the numbers survive a write. A page
-  or a SubIFD can have its own Exif, GPS and Interoperability IFDs, as in a
+  SubIFDs are numbered canonically, so the numbers survive a write. A page or
+  a SubIFD can have its own Exif, GPS and Interoperability IFDs, as in a
   multi-page TIFF or a DNG: `IfdKind::Exif(Owner)` and the like name whose
-  they are, and `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is
-  read, written under its owner and stripped like IFD0's. `Exif::get` and
-  the typed accessors read IFD0's set; `Exif::get_in` reads another's, as
+  they are, and `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is read,
+  written under its owner and stripped like IFD0's. `Exif::get` and the typed
+  accessors read IFD0's set; `Exif::get_in` reads another's, as
   `get_in(IfdKind::Exif(Owner::Chain(2)), tag::DATE_TIME_ORIGINAL)`, and
-  `Exif::copies` and `Exif::remove` cover every set. (#19)
+  `Exif::copies` and `Exif::remove` cover every set. A set's `UNICODE` text is
+  read and converted as its own `ExifVersion` says, else IFD0's, and a
+  MakerNote's `OffsetSchema` is kept in its own set's Exif IFD. (#19)
 - `Tag`, `Namespace` and `TagInfo`, generated from `data/tags.toml`: the
   IFD0/IFD1, Exif, GPS and Interoperability tags up to Exif 3.1, checked
   against CIPA DC-008-2026, and the TIFF 6.0 tags that describe how pixels

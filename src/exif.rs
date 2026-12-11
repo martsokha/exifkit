@@ -1,11 +1,10 @@
 //! The Exif model: its IFDs, the thumbnail, and where things sat in the
 //! block it was read from.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner};
 use crate::tag::{Namespace, Tag, TagOf, Version};
 use crate::tiff::ByteOrder;
 use crate::value::{Context, Decode, Encode, IntoKeyValue, UnicodeForm, Value, ValueError};
@@ -295,25 +294,58 @@ impl Exif {
     ///
     /// [`written_parent`]: Self::written_parent
     pub(crate) fn unlinked(&self) -> Option<IfdKind> {
-        // The IFDs known to reach IFD0, and those on the current walk up.
-        let mut linked = BTreeSet::new();
-        let mut path = BTreeSet::new();
-        for ifd in &self.ifds {
-            let mut at = ifd.kind;
-            while at != IfdKind::Primary && !linked.contains(&at) {
-                // Only IFD0 has no parent.
-                let Some(parent) = self.written_parent(at) else {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Seen {
+            No,
+            OnPath,
+            Linked,
+        }
+        // The next IFD up that the model holds, by its place in `ifds`, past
+        // the parents the writer makes up: `Some(None)` at the top (IFD0),
+        // `None` at a parent that is missing.
+        let up = |mut kind: IfdKind| loop {
+            let Some(parent) = self.written_parent(kind) else {
+                return Some(None);
+            };
+            if let Ok(at) = position(&self.ifds, parent) {
+                return Some(Some(at));
+            }
+            let made_up = parent == IfdKind::Primary
+                || (parent == IfdKind::Thumbnail && self.thumbnail.is_some())
+                || matches!((kind, parent), (IfdKind::Interop(_), IfdKind::Exif(_)));
+            if !made_up {
+                return None;
+            }
+            kind = parent;
+        };
+        // By place in `ifds`, so each IFD is walked once without a set.
+        let mut seen = alloc::vec![Seen::No; self.ifds.len()];
+        let mut path = Vec::new();
+        for (start, ifd) in self.ifds.iter().enumerate() {
+            let mut at = Some(start);
+            while let Some(i) = at {
+                match seen.get(i) {
+                    Some(Seen::Linked) => break,
+                    Some(Seen::OnPath) => return Some(ifd.kind),
+                    _ => {}
+                }
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = Seen::OnPath;
+                }
+                path.push(i);
+                let Some(held) = self.ifds.get(i) else {
                     break;
                 };
-                let made_up = parent == IfdKind::Primary
-                    || (parent == IfdKind::Thumbnail && self.thumbnail.is_some())
-                    || matches!((at, parent), (IfdKind::Interop(_), IfdKind::Exif(_)));
-                if !path.insert(at) || (!made_up && self.ifd(parent).is_none()) {
-                    return Some(ifd.kind);
+                match up(held.kind) {
+                    Some(next) => at = next,
+                    None => return Some(ifd.kind),
                 }
-                at = parent;
             }
-            linked.append(&mut path);
+            for i in path.drain(..) {
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = Seen::Linked;
+                }
+            }
         }
         None
     }
@@ -359,14 +391,16 @@ impl Exif {
     pub fn get_in<T: Decode>(&self, ifd: IfdKind, key: TagOf<T>) -> Result<Option<T>, ValueError> {
         self.ifd(ifd)
             .and_then(|ifd| ifd.entry(key.tag()))
-            .map(|entry| T::decode(entry.value(), self.context()))
+            .map(|entry| T::decode(entry.value(), self.context_in(ifd)))
             .transpose()
     }
 
     /// Decodes `entry` as `key`'s value; `None` if it is another tag's.
     ///
     /// The entry is one found by [`Exif::entries`], [`Exif::copies`] or an
-    /// [`Ifd`] of this model.
+    /// [`Ifd`] of this model. `UNICODE` text is read as the main image's
+    /// Exif version says: for another image's, whose own Exif IFD may
+    /// declare another version, use [`Exif::get_in`] with its IFD.
     ///
     /// # Errors
     ///
@@ -380,13 +414,23 @@ impl Exif {
 
     /// What reading and writing a value of this model needs.
     ///
-    /// That is its byte order, and the form its `UNICODE` text takes.
+    /// That is its byte order, and the form the main image's `UNICODE` text
+    /// takes. Another image's own Exif IFD may declare another version: its
+    /// values are read with [`Exif::get_in`].
     #[must_use]
     pub fn context(&self) -> Context {
-        Context::new(
-            self.byte_order,
-            UnicodeForm::of_version(self.exif_version()),
-        )
+        self.context_in(IfdKind::Primary)
+    }
+
+    /// What reading and writing a value of IFD `kind` needs: the byte order,
+    /// and the form `UNICODE` text takes as its set's version says, else the
+    /// main image's, as a file usually declares it once. A page whose Exif
+    /// IFD declares 3.0 has UTF-8 text even when IFD0's declares 2.32.
+    pub(crate) fn context_in(&self, kind: IfdKind) -> Context {
+        let version = self
+            .version_in(kind.owner())
+            .or_else(|| self.exif_version());
+        Context::new(self.byte_order, UnicodeForm::of_version(version))
     }
 
     /// Iterates over every entry with the IFD it is in.
@@ -983,7 +1027,14 @@ impl Exif {
     /// else IFD0's (not IFD1's, a SubIFD's or a later page's). `None` if
     /// neither has one, or it is not four ASCII digits.
     pub(crate) fn exif_version(&self) -> Option<Version> {
-        let entry = [IfdKind::EXIF, IfdKind::Primary]
+        self.version_in(Owner::Primary)
+    }
+
+    /// The version `owner`'s set declares: its Exif IFD's `ExifVersion`,
+    /// else the owner's own. `None` if neither has one, or it is not four
+    /// ASCII digits.
+    fn version_in(&self, owner: Owner) -> Option<Version> {
+        let entry = [IfdKind::Exif(owner), owner.kind()]
             .into_iter()
             .find_map(|kind| self.ifd(kind)?.entry(Tag::EXIF_VERSION))?;
         version_of(entry.value())

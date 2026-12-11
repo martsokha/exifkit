@@ -22,7 +22,6 @@ use crate::ifd::{Entry, Ifd, IfdKind, Rank};
 use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type, table_len};
-use crate::value::UnicodeForm;
 
 /// Where an entry's value comes from.
 #[derive(Clone)]
@@ -264,11 +263,19 @@ struct MakerNotePlan {
     ifd: Option<IfdKind>,
     /// Its source range, when it keeps its offset.
     anchor: Option<Range<u64>>,
-    /// The `OffsetSchema` to write in the Exif IFD, if any.
+    /// The `OffsetSchema` to write in the Exif IFD of the MakerNote's set,
+    /// if any.
     schema: Option<Data>,
 }
 
 impl MakerNotePlan {
+    /// The Exif IFD the `OffsetSchema` goes in: that of the MakerNote's set,
+    /// as a page's MakerNote is described in the page's Exif IFD.
+    fn schema_ifd(&self) -> Option<IfdKind> {
+        self.schema.as_ref()?;
+        Some(IfdKind::Exif(self.ifd?.owner()))
+    }
+
     /// Decides where the MakerNote goes, as the writer's
     /// [`MakerNotePolicy`] says. It can keep its offset only past the
     /// header and clear of `reserved` (sorted and merged).
@@ -347,10 +354,10 @@ impl MakerNotePlan {
 }
 
 /// The IFDs to write, in write order: the model's, IFD1 for a thumbnail,
-/// the Exif IFD for `OffsetSchema` (`offset_schema`), and the parents the
+/// the Exif IFD for `OffsetSchema` (`schema_ifd`), and the parents the
 /// writer makes up for them, which [`Exif::unlinked`] limits to IFD0 and an
 /// Interoperability IFD's Exif IFD (IFD1 is the thumbnail's).
-fn written_ifds(exif: &Exif, offset_schema: bool) -> Vec<IfdKind> {
+fn written_ifds(exif: &Exif, schema_ifd: Option<IfdKind>) -> Vec<IfdKind> {
     let mut by_rank: BTreeMap<Rank, IfdKind> = BTreeMap::new();
     let mut add = |kind: IfdKind| {
         let mut next = Some(kind);
@@ -368,8 +375,8 @@ fn written_ifds(exif: &Exif, offset_schema: bool) -> Vec<IfdKind> {
     if exif.thumbnail().is_some() {
         add(IfdKind::Thumbnail);
     }
-    if offset_schema {
-        add(IfdKind::EXIF);
+    if let Some(kind) = schema_ifd {
+        add(kind);
     }
     by_rank.into_values().collect()
 }
@@ -440,7 +447,7 @@ fn node(
             Data::Bytes(cx.order.u32_bytes(len).to_vec()),
         ));
     }
-    if kind == IfdKind::EXIF
+    if maker_note.schema_ifd() == Some(kind)
         && let Some(schema) = &maker_note.schema
     {
         entries.push(Out::new(
@@ -489,7 +496,7 @@ fn written_value(
     // Unknown types cannot be written: their size is unknown.
     let (ty, mut count, mut bytes) = entry.value().encode(cx.order)?;
     if let Some(layout) = crate::tag::Layout::of(tag, Some(ty)) {
-        let unicode = UnicodeForm::of_version(cx.exif.exif_version());
+        let unicode = cx.exif.context_in(ifd.kind()).unicode;
         layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
         // Text rewritten as UTF-8 may have changed length.
         count = u32::try_from(bytes.len()).ok()?;
@@ -549,7 +556,7 @@ impl<'a> Plan<'a> {
         let reserved = reserved_ranges(cx)?;
         let maker_note = MakerNotePlan::new(cx, &reserved)?;
 
-        let written = written_ifds(exif, maker_note.schema.is_some());
+        let written = written_ifds(exif, maker_note.schema_ifd());
         let mut pointers = pointer_tags(exif, &written);
         let nodes = written
             .iter()

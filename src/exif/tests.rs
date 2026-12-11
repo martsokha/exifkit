@@ -1183,3 +1183,43 @@ mod typed {
         assert_eq!(tag::ORIENTATION.to_string(), "Orientation");
     }
 }
+
+#[test]
+fn a_pages_unicode_text_takes_its_own_sets_version() {
+    use crate::ifd::Owner;
+    use crate::tiff::ByteOrder;
+    // IFD0 declares 2.32 (UTF-16 text); the page's Exif IFD declares 3.0,
+    // so its `UNICODE` text is UTF-8.
+    let page = IfdKind::Exif(Owner::Chain(2));
+    let comment = || Entry::new(Tag::USER_COMMENT, Value::Undefined(b"UNICODE\0AB".to_vec()));
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::EXIF)
+        .insert(version(b"0232"))
+        .unwrap();
+    exif.ifd_mut(IfdKind::Thumbnail);
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(short(Tag::IMAGE_WIDTH, 8))
+        .unwrap();
+    exif.ifd_mut(page).insert(version(b"0300")).unwrap();
+    exif.ifd_mut(page).insert(comment()).unwrap();
+    let text = |exif: &Exif| {
+        exif.get_in(page, tag::USER_COMMENT)
+            .unwrap()
+            .and_then(|c| c.text())
+    };
+    assert_eq!(text(&exif).as_deref(), Some("AB"));
+    // Written in the other byte order, it is not swapped as UTF-16 would be.
+    let bytes = crate::ExifWriter::new()
+        .byte_order(ByteOrder::BigEndian)
+        .encode(&exif)
+        .unwrap();
+    let (back, _) = crate::ExifReader::new().read(&bytes).unwrap();
+    assert_eq!(text(&back).as_deref(), Some("AB"));
+    // A set that declares no version takes the main image's.
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::EXIF)
+        .insert(version(b"0300"))
+        .unwrap();
+    exif.ifd_mut(page).insert(comment()).unwrap();
+    assert_eq!(text(&exif).as_deref(), Some("AB"));
+}

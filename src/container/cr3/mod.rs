@@ -20,7 +20,7 @@ use crate::ifd::{Entry, IfdKind};
 use crate::read::{Budget, ExifReader, ImageDataScan};
 use crate::tag::Tag;
 use crate::tiff::{ByteOrder, Header};
-use crate::value::{UnicodeForm, Value};
+use crate::value::Value;
 
 /// The extended type of the `uuid` box Canon keeps the metadata in.
 const CANON: [u8; 16] = [
@@ -183,9 +183,10 @@ pub(crate) fn join(
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     exif.layout = None;
-    // The IFD blocks are walked first: the file's Exif version, which says
-    // what form its `UNICODE` text takes, may be in any of them.
-    let mut walked = Vec::new();
+    // Every IFD block is joined first, then converted: the file's Exif
+    // version, which says what form its `UNICODE` text takes, may be in any
+    // of them, and a GPS block has none of its own.
+    let mut adopted = Vec::new();
     for (part, range) in parts {
         let Part::Ifd(kind) = *part else {
             continue;
@@ -196,23 +197,19 @@ pub(crate) fn join(
             diagnostics.push(Diagnostic::new(DiagnosticKind::CorruptIfd).at(range.start));
             continue;
         };
+        let from = other.byte_order();
+        let mut duplicates = 0;
+        let kinds = adopt(exif, other, &mut more, || duplicates += 1);
         more.rebase(Some(range.start));
         diagnostics.extend(more);
-        walked.push((other, range.start));
-    }
-    // Joined first, then converted: the joined model's version says what
-    // form its `UNICODE` text takes, a GPS block having none of its own.
-    let mut adopted = Vec::new();
-    for (other, at) in walked {
-        let from = other.byte_order();
-        let kinds = adopt(exif, other, || {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(at));
-        });
+        for _ in 0..duplicates {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(range.start));
+        }
         adopted.extend(kinds.into_iter().map(|kind| (kind, from)));
     }
-    let unicode = UnicodeForm::of_version(exif.exif_version());
     let to = exif.byte_order();
     for (kind, from) in adopted {
+        let unicode = exif.context_in(kind).unicode;
         let ifd = exif.ifd_mut(kind);
         for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
             entry.value.reorder(entry.tag, from, to, unicode);
@@ -257,17 +254,22 @@ pub(crate) fn join(
     Ok(())
 }
 
-/// Moves the IFDs of `other`, read from a block of its own, into `exif`,
-/// and returns the kinds moved. One of a kind `exif` already has is left
-/// out, with every IFD under it (they are its own, not the one kept's),
-/// and `duplicate` called for it. Its SubIFDs are numbered after those
-/// `exif` has, the parent links and the MakerNote's IFD with them, so two
-/// blocks' `SubIFD 0`s stay apart. Values whose bytes depend on the byte
-/// order are left in `other`'s, for [`join`] to convert; a MakerNote in
-/// another byte order than `exif`'s, whose IFD cannot be, is left out, as
-/// a `CMT3` one is. A MakerNote kept keeps its origin, unless `exif`
-/// already tracks one.
-fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKind> {
+/// Moves the IFDs of `other`, read from a block of its own, into `exif`, and
+/// returns the kinds moved. One of a kind `exif` already has is left out, with
+/// every IFD under it (they are its own, not the one kept's), and `duplicate`
+/// called for it. Its SubIFDs are numbered after those `exif` has, and their
+/// Exif, GPS and Interoperability IFDs, the parent links, the MakerNote's IFD
+/// and the IFDs `diagnostics` (the block's) name with them, so two blocks'
+/// `SubIFD 0`s stay apart. Values whose bytes depend on the byte order are left
+/// in `other`'s, for [`join`] to convert; a MakerNote in another byte order
+/// than `exif`'s, whose IFD cannot be, is left out, as a `CMT3` one is. A
+/// MakerNote kept keeps its origin, unless `exif` already tracks one.
+fn adopt(
+    exif: &mut Exif,
+    other: Exif,
+    diagnostics: &mut Diagnostics,
+    mut duplicate: impl FnMut(),
+) -> Vec<IfdKind> {
     let first_free = exif
         .ifds
         .iter()
@@ -277,10 +279,9 @@ fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKi
         })
         .max()
         .unwrap_or(0);
-    let renumber = |kind: IfdKind| match kind {
-        IfdKind::SubIfd(n) => IfdKind::SubIfd(n.saturating_add(first_free)),
-        kind => kind,
-    };
+    // A SubIFD's set follows it.
+    let renumber = |kind: IfdKind| kind.map_sub_ifd(|n| n.saturating_add(first_free));
+    diagnostics.remap(renumber);
     let same_order = other.byte_order() == exif.byte_order();
     let origin = other
         .maker_note_origin

@@ -495,6 +495,33 @@ fn two_blocks_sub_ifds_stay_apart() {
 }
 
 #[test]
+fn a_blocks_diagnostics_name_its_sub_ifds_as_joined() {
+    // CMT2's SubIFD 0 holds ISOSpeedRatings, which belongs in that
+    // SubIFD's Exif IFD. Joined after CMT1's, it is SubIFD 1, and so it is
+    // in the diagnostic.
+    let cmt1 = with_sub_ifd((0x0112, 3, 1, [6, 0, 0, 0]));
+    let sub = [1, 0, 0x27, 0x88, 3, 0, 1, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0];
+    let cmt2 = tiff(&[(0x014A, 4, 1, [26, 0, 0, 0])], &sub);
+    let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
+    let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
+    assert!(exif.ifd(IfdKind::SubIfd(1)).is_some());
+    let misplaced: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::MisplacedTag { .. }))
+        .map(|d| (d.ifd, d.kind))
+        .collect();
+    assert_eq!(
+        misplaced,
+        [(
+            Some(IfdKind::SubIfd(1)),
+            DiagnosticKind::MisplacedTag {
+                expected: IfdKind::Exif(crate::ifd::Owner::SubIfd(1))
+            }
+        )]
+    );
+}
+
+#[test]
 fn gps_text_takes_the_files_unicode_form() {
     // Exif 3.0 (in CMT2), so `UNICODE` text is UTF-8: a big-endian GPS
     // block's must not be byte-swapped as UTF-16 would be.
@@ -536,4 +563,34 @@ fn a_corrupt_ifd_counts_against_the_limit() {
         kinds.contains(&DiagnosticKind::LimitExceeded(Limit::Ifds)),
         "{kinds:?}"
     );
+}
+
+#[test]
+fn a_sub_ifds_own_exif_ifd_follows_it_when_renumbered() {
+    use crate::ifd::{Entry, Owner};
+    use crate::value::Value;
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::SubIfd(0));
+    // Another block's SubIFD 0, with an Exif IFD of its own.
+    let mut other = Exif::new();
+    other.ifd_mut(IfdKind::SubIfd(0));
+    other
+        .ifd_mut(IfdKind::Exif(Owner::SubIfd(0)))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(vec![crate::value::Rational::new(1, 60)]),
+        ))
+        .unwrap();
+    let adopted = adopt(&mut exif, other, &mut Diagnostics::default(), || {
+        panic!("nothing is a duplicate")
+    });
+    assert_eq!(
+        adopted,
+        [IfdKind::Exif(Owner::SubIfd(1)), IfdKind::SubIfd(1)]
+    );
+    // Its Exif IFD is SubIFD 1's, as the SubIFD is; SubIFD 0 has none.
+    assert!(exif.ifd(IfdKind::Exif(Owner::SubIfd(0))).is_none());
+    let own = exif.ifd(IfdKind::Exif(Owner::SubIfd(1))).unwrap();
+    assert!(own.entry(Tag::EXPOSURE_TIME).is_some());
+    assert_eq!(own.parent(), Some(IfdKind::SubIfd(1)));
 }

@@ -272,6 +272,43 @@ fn a_sub_ifd_has_its_own_exif_and_sub_ifds_under_it() {
 }
 
 #[test]
+fn diagnostics_name_sub_ifds_as_renumbered() {
+    // The first SubIFDs pointer is invalid, so the SubIFD read as SubIFD 1
+    // is SubIFD 0 once renumbered, and so is its Exif IFD. A tag misplaced
+    // there is reported in the IFDs the model holds.
+    let mut t = Tiff::new();
+    let exif_sub = t.ifd(
+        &[
+            (0x0112, SHORT, 1, 6),
+            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+        ],
+        0,
+    );
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_sub)], 0);
+    let mut offsets = vec![0xFFu8, 0xFF, 0, 0];
+    offsets.extend_from_slice(&sub.to_le_bytes());
+    let list = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    let set = IfdKind::Exif(Owner::SubIfd(0));
+    assert!(exif.ifd(set).is_some());
+    let misplaced: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::MisplacedTag { .. }))
+        .map(|d| (d.ifd, d.kind))
+        .collect();
+    assert_eq!(
+        misplaced,
+        [(
+            Some(set),
+            DiagnosticKind::MisplacedTag {
+                expected: IfdKind::SubIfd(0)
+            }
+        )]
+    );
+}
+
+#[test]
 fn an_exif_ifd_two_sets_share_is_read_once() {
     // IFD1 points at IFD0's Exif IFD: a shared link, not a cycle.
     let mut t = Tiff::new();
@@ -823,6 +860,42 @@ fn tracked_maker_note_follows_sub_ifd_renumbering() {
         once,
         "and writing again is stable"
     );
+}
+
+#[test]
+fn each_set_keeps_its_own_offset_schema() {
+    // IFD0's Exif IFD has the MakerNote and its schema; the page's Exif
+    // IFD, read after it, has a schema of its own, which must not take the
+    // place of IFD0's.
+    const SLONG: u16 = 9;
+    let mut t = Tiff::new();
+    let note = t.blob(&[7; 9]);
+    let exif0 = t.ifd(&[(0x927C, UNDEFINED, 9, note), (0xEA1D, SLONG, 1, 100)], 0);
+    let exif1 = t.ifd(&[(0xEA1D, SLONG, 1, 200)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(exif.offset_schema(), Some(100));
+}
+
+#[test]
+fn a_pages_maker_note_has_its_schema_in_the_pages_exif_ifd() {
+    // The only MakerNote is the page's: moved, its schema goes in the
+    // page's Exif IFD, not in an IFD0 Exif IFD made up for it.
+    let mut t = Tiff::new();
+    let note = t.blob(&[7; 9]);
+    let exif1 = t.ifd(&[(0x927C, UNDEFINED, 9, note)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1)], ifd1);
+    let (exif, _) = read(&t.root(ifd0));
+    let options = ExifWriter::new().maker_note(crate::MakerNotePolicy::Move);
+    let once = options.encode(&exif).unwrap();
+    let (back, diagnostics) = read(&once);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(back.ifd(IfdKind::EXIF).is_none());
+    assert!(back.offset_schema().is_some(), "the move is recorded");
+    assert_eq!(options.encode(&back).unwrap(), once, "and is stable");
 }
 
 #[test]

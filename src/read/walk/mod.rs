@@ -98,7 +98,9 @@ struct LayoutTracker {
     maker_notes: Vec<Range<u32>>,
     /// Each IFD's first out-of-line MakerNote: `(offset, length)`.
     maker_note_candidates: BTreeMap<IfdKind, (u32, u32)>,
-    offset_schema: Option<i32>,
+    /// Each set's `OffsetSchema`, by its owner: a page's MakerNote moved
+    /// apart from IFD0's, so its schema is its own.
+    offset_schemas: BTreeMap<Owner, i32>,
     thumbnail_at: Option<u32>,
 }
 
@@ -110,7 +112,7 @@ impl LayoutTracker {
             free: Vec::new(),
             maker_notes: Vec::new(),
             maker_note_candidates: BTreeMap::new(),
-            offset_schema: None,
+            offset_schemas: BTreeMap::new(),
             thumbnail_at: None,
         }
     }
@@ -138,22 +140,27 @@ impl LayoutTracker {
         (start < end).then_some(start..end)
     }
 
-    /// Renames the IFDs the MakerNote candidates sit in, after SubIFDs are
-    /// renumbered.
+    /// Renames the IFDs the MakerNote candidates and schemas sit in, after
+    /// SubIFDs are renumbered.
     fn remap(&mut self, remap: impl Fn(IfdKind) -> IfdKind) {
         let candidates = core::mem::take(&mut self.maker_note_candidates);
         self.maker_note_candidates = candidates.into_iter().map(|(k, v)| (remap(k), v)).collect();
+        let schemas = core::mem::take(&mut self.offset_schemas);
+        self.offset_schemas = schemas
+            .into_iter()
+            .map(|(owner, schema)| (remap(owner.kind()).owner(), schema))
+            .collect();
     }
 
     /// The layout of the source, and the origin of the MakerNote the writer
-    /// anchors, chosen among those in `ifds`.
+    /// anchors, chosen among those in `ifds`, with its set's `OffsetSchema`.
     fn finish(self, ifds: &BTreeMap<IfdKind, Ifd>) -> (SourceLayout, Option<MakerNoteOrigin>) {
         let origin =
             Self::choose_maker_note(&self.maker_note_candidates, ifds).map(|(ifd, range)| {
                 MakerNoteOrigin {
                     ifd,
                     range,
-                    offset_schema: self.offset_schema,
+                    offset_schema: self.offset_schemas.get(&ifd.owner()).copied(),
                 }
             });
         let layout = SourceLayout {
@@ -375,14 +382,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             .enumerate()
             .filter_map(|(new, (_, old))| Some((*old, u16::try_from(new).ok()?)))
             .collect();
-        let number = |n: u16| renumbered.get(&n).copied().unwrap_or(n);
-        let remap = |kind: IfdKind| match kind {
-            IfdKind::SubIfd(n) => IfdKind::SubIfd(number(n)),
-            other => match other.owner() {
-                Owner::SubIfd(n) => other.in_set_of(Owner::SubIfd(number(n))),
-                _ => other,
-            },
-        };
+        let remap = |kind: IfdKind| kind.map_sub_ifd(|n| renumbered.get(&n).copied().unwrap_or(n));
         let ifds = core::mem::take(&mut self.ifds);
         for (kind, mut ifd) in ifds {
             let kind = remap(kind);
@@ -392,6 +392,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         // Everything else that names a SubIFD must follow.
         self.layout.remap(remap);
+        self.diagnostics.remap(remap);
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
@@ -651,7 +652,9 @@ impl<'a, 'o> Walker<'a, 'o> {
         // reported and dropped, like a broken pointer.
         if tag == Tag::OFFSET_SCHEMA {
             match i32::from_value(&value) {
-                Ok(schema) => self.layout.offset_schema = Some(schema),
+                Ok(schema) => {
+                    self.layout.offset_schemas.insert(kind.owner(), schema);
+                }
                 Err(_) => self.check(kind, tag, &value, raw.count),
             }
             return bad;

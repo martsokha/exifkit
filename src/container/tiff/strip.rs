@@ -63,15 +63,16 @@ impl BlockKind {
 /// Makes sure the file has no link the model drops, which the rewrite would
 /// lose without a block to report: the rewrite writes an Exif or GPS
 /// pointer only in the IFD that owns the Exif or GPS IFD (IFD0, a page or
-/// a SubIFD), and only to the one the model holds there, and gives an IFD
-/// outside the IFD0 chain no next IFD. Read from the file, IFD by IFD,
-/// since the model keeps neither.
+/// a SubIFD), an Interop pointer only in that set's Exif IFD, each only to
+/// the IFD the model holds there, and gives an IFD outside the IFD0 chain
+/// no next IFD. Read from the file, IFD by IFD, since the model keeps
+/// neither.
 ///
 /// # Errors
 ///
-/// [`Error::Unsupported`] for an Exif or GPS pointer to an IFD the model
-/// holds, in another IFD than that one (a GPS pointer in an Exif IFD, say)
-/// or to another IFD than the model's there (one another image's set
+/// [`Error::Unsupported`] for an Exif, GPS or Interop pointer to an IFD the
+/// model holds, in another IFD than that one (a GPS pointer in an Exif IFD,
+/// say) or to another IFD than the model's there (one another image's set
 /// holds, shared with it), or an IFD that a SubIFD, Exif, GPS or Interop
 /// IFD chains to. A pointer to no IFD the model holds (out of bounds) is
 /// dropped, losing nothing.
@@ -92,6 +93,7 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
             let target = match Tag::new(Namespace::Main, e.tag) {
                 Tag::EXIF_IFD_POINTER => IfdKind::Exif(owner),
                 Tag::GPS_INFO_IFD_POINTER => IfdKind::Gps(owner),
+                Tag::INTEROPERABILITY_IFD_POINTER => IfdKind::Interop(owner),
                 _ => return false,
             };
             e.pointer(0)
@@ -102,7 +104,7 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
         });
         if lost {
             return Err(Error::Unsupported {
-                what: "stripping a TIFF file with an Exif or GPS pointer the rewrite would move or drop",
+                what: "stripping a TIFF file with an Exif, GPS or Interop pointer the rewrite would move or drop",
             });
         }
         let in_chain = matches!(

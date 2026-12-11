@@ -564,6 +564,19 @@ impl IfdKind {
         }
     }
 
+    /// This kind with its SubIFD number mapped by `f`: a SubIFD's own, or
+    /// that of the SubIFD whose set an Exif, GPS or Interoperability IFD is
+    /// in. Any other kind is unchanged.
+    pub(crate) fn map_sub_ifd(self, f: impl Fn(u16) -> u16) -> Self {
+        match self {
+            Self::SubIfd(n) => Self::SubIfd(f(n)),
+            other => match other.owner() {
+                Owner::SubIfd(n) => other.in_set_of(Owner::SubIfd(f(n))),
+                _ => other,
+            },
+        }
+    }
+
     /// Where an IFD of this kind sorts: by its owner, placed as `owner`
     /// ranks the four kinds of owner (IFD0, IFD1, the chain, SubIFDs), then
     /// the owner itself before its Exif, Interoperability and GPS IFDs.

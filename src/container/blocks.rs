@@ -391,15 +391,16 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
 ///
 /// A TIFF strip never loses more than the blocks it reports. A file the rewrite
 /// cannot keep whole is refused instead: one of 4 GiB or more (past what a TIFF
-/// offset reaches), one with an Exif or GPS pointer the model places elsewhere
-/// (a GPS pointer in an Exif IFD, which the model hangs off the Exif IFD's
-/// owner) or does not hold (a page's pointer to IFD0's Exif IFD, which the
-/// model holds once), an IFD chained after a SubIFD, Exif, GPS or Interop IFD
-/// (the model follows only IFD0's chain), an IFD too corrupt to read, an IFD
-/// reached twice (a SubIFD two IFDs share, or a loop), an entry of an unknown
-/// type (whose size is unknown), or a tag repeated in one IFD with different
-/// values (an IFD holds each tag once). A data reference pointing outside the
-/// file is dropped, as its data was never there.
+/// offset reaches), one with an Exif, GPS or Interop pointer the model places
+/// elsewhere (a GPS pointer in an Exif IFD, which the model hangs off the Exif
+/// IFD's owner) or does not hold (a page's pointer to IFD0's Exif IFD, or two
+/// Exif IFDs' to one Interop IFD, which the model holds once), an IFD chained
+/// after a SubIFD, Exif, GPS or Interop IFD (the model follows only IFD0's
+/// chain), an IFD too corrupt to read, an IFD reached twice (a SubIFD two IFDs
+/// share, or a loop), an entry of an unknown type (whose size is unknown), or a
+/// tag repeated in one IFD with different values (an IFD holds each tag once).
+/// A data reference pointing outside the file is dropped, as its data was never
+/// there.
 ///
 /// # Errors
 ///

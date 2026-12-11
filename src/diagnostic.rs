@@ -343,6 +343,17 @@ impl Diagnostics {
         self.0.extend(other.0);
     }
 
+    /// Renames every IFD the diagnostics name, as SubIFDs renumbered in the
+    /// model are: the IFD each is in, and the one a misplaced tag belongs in.
+    pub(crate) fn remap(&mut self, remap: impl Fn(IfdKind) -> IfdKind) {
+        for diagnostic in &mut self.0 {
+            diagnostic.ifd = diagnostic.ifd.map(&remap);
+            if let DiagnosticKind::MisplacedTag { expected } = &mut diagnostic.kind {
+                *expected = remap(*expected);
+            }
+        }
+    }
+
     /// Moves every offset by `base`, turning TIFF-block offsets into file
     /// offsets, or drops them all without one (a decoded block has no
     /// position in the file).
