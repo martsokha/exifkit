@@ -131,12 +131,14 @@ breaking change bumps the minor version. To release:
    ```bash
    cargo publish --dry-run
    ```
-3. Merge, then tag the merge commit on GitHub's `main`, not whatever is
-   checked out locally, and push the tag (`X.Y.Z` being the new version):
+3. Merge, then tag the merge commit on the project's `main`, not whatever
+   is checked out locally, and push the tag to the project (`X.Y.Z` being
+   the new version). The URL, rather than a remote's name, works the same
+   from a fork and from a clone of the project:
    ```bash
-   git fetch origin
-   git tag vX.Y.Z origin/main
-   git push origin vX.Y.Z
+   git fetch https://github.com/martsokha/exifkit.git main
+   git tag vX.Y.Z FETCH_HEAD
+   git push https://github.com/martsokha/exifkit.git vX.Y.Z
    ```
    If `main` has moved on since the merge, tag the merge commit's SHA
    instead. Publishing to crates.io cannot be undone.
