@@ -10,9 +10,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::exif::Exif;
-use crate::tag::{Layout, Tag, TagInfo};
+use crate::tag::{Layout, Tag};
 use crate::tiff::{ByteOrder, Type};
-use crate::value::{IntoValue, Value, ValueError};
+use crate::value::{IntoValue, Strings, Value, ValueError};
 
 /// The character code named by the 8-byte prefix of an encoded text value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,6 +258,9 @@ impl EncodedText {
     /// from a BOM, else guessed from the text, else the TIFF byte order.
     /// Returns `None` for JIS, which needs conversion tables this crate
     /// does not carry.
+    ///
+    /// Text can go on after a NUL, which this leaves out; see
+    /// [`EncodedText::strings`] for every string.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         let mut text = match self.encoding {
@@ -281,6 +284,54 @@ impl EncodedText {
         };
         text.truncate(text.trim_end_matches(' ').len());
         Some(text)
+    }
+
+    /// Decodes every string the text holds, split on NUL.
+    ///
+    /// [`EncodedText::text`] stops at the first NUL, but a value can go on
+    /// after it: `"ASCII\0\0\0Jane Roe\0Ann Lee\0"` holds two names. This
+    /// returns them all, in order, decoded as `text` decodes them: ASCII and
+    /// undefined text as UTF-8, replacing invalid bytes, and `UNICODE` text
+    /// in the value's [`UnicodeForm`], split on U+0000. Each string has its
+    /// trailing blanks trimmed, and empty strings (the terminator, padding,
+    /// runs of NULs) are skipped. Returns `None` for JIS, as `text` does.
+    ///
+    /// ```
+    /// use exifkit::tiff::ByteOrder;
+    /// use exifkit::value::{EncodedText, UnicodeForm};
+    ///
+    /// let bytes = b"ASCII\0\0\0Jane Roe\0Ann Lee\0   ";
+    /// let comment = EncodedText::parse(bytes, ByteOrder::LittleEndian, UnicodeForm::Utf16)?;
+    /// assert_eq!(comment.text().as_deref(), Some("Jane Roe"));
+    /// assert_eq!(comment.strings().unwrap(), ["Jane Roe", "Ann Lee"]);
+    /// # Ok::<(), exifkit::value::ValueError>(())
+    /// ```
+    #[must_use]
+    pub fn strings(&self) -> Option<Vec<String>> {
+        let trimmed = |s: &str| -> Option<String> {
+            let s = s.trim_end_matches(' ');
+            (!s.is_empty()).then(|| String::from(s))
+        };
+        Some(match self.encoding {
+            TextEncoding::Jis => return None,
+            TextEncoding::Unicode => {
+                // UTF-8 text is never split: `utf8_text` takes text with a
+                // NUL inside for UTF-16, as `text` does.
+                let utf8 = utf8_text(&self.data).filter(|_| self.unicode == UnicodeForm::Utf8);
+                match utf8 {
+                    Some(text) => trimmed(text).into_iter().collect(),
+                    None => {
+                        let text: String = utf16_chars(&self.data, self.order).collect();
+                        text.split('\0').filter_map(trimmed).collect()
+                    }
+                }
+            }
+            TextEncoding::Ascii | TextEncoding::Undefined | TextEncoding::Invalid => {
+                Strings::new(&self.data)
+                    .filter_map(|s| trimmed(&s))
+                    .collect()
+            }
+        })
     }
 }
 
@@ -306,16 +357,18 @@ fn utf16_units(data: &[u8], order: ByteOrder) -> (&[[u8; 2]], ByteOrder) {
     }
 }
 
-/// Decodes UTF-16 up to its first NUL, its byte order as [`utf16_units`]
-/// finds it, replacing what does not decode.
-fn decode_utf16(data: &[u8], order: ByteOrder) -> String {
+/// Decodes UTF-16, NULs included, its byte order as [`utf16_units`] finds
+/// it, replacing what does not decode.
+fn utf16_chars(data: &[u8], order: ByteOrder) -> impl Iterator<Item = char> + '_ {
     let (units, order) = utf16_units(data, order);
-    let code_units = units
-        .iter()
-        .map(|&unit| order.u16(unit))
-        .take_while(|&unit| unit != 0);
-    char::decode_utf16(code_units)
+    char::decode_utf16(units.iter().map(move |&unit| order.u16(unit)))
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+/// Decodes UTF-16 up to its first NUL, as [`utf16_chars`] does.
+fn decode_utf16(data: &[u8], order: ByteOrder) -> String {
+    utf16_chars(data, order)
+        .take_while(|&c| c != '\0')
         .collect()
 }
 
@@ -542,11 +595,12 @@ impl IntoValue for Copyright {
 
 impl Value {
     /// Whether this is encoded text for `tag` (a tag with the
-    /// [`Layout::Text`] layout) with the `UNICODE` prefix and UTF-8 text,
+    /// [`Layout::Text`] layout, stored as UNDEFINED or as BYTE, as
+    /// [`Layout::of`] takes it) with the `UNICODE` prefix and UTF-8 text,
     /// which only Exif 3.0 defines. Empty text does not count.
     pub(crate) fn is_utf8_unicode_text(&self, tag: Tag) -> bool {
-        if tag.info().and_then(TagInfo::layout) == Some(Layout::Text)
-            && let Self::Undefined(bytes) = self
+        if Layout::of(tag, self.ty()) == Some(Layout::Text)
+            && let Self::Undefined(bytes) | Self::Byte(bytes) = self
             && let Some((prefix, data)) = bytes.split_first_chunk::<8>()
             && TextEncoding::of_prefix(prefix) == TextEncoding::Unicode
         {

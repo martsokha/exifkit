@@ -27,6 +27,11 @@ name = "little_exif"
 url = "https://raw.githubusercontent.com/TechnikTobi/little_exif/2c86b66d2feeb1498180ec33cca5aab60239dfbd/"
 notes = "MIT OR Apache-2.0 repository. Images attached to issues by their reporters."
 
+[[source]]
+name = "nom-exif"
+url = "https://raw.githubusercontent.com/mindeng/nom-exif/fe72efc28d45c11979895bb57da7495f2ff616a4/"
+notes = "MIT repository. HEIF, AVIF and CR3 test images, and a malformed HEIF its fuzzing found."
+
 [[fixture]]
 source = "exif-py"
 path = "tests/resources/jpg/Canon_40D.jpg"
@@ -1010,3 +1015,81 @@ source = "little_exif"
 path = "issue_tests/resources/issue_000070/IMG_2762.HEIC"
 sha256 = "13a692a27275b686c09b71e4c912cc0ff82af3ca88d6c2d630ad5b78a4bfa26b"
 size = 7282
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/heic/mobile/HMD_Nokia_8.3_5G.heif"
+sha256 = "c2820b3e4e0368c6f031b28b62945658a97446895cb446dfc37acdcf7109e0f5"
+size = 3019841
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/heic/mobile/HMD_Nokia_8.3_5G_hdr.heif"
+sha256 = "17fccf795b0e2b749b9f5667ffcea31e665cb6964fb104b001684c60a14acb4d"
+size = 865787
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/heic/mobile/iphone_13_pro_max.heic"
+sha256 = "e760c80eed310e4f27c092d5487693ca8e104e7cc01d25ba4828deb28f679676"
+size = 2182707
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/heic/samplefilehub.heif"
+sha256 = "f86ec0d3a6c82e31657bb1886e1ec95579329fa98d8be511ac1e8497c778e07f"
+size = 29208
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/heic/spring_1440x960.heic"
+sha256 = "2b81d5e490f310ef0779ab022ee0f700f6babdb5914b1e659df9912a1a71aa52"
+size = 51899
+
+[[fixture]]
+source = "exif-py"
+path = "tests/resources/avif/mountains.avif"
+sha256 = "047d0d261439fe912717cd6c03e4e6b5eb5eb7da076d4e94b396df21b2796717"
+size = 45864
+
+[[fixture]]
+source = "exiftool"
+path = "t/images/QuickTime.heic"
+sha256 = "4e1785e9924600d0274176f52609a2d514481877103b91c714bd2088ea803ae7"
+size = 623
+
+[[fixture]]
+source = "exiftool"
+path = "t/images/Mini.avif"
+sha256 = "abe5bc4a7190d5158eebf140165a6272ae97c679bbb0759f1bc5e1add5104acf"
+size = 1063
+
+[[fixture]]
+source = "exiftool"
+path = "t/images/CanonRaw.cr3"
+sha256 = "dc02aa55e277935b690879584e97c2d013f54d854afaec6f9d3274c99a918fd6"
+size = 52502
+
+[[fixture]]
+source = "nom-exif"
+path = "testdata/exif.avif"
+sha256 = "925f59e0b4812b7a1973666d20d0b9bb5268491966fb47b091341df29dc35c0e"
+size = 12586
+
+[[fixture]]
+source = "nom-exif"
+path = "testdata/exif-one-entry.heic"
+sha256 = "bf770882ab89211fdbcce29053ce16f285301c6896fe0369103ba29a07f73216"
+size = 357475
+
+[[fixture]]
+source = "nom-exif"
+path = "testdata/oom_large_box.heic"
+sha256 = "d2c3b9a9e898e6987b330e4479ef88b4ef19be65fb5be9ed881b921a9b42363e"
+size = 17895
+
+[[fixture]]
+source = "nom-exif"
+path = "testdata/canon-r6.cr3"
+sha256 = "315ee5f148da35e454efb62ef6a43ed838a84c09e5c1ab702ed4178b2fa5a27c"
+size = 336392

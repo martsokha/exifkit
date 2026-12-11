@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(any(
     feature = "jpeg",
     feature = "tiff",
+    feature = "heif",
     feature = "png-legacy",
     all(feature = "png", not(feature = "inflate"))
 ))]
@@ -14,6 +15,7 @@ pub(crate) use self::counted::CountedStream;
 #[cfg(any(
     feature = "jpeg",
     feature = "tiff",
+    feature = "heif",
     feature = "png-legacy",
     all(feature = "png", not(feature = "inflate"))
 ))]
@@ -39,7 +41,7 @@ mod counted {
         }
     }
 
-    #[cfg(any(feature = "jpeg", feature = "png-legacy"))]
+    #[cfg(any(feature = "jpeg", feature = "heif", feature = "png-legacy"))]
     impl<'a> CountedStream<'a> {
         /// A stream with a count of its own.
         pub(crate) fn new(data: &'a [u8]) -> Self {

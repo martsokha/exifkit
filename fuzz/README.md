@@ -14,7 +14,7 @@ cargo +nightly fuzz run tiff_parse -- -malloc_limit_mb=64 -max_total_time=600
 |---------------|------------------------------------------------------------|
 | `write`       | Writing back into any readable file keeps every writable entry and leaves every byte outside the Exif data unchanged |
 | `roundtrip`   | Writing any readable block keeps every writable entry, `encoded_len` is exact, and rewriting is stable |
-| `read_any`    | `ExifReader::read` never panics on any file (JPEG, TIFF, PNG, WebP, JPEG XL, legacy PNG text), and `read_from` agrees with it |
+| `read_any`    | `ExifReader::read` never panics on any file (JPEG, TIFF, PNG, WebP, HEIF, JPEG XL, Canon CR3, legacy PNG text), and `read_from` agrees with it |
 | `tiff_parse`  | Reading a bare Exif block and `Display` never panic; strict mode fails exactly when lenient mode reports an error |
 | `tag_lookup`  | Lookups by id and by name never panic and agree            |
 

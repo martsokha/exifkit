@@ -80,6 +80,24 @@ fn byte_order_can_be_changed_on_write() {
 }
 
 #[test]
+fn byte_text_follows_a_change_of_byte_order() {
+    // UTF-16 BYTE text, as some writers store it and `user_comment` reads
+    // it, written big-endian from a little-endian model.
+    let exif = exif_with(&[(
+        Tag::USER_COMMENT,
+        Value::Byte(b"UNICODE\0\x2D\x4E".to_vec()),
+    )]);
+    let options = ExifWriter::new().byte_order(ByteOrder::BigEndian);
+    // Read back with its type reported as not the spec's.
+    let (back, _) = ExifReader::new()
+        .read(&options.encode(&exif).unwrap())
+        .unwrap();
+    assert_eq!(back.byte_order(), ByteOrder::BigEndian);
+    let text = back.user_comment().unwrap().unwrap().text();
+    assert_eq!(text.as_deref(), Some("中"));
+}
+
+#[test]
 fn missing_parents_are_created() {
     let exif = exif_with(&[(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98"))]);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
@@ -172,7 +190,7 @@ fn moved_maker_note_records_offset_schema() {
 #[test]
 fn an_offset_schema_that_overflows_fails_encoded_len_too() {
     let (mut exif, _) = with_maker_note();
-    exif.layout.as_mut().unwrap().offset_schema = Some(i32::MAX);
+    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(i32::MAX);
     // New data before the MakerNote moves it forward, past what the schema
     // can record.
     exif.insert(Entry::new(
@@ -192,8 +210,7 @@ fn an_offset_schema_that_overflows_fails_encoded_len_too() {
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
     // Inside the header: cannot anchor there.
-    let (_, range) = exif.layout.as_mut().unwrap().maker_note.as_mut().unwrap();
-    range.start = 4;
+    exif.maker_note_origin.as_mut().unwrap().range.start = 4;
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
@@ -337,7 +354,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 #[test]
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
-    exif.layout.as_mut().unwrap().offset_schema = Some(-12);
+    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(-12);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
@@ -499,9 +516,20 @@ fn the_data_of_a_removed_reference_is_freed_however_it_was_removed() {
         remove(&mut exif);
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(!contains(&out, THUMB), "{i}: the thumbnail survived");
-        // Bytes nothing referenced stay, by default.
+        // Bytes nothing referenced stay, by default, and reading reports
+        // them.
         assert!(contains(&out, ORPHAN), "{i}: unreferenced bytes went");
-        assert_eq!(read(&out), exif);
+        let (read, diagnostics) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(read, exif);
+        assert_eq!(
+            diagnostics.unreferenced(),
+            Some(ORPHAN.len() as u64),
+            "{i}: {diagnostics:?}"
+        );
+        assert!(diagnostics.iter().all(|d| matches!(
+            d.kind,
+            crate::diagnostic::DiagnosticKind::UnreferencedData { .. }
+        )));
     }
 }
 
@@ -683,8 +711,14 @@ fn unreferenced_bytes_can_be_left_out() {
     assert!(!contains(&out, ORPHAN), "unreferenced bytes survived");
     // What the model references stays, and reads back the same.
     assert!(contains(&out, THUMB));
-    let (back, _) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
+    let (back, diagnostics) = ExifReader::new().load_thumbnail(false).read(&out).unwrap();
     assert_eq!(back, exif);
+    // Nothing unreferenced is left to report, in the output; the source
+    // reports the orphan, but for its first byte: it follows the
+    // odd-length thumbnail, where alignment padding goes.
+    assert_eq!(diagnostics.unreferenced(), Some(0), "{diagnostics:?}");
+    let (_, diagnostics) = ExifReader::new().read(&source).unwrap();
+    assert_eq!(diagnostics.unreferenced(), Some(ORPHAN.len() as u64 - 1));
 }
 
 /// Writing into image files: TIFF, and JPEG and PNG streams.

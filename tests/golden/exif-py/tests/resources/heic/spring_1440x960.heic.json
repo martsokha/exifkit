@@ -1,0 +1,22 @@
+{
+  "entries": [
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 36867,
+      "name": "DateTimeOriginal",
+      "value": "2020:12:03 15:04:31"
+    },
+    {
+      "copy": 0,
+      "group": "ExifIFD",
+      "id": 37521,
+      "name": "SubSecTimeOriginal",
+      "value": "04"
+    }
+  ],
+  "exiftool": "13.55",
+  "warnings": [
+    "Item info entries are out of order"
+  ]
+}

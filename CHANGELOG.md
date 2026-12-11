@@ -17,12 +17,12 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 #### Reading
 
 - `ExifReader` reads JPEG, TIFF (including TIFF-based raw files such as DNG,
-  Olympus ORF and Panasonic RW2), PNG, WebP and JPEG XL files, and bare Exif
-  blocks with or without the `Exif\0\0` header. `read` takes a file in
-  memory. `read_from` takes a `Read + Seek` and reads only the metadata: a
-  TIFF is walked in place through a small page cache, and a compressed JPEG XL
-  block is decompressed as it is read. HEIF is detected and reported as
-  unsupported for now.
+  Olympus ORF and Panasonic RW2), PNG, WebP, HEIF/HEIC/AVIF, JPEG XL and
+  Canon CR3 files, and bare Exif blocks with or without the `Exif\0\0`
+  header. `read` takes a file in memory. `read_from` takes a `Read + Seek`
+  and reads only the metadata: a TIFF is walked in place through a small
+  page cache, and a compressed JPEG XL block is decompressed as it is read.
+  (#15)
 - Reading is lenient and never panics on malformed input. Problems are
   returned as `Diagnostics` beside a partial result, and
   `ExifReader::strict` turns errors into `Error`s. The IFD walk detects cycles
@@ -41,6 +41,17 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - PNG: the `eXIf` chunk, and with `png-legacy` the ImageMagick "Raw profile
   type exif" text chunks. JPEG XL: the `Exif` box, and with `jxl-brob`
   Brotli-compressed `brob` boxes.
+- HEIF: the `Exif` item that describes the primary image (`cdsc`), else
+  the first; others are reported as `DuplicateExif`. Its data may be in
+  `mdat` or `idat` (construction methods 0 and 1) and in several extents,
+  joined; data built from other items, or kept in another file, is
+  `Unsupported`, and so is a minimized file (AVIF's `mini` box). (#15)
+- Canon CR3: the four TIFF blocks in Canon's `uuid` box become one model:
+  IFD0 (`CMT1`), the Exif IFD (`CMT2`), the GPS IFD (`CMT4`), and the
+  MakerNote (`CMT3`), whose offsets count from its block's header, so a
+  writer keeps it at that offset, or records how far it moved in
+  `OffsetSchema`; copied into a JPEG, ExifTool decodes every Canon tag as
+  in the CR3. The `THMB` JPEG is the thumbnail. (#15)
 - Every format, and a bare block, takes the same Exif headers before the
   TIFF block: `Exif\0\0`, and `Exif\0` with any byte or `Exif` followed
   directly by a TIFF header, reported as `NonStandardExifHeader`. In a PNG,
@@ -49,8 +60,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   too, reported the same way, and read, listed, replaced and removed like
   any other (#35). One rule tells TIFF, ORF and RW2 headers apart
   everywhere: ORF `IIRS` and RW2 only little-endian, as cameras write them.
-- A JPEG, PNG, WebP or JPEG XL file cut short is read as far as it goes, a
-  JPEG XL `Exif` box included, and the truncation is reported once; in a
+- A JPEG, PNG, WebP, HEIF, JPEG XL or CR3 file cut short is read as far as
+  it goes, a JPEG XL `Exif` box included, and the truncation is reported
+  once; in a
   TIFF, each value past the end is dropped and reported as `OutOfBounds`. A
   cut `brob` box
   cannot be decompressed, so it is reported as truncated and the file has no
@@ -64,6 +76,17 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   raw profile) have no offset, as those bytes have no place in the file; a
   strict read failing on one reports the start of the box or chunk it was
   decoded from.
+- Bytes of the Exif block that nothing references (not the header, an
+  IFD, a value, the MakerNote, strips, tiles or the thumbnail) are
+  reported as `UnreferencedData { len }`, one warning per run, at its
+  first non-zero byte: leftovers of an old value, stale IFDs, data hidden
+  between IFDs. Zeros and alignment-padding bytes are not reported, so
+  the output of `ExifWriter::preserve_unreferenced(false)` reports none,
+  and `Diagnostics::unreferenced` gives the total, to check a strip or
+  skip a rewrite with nothing to clear: `None` when a limit cut the read
+  short, as what it skipped is unknown. Telling zeros from data reads at
+  most `max_metadata` bytes, and what is left unread is reported: a TIFF
+  with a larger zero gap reports it even after a clean write. (#46)
 
 #### The model
 
@@ -100,7 +123,10 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `Display`, and so `Entry::display_value`, shows every string, separated
   by `, `, with control characters escaped (`\u{1b}`), since bytes after
   the first NUL are often junk. `Entry::display_value` shows `Copyright` as
-  its parts (`Jane Roe; editor: Ann Lee`). (#31)
+  its parts (`Jane Roe; editor: Ann Lee`). (#31) `EncodedText::strings`
+  does the same for `UserComment` and the GPS text tags, whose `text`
+  stops at the first NUL too: every string, `UNICODE` text split on
+  U+0000, trailing blanks trimmed; `None` for JIS. (#45)
 - `DateTime`, `Offset` and `SubSec`, merged from and written to the
   sub-second and offset tags; `Gps` with latitude, longitude and altitude,
   and the measurements their ASCII references qualify: `speed` (`Speed`,
@@ -183,7 +209,7 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 
 #### Writing
 
-- `ExifWriter` writes into JPEG, TIFF, PNG, WebP and JPEG XL files, in memory
+- `ExifWriter` writes into JPEG, TIFF, PNG, WebP, HEIF and JPEG XL files, in memory
   (`write`) or streamed (`write_stream`, which copies image data through
   without holding it), and encodes bare Exif blocks (`encode`,
   `encoded_len`). Only the Exif data changes, as a minimal diff of the
@@ -204,8 +230,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   numbers inside UNDEFINED values too: `LearningOptOutIn`, `OECF`,
   `SpatialFrequencyResponse`, `CFAPattern`, `DeviceSettingDescription`,
   `SourceExposureTimesOfCompositeImage`, and UCS-2 `UserComment`,
-  `GPSProcessingMethod` and `GPSAreaInformation`. A value that does not
-  follow its tag's layout is kept as stored. (#16)
+  `GPSProcessingMethod` and `GPSAreaInformation`, that text stored as BYTE
+  too, as some writers do. A value that does not follow its tag's layout is
+  kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
 - A TIFF file is rewritten only from metadata read from it: a model from
@@ -217,11 +244,29 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   recomputes CRCs. WebP converts simple files to VP8X. A raw format keeps its
   magic number. A JPEG XL file with JPEG reconstruction data keeps its Exif
   size, so `djxl` can still rebuild the original JPEG.
+- HEIF: the new payload takes the Exif item's place, and every offset past
+  it moves with the data: the other items' `iloc` entries (widened when an
+  offset outgrows its field), a track's `stco`/`co64` chunk offsets (an
+  animated AVIF), and the size of every box around it. A file without Exif
+  gets a new item, linked to the primary image, its data in a new `mdat`
+  at the end; removing Exif removes the item, its references and its data,
+  so adding and then removing it gives back the original file, byte for
+  byte but for two things a removal does not undo: an `iref` box that held
+  no references before goes with the last one, and an `iloc` widened for
+  the new item (an item id past 65535, say) stays wide. Data another item
+  or a track also uses is never freed or overwritten: such a write is
+  refused, as is a fragmented file (`moof`), whose offsets are outside
+  `moov`. Edited
+  files keep their pixels (libheif), open in Apple's ImageIO with the new
+  values, and get no new `exiftool -validate` warnings. (#15)
 
 #### Containers
 
 - `container::exif`, `xmp` and `icc_profile` return a file's Exif block, XMP
-  packet and ICC profile. From a JPEG, PNG, WebP or JPEG XL file cut short
+  packet and ICC profile: for HEIF, the XMP `mime` item and the primary
+  image's `colr` profile, and for CR3 the XMP `uuid` box (its Exif data is
+  in several blocks, so `container::exif` refuses it). From a JPEG, PNG,
+  WebP or JPEG XL file cut short
   they read a payload as far as it goes; a compressed one (a JPEG XL `brob`
   box, a PNG `iCCP` or compressed text chunk) cut short cannot be inflated
   and gives none, as does a TIFF value cut short.
@@ -240,7 +285,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   without its thumbnail, Adobe, and the PNG color, transparency and animation
   chunks. A JPEG's MPF segments go with the images they index, or are
   updated when they stay; in a TIFF file only the rejected copy of a tag goes. (#14)
-- `container::remove_exif` removes only the Exif data.
+- `container::remove_exif` removes only the Exif data, from every format
+  but TIFF and CR3.
 - Each has a stream version (`exif_from`, `blocks_from`, `retain_blocks_stream`, …)
   that reads only what the slice version would.
 

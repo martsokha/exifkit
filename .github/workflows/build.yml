@@ -212,7 +212,7 @@ jobs:
       # features they need (`required-features`) and are skipped otherwise.
       - name: Clippy and tests per feature
         run: |
-          for features in "" jpeg png png-legacy inflate webp tiff jxl jxl-brob std serde jiff "serde jiff std"; do
+          for features in "" jpeg png png-legacy inflate webp tiff heif jxl jxl-brob cr3 std serde jiff "serde jiff std"; do
             echo "::group::--no-default-features --features '$features'"
             cargo clippy -p exifkit --all-targets --no-default-features --features "$features" -- -D warnings
             cargo test -p exifkit --lib --no-default-features --features "$features"

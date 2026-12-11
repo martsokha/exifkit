@@ -13,11 +13,18 @@ impl ExifWriter<'_> {
     /// # Errors
     ///
     /// - [`Error::UnknownFormat`](crate::Error::UnknownFormat), or
-    ///   [`Error::Unsupported`](crate::Error::Unsupported) for HEIF, formats
+    ///   [`Error::Unsupported`](crate::Error::Unsupported) for Canon CR3, formats
     ///   whose feature is disabled, a TIFF file of 4 GiB or more (past
     ///   what a TIFF offset reaches), and a TIFF file `exif` was not read
     ///   from: its image data is copied by the model's offsets, so carry
-    ///   metadata onto another TIFF file with [`Exif::merge`].
+    ///   metadata onto another TIFF file with [`Exif::merge`]. A HEIF layout
+    ///   the writer cannot change safely is unsupported too, with the feature
+    ///   enabled: a minimized file (`mini`) or a fragmented one (`moof`); an
+    ///   Exif item built from other items, kept in another file, running to the
+    ///   end of its data, or with data outside `mdat` and `idat`, or shared
+    ///   with another item or a track; a track whose sample sizes are not known
+    ///   while Exif data is freed; a file whose last box runs to the end of it
+    ///   when a new `mdat` must follow; and one with no item id left.
     /// - [`Error::TooLarge`](crate::Error::TooLarge) if the block does not
     ///   fit, notably over 65,527 bytes in a JPEG APP1 segment.
     /// - [`Error::Malformed`](crate::Error::Malformed) if the file is too

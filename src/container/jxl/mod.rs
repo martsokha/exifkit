@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use super::blocks::{Block, BlockKind};
-use super::bmff::{self, BmffBox, BmffInput};
+use super::bmff::{self, BmffBox, BmffInput, Boxes};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::{Edits, Pieces};
@@ -62,7 +62,7 @@ impl<I: Input> Jxl<'_, I> {
         if self.input.array::<12>(0)? != Some(SIGNATURE) {
             return Err(Error::malformed(0, "not a JPEG XL file"));
         }
-        let (boxes, broken) = self.input.boxes(0..len)?;
+        let (boxes, broken) = Boxes::new(0..len).collect(self.input)?;
         if let Some(at) = broken {
             return Err(Error::malformed(at, "truncated JPEG XL box"));
         }
@@ -117,19 +117,7 @@ pub(super) fn decode_brob(
     range: core::ops::Range<u64>,
     limit: usize,
 ) -> Result<Vec<u8>> {
-    tiff_of_payload(decompress(input, range, limit)?)
-}
-
-/// The TIFF block of a decompressed `Exif` box payload: a u32 offset, then
-/// the TIFF block.
-fn tiff_of_payload(mut out: Vec<u8>) -> Result<Vec<u8>> {
-    let len = u64::try_from(out.len()).unwrap_or(u64::MAX);
-    let tiff = super::Slice(&out)
-        .exif_tiff(0..len)?
-        .ok_or(Error::malformed(0, "Exif TIFF header offset out of bounds"))?;
-    let skip = usize::try_from(tiff.start).map_or(out.len(), |n| n.min(out.len()));
-    out.drain(..skip);
-    Ok(out)
+    bmff::tiff_of_payload(decompress(input, range, limit)?)
 }
 
 /// An `Exif` box holding `tiff`, with a zero TIFF header offset, then
@@ -358,17 +346,17 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
             return Ok(Located::new(Format::Jxl, None, Encoding::Raw));
         }
         let len = self.input.len()?.unwrap_or(u64::MAX);
-        let (boxes, broken) = self.input.boxes(0..len)?;
-        if let Some(at) = broken {
-            diagnostics.truncated(at);
-        }
+        let mut walk = Boxes::new(0..len);
+        // Reported after the truncation, which is known only at the end.
+        let mut found_diagnostics = Diagnostics::default();
         let mut found = None;
-        for b in &boxes {
-            let Some(kind) = self.exif_kind(b)? else {
+        while let Some(b) = walk.next(self.input)? {
+            let broken = walk.broken();
+            let Some(kind) = self.exif_kind(&b)? else {
                 continue;
             };
             if found.is_some() {
-                diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(b.start));
+                found_diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateExif).at(b.start));
                 continue;
             }
             found = Some(match kind {
@@ -376,7 +364,7 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
                     Some(tiff) => Located::new(Format::Jxl, Some(tiff), Encoding::Raw),
                     None => {
                         if broken != Some(b.start) {
-                            diagnostics.push(
+                            found_diagnostics.push(
                                 Diagnostic::new(DiagnosticKind::InvalidExifOffset).at(b.start),
                             );
                         }
@@ -397,6 +385,10 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
                 .held_by(b.start),
             });
         }
+        if let Some(at) = walk.broken() {
+            diagnostics.truncated(at);
+        }
+        diagnostics.extend(found_diagnostics);
         Ok(found.unwrap_or_else(|| Located::new(Format::Jxl, None, Encoding::Raw)))
     }
 
@@ -541,12 +533,12 @@ impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
         if self.input.array::<2>(0)? == Some(CODESTREAM) {
             return Ok(None);
         }
-        let (boxes, broken) = self.input.boxes(0..len)?;
-        for b in &boxes {
+        let mut walk = Boxes::new(0..len);
+        while let Some(b) = walk.next(self.input)? {
             match &b.kind {
-                b"xml " => return Ok(Some(Payload::plain(b.data.clone()))),
+                b"xml " => return Ok(Some(Payload::plain(b.data))),
                 // Cut Brotli data does not decode: none to read.
-                b"brob" if broken == Some(b.start) => {}
+                b"brob" if walk.broken() == Some(b.start) => {}
                 b"brob" if self.input.array::<4>(b.data.start)? == Some(*b"xml ") => {
                     let start = b.data.start.saturating_add(4);
                     return Ok(Some(Payload::Brotli(start..b.data.end)));
