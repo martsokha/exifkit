@@ -214,9 +214,9 @@ fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
 /// the reader decides: the block it reads from (a PNG raw profile that
 /// turns out malformed gives way to another), or where its format finds
 /// Exif if reading fails. A block decoded is the one that starts where it
-/// was decoded from; one stored as is, the one that overlaps it. A TIFF
-/// file's Exif is all of it, so its Exif and GPS IFDs stay Exif. Without Exif to read,
-/// none is a duplicate. Only a file with more than one Exif block is read
+/// was decoded from; one stored as is, the one that holds it, an Exif
+/// header past it included. A TIFF file's Exif is all of it, so its Exif
+/// and GPS IFDs stay Exif. Without Exif to read, none is a duplicate. Only a file with more than one Exif block is read
 /// for it: a lone one is the one read.
 #[cfg(feature = "container")]
 fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Vec<Block>> {
@@ -230,17 +230,20 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
     }
     let located = container.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
     let limits = crate::Limits::DEFAULT;
-    let read = match located.read_block(container.input(), &limits, &mut Diagnostics::default()) {
-        Ok(Some(block)) => block,
+    let decoded = match located.read_block(container.input(), &limits, &mut Diagnostics::default())
+    {
         Ok(None) => return Ok(blocks),
-        Err(_) => match located.exif {
-            Some(range) => TiffBlock::InFile(range),
-            None => return Ok(blocks),
-        },
+        Ok(Some(TiffBlock::Decoded { at, .. })) => Some(at),
+        Ok(Some(TiffBlock::InFile(_))) | Err(_) => None,
     };
-    let taken = |block: &Range<u64>| match &read {
-        TiffBlock::Decoded { at, .. } => block.start == *at,
-        TiffBlock::InFile(r) => block.start < r.end && r.start < block.end,
+    // Where the format finds Exif, not what is left of it past an Exif
+    // header: that can be nothing.
+    let Some(exif) = located.exif else {
+        return Ok(blocks);
+    };
+    let taken = |block: &Range<u64>| match decoded {
+        Some(at) => block.start == at,
+        None => block.start < exif.end && exif.start < block.end,
     };
     for block in blocks.iter_mut().filter(|b| b.kind == BlockKind::Exif) {
         if !taken(&block.range) {

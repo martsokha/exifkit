@@ -1112,6 +1112,15 @@ mod blocks {
             kinds(&blocks(&empty).unwrap()),
             [JpegApp(1), Exif, DuplicateExif, DuplicateExif]
         );
+        // One whose Exif header is all past another has no TIFF block
+        // left, but a reader takes it, so it is the one that is Exif.
+        let mut doubled = vec![0xFF, 0xD8];
+        doubled.extend(segment(0xE1, b"Exif\0\0Exif\0\0"));
+        doubled.extend_from_slice(&data[2..]);
+        assert_eq!(
+            kinds(&blocks(&doubled).unwrap()),
+            [Exif, DuplicateExif, DuplicateExif, DuplicateExif]
+        );
     }
 
     #[test]
