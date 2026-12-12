@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `set_image_direction`, `set_destination_bearing`,
   `set_destination_distance`, `set_status`, `set_measure_mode` and
   `set_differential`. Each writes IFD0's GPS IFD, a value with its
-  reference, and `None` removes both. `set_altitude` writes the
+  reference, and `None` removes both. Setting a value adds the
+  `GPSVersionID` the spec requires if the IFD has none (2.4.0.0 from Exif
+  3.0, 2.3.0.0 before). `set_altitude` writes the
   `GPSAltitudeRef` that means its datum under the model's version, and an
   ellipsoidal height raises the model to 3.0, as `set` does. Values out of
   range (a latitude past ±90, a direction of 360, a negative speed, a

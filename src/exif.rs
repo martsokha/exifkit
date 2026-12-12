@@ -546,7 +546,9 @@ impl Exif {
     /// for a thumbnail.
     ///
     /// Unlike [`Exif::remove_ifd`], this leaves nothing unlinked. An image
-    /// the model does not hold removes nothing, and moves no page.
+    /// the model does not hold removes nothing, and moves no page; a
+    /// thumbnail without its IFD1 still holds IFD1's place, as the writer
+    /// makes one up for it, so removing IFD1 then moves the pages after it.
     ///
     /// ```
     /// use exifkit::Exif;
@@ -605,7 +607,12 @@ impl Exif {
             Owner::Chain(n) => Some(n),
             Owner::Primary | Owner::SubIfd(_) => None,
         }
-        .filter(|_| self.ifd(owner.kind()).is_some());
+        // The writer makes up IFD1 for a thumbnail without one, so the
+        // thumbnail alone holds IFD1's place in the chain.
+        .filter(|_| {
+            self.ifd(owner.kind()).is_some()
+                || (owner == Owner::Thumbnail && self.thumbnail.is_some())
+        });
         let (removed, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
             .into_iter()
             .partition(|ifd| owners.contains(&ifd.kind.owner()));

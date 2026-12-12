@@ -555,7 +555,9 @@ impl Gps<'_> {
 /// [`Exif::date_time`]. Each writes IFD0's GPS IFD, where [`Exif::gps`]
 /// reads, and writes a value with its reference (hemisphere, unit or
 /// north), so the two always agree. `None` removes the value and its
-/// reference from that IFD; other images' GPS IFDs keep theirs. Every
+/// reference from that IFD; other images' GPS IFDs keep theirs. Setting a
+/// value adds the `GPSVersionID` the spec requires if the GPS IFD has none
+/// (2.4.0.0 from Exif 3.0, 2.3.0.0 before); one already there stays. Every
 /// value is checked before anything is written, so one refused changes
 /// nothing.
 impl Exif {
@@ -879,6 +881,19 @@ impl Exif {
         for (tag, value) in tags.into_iter().zip(values) {
             self.set_tag(tag, value)?;
         }
+        // The spec requires `GPSVersionID` in every GPS IFD: 2.4.0.0 from
+        // Exif 3.0, which redefined `GPSAltitudeRef`, 2.3.0.0 before.
+        let gps = crate::ifd::IfdKind::GPS;
+        if self
+            .ifd(gps)
+            .is_some_and(|ifd| ifd.entry(Tag::GPS_VERSION_ID).is_none())
+        {
+            let minor = if self.is_version_3() { 4 } else { 3 };
+            self.ifd_mut(gps).insert(crate::ifd::Entry::new(
+                Tag::GPS_VERSION_ID,
+                Value::Byte(alloc::vec![2, minor, 0, 0]),
+            ))?;
+        }
         Ok(())
     }
 }
@@ -965,6 +980,7 @@ fn pick<T: Copy>(letter: u8, choices: &[(u8, T)]) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::*;
     use crate::ifd::Entry;
@@ -1445,7 +1461,8 @@ mod tests {
         exif.set_speed(None).unwrap();
         exif.set_status(None).unwrap();
         let gps = exif.ifd(IfdKind::GPS).unwrap();
-        assert!(gps.is_empty(), "{:?}", gps.entries());
+        let tags: Vec<_> = gps.entries().iter().map(Entry::tag).collect();
+        assert_eq!(tags, [Tag::GPS_VERSION_ID]);
         assert!(exif.ifd(page).unwrap().entry(Tag::GPS_SPEED_REF).is_some());
         // Removing from a model without a GPS IFD makes none.
         let mut empty = Exif::new();
@@ -1522,6 +1539,35 @@ mod tests {
         ));
         // A refused ellipsoidal height did not raise the version either.
         assert_eq!(exif, before);
+    }
+
+    #[test]
+    fn a_setter_adds_the_gps_version_the_spec_requires() {
+        let version = |exif: &Exif| exif.get(crate::tag::GPS_VERSION_ID).unwrap();
+        let mut exif = Exif::new();
+        exif.set_coordinates(Some((48.0, 11.0))).unwrap();
+        assert_eq!(version(&exif), Some([2, 3, 0, 0]));
+        // An ellipsoidal height raises the model to 3.0 first.
+        let mut exif = Exif::new();
+        exif.set_altitude(Some(Altitude {
+            meters: 1.0,
+            datum: AltitudeDatum::Ellipsoid,
+        }))
+        .unwrap();
+        assert_eq!(version(&exif), Some([2, 4, 0, 0]));
+        // One already there stays; removing a value adds none.
+        let mut exif = Exif::new();
+        exif.set_tag(Tag::GPS_VERSION_ID, [2u8, 2, 0, 0]).unwrap();
+        exif.set_speed(Some(Speed {
+            value: 1.0,
+            unit: SpeedUnit::Knots,
+        }))
+        .unwrap();
+        assert_eq!(version(&exif), Some([2, 2, 0, 0]));
+        let mut exif = Exif::new();
+        exif.ifd_mut(crate::ifd::IfdKind::GPS);
+        exif.set_speed(None).unwrap();
+        assert_eq!(version(&exif), None);
     }
 
     #[test]

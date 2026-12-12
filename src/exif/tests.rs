@@ -1481,6 +1481,24 @@ fn removing_the_last_page_or_a_sub_ifd_moves_nothing() {
 }
 
 #[test]
+fn removing_a_thumbnail_without_its_ifd_still_moves_the_pages() {
+    use crate::ifd::Owner;
+    // The writer makes up IFD1 for the thumbnail, so page 2 is linked.
+    let mut exif = Exif::new();
+    exif.set_thumbnail(Some(b"\xFF\xD8\xFF\xD9".to_vec()));
+    exif.remove_ifd(IfdKind::Thumbnail);
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(short(Tag::IMAGE_WIDTH, 2))
+        .unwrap();
+    assert_eq!(exif.unlinked(), None);
+    assert!(exif.remove_image(Owner::Thumbnail).unwrap().is_empty());
+    assert_eq!(exif.thumbnail(), None);
+    assert!(exif.ifd(IfdKind::Chain(2)).is_none());
+    assert!(exif.ifd(IfdKind::Thumbnail).is_some());
+    assert_eq!(exif.unlinked(), None);
+}
+
+#[test]
 fn ifd0_is_not_removed_as_an_image() {
     use crate::ifd::Owner;
     let mut exif = pages();
