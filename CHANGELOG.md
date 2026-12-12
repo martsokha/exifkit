@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A GPS hemisphere reference is one letter, with NUL padding at most, as a
+  unit or north reference is: `GPSLatitudeRef = "NJane Roe"` or `"N\0Jane
+  Roe"` reads as `ValueError::Invalid`, not north, so a coordinate that
+  decodes carries no hidden text. Units, `GPSStatus` and `GPSMeasureMode`
+  refuse text after a NUL too. (#58)
+
 - A TIFF file's Exif, GPS or Interop pointer whose value runs past the end
   of the file is dropped, as the reader drops it, rather than scanned
   before a strip: what it leads to is not listed, nor linked into the

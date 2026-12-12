@@ -598,14 +598,19 @@ impl Gps<'_> {
             .transpose()
     }
 
-    /// What a coordinate reference's first letter stands for, among
-    /// `choices` (matched ignoring case). `None` if the tag is missing,
-    /// empty or not text, so the caller applies its default;
-    /// [`ValueError::Invalid`] for another letter.
+    /// What a coordinate reference stands for, among `choices` (matched
+    /// ignoring case): one letter, as [`Gps::letter`] reads it. `None` if
+    /// the tag is missing, empty or not text, so the caller applies its
+    /// default; [`ValueError::Invalid`] for another letter, or text after
+    /// it, which no reading of the coordinate would show.
     fn reference<T: Copy>(self, tag: Tag, choices: &[(u8, T)]) -> Result<Option<T>, ValueError> {
-        match self.exif.entry(tag).and_then(|e| e.value().text_bytes()) {
-            None | Some([]) => Ok(None),
-            Some([letter, ..]) => pick(*letter, choices).map(Some).ok_or(ValueError::Invalid),
+        let Some(value) = self.exif.entry(tag).map(|e| e.value()) else {
+            return Ok(None);
+        };
+        match one_letter(value) {
+            Err(ValueError::WrongType { .. }) | Ok(None) => Ok(None),
+            Ok(Some(letter)) => pick(letter, choices).map(Some).ok_or(ValueError::Invalid),
+            Err(error) => Err(error),
         }
     }
 
@@ -639,20 +644,29 @@ impl Gps<'_> {
             .map(|letter| pick(letter, choices).unwrap_or(other(letter))))
     }
 
-    /// The one letter of a text tag: `None` if the tag is missing or
-    /// empty, [`ValueError::WrongType`] if it is not text, and
-    /// [`ValueError::Invalid`] for more than one letter.
+    /// The one letter of a text tag, as [`one_letter`] reads it; `None` if
+    /// the tag is missing.
     fn letter(self, tag: Tag) -> Result<Option<u8>, ValueError> {
-        let Some(entry) = self.exif.entry(tag) else {
-            return Ok(None);
-        };
-        let value = entry.value();
-        match value.text_bytes() {
-            None => Err(ValueError::WrongType { found: value.ty() }),
-            Some([]) => Ok(None),
-            Some(&[letter]) => Ok(Some(letter)),
-            Some(_) => Err(ValueError::Invalid),
-        }
+        self.exif
+            .entry(tag)
+            .map_or(Ok(None), |entry| one_letter(entry.value()))
+    }
+}
+
+/// The one letter of a reference or code: a text value of one byte,
+/// followed by NUL padding at most. `None` if it is empty (or all NUL),
+/// [`ValueError::WrongType`] if it is not text, and [`ValueError::Invalid`]
+/// for anything more, text after a NUL included: what [`Value::text`]
+/// would hide.
+fn one_letter(value: &Value) -> Result<Option<u8>, ValueError> {
+    let (Value::Ascii(bytes) | Value::Utf8(bytes)) = value else {
+        return Err(ValueError::WrongType { found: value.ty() });
+    };
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    match bytes.get(..end) {
+        Some([]) | None => Ok(None),
+        Some(&[letter]) => Ok(Some(letter)),
+        Some(_) => Err(ValueError::Invalid),
     }
 }
 
@@ -764,9 +778,13 @@ mod tests {
             Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
         )]);
         assert_eq!(unsigned.gps().destination_latitude(), Ok(Some(10.0)));
-        // Coordinate references stay lenient: the first letter counts, and
-        // an empty or non-text one is the default.
-        for reference in [Value::ascii("South"), Value::ascii("s")] {
+        // A coordinate reference is one letter, in either case, with NUL
+        // padding at most; an empty or non-text one is the default.
+        for reference in [
+            Value::ascii("s"),
+            Value::Ascii(b"S".to_vec()),
+            Value::Ascii(b"S\0\0".to_vec()),
+        ] {
             let exif = exif_with(&[
                 (Tag::GPS_DEST_LATITUDE_REF, reference),
                 (
@@ -786,6 +804,48 @@ mod tests {
             ]);
             assert_eq!(exif.gps().latitude(), Ok(Some(10.0)));
         }
+        // Text after the letter, before or after a NUL, is malformed: the
+        // coordinate would not show it.
+        for reference in [
+            Value::ascii("South"),
+            Value::Ascii(b"NJane Roe\0".to_vec()),
+            Value::Ascii(b"N\0Jane Roe\0".to_vec()),
+        ] {
+            let exif = exif_with(&[
+                (Tag::GPS_LATITUDE_REF, reference.clone()),
+                (
+                    Tag::GPS_LATITUDE,
+                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                ),
+            ]);
+            assert_eq!(
+                exif.gps().latitude(),
+                Err(ValueError::Invalid),
+                "{reference:?}"
+            );
+        }
+        for reference in [
+            Value::ascii("N"),
+            Value::Ascii(b"N".to_vec()),
+            Value::ascii("n"),
+        ] {
+            let exif = exif_with(&[
+                (Tag::GPS_LATITUDE_REF, reference),
+                (
+                    Tag::GPS_LATITUDE,
+                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                ),
+            ]);
+            assert_eq!(exif.gps().latitude(), Ok(Some(10.0)));
+        }
+        // Units and codes read the same way.
+        let hidden = exif_with(&[
+            (Tag::GPS_SPEED_REF, Value::Ascii(b"K\0hidden\0".to_vec())),
+            (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+            (Tag::GPS_STATUS, Value::Ascii(b"A\0x".to_vec())),
+        ]);
+        assert_eq!(hidden.gps().speed(), Err(ValueError::Invalid));
+        assert_eq!(hidden.gps().status(), Err(ValueError::Invalid));
         let bad = exif_with(&[
             (Tag::GPS_DEST_LONGITUDE_REF, Value::ascii("N")),
             (
