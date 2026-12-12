@@ -71,6 +71,8 @@ Read, edit and write Exif metadata in pure Rust.
   keep how the pixels are stored and shown (layout, orientation, color) and
   the structure. A raw file also needs its Make, Model and MakerNote to
   decode: strip one with `Strip::ALL - Strip::DEVICE - Strip::MAKER_NOTE`.
+  `Exif::remove_unwritable` also drops what the writer leaves out
+  (duplicate tags among them), so the model is what gets written.
 - **Small**: one dependency by default (`libm`, for floating-point math
   without `std`), and `no_std + alloc` compatible.
 

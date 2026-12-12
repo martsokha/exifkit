@@ -1735,3 +1735,65 @@ fn decode_takes_a_block_with_or_without_its_header() {
         Err(Error::InvalidHeader)
     ));
 }
+
+#[test]
+fn remove_unwritable_leaves_what_the_writer_writes() {
+    use crate::diagnostic::DiagnosticKind;
+    use crate::test_util::files::tiff::ASCII;
+    const KEPT: &[u8] = b"Alice Kept Name\0";
+    const PII: &[u8] = b"SECRET PII NAME\0";
+    // IFD0 repeats `Artist` and holds a `Copyright` of an unknown type;
+    // IFD1's strip lies past the end of the file.
+    let mut t = Tiff::new();
+    let kept = t.blob(KEPT);
+    let pii = t.blob(PII);
+    let image = t.blob(IMAGE);
+    let ifd1 = t.ifd(&[(0x0111, LONG, 1, 0x00FF_FF00), (0x0117, LONG, 1, 8)], 0);
+    let ifd0 = t.ifd(
+        &[
+            (0x0111, LONG, 1, image),
+            (0x0117, LONG, 1, 8),
+            (0x013B, ASCII, 16, kept),
+            (0x013B, ASCII, 16, pii),
+            (0x8298, 99, 1, 0),
+        ],
+        ifd1,
+    );
+    let file = t.root(ifd0);
+    let (read, diagnostics) = ExifReader::new().read(&file).unwrap();
+    let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
+    assert!(kinds.contains(&DiagnosticKind::DuplicateTag));
+    assert!(kinds.contains(&DiagnosticKind::UnknownType(99)));
+
+    let mut exif = read.clone();
+    // The second `Artist`, the `Copyright`, and IFD1's strip pair.
+    assert_eq!(exif.remove_unwritable(), 4);
+    assert_eq!(exif.remove_unwritable(), 0);
+    let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
+    assert!(ifd0.duplicates().is_empty());
+    assert!(ifd0.entry(Tag::COPYRIGHT).is_none());
+    assert!(ifd0.entry(Tag::STRIP_OFFSETS).is_some());
+    assert_eq!(
+        exif.get(tag::ARTIST).unwrap().as_deref(),
+        Some("Alice Kept Name")
+    );
+    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+    assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_none());
+    assert!(ifd1.entry(Tag::STRIP_BYTE_COUNTS).is_none());
+    // `retain` asks about every copy: the duplicate `Artist` passes, and
+    // stays.
+    let mut retained = read.clone();
+    assert_eq!(retained.retain(|_, entry| entry.tag() == Tag::ARTIST), 1);
+    let duplicates = retained.ifd(IfdKind::Primary).unwrap().duplicates();
+    assert_eq!(duplicates.len(), 1);
+    assert_eq!(duplicates[0].tag(), Tag::ARTIST);
+
+    // The model is now what the writer writes, from it or from the one read.
+    #[cfg(feature = "tiff")]
+    for model in [&exif, &read] {
+        let out = ExifWriter::new().write(model, &file).unwrap();
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(back, exif);
+        assert!(!contains(&out, b"SECRET"));
+    }
+}

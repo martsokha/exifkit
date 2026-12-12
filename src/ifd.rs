@@ -435,8 +435,11 @@ impl Ifd {
 
     /// Returns the entries whose tag already appeared in the source IFD.
     ///
-    /// That is every occurrence of a tag after the first. They are kept so
-    /// nothing is lost.
+    /// That is every occurrence of a tag after the first. The model keeps them
+    /// as the file holds them; the writer leaves them out, since a TIFF IFD
+    /// holds each tag once. [`Exif::remove_unwritable`] removes them.
+    ///
+    /// [`Exif::remove_unwritable`]: crate::Exif::remove_unwritable
     #[must_use]
     pub fn duplicates(&self) -> &[Entry] {
         &self.duplicates
@@ -514,13 +517,6 @@ impl Ifd {
         self.duplicates.retain(|e| e.tag != tag);
         let index = self.entries.binary_search_by_key(&tag, |e| e.tag).ok()?;
         Some(self.entries.remove(index))
-    }
-
-    /// Drops the duplicate entries kept from the source.
-    ///
-    /// The writer does this anyway, since a TIFF IFD holds each tag once.
-    pub fn clear_duplicates(&mut self) {
-        self.duplicates.clear();
     }
 
     /// Keeps only the entries for which `keep` returns `true`, duplicates

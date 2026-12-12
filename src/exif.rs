@@ -1251,6 +1251,10 @@ impl Exif {
     /// asking `keep`: without them the image cannot be found. Remove one with
     /// [`Ifd::remove`], or the thumbnail with [`strip`]. Emptied IFDs stay.
     ///
+    /// `keep` is asked about every copy of a tag an IFD repeats, so a
+    /// duplicate whose tag passes stays, though the writer never writes it.
+    /// [`Exif::remove_unwritable`] removes such entries.
+    ///
     /// ```
     /// use exifkit::tag::{Category, Orientation, Tag};
     /// use exifkit::{Exif, tag};
@@ -1278,6 +1282,58 @@ impl Exif {
                 ifd.retain(|entry| entry.tag.is_data_reference() || keep(kind, entry))
             })
             .sum()
+    }
+
+    /// Removes the entries the writer cannot write, and returns how many went.
+    ///
+    /// Those are:
+    ///
+    /// - every duplicate ([`Ifd::duplicates`]): a TIFF IFD holds each tag once;
+    /// - every entry of unknown type ([`Value::Unknown`]): its size, and so
+    ///   its data, is unknown;
+    /// - every data reference (strips, tiles, an unextracted thumbnail) whose
+    ///   data runs past the end of the block the model was read from: its
+    ///   offsets would point at other bytes.
+    ///
+    /// A model read from a file holds what the file holds, these included, and
+    /// the writer leaves them out. Once they are removed, the model is what
+    /// [`ExifWriter::write`] writes into that file: reading the result back
+    /// gives an equal model, unless the writer drops the MakerNote
+    /// ([`MakerNotePolicy::Drop`]). So comparing it with the model as read
+    /// tells whether writing changes the metadata. [`Exif::retain`] and
+    /// [`Exif::strip`] keep what they are not asked to remove, written or not.
+    ///
+    /// A model built in code or deserialized was read from no block, so its
+    /// data references are not checked; [`ExifWriter::source`] gives the
+    /// block a writer copies image data from.
+    ///
+    /// Writing frees the data a removed reference alone pointed at, as for
+    /// any removed reference, with [`ExifWriter::preserve_unreferenced`] on
+    /// or off.
+    ///
+    /// [`ExifWriter::write`]: crate::ExifWriter::write
+    /// [`ExifWriter::source`]: crate::ExifWriter::source
+    /// [`ExifWriter::preserve_unreferenced`]: crate::ExifWriter::preserve_unreferenced
+    /// [`MakerNotePolicy::Drop`]: crate::MakerNotePolicy::Drop
+    pub fn remove_unwritable(&mut self) -> usize {
+        let source_len = self.layout.as_ref().map(|layout| u64::from(layout.len));
+        let mut removed = 0;
+        for ifd in &mut self.ifds {
+            removed += ifd.duplicates.len();
+            ifd.duplicates.clear();
+            // The writer's own test, on the copies the writer writes.
+            let dangling: Vec<Tag> = source_len.map_or_else(Vec::new, |len| {
+                ifd.entries
+                    .iter()
+                    .map(|entry| entry.tag)
+                    .filter(|&tag| tag.is_data_reference() && ifd.dangles(tag, len))
+                    .collect()
+            });
+            removed += ifd.retain(|entry| {
+                !matches!(entry.value, Value::Unknown { .. }) && !dangling.contains(&entry.tag)
+            });
+        }
+        removed
     }
 
     /// Copies the entries of `other` that `keep` accepts into this model.

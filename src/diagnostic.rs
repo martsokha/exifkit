@@ -36,9 +36,11 @@ pub enum Severity {
 pub enum DiagnosticKind {
     /// An entry has a field type this crate does not know.
     ///
-    /// It is kept as [`Value::Unknown`].
+    /// It is kept as [`Value::Unknown`], which the writer cannot write;
+    /// [`Exif::remove_unwritable`] removes it.
     ///
     /// [`Value::Unknown`]: crate::value::Value::Unknown
+    /// [`Exif::remove_unwritable`]: crate::Exif::remove_unwritable
     UnknownType(u16),
     /// A known tag has a type the spec does not allow. The value is kept as
     /// stored.
@@ -64,7 +66,12 @@ pub enum DiagnosticKind {
     UnsortedEntries,
     /// A tag appears twice in one IFD.
     ///
-    /// The first is used; the others are kept as duplicates.
+    /// The first is used; the others are kept as duplicates
+    /// ([`Ifd::duplicates`]), which the writer leaves out;
+    /// [`Exif::remove_unwritable`] removes them.
+    ///
+    /// [`Ifd::duplicates`]: crate::ifd::Ifd::duplicates
+    /// [`Exif::remove_unwritable`]: crate::Exif::remove_unwritable
     DuplicateTag,
     /// A UTF-8 value is not valid UTF-8.
     InvalidUtf8,

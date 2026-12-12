@@ -204,9 +204,12 @@ impl<'a> ExifWriter<'a> {
     ///
     /// The block comes without the `Exif\0\0` a JPEG puts before it.
     ///
-    /// Reading the result back gives an equal model, except for what cannot
-    /// be written: entries of unknown type (their size is unknown) and
-    /// duplicate tags (a TIFF IFD holds each tag once).
+    /// Reading the result back gives an equal model, less the entries the
+    /// writer cannot write, which [`Exif::remove_unwritable`] removes:
+    /// duplicates, entries of unknown type, and data references past the end
+    /// of the source.
+    ///
+    /// [`Exif::remove_unwritable`]: crate::Exif::remove_unwritable
     ///
     /// # Errors
     ///
