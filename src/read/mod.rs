@@ -242,7 +242,7 @@ impl ExifReader {
         }
         match container::Format::detect(head) {
             Some(container::Format::Tiff) => {
-                let (mut exif, diagnostics) = self.walk_input(input, IfdKind::Primary)?;
+                let (mut exif, diagnostics) = self.walk_input(input)?;
                 self.check_strict(&diagnostics, 0)?;
                 // A TIFF file is its own block: its image data is the pixels.
                 exif.pixels = crate::exif::Pixels::InBlock;
@@ -265,7 +265,7 @@ impl ExifReader {
         let non_standard = skip > 0 && !head.get(..skip).is_some_and(crate::tiff::is_exif_header);
         let mut block = container::Skip::new(input, u64::try_from(skip).unwrap_or(u64::MAX));
         self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
-        let (exif, walked) = self.walk_input(&mut block, IfdKind::Primary)?;
+        let (exif, walked) = self.walk_input(&mut block)?;
         // The block's offsets start after its header, so the header's
         // diagnostic has none.
         let mut diagnostics = Diagnostics::default();
@@ -338,16 +338,12 @@ impl ExifReader {
         crate::limits::check_metadata_len(len, self.limits.max_metadata)
     }
 
-    /// Walks the TIFF structure that is all of `input`, its first IFD read
-    /// as one of kind `root`, ignoring [`ExifReader::strict`].
-    fn walk_input(
-        &self,
-        input: &mut dyn container::Input,
-        root: IfdKind,
-    ) -> Result<(Exif, Diagnostics)> {
+    /// Walks the TIFF structure that is all of `input`, from IFD0, ignoring
+    /// [`ExifReader::strict`].
+    fn walk_input(&self, input: &mut dyn container::Input) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
         let mut budget = Budget::new(self, usize::try_from(len).unwrap_or(usize::MAX));
-        self.walk_within(input, root, &mut budget)
+        self.walk_within(input, IfdKind::Primary, &mut budget)
     }
 
     /// [`ExifReader::walk_input`], spending from `budget`: what is left of

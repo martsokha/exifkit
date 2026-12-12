@@ -3,7 +3,7 @@
 
 use std::fmt::Debug;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, BenchmarkId};
@@ -67,12 +67,6 @@ const CARRIERS: [(&str, &str, FileExtension); 2] = [
     ),
 ];
 
-fn corpus(file: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tests/fixtures/external")
-        .join(file)
-}
-
 /// The samples: the corpus files, then the PNG and WebP carriers with the
 /// donor's metadata merged in (all but its MakerNote and thumbnail, which
 /// `Exif::merge` leaves out).
@@ -83,7 +77,8 @@ fn corpus(file: &str) -> PathBuf {
 #[must_use]
 pub fn samples() -> Vec<Sample> {
     let read = |file: &str| {
-        std::fs::read(corpus(file))
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/external");
+        std::fs::read(path.join(file))
             .unwrap_or_else(|err| panic!("{file}: {err}; run `cargo xtask fixtures` first"))
     };
     let mut samples: Vec<_> = FILES

@@ -8,7 +8,7 @@ use super::Jpeg;
 use crate::container::pieces::Edits;
 use crate::container::{Input, InputExt, Piece, Pieces};
 use crate::error::Result;
-use crate::tiff::{Header as TiffHeader, RawIfd, View};
+use crate::tiff::{Header, RawIfd, View};
 
 /// MP Entry tag of the MP Index IFD.
 const MP_ENTRY: u16 = 0xB002;
@@ -86,7 +86,7 @@ pub(in crate::container) fn patch_mpf(segment: &[u8], moved: i64, grown: i64) ->
     // FF E2 len(2) "MPF\0" then a TIFF structure.
     let mp_start = 8usize;
     let mp = segment.get(mp_start..)?;
-    let header = TiffHeader::parse(mp).ok()?;
+    let header = Header::parse(mp).ok()?;
     let order = header.byte_order;
     let reader = View::new(mp, order);
     let ifd = RawIfd::parse(reader, header.ifd0_offset)?;

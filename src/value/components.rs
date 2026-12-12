@@ -206,29 +206,45 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::tag::ColorComponent as C;
+    use crate::tag::ColorComponent;
     use crate::{Exif, tag};
 
     #[test]
     fn components_decode_and_round_trip() {
         let values = [
-            (0, C::Absent),
-            (1, C::Y),
-            (2, C::Cb),
-            (3, C::Cr),
-            (4, C::R),
-            (5, C::G),
-            (6, C::B),
-            (7, C::Other(7)),
-            (255, C::Other(255)),
+            (0, ColorComponent::Absent),
+            (1, ColorComponent::Y),
+            (2, ColorComponent::Cb),
+            (3, ColorComponent::Cr),
+            (4, ColorComponent::R),
+            (5, ColorComponent::G),
+            (6, ColorComponent::B),
+            (7, ColorComponent::Other(7)),
+            (255, ColorComponent::Other(255)),
         ];
         for (byte, component) in values {
             let config = ComponentsConfiguration::from_bytes([byte, 0, 0, 0]);
-            assert_eq!(config.0, [component, C::Absent, C::Absent, C::Absent]);
+            assert_eq!(
+                config.0,
+                [
+                    component,
+                    ColorComponent::Absent,
+                    ColorComponent::Absent,
+                    ColorComponent::Absent
+                ]
+            );
             assert_eq!(config.to_bytes(), [byte, 0, 0, 0]);
         }
         let rgb = ComponentsConfiguration::from_bytes([4, 5, 6, 0]);
-        assert_eq!(rgb.0, [C::R, C::G, C::B, C::Absent]);
+        assert_eq!(
+            rgb.0,
+            [
+                ColorComponent::R,
+                ColorComponent::G,
+                ColorComponent::B,
+                ColorComponent::Absent
+            ]
+        );
         assert_eq!(rgb.to_string(), "R, G, B, -");
         assert_eq!(
             ComponentsConfiguration::from_bytes([1, 2, 3, 9]).to_string(),
@@ -239,7 +255,12 @@ mod tests {
     #[test]
     fn components_are_set_and_read_as_undefined() {
         let mut exif = Exif::new();
-        let ycbcr = ComponentsConfiguration([C::Y, C::Cb, C::Cr, C::Absent]);
+        let ycbcr = ComponentsConfiguration([
+            ColorComponent::Y,
+            ColorComponent::Cb,
+            ColorComponent::Cr,
+            ColorComponent::Absent,
+        ]);
         exif.set(tag::COMPONENTS_CONFIGURATION, ycbcr).unwrap();
         assert_eq!(
             exif.entry(Tag::COMPONENTS_CONFIGURATION).unwrap().value(),

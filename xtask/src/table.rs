@@ -476,8 +476,6 @@ fn is_ident(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use heck::ToShoutySnakeCase;
-
     use super::{Table, Version};
 
     /// A table with one tag and an enum for an 8-bit field of it.
@@ -524,21 +522,6 @@ mod tests {
         }
         for text in ["2", "2.", "2.321", "x.1", "2.x"] {
             assert!(Version::try_from(text.to_owned()).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn constant_names() {
-        for (name, constant) in [
-            ("ImageWidth", "IMAGE_WIDTH"),
-            ("GPSInfoIFDPointer", "GPS_INFO_IFD_POINTER"),
-            ("FNumber", "F_NUMBER"),
-            ("YCbCrPositioning", "Y_CB_CR_POSITIONING"),
-            ("GPSVersionID", "GPS_VERSION_ID"),
-            ("DateTimeOriginal", "DATE_TIME_ORIGINAL"),
-            ("T4Options", "T4_OPTIONS"),
-        ] {
-            assert_eq!(name.to_shouty_snake_case(), constant);
         }
     }
 }

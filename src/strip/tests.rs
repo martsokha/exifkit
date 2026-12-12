@@ -44,16 +44,12 @@ fn photo() -> Exif {
     exif
 }
 
-fn has(exif: &Exif, tag: Tag) -> bool {
-    exif.entry(tag).is_some()
-}
-
 #[test]
 fn location_removes_the_gps_ifd_unknown_tags_included() {
     let mut exif = photo();
     assert_eq!(exif.strip(Strip::LOCATION), 2);
     assert!(exif.ifd(IfdKind::GPS).is_none());
-    assert!(has(&exif, Tag::MAKE));
+    assert!(exif.entry(Tag::MAKE).is_some());
 }
 
 #[test]
@@ -82,11 +78,11 @@ fn location_removes_every_page_and_sub_ifd_gps_ifd() {
 fn personal_keeps_the_opt_out_and_takes_serial_numbers() {
     let mut exif = photo();
     assert_eq!(exif.strip(Strip::PERSONAL), 2);
-    assert!(!has(&exif, Tag::ARTIST));
-    assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
-    assert!(has(&exif, Tag::MAKE));
-    assert!(has(&exif, Tag::LEARNING_OPT_OUT_IN));
-    assert!(has(&exif, Tag::COPYRIGHT));
+    assert!(exif.entry(Tag::ARTIST).is_none());
+    assert!(exif.entry(Tag::BODY_SERIAL_NUMBER).is_none());
+    assert!(exif.entry(Tag::MAKE).is_some());
+    assert!(exif.entry(Tag::LEARNING_OPT_OUT_IN).is_some());
+    assert!(exif.entry(Tag::COPYRIGHT).is_some());
 }
 
 #[test]
@@ -96,13 +92,13 @@ fn groups_combine() {
         exif.strip(Strip::DEVICE | Strip::TIME | Strip::THUMBNAIL),
         4
     );
-    assert!(!has(&exif, Tag::MAKE));
-    assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
-    assert!(!has(&exif, Tag::DATE_TIME_ORIGINAL));
+    assert!(exif.entry(Tag::MAKE).is_none());
+    assert!(exif.entry(Tag::BODY_SERIAL_NUMBER).is_none());
+    assert!(exif.entry(Tag::DATE_TIME_ORIGINAL).is_none());
     assert!(exif.thumbnail().is_none());
     // IFD1 stays: in a TIFF file it can be a page.
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());
-    assert!(has(&exif, Tag::ARTIST));
+    assert!(exif.entry(Tag::ARTIST).is_some());
 }
 
 #[test]
@@ -293,8 +289,8 @@ fn previews_go_every_one_and_ifd0s_data_with_them() {
     assert!(!exif.has_previews());
     assert_eq!(exif.unlinked(), None);
     // IFD0's set keeps everything else.
-    assert!(has(&exif, Tag::MAKE));
-    assert!(has(&exif, Tag::ORIENTATION));
+    assert!(exif.entry(Tag::MAKE).is_some());
+    assert!(exif.entry(Tag::ORIENTATION).is_some());
     assert!(exif.ifd(IfdKind::GPS).is_some());
     // Nothing is left to remove.
     assert!(exif.remove_previews().is_empty());

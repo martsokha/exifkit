@@ -931,7 +931,7 @@ mod files {
     fn tiff_streams_read_metadata_not_image_data() {
         // IFD0 { ImageWidth, StripOffsets, StripByteCounts, Make } with an 8 MB
         // strip after it.
-        use crate::test_util::files::tiff::{ASCII, LONG, Tiff};
+        use crate::test_util::files::tiff::ASCII;
         const STRIP: u32 = 8 << 20;
         let mut t = Tiff::new();
         let ifd0 = t.ifd(
@@ -1019,7 +1019,7 @@ mod files {
     fn values_sharing_source_bytes_are_written_once() {
         // Found in review: Make and Model pointing at the same bytes, and
         // Software at a suffix of them, all kept in place by the writer.
-        use crate::test_util::files::tiff::{ASCII, Tiff};
+        use crate::test_util::files::tiff::ASCII;
         // IFD0 first, so the block written back unchanged is the same.
         let mut t = Tiff::new();
         let ifd0 = t.ifd(
@@ -1051,7 +1051,6 @@ mod files {
 #[test]
 fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     use crate::tag::{LearningIntention, LearningUsage};
-    use crate::tiff::ByteOrder;
     use crate::value::LearningPolicy;
 
     let policy = LearningPolicy::new(LearningIntention::OptOut)
@@ -1090,9 +1089,6 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
 
 #[test]
 fn unicode_text_is_converted_only_when_it_is_utf16() {
-    use crate::tiff::ByteOrder;
-
-    let le_order = ByteOrder::LittleEndian;
     let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
     let text = |exif: &Exif| {
         exif.get(tag::USER_COMMENT)
@@ -1110,17 +1106,21 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
     };
     for (version, stored, swapped) in [
         (&b"0300"[..], utf8.clone(), utf8),
-        (b"0232", utf16(le_order), utf16(le_order.opposite())),
+        (
+            b"0232",
+            utf16(ByteOrder::LittleEndian),
+            utf16(ByteOrder::BigEndian),
+        ),
     ] {
         let exif = exif_with(&[
             (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
             (Tag::USER_COMMENT, stored.clone()),
         ]);
-        assert_eq!(exif.byte_order(), le_order);
+        assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
         assert_eq!(text(&exif), "é");
         // Written in the other byte order.
         let out = ExifWriter::new()
-            .byte_order(le_order.opposite())
+            .byte_order(ByteOrder::BigEndian)
             .encode(&exif)
             .unwrap();
         let back = read(&out);
@@ -1128,7 +1128,7 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
         assert_eq!(text(&back), "é", "{version:?}");
         // Merged into a model of the other byte order.
         let mut target = Exif::new();
-        assert_eq!(target.byte_order(), le_order);
+        assert_eq!(target.byte_order(), ByteOrder::LittleEndian);
         target.merge(&back, |_, _| true);
         assert_eq!(comment(&target), stored, "{version:?}");
         assert_eq!(text(&target), "é", "{version:?}");
@@ -1137,8 +1137,6 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
 
 #[test]
 fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
-    use crate::tiff::ByteOrder;
-
     // U+C3A9 as UTF-16 LE, left in a 3.0 model: swapped, its bytes would
     // be UTF-8 "é".
     let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".to_vec());
@@ -1455,18 +1453,28 @@ fn a_thumbnail_ifd_with_pages_after_it_keeps_its_place() {
 
 #[test]
 fn an_old_style_jpeg_page_marked_full_resolution_keeps_its_jpeg() {
-    // IFD1 marked full-resolution, its JPEG its only data: the page's
-    // image, not a thumbnail.
-    let file = tiff_with_previews(&[(0x00FE, LONG, 1, 0)], 0);
-    let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&file).unwrap();
-    let removed = exif.remove_previews();
-    assert!(removed.data_references.is_empty());
-    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
-    assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some());
-    #[cfg(feature = "tiff")]
-    {
-        let out = ExifWriter::new().write(&exif, &file).unwrap();
-        assert!(contains(&out, THUMB), "the page's image went");
+    // IFD1 marked full-resolution, by `NewSubfileType` or the old
+    // `SubfileType`, its JPEG its only data: the page's image, not a
+    // thumbnail, whether the reader took it out as one or not.
+    for marker in [(0x00FE, LONG, 1, 0), (0x00FF, SHORT, 1, 1)] {
+        let file = tiff_with_previews(&[marker], 0);
+        for load_thumbnail in [true, false] {
+            let (mut exif, _) = ExifReader::new()
+                .load_thumbnail(load_thumbnail)
+                .read(&file)
+                .unwrap();
+            let removed = exif.remove_previews();
+            let context = format!("{marker:?}, {load_thumbnail}");
+            assert!(removed.data_references.is_empty(), "{context}");
+            assert!(removed.thumbnail.is_none(), "{context}");
+            assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{context}");
+            assert!(!exif.has_previews(), "{context}");
+            #[cfg(feature = "tiff")]
+            {
+                let out = ExifWriter::new().write(&exif, &file).unwrap();
+                assert!(contains(&out, THUMB), "{context}: the page's image went");
+            }
+        }
     }
     // Marked reduced-resolution, IFD1 is a preview, and goes whole.
     let file = tiff_with_previews(&[(0x00FE, LONG, 1, 1)], 0);
@@ -1478,6 +1486,108 @@ fn an_old_style_jpeg_page_marked_full_resolution_keeps_its_jpeg() {
             .iter()
             .any(|ifd| ifd.kind() == IfdKind::Thumbnail)
     );
+}
+
+#[test]
+fn a_page_moved_into_ifd1_keeps_its_full_resolution_image() {
+    // IFD1, a reduced-resolution page with a thumbnail, then IFD2, a page
+    // whose pixels are all in its full-resolution SubIFD: IFD1 goes, and
+    // IFD2, moved into its place, stays with its SubIFD.
+    let mut t = Tiff::new();
+    let full = t.blob(FULL);
+    let sub = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, full),
+            (0x0117, LONG, 1, 8),
+        ],
+        0,
+    );
+    let ifd2 = t.ifd(&[(0x00FE, LONG, 1, 0), (0x014A, LONG, 1, sub)], 0);
+    let thumb = t.blob(THUMB);
+    let ifd1 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 1),
+            (0x0201, LONG, 1, thumb),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, image),
+            (0x0117, LONG, 1, 8),
+        ],
+        ifd1,
+    );
+    let file = t.root(ifd0);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let before = exif.ifds().len();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(kinds, [IfdKind::Thumbnail]);
+    assert!(removed.thumbnail.is_some());
+    assert_eq!(exif.ifds().len(), before - 1);
+    assert!(!exif.has_previews());
+    #[cfg(feature = "tiff")]
+    {
+        let out = ExifWriter::new().write(&exif, &file).unwrap();
+        assert!(contains(&out, IMAGE) && contains(&out, FULL));
+        assert!(!contains(&out, THUMB));
+    }
+}
+
+#[test]
+fn a_page_moved_into_ifd1_stays_a_page() {
+    // IFD1, a reduced-resolution page, then IFD2, an unmarked old-style
+    // JPEG page. Moved into IFD1, the page is marked full-resolution, so
+    // it is not taken for a thumbnail by the next removal.
+    const PAGE: &[u8] = b"JPEGPAGE";
+    let mut t = Tiff::new();
+    let page = t.blob(PAGE);
+    let ifd2 = t.ifd(&[(0x0201, LONG, 1, page), (0x0202, LONG, 1, 8)], 0);
+    let small = t.blob(SMALL);
+    let ifd1 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 1),
+            (0x0111, LONG, 1, small),
+            (0x0117, LONG, 1, 8),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(kinds, [IfdKind::Thumbnail]);
+    assert_eq!(
+        exif.get_in(IfdKind::Thumbnail, tag::NEW_SUBFILE_TYPE),
+        Ok(Some(0))
+    );
+    assert!(!exif.has_previews());
+    assert!(exif.remove_previews().is_empty());
+    assert!(
+        exif.ifd(IfdKind::Thumbnail)
+            .unwrap()
+            .entry(Tag::JPEG_INTERCHANGE_FORMAT)
+            .is_some()
+    );
+    // Written and read again, the reader takes the page's JPEG out as a
+    // thumbnail; it is still the page's, and stays.
+    #[cfg(feature = "tiff")]
+    {
+        let out = ExifWriter::new().write(&exif, &file).unwrap();
+        assert!(contains(&out, PAGE) && !contains(&out, SMALL));
+        let (mut back, _) = ExifReader::new().read(&out).unwrap();
+        assert!(!back.has_previews());
+        assert!(back.remove_previews().is_empty());
+        let again = ExifWriter::new().write(&back, &out).unwrap();
+        assert!(contains(&again, PAGE));
+    }
 }
 
 #[test]

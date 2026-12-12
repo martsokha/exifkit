@@ -100,7 +100,7 @@ impl<'a, I: Input> Text<'a, I> {
     /// Reads the length line: a decimal number, with whitespace around it,
     /// parsed as it is read, so no amount of whitespace is held.
     fn length(&mut self) -> Result<usize> {
-        let bad = || malformed("malformed PNG raw profile length");
+        let bad = || Error::malformed(0, "malformed PNG raw profile length");
         let mut value: Option<usize> = None;
         let mut after_digits = false;
         loop {
@@ -219,7 +219,7 @@ impl<I: Input> Probe<'_, I> {
         // The empty line before the name, and the name.
         for _ in 0..2 {
             if text.line(|_| ())?.is_none() {
-                return Err(malformed("malformed PNG raw profile"));
+                return Err(Error::malformed(0, "malformed PNG raw profile"));
             }
         }
         let declared = text.length()?;
@@ -244,7 +244,10 @@ impl<I: Input> Profile<'_, I> {
     pub(super) fn finish(mut self) -> Result<()> {
         while self.text.next()?.is_some() {}
         if self.text.inflater.is_some() && !self.text.complete {
-            return Err(malformed("truncated or damaged zlib data in PNG chunk"));
+            return Err(Error::malformed(
+                0,
+                "truncated or damaged zlib data in PNG chunk",
+            ));
         }
         Ok(())
     }
@@ -267,24 +270,23 @@ impl<I: Input> Profile<'_, I> {
         let mut nibble = || -> Result<u32> {
             loop {
                 let Some(byte) = self.text.next()? else {
-                    return Err(malformed("PNG raw profile shorter than its length"));
+                    return Err(Error::malformed(
+                        0,
+                        "PNG raw profile shorter than its length",
+                    ));
                 };
                 if byte.is_ascii_whitespace() {
                     continue;
                 }
                 return char::from(byte)
                     .to_digit(16)
-                    .ok_or_else(|| malformed("invalid hex in PNG raw profile"));
+                    .ok_or_else(|| Error::malformed(0, "invalid hex in PNG raw profile"));
             }
         };
         let (hi, lo) = (nibble()?, nibble()?);
         self.decoded = self.decoded.saturating_add(1);
         Ok(u8::try_from(hi * 16 + lo).ok())
     }
-}
-
-const fn malformed(reason: &'static str) -> Error {
-    Error::Malformed { offset: 0, reason }
 }
 
 /// Decodes a whole raw profile held in memory, up to `limit` bytes.

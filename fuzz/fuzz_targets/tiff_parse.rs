@@ -5,8 +5,6 @@
 
 use std::fmt::Write;
 
-use exifkit::Exif;
-
 use exifkit::ExifReader;
 use libfuzzer_sys::fuzz_target;
 

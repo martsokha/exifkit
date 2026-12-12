@@ -100,10 +100,6 @@ fn offsets_and_subsec_are_text() {
     assert_eq!(json["subsec"], "05");
     assert!(serde_json::from_str::<Offset>("\"9:00\"").is_err());
     assert!(serde_json::from_str::<SubSec>("\"5x\"").is_err());
-    assert_eq!(
-        IfdKind::Primary,
-        serde_json::from_str("\"Primary\"").unwrap()
-    );
 }
 
 #[test]

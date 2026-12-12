@@ -202,7 +202,6 @@ fn merge_replaces_the_targets_value_where_it_is() {
 
 #[test]
 fn merge_keeps_exif_version_where_the_guard_reads_it() {
-    let version = |v: &[u8]| Entry::new(Tag::EXIF_VERSION, Value::Undefined(v.to_vec()));
     let from = |kind, v: &[u8]| {
         let mut other = Exif::new();
         other.ifd_mut(kind).insert(version(v)).unwrap();
@@ -290,20 +289,15 @@ fn a_misplaced_exif_version_does_not_count_for_writing() {
         ))
         .unwrap();
     exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
-    let declared = exif
-        .ifd(IfdKind::EXIF)
-        .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
-        .map(Entry::value);
-    assert_eq!(declared, Some(&Value::Undefined(b"0300".to_vec())));
+    assert_eq!(declared(&exif), Some(&Value::Undefined(b"0300".to_vec())));
 }
 
 #[test]
 fn merge_never_lowers_exif_version() {
-    let version = |exif: &Exif| exif.exif_version();
     // The target has UTF-8 text, so it declares 3.0.
     let mut exif = Exif::new();
     exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
-    assert_eq!(version(&exif), Some(Version::new(3, 0)));
+    assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
     let mut other = Exif::new();
     other
         .ifd_mut(IfdKind::EXIF)
@@ -313,7 +307,7 @@ fn merge_never_lowers_exif_version() {
         ))
         .unwrap();
     exif.merge(&other, |_, _| true);
-    assert_eq!(version(&exif), Some(Version::new(3, 0)));
+    assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
 
     // A copied UTF-8 value raises it, as `set` would.
     let mut other = Exif::new();
@@ -326,7 +320,7 @@ fn merge_never_lowers_exif_version() {
         .unwrap();
     let mut exif = Exif::new();
     exif.merge(&other, |_, _| true);
-    assert_eq!(version(&exif), Some(Version::new(3, 0)));
+    assert_eq!(exif.exif_version(), Some(Version::new(3, 0)));
 
     // A higher source version is taken.
     let mut other = Exif::new();
@@ -338,7 +332,7 @@ fn merge_never_lowers_exif_version() {
         ))
         .unwrap();
     exif.merge(&other, |_, _| true);
-    assert_eq!(version(&exif), Some(Version::new(3, 10)));
+    assert_eq!(exif.exif_version(), Some(Version::new(3, 10)));
 }
 
 fn version(v: &[u8]) -> Entry {
@@ -458,17 +452,6 @@ fn a_replaced_tag_takes_its_duplicates_with_it() {
 
 #[test]
 fn copied_unicode_text_follows_the_donors_version() {
-    let with_comment = |v: &[u8], comment: &[u8]| {
-        let mut exif = Exif::new();
-        exif.ifd_mut(IfdKind::EXIF).insert(version(v)).unwrap();
-        exif.ifd_mut(IfdKind::EXIF)
-            .insert(Entry::new(
-                Tag::USER_COMMENT,
-                Value::Undefined(comment.to_vec()),
-            ))
-            .unwrap();
-        exif
-    };
     let not_version = |_: IfdKind, e: &Entry| e.tag() != Tag::EXIF_VERSION;
     // A 3.0 donor's UTF-8 "é" raises a 2.32 target.
     let mut exif = with_altitude(b"0232", 0);
@@ -1270,7 +1253,7 @@ fn raising_ifd0_across_3_0_rewrites_the_sets_that_follow_its_version() {
     };
     assert_eq!(text(&exif, 2).as_deref(), Some("中"));
     exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
-    assert!(super::is_v3(exif.exif_version()));
+    assert!(exif.is_version_3());
     // Page 2 follows: same text, same height, in 3.0's terms.
     assert_eq!(text(&exif, 2).as_deref(), Some("中"));
     assert_eq!(altitude_ref(&exif, 2), Some(Value::Byte(vec![2])));
@@ -1317,7 +1300,7 @@ fn merge_remaps_each_sets_altitude_by_the_version_it_was_written_under() {
     // its meaning, and the page, written under 2.32, is remapped.
     let mut exif = with(b"0232", page);
     exif.merge(&with(b"0300", Owner::Primary), |_, _| true);
-    assert!(super::is_v3(exif.exif_version()));
+    assert!(exif.is_version_3());
     assert_eq!(reference(&exif, Owner::Primary), Some(Value::Byte(vec![0])));
     assert_eq!(reference(&exif, page), Some(Value::Byte(vec![2])));
 }
@@ -1387,7 +1370,6 @@ fn removing_a_page_moves_the_later_ones_down() {
             IfdKind::SubIfd(1),
         ]
     );
-    let c = IfdKind::Chain;
     let exif_of = |n| IfdKind::Exif(Owner::Chain(n));
     let gps_of = |n| IfdKind::Gps(Owner::Chain(n));
     assert_eq!(
@@ -1395,13 +1377,13 @@ fn removing_a_page_moves_the_later_ones_down() {
         [
             (IfdKind::Primary, None, 0),
             (IfdKind::Thumbnail, None, 1),
-            (c(2), None, 2),
-            (c(3), None, 4),
+            (IfdKind::Chain(2), None, 2),
+            (IfdKind::Chain(3), None, 4),
             (IfdKind::EXIF, Some(IfdKind::Primary), 0),
-            (exif_of(2), Some(c(2)), 2),
-            (exif_of(3), Some(c(3)), 4),
-            (gps_of(2), Some(c(2)), 2),
-            (gps_of(3), Some(c(3)), 4),
+            (exif_of(2), Some(IfdKind::Chain(2)), 2),
+            (exif_of(3), Some(IfdKind::Chain(3)), 4),
+            (gps_of(2), Some(IfdKind::Chain(2)), 2),
+            (gps_of(3), Some(IfdKind::Chain(3)), 4),
             // Page 4's SubIFD keeps its number, under the moved Exif IFD.
             (IfdKind::SubIfd(2), Some(exif_of(3)), 40),
         ]
@@ -1411,10 +1393,10 @@ fn removing_a_page_moves_the_later_ones_down() {
     let bytes = crate::ExifWriter::new().encode(&exif).unwrap();
     let (back, _) = crate::ExifReader::new().read(&bytes).unwrap();
     assert_eq!(
-        back.ifd(c(3)).unwrap().entry(Tag::IMAGE_WIDTH),
+        back.ifd(IfdKind::Chain(3)).unwrap().entry(Tag::IMAGE_WIDTH),
         Some(&short(Tag::IMAGE_WIDTH, 4))
     );
-    assert!(back.ifd(c(4)).is_none());
+    assert!(back.ifd(IfdKind::Chain(4)).is_none());
 }
 
 #[test]

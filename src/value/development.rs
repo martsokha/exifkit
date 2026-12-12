@@ -95,19 +95,22 @@ mod tests {
 
     use super::*;
     use crate::Exif;
-    use crate::tag::{DevelopmentCharacteristic as C, DevelopmentDifference as D};
+    use crate::tag::{DevelopmentCharacteristic, DevelopmentDifference};
 
     #[test]
     fn the_bytes_split_and_join() {
         let value = DevelopmentType::from_u16(0x0402);
-        assert_eq!(value.characteristic, C::Extreme);
-        assert_eq!(value.difference, D::Different);
+        assert_eq!(value.characteristic, DevelopmentCharacteristic::Extreme);
+        assert_eq!(value.difference, DevelopmentDifference::Different);
         assert_eq!(value.to_u16(), 0x0402);
         // Reserved values are kept.
         let reserved = DevelopmentType::from_u16(0x0308);
         assert_eq!(
             (reserved.characteristic, reserved.difference),
-            (C::Other(3), D::Other(8))
+            (
+                DevelopmentCharacteristic::Other(3),
+                DevelopmentDifference::Other(8)
+            )
         );
         assert_eq!(reserved.to_u16(), 0x0308);
     }

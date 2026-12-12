@@ -6,10 +6,8 @@
 #![no_main]
 
 use exifkit::tag::Tag;
-use exifkit::ExifReader;
-use exifkit::Exif;
 use exifkit::value::Value;
-use exifkit::{MakerNotePolicy, ExifWriter};
+use exifkit::{ExifReader, ExifWriter, MakerNotePolicy};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -33,7 +31,9 @@ fuzz_target!(|data: &[u8]| {
             continue;
         };
         assert_eq!(options.encoded_len(&exif).ok(), Some(bytes.len()));
-        let (back, _) = ExifReader::new().read(&bytes).expect("writer output must be a valid block");
+        let (back, _) = ExifReader::new()
+            .read(&bytes)
+            .expect("writer output must be a valid block");
 
         // Every writable entry survives with its value, in its IFD. With a
         // source, data references that dangled in it are dropped on purpose.
@@ -68,7 +68,8 @@ fuzz_target!(|data: &[u8]| {
                         continue;
                     };
                     for (offset, count) in offsets.into_iter().zip(counts) {
-                        let range = offset as usize..(offset as usize).saturating_add(count as usize);
+                        let range =
+                            offset as usize..(offset as usize).saturating_add(count as usize);
                         if let Some(original) = data.get(range.clone()) {
                             assert_eq!(bytes.get(range), Some(original), "image data moved");
                         }
@@ -76,7 +77,10 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             // Stable: written again against its own output, it is unchanged.
-            assert_eq!(ExifWriter::new().source(&bytes).encode(&back).ok(), Some(bytes));
+            assert_eq!(
+                ExifWriter::new().source(&bytes).encode(&back).ok(),
+                Some(bytes)
+            );
         } else {
             // Stable: writing it again changes nothing.
             assert_eq!(options.encode(&back).ok(), Some(bytes));

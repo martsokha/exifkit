@@ -685,22 +685,26 @@ mod tests {
     use super::*;
     use crate::test_util::internal::exif_with;
 
-    fn r(num: u32, den: u32) -> Rational {
-        Rational::new(num, den)
-    }
-
     #[test]
     fn coordinates() {
         let exif = exif_with(&[
             (Tag::GPS_LATITUDE_REF, Value::ascii("S")),
             (
                 Tag::GPS_LATITUDE,
-                Value::Rational(vec![r(33, 1), r(51, 1), r(5442, 100)]),
+                Value::Rational(vec![
+                    Rational::new(33, 1),
+                    Rational::new(51, 1),
+                    Rational::new(5442, 100),
+                ]),
             ),
             (Tag::GPS_LONGITUDE_REF, Value::ascii("E")),
             (
                 Tag::GPS_LONGITUDE,
-                Value::Rational(vec![r(151, 1), r(12, 1), r(3, 1)]),
+                Value::Rational(vec![
+                    Rational::new(151, 1),
+                    Rational::new(12, 1),
+                    Rational::new(3, 1),
+                ]),
             ),
         ]);
         let (lat, lon) = exif.gps().coordinates().unwrap().unwrap();
@@ -712,10 +716,17 @@ mod tests {
     fn bad_coordinates() {
         let zero_den = exif_with(&[(
             Tag::GPS_LATITUDE,
-            Value::Rational(vec![r(1, 0), r(0, 1), r(0, 1)]),
+            Value::Rational(vec![
+                Rational::new(1, 0),
+                Rational::new(0, 1),
+                Rational::new(0, 1),
+            ]),
         )]);
         assert_eq!(zero_den.gps().latitude(), Err(ValueError::Invalid));
-        let two = exif_with(&[(Tag::GPS_LATITUDE, Value::Rational(vec![r(1, 1), r(0, 1)]))]);
+        let two = exif_with(&[(
+            Tag::GPS_LATITUDE,
+            Value::Rational(vec![Rational::new(1, 1), Rational::new(0, 1)]),
+        )]);
         assert_eq!(
             two.gps().latitude(),
             Err(ValueError::WrongCount { found: 2 })
@@ -730,7 +741,10 @@ mod tests {
             exif_with(&[
                 (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
                 (Tag::GPS_ALTITUDE_REF, Value::Byte(vec![reference])),
-                (Tag::GPS_ALTITUDE, Value::Rational(vec![r(125, 2)])),
+                (
+                    Tag::GPS_ALTITUDE,
+                    Value::Rational(vec![Rational::new(125, 2)]),
+                ),
             ])
         };
         let alt = |exif: &Exif| exif.gps().altitude().unwrap().unwrap();
@@ -748,7 +762,10 @@ mod tests {
     fn altitude_ref_as_ascii_quirk() {
         let exif = exif_with(&[
             (Tag::GPS_ALTITUDE_REF, Value::ascii("1")),
-            (Tag::GPS_ALTITUDE, Value::Rational(vec![r(10, 1)])),
+            (
+                Tag::GPS_ALTITUDE,
+                Value::Rational(vec![Rational::new(10, 1)]),
+            ),
         ]);
         let alt = exif.gps().altitude().unwrap().unwrap();
         assert_eq!((alt.meters, alt.datum), (-10.0, AltitudeDatum::SeaLevel));
@@ -760,12 +777,20 @@ mod tests {
             (Tag::GPS_DEST_LATITUDE_REF, Value::ascii("S")),
             (
                 Tag::GPS_DEST_LATITUDE,
-                Value::Rational(vec![r(33, 1), r(30, 1), r(0, 1)]),
+                Value::Rational(vec![
+                    Rational::new(33, 1),
+                    Rational::new(30, 1),
+                    Rational::new(0, 1),
+                ]),
             ),
             (Tag::GPS_DEST_LONGITUDE_REF, Value::ascii("W")),
             (
                 Tag::GPS_DEST_LONGITUDE,
-                Value::Rational(vec![r(70, 1), r(3, 2), r(0, 1)]),
+                Value::Rational(vec![
+                    Rational::new(70, 1),
+                    Rational::new(3, 2),
+                    Rational::new(0, 1),
+                ]),
             ),
         ]);
         let gps = exif.gps();
@@ -775,7 +800,11 @@ mod tests {
         // A missing reference is north or east; another letter fails.
         let unsigned = exif_with(&[(
             Tag::GPS_DEST_LATITUDE,
-            Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+            Value::Rational(vec![
+                Rational::new(10, 1),
+                Rational::new(0, 1),
+                Rational::new(0, 1),
+            ]),
         )]);
         assert_eq!(unsigned.gps().destination_latitude(), Ok(Some(10.0)));
         // A coordinate reference is one letter, in either case, with NUL
@@ -789,7 +818,11 @@ mod tests {
                 (Tag::GPS_DEST_LATITUDE_REF, reference),
                 (
                     Tag::GPS_DEST_LATITUDE,
-                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                    Value::Rational(vec![
+                        Rational::new(10, 1),
+                        Rational::new(0, 1),
+                        Rational::new(0, 1),
+                    ]),
                 ),
             ]);
             assert_eq!(exif.gps().destination_latitude(), Ok(Some(-10.0)));
@@ -799,7 +832,11 @@ mod tests {
                 (Tag::GPS_LATITUDE_REF, reference),
                 (
                     Tag::GPS_LATITUDE,
-                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                    Value::Rational(vec![
+                        Rational::new(10, 1),
+                        Rational::new(0, 1),
+                        Rational::new(0, 1),
+                    ]),
                 ),
             ]);
             assert_eq!(exif.gps().latitude(), Ok(Some(10.0)));
@@ -815,7 +852,11 @@ mod tests {
                 (Tag::GPS_LATITUDE_REF, reference.clone()),
                 (
                     Tag::GPS_LATITUDE,
-                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                    Value::Rational(vec![
+                        Rational::new(10, 1),
+                        Rational::new(0, 1),
+                        Rational::new(0, 1),
+                    ]),
                 ),
             ]);
             assert_eq!(
@@ -833,7 +874,11 @@ mod tests {
                 (Tag::GPS_LATITUDE_REF, reference),
                 (
                     Tag::GPS_LATITUDE,
-                    Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                    Value::Rational(vec![
+                        Rational::new(10, 1),
+                        Rational::new(0, 1),
+                        Rational::new(0, 1),
+                    ]),
                 ),
             ]);
             assert_eq!(exif.gps().latitude(), Ok(Some(10.0)));
@@ -841,7 +886,7 @@ mod tests {
         // Units and codes read the same way.
         let hidden = exif_with(&[
             (Tag::GPS_SPEED_REF, Value::Ascii(b"K\0hidden\0".to_vec())),
-            (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+            (Tag::GPS_SPEED, Value::Rational(vec![Rational::new(1, 1)])),
             (Tag::GPS_STATUS, Value::Ascii(b"A\0x".to_vec())),
         ]);
         assert_eq!(hidden.gps().speed(), Err(ValueError::Invalid));
@@ -850,13 +895,17 @@ mod tests {
             (Tag::GPS_DEST_LONGITUDE_REF, Value::ascii("N")),
             (
                 Tag::GPS_DEST_LONGITUDE,
-                Value::Rational(vec![r(10, 1), r(0, 1), r(0, 1)]),
+                Value::Rational(vec![
+                    Rational::new(10, 1),
+                    Rational::new(0, 1),
+                    Rational::new(0, 1),
+                ]),
             ),
         ]);
         assert_eq!(bad.gps().destination_longitude(), Err(ValueError::Invalid));
         let two = exif_with(&[(
             Tag::GPS_DEST_LATITUDE,
-            Value::Rational(vec![r(1, 1), r(0, 1)]),
+            Value::Rational(vec![Rational::new(1, 1), Rational::new(0, 1)]),
         )]);
         assert_eq!(
             two.gps().destination_latitude(),
@@ -875,7 +924,7 @@ mod tests {
         for (letter, unit) in speeds {
             let exif = exif_with(&[
                 (Tag::GPS_SPEED_REF, Value::ascii(letter)),
-                (Tag::GPS_SPEED, Value::Rational(vec![r(25, 2)])),
+                (Tag::GPS_SPEED, Value::Rational(vec![Rational::new(25, 2)])),
             ]);
             assert_eq!(
                 exif.gps().speed(),
@@ -891,7 +940,10 @@ mod tests {
         for (letter, unit) in distances {
             let exif = exif_with(&[
                 (Tag::GPS_DEST_DISTANCE_REF, Value::ascii(letter)),
-                (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(3, 1)])),
+                (
+                    Tag::GPS_DEST_DISTANCE,
+                    Value::Rational(vec![Rational::new(3, 1)]),
+                ),
             ]);
             assert_eq!(
                 exif.gps().destination_distance(),
@@ -901,8 +953,11 @@ mod tests {
         }
         // Without a reference, the spec's default: kilometers (per hour).
         let bare = exif_with(&[
-            (Tag::GPS_SPEED, Value::Rational(vec![r(5, 1)])),
-            (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(7, 1)])),
+            (Tag::GPS_SPEED, Value::Rational(vec![Rational::new(5, 1)])),
+            (
+                Tag::GPS_DEST_DISTANCE,
+                Value::Rational(vec![Rational::new(7, 1)]),
+            ),
             (Tag::GPS_DEST_DISTANCE_REF, Value::ascii("")),
         ]);
         let gps = bare.gps();
@@ -925,9 +980,12 @@ mod tests {
         for reference in ["knots", "Kn", "km"] {
             let exif = exif_with(&[
                 (Tag::GPS_SPEED_REF, Value::ascii(reference)),
-                (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+                (Tag::GPS_SPEED, Value::Rational(vec![Rational::new(1, 1)])),
                 (Tag::GPS_DEST_DISTANCE_REF, Value::ascii(reference)),
-                (Tag::GPS_DEST_DISTANCE, Value::Rational(vec![r(1, 1)])),
+                (
+                    Tag::GPS_DEST_DISTANCE,
+                    Value::Rational(vec![Rational::new(1, 1)]),
+                ),
             ]);
             assert_eq!(exif.gps().speed(), Err(ValueError::Invalid), "{reference}");
             assert_eq!(
@@ -939,7 +997,7 @@ mod tests {
         // A reference that is not text is the wrong type, not the default.
         let byte = exif_with(&[
             (Tag::GPS_SPEED_REF, Value::Byte(vec![b'K'])),
-            (Tag::GPS_SPEED, Value::Rational(vec![r(1, 1)])),
+            (Tag::GPS_SPEED, Value::Rational(vec![Rational::new(1, 1)])),
         ]);
         assert!(matches!(
             byte.gps().speed(),
@@ -950,8 +1008,14 @@ mod tests {
         assert_eq!(reference_only.gps().speed(), Ok(None));
         // Malformed: an undefined unit, a zero denominator, two values.
         let malformed = [
-            (Value::ascii("X"), Value::Rational(vec![r(1, 1)])),
-            (Value::ascii("K"), Value::Rational(vec![r(1, 0)])),
+            (
+                Value::ascii("X"),
+                Value::Rational(vec![Rational::new(1, 1)]),
+            ),
+            (
+                Value::ascii("K"),
+                Value::Rational(vec![Rational::new(1, 0)]),
+            ),
         ];
         for (reference, speed) in malformed {
             let exif = exif_with(&[(Tag::GPS_SPEED_REF, reference), (Tag::GPS_SPEED, speed)]);
@@ -959,7 +1023,7 @@ mod tests {
         }
         let two = exif_with(&[(
             Tag::GPS_DEST_DISTANCE,
-            Value::Rational(vec![r(1, 1), r(2, 1)]),
+            Value::Rational(vec![Rational::new(1, 1), Rational::new(2, 1)]),
         )]);
         assert_eq!(
             two.gps().destination_distance(),
@@ -986,7 +1050,7 @@ mod tests {
                 exif_with(&values)
             };
             let direction = |degrees, reference| Ok(Some(Direction { degrees, reference }));
-            let half = r(1801, 10);
+            let half = Rational::new(1801, 10);
             assert_eq!(
                 get(with(Some("T"), half).gps()),
                 direction(180.1, NorthReference::True)
@@ -1015,7 +1079,7 @@ mod tests {
             ]);
             assert!(matches!(get(byte.gps()), Err(ValueError::WrongType { .. })));
             assert_eq!(
-                get(with(Some("T"), r(0, 0)).gps()),
+                get(with(Some("T"), Rational::new(0, 0)).gps()),
                 Err(ValueError::Invalid)
             );
             assert_eq!(get(Exif::new().gps()), Ok(None));

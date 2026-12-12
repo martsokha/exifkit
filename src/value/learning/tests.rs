@@ -3,14 +3,20 @@ use alloc::string::ToString;
 use super::*;
 use crate::exif::Exif;
 use crate::tag;
-use crate::tag::{LearningIntention as I, LearningUsage as U, Tag};
+use crate::tag::{LearningIntention, LearningUsage, Tag};
 use crate::value::Value;
 
 fn figure_17() -> LearningPolicy {
-    LearningPolicy::new(I::Unspecified)
-        .with(U::NonGenerativeTraining, I::OptIn)
+    LearningPolicy::new(LearningIntention::Unspecified)
+        .with(
+            LearningUsage::NonGenerativeTraining,
+            LearningIntention::OptIn,
+        )
         .unwrap()
-        .with(U::FoundationModelInput, I::OptOut)
+        .with(
+            LearningUsage::FoundationModelInput,
+            LearningIntention::OptOut,
+        )
         .unwrap()
 }
 
@@ -29,9 +35,18 @@ fn figure_17_round_trips_in_both_byte_orders() {
         policy.to_bytes(ByteOrder::BigEndian),
         [0, 3, 0, 0, 0, 2, 0, 1, 0, 1, 0, 4, 0, 0]
     );
-    assert_eq!(policy.intention(U::NonGenerativeTraining), I::OptIn);
-    assert_eq!(policy.intention(U::DataMining), I::Unspecified);
-    assert_eq!(policy.intention(U::Other(9)), I::Unspecified);
+    assert_eq!(
+        policy.intention(LearningUsage::NonGenerativeTraining),
+        LearningIntention::OptIn
+    );
+    assert_eq!(
+        policy.intention(LearningUsage::DataMining),
+        LearningIntention::Unspecified
+    );
+    assert_eq!(
+        policy.intention(LearningUsage::Other(9)),
+        LearningIntention::Unspecified
+    );
     assert_eq!(
         policy.to_string(),
         "Unspecified; Non-generative AI/ML training: Opt-in; \
@@ -41,7 +56,6 @@ fn figure_17_round_trips_in_both_byte_orders() {
 
 #[test]
 fn the_spec_rules_are_enforced() {
-    let be = ByteOrder::BigEndian;
     let invalid = [
         &[][..],
         &[0, 0],                                     // no sets
@@ -53,21 +67,31 @@ fn the_spec_rules_are_enforced() {
     ];
     for bytes in invalid {
         assert_eq!(
-            LearningPolicy::from_bytes(bytes, be),
+            LearningPolicy::from_bytes(bytes, ByteOrder::BigEndian),
             Err(ValueError::Invalid),
             "{bytes:?}"
         );
     }
     assert!(
-        LearningPolicy::new(I::OptOut)
-            .with(U::All, I::OptIn)
+        LearningPolicy::new(LearningIntention::OptOut)
+            .with(LearningUsage::All, LearningIntention::OptIn)
             .is_err()
     );
-    assert!(LearningPolicy::try_from(alloc::vec![(U::DataMining, I::OptIn)]).is_err());
+    assert!(
+        LearningPolicy::try_from(alloc::vec![(
+            LearningUsage::DataMining,
+            LearningIntention::OptIn
+        )])
+        .is_err()
+    );
     // Reserved values are kept.
-    let reserved = LearningPolicy::from_bytes(&[0, 2, 0, 0, 0, 7, 0, 9, 0, 1], be).unwrap();
-    assert_eq!(reserved.default_intention(), I::Other(7));
-    assert_eq!(reserved.usages(), [(U::Other(9), I::OptIn)]);
+    let reserved =
+        LearningPolicy::from_bytes(&[0, 2, 0, 0, 0, 7, 0, 9, 0, 1], ByteOrder::BigEndian).unwrap();
+    assert_eq!(reserved.default_intention(), LearningIntention::Other(7));
+    assert_eq!(
+        reserved.usages(),
+        [(LearningUsage::Other(9), LearningIntention::OptIn)]
+    );
 }
 
 #[test]
@@ -94,38 +118,62 @@ fn the_largest_policy_decodes_quickly() {
 
 #[test]
 fn usages_compare_by_their_code() {
-    let policy = LearningPolicy::new(I::OptOut)
-        .with(U::Other(1), I::OptIn)
+    let policy = LearningPolicy::new(LearningIntention::OptOut)
+        .with(LearningUsage::Other(1), LearningIntention::OptIn)
         .unwrap();
-    assert_eq!(policy.usages(), [(U::NonGenerativeTraining, I::OptIn)]);
-    assert_eq!(policy.intention(U::NonGenerativeTraining), I::OptIn);
-    assert_eq!(policy.intention(U::Other(1)), I::OptIn);
+    assert_eq!(
+        policy.usages(),
+        [(
+            LearningUsage::NonGenerativeTraining,
+            LearningIntention::OptIn
+        )]
+    );
+    assert_eq!(
+        policy.intention(LearningUsage::NonGenerativeTraining),
+        LearningIntention::OptIn
+    );
+    assert_eq!(
+        policy.intention(LearningUsage::Other(1)),
+        LearningIntention::OptIn
+    );
     assert!(
         policy
             .clone()
-            .with(U::NonGenerativeTraining, I::OptOut)
+            .with(
+                LearningUsage::NonGenerativeTraining,
+                LearningIntention::OptOut
+            )
             .is_err()
     );
     // `Other(0)` is the catch-all's code.
-    assert!(policy.with(U::Other(0), I::OptIn).is_err());
+    assert!(
+        policy
+            .with(LearningUsage::Other(0), LearningIntention::OptIn)
+            .is_err()
+    );
     let sets = alloc::vec![
-        (U::Other(0), I::OptIn),
-        (U::Other(2), I::OptOut),
-        (U::GenerativeTraining, I::OptIn)
+        (LearningUsage::Other(0), LearningIntention::OptIn),
+        (LearningUsage::Other(2), LearningIntention::OptOut),
+        (LearningUsage::GenerativeTraining, LearningIntention::OptIn)
     ];
     assert_eq!(LearningPolicy::try_from(sets), Err(ValueError::Invalid));
     let canonical = LearningPolicy::try_from(alloc::vec![
-        (U::Other(0), I::OptIn),
-        (U::Other(3), I::OptOut)
+        (LearningUsage::Other(0), LearningIntention::OptIn),
+        (LearningUsage::Other(3), LearningIntention::OptOut)
     ])
     .unwrap();
-    assert_eq!(canonical.usages(), [(U::DataMining, I::OptOut)]);
+    assert_eq!(
+        canonical.usages(),
+        [(LearningUsage::DataMining, LearningIntention::OptOut)]
+    );
 }
 
 #[test]
 fn a_policy_holds_no_more_sets_than_its_count_can_say() {
     // Every code: 65 536 sets, one more than a SHORT count holds.
-    let every: alloc::vec::Vec<_> = (0..=u16::MAX).map(|u| (U::from_u16(u), I::OptIn)).collect();
+    let every: alloc::vec::Vec<_> = (0..=u16::MAX)
+        .map(|u| (LearningUsage::from_u16(u), LearningIntention::OptIn))
+        .collect();
     assert_eq!(
         LearningPolicy::try_from(every.clone()),
         Err(ValueError::Invalid)
@@ -139,7 +187,7 @@ fn a_policy_holds_no_more_sets_than_its_count_can_say() {
         Ok(most.clone())
     );
     assert_eq!(
-        most.with(U::Other(u16::MAX), I::OptIn),
+        most.with(LearningUsage::Other(u16::MAX), LearningIntention::OptIn),
         Err(ValueError::Invalid)
     );
 }

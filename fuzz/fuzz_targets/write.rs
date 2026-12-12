@@ -6,10 +6,9 @@
 
 #![no_main]
 
-use exifkit::{ExifReader, ExifWriter};
-use exifkit::Exif;
-use exifkit::value::Value;
 use exifkit::container::remove_exif;
+use exifkit::value::Value;
+use exifkit::{ExifReader, ExifWriter};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -20,10 +19,13 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut streamed = Vec::new();
-    ExifWriter::new().write_stream(&exif, std::io::Cursor::new(data), &mut streamed)
+    ExifWriter::new()
+        .write_stream(&exif, std::io::Cursor::new(data), &mut streamed)
         .expect("write_stream must succeed where write does");
     assert!(streamed == out, "write_stream and write disagree");
-    let (back, _) = ExifReader::new().read(&out).expect("a written file must read back");
+    let (back, _) = ExifReader::new()
+        .read(&out)
+        .expect("a written file must read back");
     for ifd in exif.ifds() {
         for entry in ifd.entries() {
             let data_ref = entry
@@ -110,7 +112,11 @@ fn webp_chunks(data: &[u8]) -> Option<(Vec<Chunk<'_>>, &[u8])> {
         } else {
             None
         };
-        chunks.push(Chunk { fourcc, body, padding });
+        chunks.push(Chunk {
+            fourcc,
+            body,
+            padding,
+        });
         at = end + usize::from(padding.is_some());
     }
     Some((chunks, data.get(riff_end..)?))

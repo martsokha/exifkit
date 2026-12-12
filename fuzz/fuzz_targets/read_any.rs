@@ -5,7 +5,6 @@
 
 use std::io::Cursor;
 
-use exifkit::Exif;
 use exifkit::ExifReader;
 use libfuzzer_sys::fuzz_target;
 

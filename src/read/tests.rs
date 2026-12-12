@@ -12,10 +12,13 @@ use crate::test_util::files::EMPTY_TIFF;
 use crate::test_util::files::ORIENTED_TIFF;
 #[cfg(feature = "jpeg")]
 use crate::test_util::files::jpeg::jpeg_with;
-#[cfg(all(feature = "jxl", feature = "std"))]
-use crate::test_util::files::jxl::{BROTLI_EXIF, bx, jxl};
 #[cfg(any(feature = "jpeg", feature = "tiff", feature = "jxl-brob"))]
 use crate::test_util::files::tiff::{ASCII, Tiff};
+#[cfg(all(feature = "jxl", feature = "std"))]
+use crate::test_util::files::{
+    bx,
+    jxl::{BROTLI_EXIF, jxl},
+};
 #[cfg(any(feature = "jpeg", feature = "tiff", feature = "std"))]
 use crate::test_util::read_both;
 #[cfg(any(feature = "jpeg", feature = "tiff", feature = "jxl-brob"))]
@@ -126,19 +129,13 @@ fn a_bare_block_takes_every_exif_header_a_jpeg_does() {
 #[test]
 #[cfg(all(feature = "png-legacy", feature = "tiff"))]
 fn a_decoded_block_has_no_offsets() {
-    use alloc::vec::Vec;
     use core::fmt::Write;
 
-    use crate::test_util::files::png::chunk;
+    use crate::test_util::files::png::{chunk, png};
 
     let broken = make_out_of_bounds();
-    let png = |chunk: Vec<u8>| {
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        data.extend(chunk);
-        data
-    };
     // Stored as is, the offset is in the file.
-    let stored = png(chunk(b"eXIf", &broken));
+    let stored = png(&[chunk(b"eXIf", &broken)]);
     let (_, diagnostics) = ExifReader::new().read(&stored).unwrap();
     assert_eq!(
         diagnostics.listed(),
@@ -149,7 +146,7 @@ fn a_decoded_block_has_no_offsets() {
     for byte in &broken {
         write!(text, "{byte:02x}").unwrap();
     }
-    let decoded = png(chunk(b"tEXt", text.as_bytes()));
+    let decoded = png(&[chunk(b"tEXt", text.as_bytes())]);
     let (_, diagnostics) = ExifReader::new().read(&decoded).unwrap();
     assert_eq!(diagnostics.listed(), [(DiagnosticKind::OutOfBounds, None)]);
     // A strict read fails at the chunk it was decoded from, not at 0.
@@ -257,16 +254,9 @@ fn container_diagnostics_reach_strict_mode() {
     assert!(matches!(strict, Err(Error::Malformed { .. })));
 }
 
-/// A JPEG XL container whose Exif is a `brob` box: `brotli -q 11` of a
-/// zero offset and an empty little-endian TIFF block.
-#[cfg(all(feature = "jxl", feature = "std"))]
-fn jxl_with_brob() -> Vec<u8> {
-    jxl_with_brob_box(BROTLI_EXIF)
-}
-
 /// A JPEG XL container whose Exif is a `brob` box holding `compressed`.
 #[cfg(all(feature = "jxl", feature = "std"))]
-fn jxl_with_brob_box(compressed: &[u8]) -> Vec<u8> {
+fn jxl_with_brob(compressed: &[u8]) -> Vec<u8> {
     jxl(&[
         bx(b"brob", &[b"Exif", compressed].concat()),
         bx(b"jxlc", b"\xFF\x0A"),
@@ -276,7 +266,7 @@ fn jxl_with_brob_box(compressed: &[u8]) -> Vec<u8> {
 #[test]
 #[cfg(all(feature = "jxl-brob", feature = "std"))]
 fn streamed_brotli_exif_reads_as_in_memory() {
-    let data = jxl_with_brob();
+    let data = jxl_with_brob(BROTLI_EXIF);
     read_both(&ExifReader::new(), &data).unwrap();
     // `max_metadata` bounds the decompressed block on both paths.
     let tight = ExifReader::new().limits(crate::Limits {
@@ -295,7 +285,7 @@ fn corrupt_brotli_errors_agree_on_both_paths() {
     use alloc::string::ToString;
 
     // Found by fuzzing: both paths must report the same file offset.
-    let mut data = jxl_with_brob();
+    let mut data = jxl_with_brob(BROTLI_EXIF);
     let at = data.windows(8).position(|w| w == b"brobExif").unwrap() + 8;
     data[at..at + 4].copy_from_slice(b"junk");
     let in_memory = read_both(&ExifReader::new(), &data)
@@ -310,7 +300,7 @@ fn corrupt_brotli_errors_agree_on_both_paths() {
 #[test]
 #[cfg(all(feature = "jxl", feature = "std", not(feature = "jxl-brob")))]
 fn undecodable_exif_fails_before_reading_it() {
-    let data = jxl_with_brob();
+    let data = jxl_with_brob(BROTLI_EXIF);
     assert!(matches!(
         ExifReader::new().read_from(std::io::Cursor::new(&data)),
         Err(Error::Unsupported { .. })
@@ -339,7 +329,7 @@ fn jxl_with_prefixed_brob(tiff: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut payload = alloc::vec![0, 0, 0, 0];
     payload.extend_from_slice(EXIF_HEADER);
     payload.extend_from_slice(tiff);
-    (jxl_with_brob_box(&brotli_stored(&payload)), payload)
+    (jxl_with_brob(&brotli_stored(&payload)), payload)
 }
 
 #[test]

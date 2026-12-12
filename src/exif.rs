@@ -194,6 +194,9 @@ struct Previews {
     /// Whether IFD1's JPEG references go on their own: in a TIFF, IFD1 is
     /// a page, and its JPEG, apart from the page's data, a thumbnail.
     ifd1_jpeg: bool,
+    /// Whether the thumbnail the model holds is a preview: not when it was
+    /// read from a TIFF IFD1 whose JPEG is that page's own image.
+    thumbnail: bool,
 }
 
 /// Takes the entries of `ifd` whose tag `which` picks, duplicates
@@ -722,7 +725,6 @@ impl Exif {
     pub fn remove_previews(&mut self) -> RemovedImages {
         let previews = self.previews();
         let mut removed = RemovedImages::default();
-        let thumbnail_held = self.thumbnail.is_some();
         if previews.ifd1_jpeg
             && let Ok(at) = position(&self.ifds, IfdKind::Thumbnail)
             && let Some(ifd1) = self.ifds.get_mut(at)
@@ -737,17 +739,38 @@ impl Exif {
             }
             // Last first, so moving a page down moves none still to go.
             Pixels::InBlock => {
+                let ifd1_goes = previews.images.contains(&Owner::Thumbnail);
+                let shifts = ifd1_goes && self.ifd(IfdKind::Chain(2)).is_some();
                 for &owner in previews.images.iter().rev() {
                     if let Ok(images) = self.remove_image(owner) {
                         removed.ifds.extend(images.ifds);
                         removed.thumbnail = removed.thumbnail.or(images.thumbnail);
                     }
                 }
+                // A page moved down into IFD1 would be read as an Exif
+                // thumbnail IFD next time, its JPEG as a thumbnail: unmarked,
+                // it is marked full-resolution, which is what TIFF readers
+                // take a missing `NewSubfileType` to mean.
+                if shifts
+                    && let Some(page) = self
+                        .ifds
+                        .iter_mut()
+                        .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+                    && page.entry(Tag::NEW_SUBFILE_TYPE).is_none()
+                    && page.entry(Tag::SUBFILE_TYPE).is_none()
+                {
+                    let _ = page.insert(Entry::new(
+                        Tag::NEW_SUBFILE_TYPE,
+                        Value::Long(alloc::vec![0]),
+                    ));
+                }
                 // An IFD1 the thumbnail leaves with no image data would be a
                 // TIFF page without any: it goes too, but only as the last
                 // page, since raw formats (CR2) find their images by their
                 // place in the chain, which moving a page down would break.
-                let emptied = thumbnail_held || previews.ifd1_jpeg;
+                // Only the IFD1 that held the thumbnail: once it has gone,
+                // IFD1 is the page that moved down.
+                let emptied = !ifd1_goes && (previews.thumbnail || previews.ifd1_jpeg);
                 let last = !self
                     .ifds
                     .iter()
@@ -779,7 +802,9 @@ impl Exif {
                     .extend(take_entries(ifd, Tag::is_data_reference));
             }
         }
-        removed.thumbnail = removed.thumbnail.or_else(|| self.thumbnail.take());
+        if previews.thumbnail {
+            removed.thumbnail = removed.thumbnail.or_else(|| self.thumbnail.take());
+        }
         removed
     }
 
@@ -798,7 +823,7 @@ impl Exif {
     #[must_use]
     pub fn has_previews(&self) -> bool {
         let previews = self.previews();
-        self.thumbnail.is_some()
+        previews.thumbnail
             || !previews.images.is_empty()
             || previews.ifd1_jpeg
             || (previews.ifd0_data
@@ -829,30 +854,39 @@ impl Exif {
             }
         }
         images.sort_unstable();
-        // In a TIFF, IFD1's JPEG is a thumbnail unless it is the page's
+        // In a TIFF, IFD1's JPEG, as its entries or as the thumbnail the
+        // reader took out of them, is a thumbnail unless it is the page's
         // own data: on its strips or tiles, or its only data in an IFD1
         // marked full-resolution (an old-style JPEG page).
-        let ifd1_jpeg = self.pixels == Pixels::InBlock
-            && !images.contains(&Owner::Thumbnail)
-            && self.ifd(IfdKind::Thumbnail).is_some_and(|ifd1| {
-                let only_data = !ifd1.entries.iter().any(|entry| {
-                    entry.tag.is_data_reference()
-                        && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT
-                        && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
-                });
-                let full_resolution = self
-                    .get_in(IfdKind::Thumbnail, crate::tag::NEW_SUBFILE_TYPE)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|bits| bits & 1 == 0);
-                ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some()
-                    && !crate::strip::jpeg_is_page_data(ifd1)
-                    && !(only_data && full_resolution)
+        let page_ifd1 = self
+            .ifd(IfdKind::Thumbnail)
+            .filter(|_| self.pixels == Pixels::InBlock && !images.contains(&Owner::Thumbnail));
+        let ifd1_page_jpeg = page_ifd1.is_some_and(|ifd1| {
+            let only_data = !ifd1.entries.iter().any(|entry| {
+                entry.tag.is_data_reference()
+                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT
+                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
             });
+            crate::strip::jpeg_is_page_data(ifd1)
+                || (only_data && self.is_full_resolution(IfdKind::Thumbnail))
+        });
+        let ifd1_jpeg = !ifd1_page_jpeg
+            && page_ifd1.is_some_and(|ifd1| ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some());
         Previews {
             images,
             ifd0_data: self.pixels == Pixels::Elsewhere,
             ifd1_jpeg,
+            thumbnail: self.thumbnail.is_some() && !ifd1_page_jpeg,
+        }
+    }
+
+    /// Whether the image whose own IFD is `kind` says it is full-resolution:
+    /// `NewSubfileType` bit 0 clear, or, without a `NewSubfileType` that
+    /// decodes, the old `SubfileType` 1.
+    fn is_full_resolution(&self, kind: IfdKind) -> bool {
+        match self.get_in(kind, crate::tag::NEW_SUBFILE_TYPE) {
+            Ok(Some(bits)) => bits & 1 == 0,
+            _ => self.get_in(kind, crate::tag::SUBFILE_TYPE).ok().flatten() == Some(1),
         }
     }
 
@@ -1010,7 +1044,7 @@ impl Exif {
             self.require_version_3();
         }
         // Raised across 3.0, by the value or as `ExifVersion` itself.
-        if !is_v3(before) && is_v3(self.exif_version()) {
+        if !is_v3(before) && self.is_version_3() {
             self.remap_altitude_ref(|_| true);
             // All but the value just set, which is the caller's.
             let set = (home(tag), tag);
@@ -1145,11 +1179,11 @@ impl Exif {
             .entries
             .iter_mut()
             .find(|entry| entry.tag == Tag::GPS_VERSION_ID)
-            && let Value::Byte(bytes) = &mut entry.value
+            && let Value::Byte(bytes) | Value::Undefined(bytes) = &entry.value
             && bytes.len() == 4
             && bytes.as_slice() < V2_4.as_slice()
         {
-            *bytes = V2_4.to_vec();
+            entry.value = Value::Byte(V2_4.to_vec());
         }
     }
 
@@ -1365,7 +1399,7 @@ impl Exif {
         // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
         // only 3.0 can say: the result declares it, as for copied UTF-8.
         if altitude_ref_from_donor
-            && is_v3(other.exif_version())
+            && other.is_version_3()
             && matches!(other.gps().altitude_ref(), Ok(0 | 1))
         {
             version_3 = true;
@@ -1376,7 +1410,7 @@ impl Exif {
         // A reference written before 3.0 in a 3.0 result means sea level:
         // IFD0's was written under the donor's version if copied, else the
         // target's; another set's, under the target's.
-        if is_v3(self.exif_version()) {
+        if self.is_version_3() {
             let written_under = if altitude_ref_from_donor {
                 other.exif_version()
             } else {
@@ -1392,8 +1426,8 @@ impl Exif {
         }
         // Text written before 3.0, the target's or a copied one, becomes
         // UTF-8 in a 3.0 result. A copy replaced the target's duplicates.
-        if is_v3(self.exif_version()) {
-            let donor_legacy = !is_v3(other.exif_version());
+        if self.is_version_3() {
+            let donor_legacy = !other.is_version_3();
             let target_legacy = !is_v3(before);
             self.transcode_legacy_text(|kind, tag, duplicate| {
                 if !duplicate && text_from_donor.contains(&(kind, tag)) {

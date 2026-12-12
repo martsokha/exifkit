@@ -172,9 +172,11 @@ mod tests {
 
     #[test]
     fn metadata_budget_takes_the_smaller_cap() {
-        let limits = Limits::DEFAULT;
-        assert_eq!(limits.metadata_budget(0), 64 * 1024);
-        assert_eq!(limits.metadata_budget(usize::MAX), 64 * 1024 * 1024);
+        assert_eq!(Limits::DEFAULT.metadata_budget(0), 64 * 1024);
+        assert_eq!(
+            Limits::DEFAULT.metadata_budget(usize::MAX),
+            64 * 1024 * 1024
+        );
         let tight = Limits {
             max_metadata: 1000,
             ..Limits::DEFAULT

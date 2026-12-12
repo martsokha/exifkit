@@ -36,6 +36,7 @@ pub(crate) mod tiff {
     pub(crate) const LONG: u16 = 4;
     pub(crate) const RATIONAL: u16 = 5;
     pub(crate) const UNDEFINED: u16 = 7;
+    pub(crate) const SLONG: u16 = 9;
     pub(crate) const UTF8: u16 = 129;
 
     /// An IFD entry: `(tag, type, count, field)`. `field` is the entry's
@@ -333,8 +334,6 @@ pub(crate) mod jxl {
         0x01,
     ];
 
-    pub(crate) use super::bx;
-
     /// The signature and `ftyp` boxes, then `boxes`.
     pub(crate) fn jxl(boxes: &[Vec<u8>]) -> Vec<u8> {
         let mut out = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
@@ -411,23 +410,21 @@ pub(crate) mod heif {
         }
     }
 
-    /// A HEIF file: `ftyp`, `meta` describing the items, an `mdat` holding
-    /// their data, then the boxes in `after`.
+    /// A HEIF file: `ftyp`, `meta` describing the items, then an `mdat`
+    /// holding their data.
     pub(crate) struct File {
         pub(crate) items: Vec<Item>,
         pub(crate) primary: u32,
         /// Item references: type, from, to.
         pub(crate) refs: Vec<([u8; 4], u32, Vec<u32>)>,
-        pub(crate) iloc_version: u8,
+        /// The size of each extent's offset; its length takes 4 bytes.
         pub(crate) offset_size: u8,
-        pub(crate) length_size: u8,
         /// With a base offset, each item's extents count from its first.
         pub(crate) base_offset_size: u8,
         /// Item properties, in order, and which items have them (indexes
         /// from 1).
         pub(crate) properties: Vec<Vec<u8>>,
         pub(crate) associations: Vec<(u32, Vec<u8>)>,
-        pub(crate) after: Vec<Vec<u8>>,
     }
 
     impl File {
@@ -438,13 +435,10 @@ pub(crate) mod heif {
                 primary: items.first().map_or(1, |i| i.id),
                 items,
                 refs: Vec::new(),
-                iloc_version: 1,
                 offset_size: 4,
-                length_size: 4,
                 base_offset_size: 0,
                 properties: Vec::new(),
                 associations: Vec::new(),
-                after: Vec::new(),
             }
         }
 
@@ -461,9 +455,6 @@ pub(crate) mod heif {
                 mdat.extend_from_slice(&item.data);
             }
             out.extend(bx(b"mdat", &mdat));
-            for b in &self.after {
-                out.extend_from_slice(b);
-            }
             out
         }
 
@@ -508,18 +499,13 @@ pub(crate) mod heif {
                 iinf.extend(full(b"infe", 2, 0, &infe));
             }
             body.extend(full(b"iinf", 0, 0, &iinf));
-            let mut iloc = alloc::vec![
-                (self.offset_size << 4) | self.length_size,
-                self.base_offset_size << 4,
-            ];
+            let mut iloc = alloc::vec![(self.offset_size << 4) | 4, self.base_offset_size << 4];
             iloc.extend_from_slice(&u16::try_from(self.items.len()).unwrap().to_be_bytes());
             let (mut in_mdat, mut in_idat) = (mdat_data, 0u64);
             let mut idat = Vec::new();
             for item in &self.items {
                 iloc.extend_from_slice(&u16::try_from(item.id).unwrap().to_be_bytes());
-                if self.iloc_version >= 1 {
-                    iloc.extend_from_slice(&item.method.to_be_bytes());
-                }
+                iloc.extend_from_slice(&item.method.to_be_bytes());
                 iloc.extend_from_slice(&[0, 0]);
                 let at = if item.method == 1 {
                     &mut in_idat
@@ -532,14 +518,14 @@ pub(crate) mod heif {
                 let step = item.data.len().div_ceil(item.extents);
                 for chunk in item.data.chunks(step.max(1)) {
                     Self::sized(&mut iloc, *at - base, self.offset_size);
-                    Self::sized(&mut iloc, chunk.len() as u64, self.length_size);
+                    Self::sized(&mut iloc, chunk.len() as u64, 4);
                     *at += chunk.len() as u64;
                 }
                 if item.method == 1 {
                     idat.extend_from_slice(&item.data);
                 }
             }
-            body.extend(full(b"iloc", self.iloc_version, 0, &iloc));
+            body.extend(full(b"iloc", 1, 0, &iloc));
             if !self.refs.is_empty() {
                 let mut iref = Vec::new();
                 for (kind, from, to) in &self.refs {

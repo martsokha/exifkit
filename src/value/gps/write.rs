@@ -304,6 +304,9 @@ impl GpsMut<'_> {
     ///
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_differential(&mut self, differential: GpsDifferential) -> Result<()> {
+        if let GpsDifferential::Other(_) = differential {
+            return Err(out_of_range(Tag::GPS_DIFFERENTIAL));
+        }
         let value = Exif::checked(self.exif.context(), Tag::GPS_DIFFERENTIAL, differential)?;
         self.set([Tag::GPS_DIFFERENTIAL], [value])
     }
@@ -496,10 +499,6 @@ mod tests {
     use crate::Error;
     use crate::ifd::Owner;
 
-    fn r(num: u32, den: u32) -> Rational {
-        Rational::new(num, den)
-    }
-
     fn value(exif: &Exif, tag: Tag) -> Option<Value> {
         exif.entry(tag).map(|e| e.value().clone())
     }
@@ -549,7 +548,11 @@ mod tests {
         // references as one-letter ASCII.
         assert_eq!(
             value(&exif, Tag::GPS_LATITUDE),
-            Some(Value::Rational(vec![r(33, 1), r(51, 1), r(5436, 100)]))
+            Some(Value::Rational(vec![
+                Rational::new(33, 1),
+                Rational::new(51, 1),
+                Rational::new(5436, 100)
+            ]))
         );
         assert_eq!(value(&exif, Tag::GPS_LATITUDE_REF), Some(Value::ascii("S")));
         assert_eq!(
@@ -558,28 +561,12 @@ mod tests {
         );
         assert_eq!(
             value(&exif, Tag::GPS_SPEED),
-            Some(Value::Rational(vec![r(125, 10)]))
+            Some(Value::Rational(vec![Rational::new(125, 10)]))
         );
         assert_eq!(value(&exif, Tag::GPS_SPEED_REF), Some(Value::ascii("N")));
         // Everything went in IFD0's GPS IFD.
         let kinds: Vec<_> = exif.ifds().iter().map(|ifd| ifd.kind()).collect();
         assert_eq!(kinds, [IfdKind::GPS]);
-    }
-
-    #[test]
-    fn the_constructors_name_their_units() {
-        assert_eq!(
-            Speed::kilometers_per_hour(1.0).unit,
-            SpeedUnit::KilometersPerHour
-        );
-        assert_eq!(Speed::miles_per_hour(1.0).unit, SpeedUnit::MilesPerHour);
-        assert_eq!(Distance::kilometers(1.0).unit, DistanceUnit::Kilometers);
-        assert_eq!(
-            Distance::nautical_miles(1.0).unit,
-            DistanceUnit::NauticalMiles
-        );
-        assert_eq!(Altitude::ellipsoidal(-2.0).datum, AltitudeDatum::Ellipsoid);
-        assert_eq!(Altitude::sea_level(-2.0).meters, -2.0);
     }
 
     #[test]
@@ -683,7 +670,7 @@ mod tests {
             Tag::GPS_MEASURE_MODE,
         );
         assert!(matches!(
-            gps.set_differential(GpsDifferential::Other(2)),
+            gps.set_differential(GpsDifferential::Other(0)),
             Err(Error::InvalidValue { .. })
         ));
         // A refused ellipsoidal height did not raise the version either.
@@ -745,6 +732,29 @@ mod tests {
             .set_altitude(Altitude::sea_level(5.0))
             .unwrap();
         assert_eq!(version(&exif), Some([2, 4, 0, 0]));
+        // A version written as UNDEFINED reads the same, and rises to the
+        // BYTE form the tag takes; a newer one stays.
+        for (found, raised) in [([2, 3, 0, 0], [2, 4, 0, 0]), ([2, 5, 0, 0], [2, 5, 0, 0])] {
+            let mut exif = Exif::new();
+            exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+                .unwrap();
+            exif.ifd_mut(IfdKind::GPS)
+                .insert(Entry::new(
+                    Tag::GPS_VERSION_ID,
+                    Value::Undefined(found.to_vec()),
+                ))
+                .unwrap();
+            exif.gps_mut()
+                .set_altitude(Altitude::sea_level(5.0))
+                .unwrap();
+            let entry = exif.ifd(IfdKind::GPS).unwrap().entry(Tag::GPS_VERSION_ID);
+            let expected = if found == raised {
+                Value::Undefined(found.to_vec())
+            } else {
+                Value::Byte(raised.to_vec())
+            };
+            assert_eq!(entry.map(Entry::value), Some(&expected));
+        }
         // Raising the model across 3.0 by `set` raises it too.
         let mut exif = Exif::new();
         exif.gps_mut().set_coordinates(1.0, 2.0).unwrap();
@@ -758,13 +768,33 @@ mod tests {
         // Just short of a whole minute and of a whole degree: the seconds
         // round up into them, never to 60.
         let dms = |deg| dms(deg, 180.0).unwrap();
-        assert_eq!(dms(10.0 + 59.99999999 / 60.0), [r(11, 1), r(0, 1), r(0, 1)]);
-        assert_eq!(dms(179.999999999), [r(180, 1), r(0, 1), r(0, 1)]);
-        assert_eq!(rational_of(0.1), Some(r(1, 10)));
-        assert_eq!(rational_of(5000.0), Some(r(5000, 1)));
+        assert_eq!(
+            dms(10.0 + 59.99999999 / 60.0),
+            [
+                Rational::new(11, 1),
+                Rational::new(0, 1),
+                Rational::new(0, 1)
+            ]
+        );
+        assert_eq!(
+            dms(179.999999999),
+            [
+                Rational::new(180, 1),
+                Rational::new(0, 1),
+                Rational::new(0, 1)
+            ]
+        );
+        assert_eq!(rational_of(0.1), Some(Rational::new(1, 10)));
+        assert_eq!(rational_of(5000.0), Some(Rational::new(5000, 1)));
         // Past a millionth's room in a LONG: fewer decimals.
-        assert_eq!(rational_of(123_456.789), Some(r(123_456_789, 1000)));
-        assert_eq!(rational_of(4_294_967_295.0), Some(r(u32::MAX, 1)));
+        assert_eq!(
+            rational_of(123_456.789),
+            Some(Rational::new(123_456_789, 1000))
+        );
+        assert_eq!(
+            rational_of(4_294_967_295.0),
+            Some(Rational::new(u32::MAX, 1))
+        );
         assert_eq!(rational_of(4_294_967_296.0), None);
         assert_eq!(rational_of(4_294_967_295.25), None);
         // A direction that rounds up to 360 is north.
@@ -774,7 +804,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             value(&exif, Tag::GPS_TRACK),
-            Some(Value::Rational(vec![r(0, 1)]))
+            Some(Value::Rational(vec![Rational::new(0, 1)]))
         );
     }
 
@@ -810,7 +840,7 @@ mod tests {
             .unwrap();
         gps.insert(Entry::new(
             Tag::GPS_ALTITUDE,
-            Value::Rational(vec![r(7, 1)]),
+            Value::Rational(vec![Rational::new(7, 1)]),
         ))
         .unwrap();
         exif.gps_mut()

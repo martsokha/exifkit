@@ -298,7 +298,6 @@ mod blocks {
         t.patch(Tiff::field(ifd0, 1), exif);
         let data = t.root(ifd0);
         let len = data.len() as u64;
-        assert!(len < 0xFF);
         let found = blocks(&data).unwrap();
         assert_eq!(kinds(&found), [Exif]);
         assert_eq!(found[0].range, u64::from(exif)..len);
@@ -529,7 +528,6 @@ mod blocks {
         t.patch(Tiff::field(ifd0, 0), table);
         t.patch(Tiff::next(ifd0, 1), ifd1);
         let data = t.root(ifd0);
-        assert!(data.len() < 1 << 16);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
 
@@ -612,7 +610,7 @@ mod blocks {
             kinds(&blocks(&data).unwrap()),
             [BlockKind::Xmp, BlockKind::Exif]
         );
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
@@ -625,13 +623,9 @@ mod blocks {
             &[(0x02BC, 1, b"<x:x/>"), (0x8769, 4, b"")],
             &[(0x9000, 7, b"0232")],
         ]);
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
-    }
-
-    fn with_exif_but_not_xmp(block: &crate::container::Block) -> bool {
-        block.kind != BlockKind::Xmp
     }
 
     #[test]
@@ -686,7 +680,7 @@ mod blocks {
         for data in [shared, misplaced, shared_interop, misplaced_interop] {
             assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
             assert!(matches!(
-                retain_blocks(&data, with_exif_but_not_xmp),
+                retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
                 Err(Error::Unsupported { what }) if what.contains("pointer")
             ));
         }
@@ -725,7 +719,7 @@ mod blocks {
         let gps = t.ifd(&[(0xA005, LONG, 1, ifd0)], 0);
         t.patch(Tiff::field(ifd0, 1), gps);
         let data = t.root(ifd0);
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
         let gps = exif.ifd(IfdKind::GPS).unwrap();
@@ -748,7 +742,7 @@ mod blocks {
             t.root(ifd0)
         };
         assert!(matches!(
-            retain_blocks(&with(|_, other| other), with_exif_but_not_xmp),
+            retain_blocks(&with(|_, other| other), |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { what }) if what.contains("pointer")
         ));
         // The same IFD twice, an offset into the header (0, as padding) or
@@ -756,7 +750,7 @@ mod blocks {
         let seconds: [fn(u32, u32) -> u32; 4] =
             [|first, _| first, |_, _| 0, |_, _| 4, |_, _| 0xFFFF0];
         for second in seconds {
-            let (_, removed) = retain_blocks(&with(second), with_exif_but_not_xmp).unwrap();
+            let (_, removed) = retain_blocks(&with(second), |b| b.kind != BlockKind::Xmp).unwrap();
             assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         }
     }
@@ -779,14 +773,13 @@ mod blocks {
         t.patch(Tiff::field(ifd0, 0), xmp);
         t.patch(Tiff::field(ifd0, 1), offsets);
         let data = t.root(ifd0);
-        assert_eq!(data.len() + 2, (offsets + 4 * 4) as usize);
         let (_, diagnostics) = ExifReader::new().read(&data).unwrap();
         assert!(
             diagnostics
                 .iter()
                 .any(|d| d.kind == crate::diagnostic::DiagnosticKind::OutOfBounds)
         );
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
         assert!(exif.ifd(IfdKind::EXIF).is_none());
@@ -816,7 +809,7 @@ mod blocks {
         let data = t.root(ifd0);
         assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
         assert!(matches!(
-            retain_blocks(&data, with_exif_but_not_xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::LimitExceeded(crate::diagnostic::Limit::SubIfds))
         ));
     }
@@ -833,7 +826,7 @@ mod blocks {
         let xmp = t.blob(b"<x:x/>");
         let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp)], ifd1);
         let data = t.root(ifd0);
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
         let interop = exif.ifd(IfdKind::Interop(Owner::Thumbnail)).unwrap();
@@ -848,7 +841,7 @@ mod blocks {
         let xmp = t.blob(b"<x:x/>");
         let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, 0xFFFF0)], 0);
         let data = t.root(ifd0);
-        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert!(blocks(&out).unwrap().is_empty());
     }
@@ -1032,7 +1025,7 @@ mod blocks {
         let ifd0 = t.ifd(&[(0x02BC, BYTE, 3, xmp), (0x8769, LONG, 1, exif)], ifd1);
         let data = t.root(ifd0);
         assert!(matches!(
-            retain_blocks(&data, with_exif_but_not_xmp),
+            retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }

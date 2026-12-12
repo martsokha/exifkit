@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::container::{Slice, splice};
-use crate::test_util::files::jxl::{BROTLI_EXIF, bx, jxl};
-use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE, ORIENTED_TIFF};
+use crate::test_util::files::jxl::{BROTLI_EXIF, jxl};
+use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE, ORIENTED_TIFF, bx};
 
 fn exif(offset: u32, rest: &[u8]) -> Vec<u8> {
     bx(b"Exif", &[&offset.to_be_bytes()[..], rest].concat())
@@ -405,8 +405,8 @@ mod blocks {
     use super::{exif, jbrd_header};
     use crate::container::blocks::tests::*;
     use crate::container::{Block, BlockKind, blocks, retain_blocks};
-    use crate::test_util::files::jxl::{BROTLI_EXIF, bx, jxl};
-    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
+    use crate::test_util::files::jxl::{BROTLI_EXIF, jxl};
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE, bx};
 
     const JBRD: BlockKind = BlockKind::JxlBox(*b"jbrd");
 

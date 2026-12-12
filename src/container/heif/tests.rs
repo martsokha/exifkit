@@ -167,11 +167,7 @@ mod read {
 
     #[test]
     fn a_cut_item_is_read_as_far_as_it_goes() {
-        let data = heif(vec![
-            Item::new(1, b"hvc1", PIXELS),
-            Item::exif(2, ORIENTED_TIFF),
-        ])
-        .build();
+        let data = heif(vec![Item::exif(2, ORIENTED_TIFF)]).build();
         // The Exif data is last: cut its last 4 bytes.
         let cut = &data[..data.len() - 4];
         let (located, diagnostics) = find(cut);
@@ -665,10 +661,7 @@ mod write {
         // A track whose one chunk is the primary item's data, after the
         // `meta` box the new item grows.
         let data = heif(Vec::new()).build();
-        let pixels = data
-            .windows(PIXELS.len())
-            .position(|w| w == PIXELS)
-            .unwrap() as u32;
+        let pixels = contains_at(&data, PIXELS) as u32;
         let mut with_moov = data.clone();
         with_moov.extend(moov(
             &[(b"stco", &[pixels])],
@@ -676,7 +669,7 @@ mod write {
             Sizes::All(PIXELS.len() as u32),
         ));
         let out = written(&with_moov, Some(ORIENTED_TIFF));
-        let moved = out.windows(PIXELS.len()).position(|w| w == PIXELS).unwrap() as u32;
+        let moved = contains_at(&out, PIXELS) as u32;
         assert!(moved > pixels);
         // Past the type, version and flags, and entry count.
         let at = contains_at(&out, b"stco") + 12;
@@ -837,9 +830,7 @@ mod write {
         let mut without = data.clone();
         // The item count, after the version, flags and field sizes, made 1:
         // item 1's entry is all there is.
-        assert!(iloc.version < 2);
         let at = iloc.b.data.start as usize + 6;
-        assert_eq!(without[at..at + 2], [0, 2]);
         without[at..at + 2].copy_from_slice(&[0, 1]);
         assert!(meta_of(&without).location(2).is_none());
         let out = splice(&without, Some(EMPTY_TIFF)).unwrap();

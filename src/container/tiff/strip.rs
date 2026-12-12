@@ -406,33 +406,22 @@ mod tests {
     use crate::tiff::{Header, View};
     use crate::value::Value;
 
-    const JPEG: &[u8] = b"\xFF\xD8\xFF\xD9";
-
-    /// An empty IFD0, chained to IFD1 with a 4-byte thumbnail; the block
-    /// and the thumbnail's offset.
-    fn with_thumbnail() -> (alloc::vec::Vec<u8>, u32) {
-        let mut t = Tiff::new();
-        let jpeg = t.blob(JPEG);
-        let len = u32::try_from(JPEG.len()).unwrap();
-        let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, len)], 0);
-        let ifd0 = t.ifd(&[], ifd1);
-        (t.root(ifd0), jpeg)
-    }
-
     #[test]
     fn thumbnail_references_repeated_outside_ifd1_are_entries() {
         // A copy of the extracted thumbnail's offset or length outside IFD1
         // is an entry of its own, which the rewrite would drop: the
         // thumbnail's values do not stand in for it, as they do in IFD1.
-        let (data, jpeg) = with_thumbnail();
+        // An empty IFD0, chained to IFD1 with a 4-byte thumbnail.
+        let mut t = Tiff::new();
+        let jpeg = t.blob(b"\xFF\xD8\xFF\xD9");
+        let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, 4)], 0);
+        let ifd0 = t.ifd(&[], ifd1);
+        let data = t.root(ifd0);
         let header = Header::parse(&data).unwrap();
         let view = View::new(&data, header.byte_order);
         for (tag, value) in [
             (Tag::JPEG_INTERCHANGE_FORMAT, jpeg),
-            (
-                Tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
-                u32::try_from(JPEG.len()).unwrap(),
-            ),
+            (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 4),
         ] {
             let (mut exif, _) = ExifReader::new().walk(view, header.ifd0_offset);
             assert!(exif.thumbnail().is_some());

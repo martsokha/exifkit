@@ -245,23 +245,18 @@ mod tests {
 
     use super::*;
     use crate::container::Slice;
-
-    fn bmff(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = header(*kind, payload.len() as u64);
-        out.extend_from_slice(payload);
-        out
-    }
+    use crate::test_util::files::bx;
 
     #[test]
     fn walks_boxes_of_every_size_form() {
-        let mut data = bmff(b"ftyp", b"jxl \0\0\0\0");
+        let mut data = bx(b"ftyp", b"jxl \0\0\0\0");
         // 64-bit size.
         data.extend_from_slice(&1u32.to_be_bytes());
         data.extend_from_slice(b"Exif");
         data.extend_from_slice(&20u64.to_be_bytes());
         data.extend_from_slice(&[1, 2, 3, 4]);
         // uuid with its extended type, then a box running to the end.
-        data.extend(bmff(b"uuid", &[9; 18]));
+        data.extend(bx(b"uuid", &[9; 18]));
         data.extend_from_slice(&0u32.to_be_bytes());
         data.extend_from_slice(b"jxlc");
         data.extend_from_slice(b"codestream");
@@ -278,7 +273,7 @@ mod tests {
 
     #[test]
     fn stops_at_a_broken_box() {
-        let mut data = bmff(b"ftyp", b"jxl ");
+        let mut data = bx(b"ftyp", b"jxl ");
         let good = data.len() as u64;
         data.extend_from_slice(&100u32.to_be_bytes());
         data.extend_from_slice(b"Exif\0\0");
@@ -303,7 +298,7 @@ mod tests {
     fn exif_payload_offset() {
         let mut payload = 6u32.to_be_bytes().to_vec();
         payload.extend_from_slice(b"Exif\0\0II*\0");
-        let data = bmff(b"Exif", &payload);
+        let data = bx(b"Exif", &payload);
         let (found, _) = Boxes::new(0..data.len() as u64)
             .collect(&mut Slice(&data))
             .unwrap();
@@ -312,7 +307,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&data[tiff.start as usize..tiff.end as usize], b"II*\0");
-        let bad = bmff(b"Exif", &[0, 0, 1, 0, 1, 2]);
+        let bad = bx(b"Exif", &[0, 0, 1, 0, 1, 2]);
         let (found, _) = Boxes::new(0..bad.len() as u64)
             .collect(&mut Slice(&bad))
             .unwrap();
