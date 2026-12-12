@@ -54,7 +54,7 @@ Tags and their value enums live in `data/tags.toml`. After editing it,
 regenerate the Rust code and commit both:
 
 ```bash
-cargo xtask codegen          # rewrites src/tag/generated.rs and src/tag/enums.rs
+cargo xtask codegen          # rewrites src/tag/generated.rs, enums.rs and keys.rs
 cargo xtask codegen --check  # what CI runs
 ```
 
@@ -119,6 +119,32 @@ See [`fuzz/README.md`](fuzz/README.md). Fuzzing needs nightly and
 - Keep PRs focused on a single feature or fix
 - Update CHANGELOG.md with your changes
 - Ensure CI passes (tests, formatting, clippy)
+
+## Releasing
+
+Releases follow [Semantic Versioning](https://semver.org); before 1.0, a
+breaking change bumps the minor version. To release:
+
+1. Move the `[Unreleased]` entries of `CHANGELOG.md` under a new version
+   heading with the date, and update the links at the bottom.
+2. Set `version` in `Cargo.toml`, and check the package:
+   ```bash
+   cargo publish --dry-run
+   ```
+3. Merge, then tag the merge commit on the project's `main`, not whatever
+   is checked out locally, and push the tag to the project (`X.Y.Z` being
+   the new version). The URL, rather than a remote's name, works the same
+   from a fork and from a clone of the project:
+   ```bash
+   git fetch https://github.com/martsokha/exifkit.git main
+   git tag vX.Y.Z FETCH_HEAD
+   git push https://github.com/martsokha/exifkit.git vX.Y.Z
+   ```
+   If `main` has moved on since the merge, tag the merge commit's SHA
+   instead. Publishing to crates.io cannot be undone.
+
+The `Release` workflow checks that the tag matches `Cargo.toml`, publishes
+to crates.io with the `CARGO_TOKEN` secret, then creates the GitHub release.
 
 ## Reporting Bugs
 

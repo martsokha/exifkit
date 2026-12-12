@@ -6,10 +6,10 @@
 
 Read, edit and write Exif metadata in pure Rust.
 
-> **Status:** early development, so the API may still change. Reading,
-> editing and writing work for JPEG, TIFF (including DNG, NEF, CR2, ORF, RW2
-> and other TIFF-based raw files), PNG, WebP, HEIF/HEIC/AVIF and JPEG XL;
-> Canon CR3 is read.
+> **Status:** pre-1.0, so the API may still change between minor versions.
+> Reading, editing and writing work for JPEG, TIFF (including DNG, NEF, CR2,
+> ORF, RW2 and other TIFF-based raw files), PNG, WebP, HEIF/HEIC/AVIF and
+> JPEG XL; Canon CR3 is read.
 
 ## Features
 
@@ -24,8 +24,9 @@ Read, edit and write Exif metadata in pure Rust.
 - **Typed and checked**: every tag has a typed key, so
   `exif.set(tag::ORIENTATION, Orientation::Rotate90)` takes only an
   `Orientation`, picks the field type from the tag table and rejects values
-  the spec does not allow. Reads and writes address the IFD the spec places
-  a tag in, so what is read is what is edited; text becomes ASCII or Exif 3.0 UTF-8 as needed. Exif 3.1's
+  the spec does not allow; text becomes ASCII or Exif 3.0 UTF-8 as needed.
+  Reads and writes address the IFD the spec places a tag in, so what is read
+  is what is edited, and other copies are reached on purpose. Exif 3.1's
   `LearningOptOutIn` and `DevelopmentType` have types of their own
   (`LearningPolicy`, `DevelopmentType`), checked against the spec's rules,
   and so do the packed values `Flash`, `ComponentsConfiguration`,
@@ -71,6 +72,20 @@ Read, edit and write Exif metadata in pure Rust.
 - **Small**: one dependency by default (`libm`, for floating-point math
   without `std`), and `no_std + alloc` compatible.
 
+## Installation
+
+```bash
+cargo add exifkit
+```
+
+Every container format is on by default. To build only what you need, turn
+the defaults off and pick formats (see [Feature flags](#feature-flags)):
+
+```toml
+[dependencies]
+exifkit = { version = "0.1", default-features = false, features = ["std", "jpeg", "png", "webp"] }
+```
+
 ## Usage
 
 ```rust,no_run
@@ -78,7 +93,8 @@ use exifkit::{ExifReader, ExifWriter, Strip, tag};
 use exifkit::tag::Orientation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // JPEG, TIFF, PNG, WebP or JPEG XL; the format is detected.
+    // JPEG, TIFF, PNG, WebP, HEIF or JPEG XL; the format is detected. (Canon
+    // CR3 is read too, but not written.)
     // `ExifReader::read_from` takes any `Read + Seek` and reads only the metadata.
     let data = std::fs::read("photo.jpg")?;
     let (exif, diagnostics) = ExifReader::new().read(&data)?;
@@ -186,10 +202,10 @@ It is copyrighted, so it is not included in this repository.
 | `std`        | yes     | `Read + Seek` APIs and `std::error::Error`           |
 | `jpeg`       | yes     | JPEG container                                       |
 | `tiff`       | yes     | Writing, listing and stripping TIFF and TIFF-based raw files (DNG, ORF, RW2…); reading them needs no feature |
-| `png`        | yes     | PNG `eXIf` chunk                                     |
+| `png`        | yes     | PNG container                                        |
 | `webp`       | yes     | WebP container                                       |
-| `heif`       | yes     | HEIF/HEIC/AVIF `Exif` item                           |
-| `jxl`        | yes     | JPEG XL `Exif` box                                   |
+| `heif`       | yes     | HEIF/HEIC/AVIF container                             |
+| `jxl`        | yes     | JPEG XL container                                    |
 | `cr3`        | yes     | Canon CR3 raw files, read only                       |
 | `inflate`    | no      | zlib, for PNG ICC profiles and compressed XMP        |
 | `png-legacy` | no      | Legacy PNG text-chunk "Raw profile type exif" (and `xmp`) |
