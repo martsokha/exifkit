@@ -834,6 +834,36 @@ mod blocks {
     }
 
     #[test]
+    fn a_read_cut_short_is_refused_before_its_pointers_are_scanned() {
+        // IFD0 (65 SubIFDs, one past the limit; XMP; an Exif pointer of
+        // two offsets, to the IFDs at 50 and 68) at 8. The read stopped at
+        // the limit, which is what is reported: the pointers are not read
+        // again past what the read did.
+        let version = u32::from_le_bytes(*b"0232");
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&50u32.to_le_bytes());
+        tail.extend_from_slice(&68u32.to_le_bytes());
+        tail.extend_from_slice(&[0; 65 * 4]);
+        tail.extend_from_slice(b"<x:x/>");
+        let data = laid_out(
+            &[
+                (
+                    &[(0x014A, 4, 65, 94), (0x02BC, 1, 6, 354), (0x8769, 4, 2, 86)],
+                    0,
+                ),
+                (&[(0x9000, 7, 4, version)], 0),
+                (&[(0x9000, 7, 4, version)], 0),
+            ],
+            &tail,
+        );
+        assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
+        assert!(matches!(
+            retain_blocks(&data, with_exif_but_not_xmp),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::SubIfds))
+        ));
+    }
+
+    #[test]
     fn a_pages_own_interop_ifd_is_kept() {
         // IFD0 (XMP) at 8, IFD1 at 26 → its Exif IFD at 44 → its Interop
         // IFD at 62, the XMP at 80: each link is where the rewrite puts it.

@@ -629,7 +629,7 @@ impl Exif {
         }
         // Raised across 3.0, by the value or as `ExifVersion` itself.
         if !is_v3(before) && is_v3(self.exif_version()) {
-            self.remap_altitude_ref();
+            self.remap_altitude_ref(|_| true);
             // All but the value just set, which is the caller's.
             let set = (home(tag), tag);
             self.transcode_legacy_text(|kind, text, duplicate| duplicate || (kind, text) != set);
@@ -684,19 +684,18 @@ impl Exif {
 
     /// Rewrites `GPSAltitudeRef` from its meaning before Exif 3.0 to its
     /// meaning since, in IFD0's GPS IFD and in that of every set that follows
-    /// IFD0's version ([`Exif::follows_main`]): 0 (above sea level) becomes
-    /// 2 and 1 (below) becomes 3, in the same type. Called when the model's
-    /// version is raised across 3.0, which redefined 0 and 1 as ellipsoidal
-    /// height. Other values are left alone. A `GPSAltitude` without a
-    /// reference, above sea level before 3.0 (the reference defaults to 0),
-    /// gets the reference 2, as BYTE.
-    fn remap_altitude_ref(&mut self) {
+    /// IFD0's version ([`Exif::follows_main`]), where `legacy` says, for the
+    /// set's owner, that its reference was written before 3.0: 0 (above sea
+    /// level) becomes 2 and 1 (below) becomes 3, in the same type. Called when
+    /// the model's version is raised across 3.0, which redefined 0 and 1 as
+    /// ellipsoidal height. Other values are left alone. A `GPSAltitude`
+    /// without a reference, above sea level before 3.0 (the reference
+    /// defaults to 0), gets the reference 2, as BYTE.
+    fn remap_altitude_ref(&mut self, legacy: impl Fn(Owner) -> bool) {
         let following = self.following_main();
-        for gps in self
-            .ifds
-            .iter_mut()
-            .filter(|ifd| matches!(ifd.kind, IfdKind::Gps(owner) if following.contains(&owner)))
-        {
+        for gps in self.ifds.iter_mut().filter(|ifd| {
+            matches!(ifd.kind, IfdKind::Gps(owner) if following.contains(&owner) && legacy(owner))
+        }) {
             Self::remap_altitude_ref_in(gps);
         }
     }
@@ -953,13 +952,22 @@ impl Exif {
         if version_3 {
             self.require_version_3();
         }
-        let written_under = if altitude_ref_from_donor {
-            other.exif_version()
-        } else {
-            before
-        };
-        if is_v3(self.exif_version()) && !is_v3(written_under) {
-            self.remap_altitude_ref();
+        // A reference written before 3.0 in a 3.0 result means sea level:
+        // IFD0's was written under the donor's version if copied, else the
+        // target's; another set's, under the target's.
+        if is_v3(self.exif_version()) {
+            let written_under = if altitude_ref_from_donor {
+                other.exif_version()
+            } else {
+                before
+            };
+            self.remap_altitude_ref(|owner| {
+                !is_v3(if owner == Owner::Primary {
+                    written_under
+                } else {
+                    before
+                })
+            });
         }
         // Text written before 3.0, the target's or a copied one, becomes
         // UTF-8 in a 3.0 result. A copy replaced the target's duplicates.

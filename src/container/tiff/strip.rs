@@ -22,7 +22,7 @@ use crate::value::{FromValue, Value};
 ///
 /// # Errors
 ///
-/// As [`check_links`] and [`Strip::apply`].
+/// As [`Diagnostics::check_whole_read`], [`check_links`] and [`Strip::apply`].
 pub(super) fn stripped(
     reader: View<'_>,
     ifd0: u32,
@@ -30,13 +30,17 @@ pub(super) fn stripped(
     removed: &[Block],
 ) -> Result<Exif> {
     let (exif, diagnostics) = ExifReader::new().walk(reader, ifd0);
+    // First: a read that stopped at a limit is refused whatever else holds,
+    // and one that did not has read every pointer's values within the
+    // limits, which bounds what `check_links` reads of them again.
+    diagnostics.check_whole_read()?;
     check_links(reader, &exif)?;
     let strip = Strip {
         exif,
         listed,
         removed,
     };
-    strip.apply(&diagnostics)
+    strip.apply()
 }
 
 /// The tags a TIFF file's blocks are, other than its Exif.
@@ -134,25 +138,30 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
     Ok(())
 }
 
-/// Makes sure the model read every IFD of the file, so a rewrite from it
-/// loses none, whatever blocks it holds. A read that stopped at a limit
-/// missed the IFDs past it ([`Error::LimitExceeded`]); one that dropped an
-/// IFD (too corrupt to read, or a second Exif or GPS IFD in one set) lost
-/// it, and one that reached an IFD twice (a SubIFD two IFDs share, or a
-/// loop) keeps only one way to it ([`Error::Unsupported`]).
-fn holds_the_whole_file(diagnostics: &Diagnostics) -> Result<()> {
-    for diagnostic in diagnostics {
-        match diagnostic.kind {
-            DiagnosticKind::LimitExceeded(limit) => return Err(Error::LimitExceeded(limit)),
-            DiagnosticKind::CorruptIfd | DiagnosticKind::DuplicateIfd | DiagnosticKind::Cycle => {
-                return Err(Error::Unsupported {
-                    what: "stripping a TIFF file with an IFD the rewrite would drop",
-                });
+impl Diagnostics {
+    /// Makes sure the read these diagnostics come from holds every IFD of
+    /// the file, so a rewrite from its model loses none, whatever blocks it
+    /// holds. A read that stopped at a limit missed the IFDs past it
+    /// ([`Error::LimitExceeded`]); one that dropped an IFD (too corrupt to
+    /// read, or a second Exif or GPS IFD in one set) lost it, and one that
+    /// reached an IFD twice (a SubIFD two IFDs share, or a loop) keeps only
+    /// one way to it ([`Error::Unsupported`]).
+    fn check_whole_read(&self) -> Result<()> {
+        for diagnostic in self {
+            match diagnostic.kind {
+                DiagnosticKind::LimitExceeded(limit) => return Err(Error::LimitExceeded(limit)),
+                DiagnosticKind::CorruptIfd
+                | DiagnosticKind::DuplicateIfd
+                | DiagnosticKind::Cycle => {
+                    return Err(Error::Unsupported {
+                        what: "stripping a TIFF file with an IFD the rewrite would drop",
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A strip of a TIFF file: the model it is rewritten from, the blocks the
@@ -173,9 +182,8 @@ impl Strip<'_> {
     ///
     /// [`Error::Unsupported`] if the strip would remove the file's Exif, or
     /// cannot hold: a block it removes or keeps the model does not hold, or
-    /// two different kept copies of a tag in one IFD;
-    /// [`Error::LimitExceeded`] if the model's read stopped at a limit.
-    fn apply(mut self, diagnostics: &Diagnostics) -> Result<Exif> {
+    /// two different kept copies of a tag in one IFD.
+    fn apply(mut self) -> Result<Exif> {
         if self
             .removed
             .iter()
@@ -183,7 +191,6 @@ impl Strip<'_> {
         {
             return Err(cannot_remove_exif());
         }
-        holds_the_whole_file(diagnostics)?;
         self.remove_blocks()?;
         self.check_shared_data()?;
         self.keep_one_copy()?;

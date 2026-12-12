@@ -1278,3 +1278,46 @@ fn raising_ifd0_across_3_0_rewrites_the_sets_that_follow_its_version() {
     assert_eq!(text(&exif, 3).as_deref(), Some("中"));
     assert_eq!(altitude_ref(&exif, 3), Some(Value::Byte(vec![0])));
 }
+
+#[test]
+fn merge_remaps_each_sets_altitude_by_the_version_it_was_written_under() {
+    use crate::ifd::Owner;
+    use crate::value::Rational;
+    let page = Owner::Chain(2);
+    // A model declaring `version`, with an altitude of reference 0 in the
+    // GPS IFD of IFD0 or of a page that declares no version of its own.
+    let with = |declared: &[u8], owner: Owner| {
+        let mut exif = Exif::new();
+        exif.ifd_mut(IfdKind::EXIF)
+            .insert(version(declared))
+            .unwrap();
+        let gps = exif.ifd_mut(IfdKind::Gps(owner));
+        gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(vec![0])))
+            .unwrap();
+        gps.insert(Entry::new(
+            Tag::GPS_ALTITUDE,
+            Value::Rational(vec![Rational::new(10, 1)]),
+        ))
+        .unwrap();
+        exif
+    };
+    let reference = |exif: &Exif, owner| {
+        exif.ifd(IfdKind::Gps(owner))
+            .and_then(|ifd| ifd.entry(Tag::GPS_ALTITUDE_REF))
+            .map(Entry::value)
+            .cloned()
+    };
+    // A 3.0 target's page means ellipsoidal height by 0; a 2.32 donor's
+    // copied 0 means sea level. Only the copy is remapped.
+    let mut exif = with(b"0300", page);
+    exif.merge(&with(b"0232", Owner::Primary), |_, _| true);
+    assert_eq!(reference(&exif, Owner::Primary), Some(Value::Byte(vec![2])));
+    assert_eq!(reference(&exif, page), Some(Value::Byte(vec![0])));
+    // A 2.32 target raised by a 3.0 donor's ellipsoidal 0: the copy keeps
+    // its meaning, and the page, written under 2.32, is remapped.
+    let mut exif = with(b"0232", page);
+    exif.merge(&with(b"0300", Owner::Primary), |_, _| true);
+    assert!(super::is_v3(exif.exif_version()));
+    assert_eq!(reference(&exif, Owner::Primary), Some(Value::Byte(vec![0])));
+    assert_eq!(reference(&exif, page), Some(Value::Byte(vec![2])));
+}
