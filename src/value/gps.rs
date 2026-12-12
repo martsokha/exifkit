@@ -881,8 +881,10 @@ impl Exif {
         for (tag, value) in tags.into_iter().zip(values) {
             self.set_tag(tag, value)?;
         }
-        // The spec requires `GPSVersionID` in every GPS IFD: 2.4.0.0 from
-        // Exif 3.0, which redefined `GPSAltitudeRef`, 2.3.0.0 before.
+        // The spec requires `GPSVersionID` in every GPS IFD (4.6.7.1.1):
+        // 2.4.0.0, the version that defines `GPSAltitudeRef` 0 and 1 as
+        // ellipsoidal height (Exif 3.0 on), and 2.3.0.0 under an older
+        // model, whose 0 and 1 mean sea level, as Exif 2.3x's did.
         let gps = crate::ifd::IfdKind::GPS;
         if self
             .ifd(gps)
