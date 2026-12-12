@@ -31,3 +31,20 @@ harness = false
 [[bench]]
 name = "display"
 harness = false
+
+[[bench]]
+name = "write"
+harness = false
+
+[[bench]]
+name = "stream"
+harness = false
+
+[[bench]]
+name = "redact"
+harness = false
+
+# Allocations, peak memory and bytes read, not time: a table per operation.
+[[bench]]
+name = "footprint"
+harness = false

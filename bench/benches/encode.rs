@@ -1,39 +1,12 @@
-//! Encode a model already read into a bare Exif block, from scratch: with
-//! no source block to diff against, as kamadak-exif's writer works. Each
-//! library encodes its own model of the same file.
-//!
-//! exifkit needs the source block for a file whose image data the block
-//! references (TIFF and raw files), so it skips those here; little_exif
-//! has no bare-block writer.
+//! The `encode` operation, timed with criterion: see `Operation::Encode` and
+//! `README.md`.
 
-use std::io::Cursor;
-
-use bench::{compare, prepare, samples};
+use bench::{Operation, time};
 use criterion::{Criterion, criterion_group, criterion_main};
-use exifkit::{ExifReader, ExifWriter};
 
-fn encode(c: &mut Criterion) {
-    let mut group = c.benchmark_group("encode");
-    for sample in &samples() {
-        if let Some((exif, _)) = prepare("exifkit", sample, ExifReader::new().read(&sample.data)) {
-            compare(&mut group, "exifkit", sample, |_| {
-                ExifWriter::new().encode(&exif)
-            });
-        }
-        let read = exif::Reader::new().read_from_container(&mut Cursor::new(&sample.data));
-        if let Some(exif) = prepare("kamadak-exif", sample, read) {
-            compare(&mut group, "kamadak-exif", sample, |_| {
-                let mut writer = exif::experimental::Writer::new();
-                for field in exif.fields() {
-                    writer.push_field(field);
-                }
-                let mut out = Cursor::new(Vec::new());
-                writer.write(&mut out, exif.little_endian()).map(|()| out)
-            });
-        }
-    }
-    group.finish();
+fn bench(c: &mut Criterion) {
+    time(c, Operation::Encode);
 }
 
-criterion_group!(benches, encode);
+criterion_group!(benches, bench);
 criterion_main!(benches);
