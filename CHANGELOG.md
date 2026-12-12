@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ExifWriter::write` refused a TIFF or raw file's own model once
+  `Exif::remove_unwritable` had removed a data reference past the end of the
+  file, such as a truncated raw file's preview. The check that a model was
+  read from the file it is written into now leaves such references out on
+  both sides, as the writer does.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

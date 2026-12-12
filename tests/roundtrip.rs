@@ -227,6 +227,25 @@ fn writer_keeps_image_data_and_round_trips() {
                 let _ = writeln!(report, "{name}: rewritten file unreadable: {err}");
             }
         }
+        // Without what it cannot write, the model writes into its file too,
+        // and reads back as itself.
+        match ExifWriter::new().write(&expected, &data) {
+            Ok(cleaned) => match ExifReader::new().read(&cleaned) {
+                Ok((back, _)) if back == expected => {}
+                Ok(_) => {
+                    let _ = writeln!(report, "{name}: the writable model changed");
+                }
+                Err(err) => {
+                    let _ = writeln!(
+                        report,
+                        "{name}: the writable model's file unreadable: {err}"
+                    );
+                }
+            },
+            Err(err) => {
+                let _ = writeln!(report, "{name}: the writable model does not write: {err}");
+            }
+        }
         // Streaming gives exactly the same file.
         let mut streamed = Vec::new();
         match ExifWriter::new().write_stream(&exif, std::io::Cursor::new(&data), &mut streamed) {

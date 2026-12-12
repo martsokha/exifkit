@@ -178,7 +178,9 @@ const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
 /// IFD0 offset with the same image data references, and every other IFD of
 /// the model that holds references must find each one, equal, in the file's
 /// IFD at the same offset (a thumbnail the reader extracted is no longer a
-/// reference in the model).
+/// reference in the model). A reference whose data runs past the end of the
+/// file counts on neither side: the writer drops it, so a model that holds
+/// it and one that no longer does ([`Exif::remove_unwritable`]) write alike.
 ///
 /// A reference array is read only within `limits`' metadata budget, as the
 /// reader reads it: a model cannot hold a larger one.
@@ -192,8 +194,19 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
     use crate::ifd::{Ifd, IfdKind};
     use crate::value::Value;
 
-    // The file's references in the IFD at `offset`, sorted by tag; the first
-    // of a repeated tag, as the reader keeps it. `None` if there is no IFD.
+    // An IFD's references the writer writes: those not dangling past the
+    // end of the file, by the writer's own test.
+    let file_len = u64::try_from(view.len()).unwrap_or(u64::MAX);
+    let written = |ifd: &Ifd| -> Vec<(u16, Value)> {
+        ifd.entries()
+            .iter()
+            .filter(|e| e.tag().is_data_reference() && !ifd.dangles(e.tag(), file_len))
+            .map(|e| (e.tag().id(), e.value().clone()))
+            .collect()
+    };
+    // The file's references in the IFD at `offset` that the writer writes;
+    // the first of a repeated tag, as the reader keeps it. `None` if there
+    // is no IFD.
     let file_refs = |offset: u32| -> Result<Option<Vec<(u16, Value)>>> {
         let Some(raw) = RawIfd::parse(view, offset) else {
             return Ok(None);
@@ -218,24 +231,24 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
             }
         }
         refs.sort_by_key(|(tag, _)| *tag);
-        Ok(Some(refs))
-    };
-    let model_refs = |ifd: &Ifd| -> Vec<(u16, Value)> {
-        ifd.entries()
-            .iter()
-            .filter(|e| e.tag().is_data_reference())
-            .map(|e| (e.tag().id(), e.value().clone()))
-            .collect()
+        // As an IFD, for the writer's test of which dangle; its kind does not
+        // matter to it.
+        let mut ifd = Ifd::new(IfdKind::Primary);
+        ifd.entries = refs
+            .into_iter()
+            .map(|(tag, value)| crate::ifd::Entry::new(Tag::new(Namespace::Main, tag), value))
+            .collect();
+        Ok(Some(written(&ifd)))
     };
     let primary = match exif.ifd(IfdKind::Primary) {
         Some(ifd) if ifd.offset() == Some(ifd0) => {
-            file_refs(ifd0)?.is_some_and(|theirs| theirs == model_refs(ifd))
+            file_refs(ifd0)?.is_some_and(|theirs| theirs == written(ifd))
         }
         _ => false,
     };
     let mut others = true;
     for ifd in exif.ifds() {
-        let mine = model_refs(ifd);
+        let mine = written(ifd);
         if mine.is_empty() {
             continue;
         }
