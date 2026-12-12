@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `set_differential`, each with a `remove_` counterpart, and `clear` for
   the whole GPS IFD. Each writes IFD0's GPS IFD, a value with its
   reference, and adds the `GPSVersionID` the spec requires if the IFD has
-  none (2.4.0.0 from Exif 3.0, 2.3.0.0 before). `set_altitude` writes the
+  none (2.4.0.0 from Exif 3.0, 2.3.0.0 before), and one below 2.4.0.0 is
+  raised to it where `GPSAltitudeRef` takes its 3.0 meaning: when the
+  model is raised across 3.0, or `set_altitude` writes into a 3.0 model. `set_altitude` writes the
   `GPSAltitudeRef` that means its datum under the model's version, and an
   ellipsoidal height raises the model to 3.0, as `set` does. Values out of
   range (a latitude past ±90, a direction of 360, a negative speed, a
@@ -30,14 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its IFD, its Exif, GPS and Interoperability IFDs, and every SubIFD under
   them, and returns the IFDs removed. Removing IFD1 or a page moves the
   later pages down one, with their sets, SubIFDs and MakerNotes, so the
-  chain stays linked; removing IFD1 removes the thumbnail too. IFD0 is
+  chain stays linked, and a gap an earlier `remove_ifd` left at that page
+  closes; removing IFD1 removes the thumbnail too. IFD0 is
   refused. `remove_ifd` still removes one IFD alone. (#56)
 
 ### Fixed
 
 - A TIFF file's Exif, GPS or Interop pointer whose value runs past the end
   of the file is dropped, as the reader drops it, rather than scanned
-  before a strip: what it leads to is neither listed nor kept. A file with
+  before a strip: what it leads to is not listed, nor linked into the
+  rewritten file. A file with
   one is now stripped rather than refused. (#55)
 
 ## [0.1.0] - 2026-12-12

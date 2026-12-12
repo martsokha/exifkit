@@ -1499,6 +1499,30 @@ fn removing_a_thumbnail_without_its_ifd_still_moves_the_pages() {
 }
 
 #[test]
+fn removing_a_page_already_gone_closes_its_gap() {
+    use crate::ifd::Owner;
+    // Page 3 removed alone leaves page 4 unlinked; removing page 3 as an
+    // image then takes its set and moves page 4 down into its place.
+    let mut exif = pages();
+    exif.remove_ifd(IfdKind::Chain(3));
+    assert_eq!(exif.unlinked(), Some(IfdKind::Chain(4)));
+    let removed = exif.remove_image(Owner::Chain(3)).unwrap();
+    assert!(removed.iter().all(|ifd| ifd.kind() != IfdKind::Chain(3)));
+    assert!(
+        removed
+            .iter()
+            .any(|ifd| ifd.kind() == IfdKind::Exif(Owner::Chain(3)))
+    );
+    assert_eq!(exif.unlinked(), None);
+    let width = exif
+        .ifd(IfdKind::Chain(3))
+        .and_then(|ifd| ifd.entry(Tag::IMAGE_WIDTH))
+        .cloned();
+    assert_eq!(width, Some(short(Tag::IMAGE_WIDTH, 4)));
+    assert!(exif.ifd(IfdKind::Chain(4)).is_none());
+}
+
+#[test]
 fn ifd0_is_not_removed_as_an_image() {
     use crate::ifd::Owner;
     let mut exif = pages();

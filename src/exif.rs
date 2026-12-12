@@ -545,10 +545,11 @@ impl Exif {
     /// entries, which the writer keeps as it is, and a reader may then take
     /// for a thumbnail.
     ///
-    /// Unlike [`Exif::remove_ifd`], this leaves nothing unlinked. An image
-    /// the model does not hold removes nothing, and moves no page; a
-    /// thumbnail without its IFD1 still holds IFD1's place, as the writer
-    /// makes one up for it, so removing IFD1 then moves the pages after it.
+    /// Unlike [`Exif::remove_ifd`], this leaves nothing unlinked. The later
+    /// pages move down even if the page's own IFD is already gone (removed
+    /// with [`Exif::remove_ifd`], say), which closes the gap it left. An
+    /// image the model does not hold, with no page after it, removes and
+    /// moves nothing.
     ///
     /// ```
     /// use exifkit::Exif;
@@ -584,35 +585,32 @@ impl Exif {
             });
         }
         // The sets removed: the image's, then those of the SubIFDs under
-        // an IFD of one already removed, until none is left.
-        let mut owners = alloc::collections::BTreeSet::from([owner]);
-        loop {
-            let under: Vec<Owner> = self
-                .ifds
-                .iter()
-                .filter_map(|ifd| match ifd.kind {
-                    IfdKind::SubIfd(n) => Some((Owner::SubIfd(n), self.written_parent(ifd.kind)?)),
-                    _ => None,
-                })
-                .filter(|(sub, parent)| !owners.contains(sub) && owners.contains(&parent.owner()))
-                .map(|(sub, _)| sub)
-                .collect();
-            if under.is_empty() {
-                break;
+        // an IFD of one removed, however deep, each set once.
+        let mut children: BTreeMap<Owner, Vec<Owner>> = BTreeMap::new();
+        for ifd in &self.ifds {
+            if let IfdKind::SubIfd(n) = ifd.kind
+                && let Some(parent) = self.written_parent(ifd.kind)
+            {
+                children
+                    .entry(parent.owner())
+                    .or_default()
+                    .push(Owner::SubIfd(n));
             }
-            owners.extend(under);
+        }
+        let mut owners = alloc::collections::BTreeSet::from([owner]);
+        let mut stack = alloc::vec![owner];
+        while let Some(set) = stack.pop() {
+            for &child in children.get(&set).into_iter().flatten() {
+                if owners.insert(child) {
+                    stack.push(child);
+                }
+            }
         }
         let page = match owner {
             Owner::Thumbnail => Some(1),
             Owner::Chain(n) => Some(n),
             Owner::Primary | Owner::SubIfd(_) => None,
-        }
-        // The writer makes up IFD1 for a thumbnail without one, so the
-        // thumbnail alone holds IFD1's place in the chain.
-        .filter(|_| {
-            self.ifd(owner.kind()).is_some()
-                || (owner == Owner::Thumbnail && self.thumbnail.is_some())
-        });
+        };
         let (removed, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
             .into_iter()
             .partition(|ifd| owners.contains(&ifd.kind.owner()));
@@ -847,6 +845,7 @@ impl Exif {
 
     /// [`Exif::remap_altitude_ref`] in one GPS IFD.
     fn remap_altitude_ref_in(gps: &mut Ifd) {
+        Self::raise_gps_version_in(gps);
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
             let _ = gps.insert(Entry::new(
                 Tag::GPS_ALTITUDE_REF,
@@ -874,6 +873,25 @@ impl Exif {
                 _ => continue,
             };
             *reference += 2;
+        }
+    }
+
+    /// Raises a GPS IFD's `GPSVersionID` below 2.4.0.0 to 2.4.0.0: the
+    /// version that gives `GPSAltitudeRef` its Exif 3.0 meaning, 0 and 1
+    /// ellipsoidal height (CIPA DC-008-2026, 4.6.7.1.1). Called where its
+    /// references take that meaning. A missing or malformed one is left
+    /// alone.
+    pub(crate) fn raise_gps_version_in(gps: &mut Ifd) {
+        const V2_4: [u8; 4] = [2, 4, 0, 0];
+        if let Some(entry) = gps
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tag == Tag::GPS_VERSION_ID)
+            && let Value::Byte(bytes) = &mut entry.value
+            && bytes.len() == 4
+            && bytes.as_slice() < V2_4.as_slice()
+        {
+            *bytes = V2_4.to_vec();
         }
     }
 

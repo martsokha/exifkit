@@ -134,7 +134,18 @@ impl GpsMut<'_> {
                 Value::Rational(vec![distance]),
                 Value::Byte(vec![reference]),
             ],
-        )
+        )?;
+        // Written with its 3.0 meaning, which only GPS version 2.4 has.
+        if self.exif.is_version_3()
+            && let Ok(at) = self
+                .exif
+                .ifds
+                .binary_search_by_key(&IfdKind::GPS, |ifd| ifd.kind)
+            && let Some(gps) = self.exif.ifds.get_mut(at)
+        {
+            Exif::raise_gps_version_in(gps);
+        }
+        Ok(())
     }
 
     /// Removes the altitude, with its reference.
@@ -417,7 +428,8 @@ const fn out_of_range(tag: Tag) -> crate::Error {
 /// ten numerator and denominator share. `None` for a negative or non-finite
 /// `x`, or one past `u32::MAX`.
 fn rational_of(x: f64) -> Option<Rational> {
-    if !(x.is_finite() && x >= 0.0) {
+    // Checked before rounding, so nothing past the limit rounds into it.
+    if !(x.is_finite() && x >= 0.0 && x <= f64::from(u32::MAX)) {
         return None;
     }
     let mut den = 1_000_000u32;
@@ -702,6 +714,46 @@ mod tests {
     }
 
     #[test]
+    fn an_altitude_with_its_3_0_meaning_raises_the_gps_version() {
+        let version = |exif: &Exif| exif.get(crate::tag::GPS_VERSION_ID).unwrap();
+        // Coordinates first declare 2.3; the ellipsoidal height that raises
+        // the model to 3.0 raises the GPS version with it.
+        let mut exif = Exif::new();
+        exif.gps_mut().set_coordinates(1.0, 2.0).unwrap();
+        assert_eq!(version(&exif), Some([2, 3, 0, 0]));
+        exif.gps_mut()
+            .set_altitude(Altitude::ellipsoidal(5.0))
+            .unwrap();
+        assert_eq!(version(&exif), Some([2, 4, 0, 0]));
+        // The other order gives the same.
+        let mut other = Exif::new();
+        other
+            .gps_mut()
+            .set_altitude(Altitude::ellipsoidal(5.0))
+            .unwrap();
+        other.gps_mut().set_coordinates(1.0, 2.0).unwrap();
+        assert_eq!(other, exif);
+        // A 3.0 model's stale 2.3 rises with any altitude it writes, but
+        // not with a value whose meaning did not change.
+        let mut exif = Exif::new();
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+            .unwrap();
+        exif.set_tag(Tag::GPS_VERSION_ID, [2u8, 3, 0, 0]).unwrap();
+        exif.gps_mut().set_speed(Speed::knots(1.0)).unwrap();
+        assert_eq!(version(&exif), Some([2, 3, 0, 0]));
+        exif.gps_mut()
+            .set_altitude(Altitude::sea_level(5.0))
+            .unwrap();
+        assert_eq!(version(&exif), Some([2, 4, 0, 0]));
+        // Raising the model across 3.0 by `set` raises it too.
+        let mut exif = Exif::new();
+        exif.gps_mut().set_coordinates(1.0, 2.0).unwrap();
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+            .unwrap();
+        assert_eq!(version(&exif), Some([2, 4, 0, 0]));
+    }
+
+    #[test]
     fn rounding_carries_and_stays_in_range() {
         // Just short of a whole minute and of a whole degree: the seconds
         // round up into them, never to 60.
@@ -714,6 +766,7 @@ mod tests {
         assert_eq!(rational_of(123_456.789), Some(r(123_456_789, 1000)));
         assert_eq!(rational_of(4_294_967_295.0), Some(r(u32::MAX, 1)));
         assert_eq!(rational_of(4_294_967_296.0), None);
+        assert_eq!(rational_of(4_294_967_295.25), None);
         // A direction that rounds up to 360 is north.
         let mut exif = Exif::new();
         exif.gps_mut()
