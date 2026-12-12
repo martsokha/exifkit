@@ -87,7 +87,7 @@ the defaults off and pick formats (see [Feature flags](#feature-flags)):
 
 ```toml
 [dependencies]
-exifkit = { version = "0.2", default-features = false, features = ["std", "jpeg", "png", "webp"] }
+exifkit = { version = "0.3", default-features = false, features = ["std", "jpeg", "png", "webp"] }
 ```
 
 ## Usage
