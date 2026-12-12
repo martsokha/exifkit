@@ -834,6 +834,40 @@ mod blocks {
     }
 
     #[test]
+    fn a_pointer_whose_value_runs_past_the_file_is_dropped_unscanned() {
+        // IFD0 (XMP at 82, an Exif pointer of four offsets at 74) at 8,
+        // then IFDs at 38 and 56. The pointer's value runs two bytes past
+        // the end of the file, so the reader rejects it without following
+        // it, and the rewrite drops it. Its in-file offsets are not
+        // scanned: the second, 56, reaches an IFD, and would refuse the
+        // strip were the pointer read.
+        let version = u32::from_le_bytes(*b"0232");
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&38u32.to_le_bytes());
+        tail.extend_from_slice(&56u32.to_le_bytes());
+        tail.extend_from_slice(b"<x:x/>");
+        let data = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 82), (0x8769, 4, 4, 74)], 0),
+                (&[(0x9000, 7, 4, version)], 0),
+                (&[(0x9000, 7, 4, version)], 0),
+            ],
+            &tail,
+        );
+        assert_eq!(data.len(), 88);
+        let (_, diagnostics) = ExifReader::new().read(&data).unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.kind == crate::diagnostic::DiagnosticKind::OutOfBounds)
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        assert!(exif.ifd(IfdKind::EXIF).is_none());
+    }
+
+    #[test]
     fn a_read_cut_short_is_refused_before_its_pointers_are_scanned() {
         // IFD0 (65 SubIFDs, one past the limit; XMP; an Exif pointer of
         // two offsets, to the IFDs at 50 and 68) at 8. The read stopped at

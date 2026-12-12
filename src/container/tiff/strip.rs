@@ -80,7 +80,8 @@ impl BlockKind {
 /// holds, shared with it), one with a further offset to an IFD (only the
 /// first is read), or an IFD that a SubIFD, Exif, GPS or Interop IFD chains
 /// to. A pointer to no IFD the model holds (out of bounds) is dropped,
-/// losing nothing.
+/// losing nothing, and so is one whose value runs past the end of the file,
+/// which the reader rejected without following it.
 fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
     let held: BTreeMap<u32, IfdKind> = exif
         .ifds()
@@ -103,14 +104,22 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
                 Tag::INTEROPERABILITY_IFD_POINTER => IfdKind::Interop(owner),
                 _ => return false,
             };
+            // Only a pointer the reader read: one whose whole value is in
+            // the file, as the reader tests it. It dropped any other as
+            // broken, without following it, and so does the rewrite: an IFD
+            // only such a pointer reaches was never read, so nothing is
+            // lost. Every value scanned below is then one the read decoded
+            // and charged, which bounds the scan whatever the file holds.
+            if !e.span().is_ok_and(|span| view.contains(&span)) {
+                return false;
+            }
             let first = e.pointer(0);
             let moved = first.and_then(|at| held.get(&at)).is_some_and(|&reached| {
                 reached != target || target.default_parent() != Some(ifd.kind())
             });
             // Only the first offset is read and written back: another that
             // reaches an IFD, as the reader would take one (past the header,
-            // in bounds), would lose it. Taken while they read, so a count
-            // past the file ends with it.
+            // in bounds), would lose it.
             let dropped = (1..e.count).map_while(|i| e.pointer(i)).any(|at| {
                 Some(at) != first && at >= Header::LEN as u32 && RawIfd::parse(view, at).is_some()
             });

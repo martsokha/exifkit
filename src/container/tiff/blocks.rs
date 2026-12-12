@@ -155,6 +155,12 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
                 Tag::PHOTOSHOP => BlockKind::Photoshop,
                 Tag::INTER_COLOR_PROFILE => BlockKind::Icc,
                 tag if is_exif_or_gps_pointer(tag) => {
+                    // A pointer whose value runs past the file is dropped
+                    // by the model unfollowed, as a SubIFDs table is: what
+                    // it leads to is not listed.
+                    if !entry.span().is_ok_and(|span| span.end <= len) {
+                        continue;
+                    }
                     let Some(start) = entry.pointer(0) else {
                         continue;
                     };
