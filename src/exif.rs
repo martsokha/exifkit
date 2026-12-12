@@ -199,6 +199,22 @@ struct Previews {
     thumbnail: bool,
 }
 
+/// The tags of the entries of `ifd`, its duplicates aside, the writer
+/// cannot write: of unknown type, or a data reference whose data runs past
+/// the end of a source of `source_len` bytes, by the writer's own test.
+/// What [`Exif::remove_unwritable`] removes and [`Exif::has_unwritable`]
+/// finds, with every duplicate.
+fn unwritable(ifd: &Ifd, source_len: Option<u64>) -> impl Iterator<Item = Tag> + '_ {
+    ifd.entries
+        .iter()
+        .filter(move |entry| {
+            matches!(entry.value, Value::Unknown { .. })
+                || source_len
+                    .is_some_and(|len| entry.tag.is_data_reference() && ifd.dangles(entry.tag, len))
+        })
+        .map(|entry| entry.tag)
+}
+
 /// Takes the entries of `ifd` whose tag `which` picks, duplicates
 /// included, and returns them.
 fn take_entries(ifd: &mut Ifd, which: impl Fn(Tag) -> bool) -> Vec<Entry> {
@@ -1316,24 +1332,35 @@ impl Exif {
     /// [`ExifWriter::preserve_unreferenced`]: crate::ExifWriter::preserve_unreferenced
     /// [`MakerNotePolicy::Drop`]: crate::MakerNotePolicy::Drop
     pub fn remove_unwritable(&mut self) -> usize {
-        let source_len = self.layout.as_ref().map(|layout| u64::from(layout.len));
+        let source_len = self.source_len();
         let mut removed = 0;
         for ifd in &mut self.ifds {
             removed += ifd.duplicates.len();
             ifd.duplicates.clear();
-            // The writer's own test, on the copies the writer writes.
-            let dangling: Vec<Tag> = source_len.map_or_else(Vec::new, |len| {
-                ifd.entries
-                    .iter()
-                    .map(|entry| entry.tag)
-                    .filter(|&tag| tag.is_data_reference() && ifd.dangles(tag, len))
-                    .collect()
-            });
-            removed += ifd.retain(|entry| {
-                !matches!(entry.value, Value::Unknown { .. }) && !dangling.contains(&entry.tag)
-            });
+            let unwritable: Vec<Tag> = unwritable(ifd, source_len).collect();
+            removed += ifd.retain(|entry| !unwritable.contains(&entry.tag));
         }
         removed
+    }
+
+    /// Whether [`Exif::remove_unwritable`] would remove anything.
+    ///
+    /// On a model as read, it tells whether writing would leave anything
+    /// out, without cloning the model to call [`Exif::remove_unwritable`] on.
+    /// A file exifkit wrote holds nothing unwritable, so on one read back it
+    /// is `false`.
+    #[must_use]
+    pub fn has_unwritable(&self) -> bool {
+        let source_len = self.source_len();
+        self.ifds
+            .iter()
+            .any(|ifd| !ifd.duplicates.is_empty() || unwritable(ifd, source_len).next().is_some())
+    }
+
+    /// The length of the block the model was read from, which its data
+    /// references must stay within; `None` for a model read from none.
+    fn source_len(&self) -> Option<u64> {
+        self.layout.as_ref().map(|layout| u64::from(layout.len))
     }
 
     /// Copies the entries of `other` that `keep` accepts into this model.

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   duplicates, entries of unknown type, and data references past the end of
   the block the model was read from. After it, a model written into the file
   it was read from reads back equal, so comparing it with the model as read
-  tells whether writing changes the metadata (#63).
+  tells whether writing changes the metadata (#63). `Exif::has_unwritable`
+  tells whether it would remove anything, without a copy of the model.
 
 ### Removed
 

@@ -1766,8 +1766,10 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
     assert!(kinds.contains(&DiagnosticKind::UnknownType(99)));
 
     let mut exif = read.clone();
+    assert!(exif.has_unwritable());
     // The second `Artist`, the `Copyright`, and IFD1's strip pair.
     assert_eq!(exif.remove_unwritable(), 4);
+    assert!(!exif.has_unwritable());
     assert_eq!(exif.remove_unwritable(), 0);
     let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
     assert!(ifd0.duplicates().is_empty());
@@ -1794,6 +1796,7 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
         let out = ExifWriter::new().write(model, &file).unwrap();
         let (back, _) = ExifReader::new().read(&out).unwrap();
         assert_eq!(back, exif);
+        assert!(!back.has_unwritable());
         assert!(!contains(&out, b"SECRET"));
     }
 }

@@ -94,8 +94,14 @@ fn writer_round_trips_the_corpus() {
             continue;
         };
         let mut expected = exif.clone();
-        expected.remove_unwritable();
+        let removed = expected.remove_unwritable();
         let name = rel.display();
+        if exif.has_unwritable() != (removed > 0) || expected.has_unwritable() {
+            let _ = writeln!(
+                report,
+                "{name}: has_unwritable disagrees with remove_unwritable"
+            );
+        }
         // Strips, tiles or a thumbnail by offset: the only reason a compact
         // write (no source) may refuse.
         let data_refs = exif
@@ -113,6 +119,10 @@ fn writer_round_trips_the_corpus() {
                         if back != expected {
                             let _ =
                                 writeln!(report, "{name}: preserving round trip changed the model");
+                        }
+                        if back.has_unwritable() {
+                            let _ =
+                                writeln!(report, "{name}: written output holds unwritable entries");
                         }
                         // Anchored: the MakerNote entry points where it did,
                         // so offsets inside it still point at the right data.
