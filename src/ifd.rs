@@ -613,9 +613,15 @@ impl RemovedImages {
 
     /// How many images went, each counted once.
     ///
-    /// That is every page and SubIFD removed, the thumbnail however the model
-    /// held it (extracted, in a removed IFD1, or as IFD1's JPEG references),
-    /// and IFD0's image data when it went.
+    /// That is every page and SubIFD whose own IFD was removed, the thumbnail
+    /// however the model held it (extracted, in a removed IFD1, or as IFD1's
+    /// JPEG references), and IFD0's image data while its references are in
+    /// [`RemovedImages::data_references`].
+    ///
+    /// An image is its own IFD, as TIFF has it, whether or not that IFD
+    /// points at pixel data: an IFD1 with only metadata tags counts. An
+    /// Exif, GPS or Interoperability IFD removed without its image's own IFD
+    /// does not.
     ///
     /// ```
     /// use exifkit::Exif;
@@ -631,14 +637,18 @@ impl RemovedImages {
     /// ```
     #[must_use]
     pub fn image_count(&self) -> usize {
-        let mut owners: Vec<Owner> = self.ifds.iter().map(|ifd| ifd.kind.owner()).collect();
-        owners.sort_unstable();
-        owners.dedup();
-        let thumbnail_elsewhere =
-            self.thumbnail.is_some() || (!self.ifd0_data && !self.data_references.is_empty());
-        owners.len()
-            + usize::from(thumbnail_elsewhere && !owners.contains(&Owner::Thumbnail))
-            + usize::from(self.ifd0_data)
+        // An image's own IFD, not an Exif, GPS or Interoperability IFD,
+        // which can go without it.
+        let images = self
+            .ifds
+            .iter()
+            .filter(|ifd| ifd.kind == ifd.kind.owner().kind());
+        let ifd1 = images.clone().any(|ifd| ifd.kind == IfdKind::Thumbnail);
+        let references = !self.data_references.is_empty();
+        let thumbnail_elsewhere = self.thumbnail.is_some() || (!self.ifd0_data && references);
+        images.count()
+            + usize::from(thumbnail_elsewhere && !ifd1)
+            + usize::from(self.ifd0_data && references)
     }
 }
 

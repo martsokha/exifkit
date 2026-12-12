@@ -1700,6 +1700,10 @@ fn the_same_bytes_decoded_as_a_block_lose_every_image() {
     let tags: Vec<_> = removed.data_references.iter().map(|e| e.tag()).collect();
     assert_eq!(tags, [Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS]);
     assert_eq!(removed.image_count(), 4);
+    // IFD0's data counts while its references are there.
+    let mut taken = removed.clone();
+    taken.data_references.clear();
+    assert_eq!(taken.image_count(), 3);
     assert!(!exif.has_previews());
     // A JPEG file whose APP1 holds the block reads the same way.
     #[cfg(feature = "jpeg")]

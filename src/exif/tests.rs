@@ -1509,6 +1509,9 @@ fn removing_a_page_already_gone_closes_its_gap() {
             .iter()
             .all(|ifd| ifd.kind() != IfdKind::Chain(3))
     );
+    // Page 3's Exif and GPS IFDs are no image: SubIFDs 0 and 1 are the
+    // two that went.
+    assert_eq!(removed.image_count(), 2);
     assert!(
         removed
             .ifds
