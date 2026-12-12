@@ -60,6 +60,12 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
             Some(source) => source,
             None => self.input,
         };
+        // A model a limit cut short lacks IFDs, entries or values of the
+        // file, a later page's or SubIFD's image data among them: rewriting
+        // the file from it would lose them.
+        if let Some(limit) = exif.layout.as_ref().and_then(|layout| layout.limit) {
+            return Err(Error::LimitExceeded(limit));
+        }
         let len = input.known_len()?;
         addressable(len)?;
         View::with(input, len, |view, header| {

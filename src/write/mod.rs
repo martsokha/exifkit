@@ -42,7 +42,10 @@ pub enum MakerNotePolicy {
     RequireAnchored,
     /// Pack the MakerNote with everything else, for the smallest output.
     ///
-    /// The move is recorded in `OffsetSchema`.
+    /// The move is recorded in `OffsetSchema`. Writing with the file it was
+    /// read from as the source keeps that file's other bytes in place, so
+    /// an unchanged MakerNote stays where it is, which gives the smallest
+    /// block there, and its `OffsetSchema` records that it did not move.
     Move,
     /// Leave the MakerNote out of the output, with the vendor data it holds.
     Drop,

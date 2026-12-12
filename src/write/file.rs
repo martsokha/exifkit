@@ -33,6 +33,10 @@ impl ExifWriter<'_> {
     ///   stored or decoded (outside TIFF), as for [`ExifReader::read`], or
     ///   [`Error::Unsupported`] when this build cannot decode it. Writing
     ///   without it would silently give a different file.
+    /// - [`Error::LimitExceeded`] for a TIFF file whose read stopped at a
+    ///   limit: the model lacks what lay past it (a later page, a SubIFD's
+    ///   image), which the rewrite would lose. Read it with higher
+    ///   [`Limits`].
     /// - With `png-legacy`, as [`container::blocks`] for a PNG raw profile that
     ///   cannot be told Exif or not.
     /// - Any error of [`ExifWriter::encode`].
@@ -43,6 +47,7 @@ impl ExifWriter<'_> {
     /// [`Error::Malformed`]: crate::Error::Malformed
     /// [`Error::LimitExceeded`]: crate::Error::LimitExceeded
     /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    /// [`Limits`]: crate::Limits
     /// [`ExifReader::read`]: crate::ExifReader::read
     /// [`container::blocks`]: crate::container::blocks()
     pub fn write(&self, exif: &Exif, original: &[u8]) -> Result<Vec<u8>> {

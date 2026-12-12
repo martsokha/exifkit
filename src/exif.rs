@@ -102,6 +102,10 @@ pub(crate) struct SourceLayout {
     ///
     /// [`ExifWriter::preserve_unreferenced(false)`]: crate::ExifWriter::preserve_unreferenced
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
+    /// The first limit the read stopped at, if any: the model lacks what lay
+    /// past it (IFDs, entries, values), so a rewrite of the file from it
+    /// would lose that, image data included.
+    pub(crate) limit: Option<crate::diagnostic::Limit>,
 }
 
 /// Where a MakerNote the reader tracked sat, relative to the TIFF header
@@ -647,17 +651,27 @@ impl Exif {
         ));
     }
 
-    /// Rewrites the GPS IFD's `GPSAltitudeRef` from its meaning before Exif
-    /// 3.0 to its meaning since: 0 (above sea level) becomes 2 and 1 (below)
-    /// becomes 3, in the same type. Called when the model's version is
-    /// raised across 3.0, which redefined 0 and 1 as ellipsoidal height.
-    /// Other values are left alone. A `GPSAltitude` without a reference,
-    /// above sea level before 3.0 (the reference defaults to 0), gets the
-    /// reference 2, as BYTE.
+    /// Rewrites `GPSAltitudeRef` from its meaning before Exif 3.0 to its
+    /// meaning since, in IFD0's GPS IFD and in that of every set that follows
+    /// IFD0's version ([`Exif::follows_main`]): 0 (above sea level) becomes
+    /// 2 and 1 (below) becomes 3, in the same type. Called when the model's
+    /// version is raised across 3.0, which redefined 0 and 1 as ellipsoidal
+    /// height. Other values are left alone. A `GPSAltitude` without a
+    /// reference, above sea level before 3.0 (the reference defaults to 0),
+    /// gets the reference 2, as BYTE.
     fn remap_altitude_ref(&mut self) {
-        let Some(gps) = self.ifds.iter_mut().find(|ifd| ifd.kind == IfdKind::GPS) else {
-            return;
-        };
+        let following = self.following_main();
+        for gps in self
+            .ifds
+            .iter_mut()
+            .filter(|ifd| matches!(ifd.kind, IfdKind::Gps(owner) if following.contains(&owner)))
+        {
+            Self::remap_altitude_ref_in(gps);
+        }
+    }
+
+    /// [`Exif::remap_altitude_ref`] in one GPS IFD.
+    fn remap_altitude_ref_in(gps: &mut Ifd) {
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
             let _ = gps.insert(Entry::new(
                 Tag::GPS_ALTITUDE_REF,
@@ -688,23 +702,26 @@ impl Exif {
         }
     }
 
-    /// Rewrites the main image's encoded text (`UserComment` and the GPS text
-    /// tags, in IFD0, the Exif IFD and the GPS IFD, duplicates included) that
-    /// has the `UNICODE` code and was written before Exif 3.0, from UTF-16 to
-    /// UTF-8, as 3.0 defines it, or to the `ASCII` code for ASCII text, as
-    /// [`EncodedText::new`] encodes it. Called when the model's version is
-    /// raised across 3.0. `legacy` says, for an entry's IFD and tag and whether
-    /// it is a duplicate, whether it was written before 3.0. Text that does not
-    /// decode whole stays as it is.
+    /// Rewrites encoded text (`UserComment` and the GPS text tags, in the
+    /// owner, the Exif IFD and the GPS IFD of IFD0's set and of every set
+    /// that follows IFD0's version ([`Exif::follows_main`]), duplicates
+    /// included) that has the `UNICODE` code and was written before Exif 3.0,
+    /// from UTF-16 to UTF-8, as 3.0 defines it, or to the `ASCII` code for
+    /// ASCII text, as [`EncodedText::new`] encodes it. Called when the model's
+    /// version is raised across 3.0. `legacy` says, for an entry's IFD and tag
+    /// and whether it is a duplicate, whether it was written before 3.0. Text
+    /// that does not decode whole stays as it is.
     ///
     /// [`EncodedText::new`]: crate::value::EncodedText::new
     fn transcode_legacy_text(&mut self, mut legacy: impl FnMut(IfdKind, Tag, bool) -> bool) {
         let order = self.byte_order;
-        for ifd in self
-            .ifds
-            .iter_mut()
-            .filter(|ifd| matches!(ifd.kind, IfdKind::Primary | IfdKind::EXIF | IfdKind::GPS))
-        {
+        let following = self.following_main();
+        for ifd in self.ifds.iter_mut().filter(|ifd| {
+            let owner = ifd.kind.owner();
+            following.contains(&owner)
+                && (ifd.kind == owner.kind()
+                    || matches!(ifd.kind, IfdKind::Exif(_) | IfdKind::Gps(_)))
+        }) {
             let kind = ifd.kind;
             let entries = ifd.entries.iter_mut().map(|entry| (entry, false));
             let duplicates = ifd.duplicates.iter_mut().map(|entry| (entry, true));
@@ -1032,6 +1049,24 @@ impl Exif {
     /// neither has one, or it is not four ASCII digits.
     pub(crate) fn exif_version(&self) -> Option<Version> {
         self.version_in(Owner::Primary)
+    }
+
+    /// Whether `owner`'s set follows IFD0's version: IFD0's own, and any
+    /// other that declares none of its own. Its values are read as IFD0's
+    /// version says ([`Exif::context_in`]), so raising IFD0's across 3.0
+    /// rewrites them as it does IFD0's; a set with its own version keeps it.
+    fn follows_main(&self, owner: Owner) -> bool {
+        owner == Owner::Primary || self.version_in(owner).is_none()
+    }
+
+    /// The owners of the model's sets that follow IFD0's version, IFD0's
+    /// own included.
+    fn following_main(&self) -> Vec<Owner> {
+        let mut owners: Vec<Owner> = self.ifds.iter().map(|ifd| ifd.kind.owner()).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners.retain(|&owner| self.follows_main(owner));
+        owners
     }
 
     /// The version `owner`'s set declares: its Exif IFD's `ExifVersion`,

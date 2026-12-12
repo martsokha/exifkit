@@ -101,7 +101,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   accessors read IFD0's set; `Exif::get_in` reads another's, as
   `get_in(IfdKind::Exif(Owner::Chain(2)), tag::DATE_TIME_ORIGINAL)`, and
   `Exif::copies` and `Exif::remove` cover every set. A set's `UNICODE` text is
-  read and converted as its own `ExifVersion` says, else IFD0's, and a
+  read and converted as its own `ExifVersion` says, else IFD0's (raising
+  IFD0's across 3.0 converts a set that follows it, as it does IFD0's), and a
   MakerNote's `OffsetSchema` is kept in its own set's Exif IFD. (#19)
 - `Tag`, `Namespace` and `TagInfo`, generated from `data/tags.toml`: the
   IFD0/IFD1, Exif, GPS and Interoperability tags up to Exif 3.1, checked
@@ -268,7 +269,8 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
   Each image's MakerNote (IFD0's, a page's, a SubIFD's) is tracked apart:
   kept in place, or moved with the move recorded in its own Exif IFD. Of
-  two whose bytes overlap, IFD0's keeps its place. (#53)
+  two whose bytes overlap, IFD0's keeps its place. (#53) One that overlaps
+  image data cannot keep its place over it.
 - Every IFD is linked from IFD0 through IFDs the model holds: a model
   built by hand with a page whose predecessor is missing, an Exif, GPS or
   Interoperability IFD whose page, IFD1 or SubIFD is, or a SubIFD whose
@@ -278,7 +280,9 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   IFD are made up when missing. (#49)
 - A TIFF file is rewritten only from metadata read from it: a model from
   another file, or without the file's image data references, is refused
-  rather than copying the image from the wrong offsets.
+  rather than copying the image from the wrong offsets. So is one whose read
+  stopped at a limit (`Error::LimitExceeded`), which lacks what lay past it,
+  a later page or a SubIFD's image among them.
 - JPEG checks the 64 KiB APP1 limit, keeps the MPF index valid, and
   removes every Exif segment but the one it writes: a later copy, which
   readers do not take, would keep what the model no longer holds. (#33) PNG

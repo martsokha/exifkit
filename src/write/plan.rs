@@ -222,17 +222,19 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
         // Data a removed reference pointed at is freed too, however the
         // reference was removed. Without the references read, what was
         // removed is unknown: only what the model references is kept.
-        // Nothing the model still references is freed, even what the
-        // layout freed (an extracted thumbnail whose bytes a strip shares).
-        // The MakerNote is written anew, anchored or moved.
+        // The MakerNotes are written anew, anchored or moved. Nothing the
+        // model still references is freed, even what the layout or a
+        // MakerNote freed (an extracted thumbnail whose bytes a strip
+        // shares, a MakerNote overlapping one): those bytes are copied, and
+        // a MakerNote over them cannot anchor there.
         (Some(_), Some(layout))
             if let Some(referenced) = &layout.referenced
                 && cx.options.preserve_unreferenced =>
         {
             let mut free = layout.free.clone();
             free.extend_from_slice(referenced);
-            let mut free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
             free.extend(exif.maker_notes.values().map(|o| o.range.clone()));
+            let free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
             let block = Header::LEN as u32..layout.len;
             subtract(core::slice::from_ref(&block), &merge_ranges(free))
                 .iter()
@@ -547,7 +549,9 @@ fn written_value(
     }
     // An unchanged value keeps its source offset, so anything
     // that points into it (an embedded MakerNote, vendor data)
-    // stays valid.
+    // stays valid. That includes a MakerNote under `Move`: with
+    // the source's bytes kept in place, moving it would only grow
+    // the block.
     let pinned = pinned_at(
         cx.layout_source(),
         entry.source(),

@@ -762,6 +762,78 @@ mod blocks {
     }
 
     #[test]
+    fn a_tiff_read_cut_short_by_a_limit_is_not_rewritten() {
+        // IFD0 at 8, IFD1 at 26: with one IFD allowed, the read stops
+        // before the second page, which a rewrite would lose.
+        let data = laid_out(
+            &[(&[(0x0100, 3, 1, 8)], 26), (&[(0x0100, 3, 1, 4)], 0)],
+            b"",
+        );
+        let limits = crate::Limits::DEFAULT.max_ifds(1);
+        let (exif, _) = ExifReader::new().limits(limits).read(&data).unwrap();
+        assert!(exif.ifd(IfdKind::Thumbnail).is_none());
+        assert!(matches!(
+            crate::ExifWriter::new().write(&exif, &data),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Ifds))
+        ));
+        // Read whole, it is rewritten.
+        let (exif, _) = ExifReader::new().read(&data).unwrap();
+        let out = crate::ExifWriter::new().write(&exif, &data).unwrap();
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert!(back.ifd(IfdKind::Thumbnail).is_some());
+    }
+
+    #[test]
+    fn a_pointer_tag_is_read_in_its_ifds_namespace() {
+        // IFD0 (XMP, GPS) at 8, its GPS IFD at 38 holding private tag 0xA005
+        // as LONG 8, the XMP at 56. In a GPS IFD that is GPS data, not an
+        // Interop pointer to IFD0: the strip holds.
+        let data = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 56), (0x8825, 4, 1, 38)], 0),
+                (&[(0xA005, 4, 1, 8)], 0),
+            ],
+            b"<x:x/>",
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let gps = exif.ifd(IfdKind::GPS).unwrap();
+        assert!(gps.entries().iter().any(|e| e.tag().id() == 0xA005));
+    }
+
+    #[test]
+    fn a_pointer_whose_further_offset_reaches_an_ifd_refuses_the_strip() {
+        // IFD0 (XMP at 82, an Exif pointer of two offsets at 74) at 8, then
+        // IFDs at 38 and 56. Only the first is read and written back.
+        let version = u32::from_le_bytes(*b"0232");
+        let with = |second: u32| {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&38u32.to_le_bytes());
+            tail.extend_from_slice(&second.to_le_bytes());
+            tail.extend_from_slice(b"<x:x/>");
+            laid_out(
+                &[
+                    (&[(0x02BC, 1, 6, 82), (0x8769, 4, 2, 74)], 0),
+                    (&[(0x9000, 7, 4, version)], 0),
+                    (&[(0x9000, 7, 4, version)], 0),
+                ],
+                &tail,
+            )
+        };
+        assert!(matches!(
+            retain_blocks(&with(56), with_exif_but_not_xmp),
+            Err(Error::Unsupported { what }) if what.contains("pointer")
+        ));
+        // The same IFD twice, an offset into the header (0, as padding) or
+        // one past the file loses nothing.
+        for second in [38, 0, 4, 0xFFFF0] {
+            let (_, removed) = retain_blocks(&with(second), with_exif_but_not_xmp).unwrap();
+            assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        }
+    }
+
+    #[test]
     fn a_pages_own_interop_ifd_is_kept() {
         // IFD0 (XMP) at 8, IFD1 at 26 → its Exif IFD at 44 → its Interop
         // IFD at 62, the XMP at 80: each link is where the rewrite puts it.

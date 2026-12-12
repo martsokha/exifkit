@@ -172,6 +172,7 @@ impl LayoutTracker {
             free: merge_ranges(self.free),
             thumbnail: self.thumbnail_at,
             referenced: None,
+            limit: None,
         };
         (layout, maker_notes)
     }
@@ -328,16 +329,16 @@ impl<'a, 'o> Walker<'a, 'o> {
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.
-        let limited = self
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::LimitExceeded(_)));
+        let limit = self.diagnostics.iter().find_map(|d| match d.kind {
+            DiagnosticKind::LimitExceeded(limit) => Some(limit),
+            _ => None,
+        });
         if track {
             let referenced = exif.referenced(len);
             // Telling zeros from data reads the gaps, as much as a block may
             // hold, so a stream is not read whole.
             let mut budget = self.options.limits.max_metadata;
-            let gaps = if limited {
+            let gaps = if limit.is_some() {
                 Vec::new()
             } else {
                 unreferenced(len, &layout.free, &referenced, &maker_notes)
@@ -352,6 +353,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
             layout.referenced = Some(referenced);
         }
+        layout.limit = limit;
         exif.layout = Some(layout);
         let left = Budget {
             ifds: self.budget.ifds.saturating_sub(self.visited.len()),

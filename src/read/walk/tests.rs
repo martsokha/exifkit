@@ -991,6 +991,41 @@ fn of_two_maker_notes_sharing_bytes_the_first_sets_keeps_its_place() {
 }
 
 #[test]
+fn a_maker_note_over_image_data_is_not_anchored_there() {
+    // The MakerNote's bytes are also IFD0's strip. Replaced, it cannot keep
+    // its place without writing over the pixels: it moves.
+    let mut t = Tiff::new();
+    let pixels = t.blob(&[7; 9]);
+    let exif_ifd = t.ifd(&[(0x927C, UNDEFINED, 9, pixels)], 0);
+    let ifd0 = t.ifd(
+        &[
+            (0x0111, LONG, 1, pixels),
+            (0x0117, LONG, 1, 9),
+            (0x8769, LONG, 1, exif_ifd),
+        ],
+        0,
+    );
+    let data = t.root(ifd0);
+    let (mut exif, _) = read(&data);
+    exif.ifd_mut(IfdKind::EXIF)
+        .insert(Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![9; 9])))
+        .unwrap();
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    let at = back
+        .ifd(IfdKind::Primary)
+        .and_then(|ifd| ifd.entry(Tag::STRIP_OFFSETS))
+        .and_then(|e| u32::from_value(e.value()).ok())
+        .unwrap();
+    let at = usize::try_from(at).unwrap();
+    assert_eq!(out[at..at + 9], [7; 9], "the pixels are as they were");
+    let note = back
+        .ifd(IfdKind::EXIF)
+        .and_then(|ifd| ifd.entry(Tag::MAKER_NOTE));
+    assert_eq!(note.map(Entry::value), Some(&Value::Undefined(vec![9; 9])));
+}
+
+#[test]
 fn a_pages_maker_note_has_its_schema_in_the_pages_exif_ifd() {
     // The only MakerNote is the page's: moved, its schema goes in the
     // page's Exif IFD, not in an IFD0 Exif IFD made up for it.

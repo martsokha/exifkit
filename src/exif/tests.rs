@@ -1223,3 +1223,58 @@ fn a_pages_unicode_text_takes_its_own_sets_version() {
     exif.ifd_mut(page).insert(comment()).unwrap();
     assert_eq!(text(&exif).as_deref(), Some("AB"));
 }
+
+#[test]
+fn raising_ifd0_across_3_0_rewrites_the_sets_that_follow_its_version() {
+    use crate::ifd::Owner;
+    // IFD0 declares 2.32. Page 2 declares nothing, so it follows: its
+    // UTF-16 `中` and its altitude above sea level (0) must read the same
+    // once IFD0 is 3.0. Page 3 declares 2.32 itself, and keeps it.
+    let comment = || {
+        Entry::new(
+            Tag::USER_COMMENT,
+            Value::Undefined(b"UNICODE\0\x2D\x4E".to_vec()),
+        )
+    };
+    let mut exif = Exif::new();
+    exif.ifd_mut(IfdKind::EXIF)
+        .insert(version(b"0232"))
+        .unwrap();
+    for page in [2, 3] {
+        let owner = Owner::Chain(page);
+        exif.ifd_mut(IfdKind::Exif(owner))
+            .insert(comment())
+            .unwrap();
+        let gps = exif.ifd_mut(IfdKind::Gps(owner));
+        gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(vec![0])))
+            .unwrap();
+        gps.insert(Entry::new(
+            Tag::GPS_ALTITUDE,
+            Value::Rational(vec![crate::value::Rational::new(10, 1)]),
+        ))
+        .unwrap();
+    }
+    exif.ifd_mut(IfdKind::Exif(Owner::Chain(3)))
+        .insert(version(b"0232"))
+        .unwrap();
+    let text = |exif: &Exif, page| {
+        exif.get_in(IfdKind::Exif(Owner::Chain(page)), tag::USER_COMMENT)
+            .unwrap()
+            .and_then(|c| c.text())
+    };
+    let altitude_ref = |exif: &Exif, page| {
+        exif.ifd(IfdKind::Gps(Owner::Chain(page)))
+            .and_then(|ifd| ifd.entry(Tag::GPS_ALTITUDE_REF))
+            .map(Entry::value)
+            .cloned()
+    };
+    assert_eq!(text(&exif, 2).as_deref(), Some("中"));
+    exif.set_tag(Tag::IMAGE_TITLE, "Café ☕").unwrap();
+    assert!(super::is_v3(exif.exif_version()));
+    // Page 2 follows: same text, same height, in 3.0's terms.
+    assert_eq!(text(&exif, 2).as_deref(), Some("中"));
+    assert_eq!(altitude_ref(&exif, 2), Some(Value::Byte(vec![2])));
+    // Page 3 has its own version: untouched.
+    assert_eq!(text(&exif, 3).as_deref(), Some("中"));
+    assert_eq!(altitude_ref(&exif, 3), Some(Value::Byte(vec![0])));
+}

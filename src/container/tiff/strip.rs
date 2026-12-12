@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::IfdKind;
 use crate::ranges::{any_overlap, widen};
-use crate::tag::{Namespace, Tag};
-use crate::tiff::{RawIfd, View};
+use crate::tag::Tag;
+use crate::tiff::{Header, RawIfd, View};
 use crate::value::{FromValue, Value};
 
 /// The model of the TIFF file `reader` reads, IFD0 at `ifd0`, without the
@@ -73,9 +73,10 @@ impl BlockKind {
 /// [`Error::Unsupported`] for an Exif, GPS or Interop pointer to an IFD the
 /// model holds, in another IFD than that one (a GPS pointer in an Exif IFD,
 /// say) or to another IFD than the model's there (one another image's set
-/// holds, shared with it), or an IFD that a SubIFD, Exif, GPS or Interop
-/// IFD chains to. A pointer to no IFD the model holds (out of bounds) is
-/// dropped, losing nothing.
+/// holds, shared with it), one with a further offset to an IFD (only the
+/// first is read), or an IFD that a SubIFD, Exif, GPS or Interop IFD chains
+/// to. A pointer to no IFD the model holds (out of bounds) is dropped,
+/// losing nothing.
 fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
     let held: BTreeMap<u32, IfdKind> = exif
         .ifds()
@@ -88,19 +89,28 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
         };
         let owner = ifd.kind().owner();
         // A pointer that reaches no IFD the model holds leads nowhere, so
-        // the rewrite drops nothing with it.
+        // the rewrite drops nothing with it. A tag is one in the IFD's own
+        // namespace, as the reader takes it: 0xA005 in a GPS IFD is GPS
+        // data, not an Interop pointer.
         let lost = raw.entries().any(|e| {
-            let target = match Tag::new(Namespace::Main, e.tag) {
+            let target = match Tag::new(ifd.namespace(), e.tag) {
                 Tag::EXIF_IFD_POINTER => IfdKind::Exif(owner),
                 Tag::GPS_INFO_IFD_POINTER => IfdKind::Gps(owner),
                 Tag::INTEROPERABILITY_IFD_POINTER => IfdKind::Interop(owner),
                 _ => return false,
             };
-            e.pointer(0)
-                .and_then(|at| held.get(&at))
-                .is_some_and(|&reached| {
-                    reached != target || target.default_parent() != Some(ifd.kind())
-                })
+            let first = e.pointer(0);
+            let moved = first.and_then(|at| held.get(&at)).is_some_and(|&reached| {
+                reached != target || target.default_parent() != Some(ifd.kind())
+            });
+            // Only the first offset is read and written back: another that
+            // reaches an IFD, as the reader would take one (past the header,
+            // in bounds), would lose it. Taken while they read, so a count
+            // past the file ends with it.
+            let dropped = (1..e.count).map_while(|i| e.pointer(i)).any(|at| {
+                Some(at) != first && at >= Header::LEN as u32 && RawIfd::parse(view, at).is_some()
+            });
+            moved || dropped
         });
         if lost {
             return Err(Error::Unsupported {
