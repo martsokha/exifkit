@@ -1448,6 +1448,8 @@ fn removing_the_last_page_or_a_sub_ifd_moves_nothing() {
         4,
         "page 4, its Exif and GPS IFDs, SubIFD 2"
     );
+    // Page 4 and SubIFD 2: their Exif and GPS IFDs are no images.
+    assert_eq!(removed.image_count(), 2);
     assert_eq!(exif.ifds().len(), before.len() - 4);
     assert!(exif.ifd(IfdKind::Chain(3)).is_some());
     // A SubIFD takes the SubIFDs under it, and frees its number only.
@@ -1461,6 +1463,7 @@ fn removing_the_last_page_or_a_sub_ifd_moves_nothing() {
             IfdKind::SubIfd(1)
         ]
     );
+    assert_eq!(removed.image_count(), 2);
     assert!(exif.ifd(IfdKind::Chain(3)).is_some());
     assert_eq!(exif.unlinked(), None);
     // An image the model does not hold removes nothing, and moves nothing.
@@ -1484,6 +1487,7 @@ fn removing_a_thumbnail_without_its_ifd_still_moves_the_pages() {
     let removed = exif.remove_image(Owner::Thumbnail).unwrap();
     assert!(removed.ifds.is_empty());
     assert!(removed.thumbnail.is_some());
+    assert_eq!(removed.image_count(), 1);
     assert_eq!(exif.thumbnail(), None);
     assert!(exif.ifd(IfdKind::Chain(2)).is_none());
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());

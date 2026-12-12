@@ -581,8 +581,9 @@ impl Exif {
         Some(self.ifds.remove(index))
     }
 
-    /// Removes the image `owner` with everything that hangs off it, and
-    /// returns what went: the IFDs, sorted by kind, and for IFD1 the
+    /// Removes the image `owner` with everything that hangs off it.
+    ///
+    /// Returns what went: the IFDs, sorted by kind, and for IFD1 the
     /// thumbnail.
     ///
     /// That is the image's own IFD, its Exif, GPS and Interoperability
@@ -674,8 +675,10 @@ impl Exif {
         Ok(removed)
     }
 
-    /// Removes every preview of the image the model describes, with
-    /// everything that hangs off each, and returns what went.
+    /// Removes every preview of the image the model describes.
+    ///
+    /// Each goes with everything that hangs off it, and the result says what
+    /// went.
     ///
     /// What is a preview depends on where the image's pixels are, which the
     /// model knows from how it was read; the caller need not:
@@ -808,6 +811,7 @@ impl Exif {
                     .data_references
                     .extend(take_entries(ifd, Tag::is_data_reference));
             }
+            removed.ifd0_data = !removed.data_references.is_empty();
         }
         if previews.thumbnail {
             removed.thumbnail = removed.thumbnail.or_else(|| self.thumbnail.take());
@@ -815,8 +819,9 @@ impl Exif {
         removed
     }
 
-    /// Whether [`Exif::remove_previews`] would remove anything. For checking
-    /// a file's metadata after a redaction.
+    /// Whether [`Exif::remove_previews`] would remove anything.
+    ///
+    /// For checking a file's metadata after a redaction.
     ///
     /// It answers for the model as it was read: a bare block read with
     /// [`ExifReader::read`] without its `Exif\0\0` header is the same bytes

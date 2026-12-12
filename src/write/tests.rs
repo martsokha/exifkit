@@ -1319,7 +1319,8 @@ fn removed_previews_take_their_bytes() {
             .decode(&source)
             .unwrap();
         assert!(exif.has_previews());
-        exif.remove_previews();
+        // IFD0's preview strip and the thumbnail, however it was held.
+        assert_eq!(exif.remove_previews().image_count(), 2, "{load_thumbnail}");
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(
             !contains(&out, PREVIEW),
@@ -1396,6 +1397,7 @@ fn a_tiffs_previews_go_and_its_images_stay() {
             [IfdKind::Thumbnail, IfdKind::SubIfd(0)],
             "{load_thumbnail}"
         );
+        assert_eq!(removed.image_count(), 2, "{load_thumbnail}");
         assert_eq!(removed.thumbnail.is_some(), load_thumbnail);
         // Extracted, the thumbnail's references are the model's; else they
         // are IFD1's entries, and go as its JPEG.
@@ -1445,6 +1447,7 @@ fn a_thumbnail_ifd_with_pages_after_it_keeps_its_place() {
     let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
     assert_eq!(kinds, [IfdKind::SubIfd(0)]);
     assert!(removed.thumbnail.is_some());
+    assert_eq!(removed.image_count(), 2);
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());
     assert!(exif.ifd(IfdKind::Chain(2)).is_some());
     assert!(exif.ifd(IfdKind::Chain(3)).is_some());
@@ -1467,6 +1470,8 @@ fn an_old_style_jpeg_page_marked_full_resolution_keeps_its_jpeg() {
             let context = format!("{marker:?}, {load_thumbnail}");
             assert!(removed.data_references.is_empty(), "{context}");
             assert!(removed.thumbnail.is_none(), "{context}");
+            // SubIFD 0's preview only: the page's JPEG is not one.
+            assert_eq!(removed.image_count(), 1, "{context}");
             assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{context}");
             assert!(!exif.has_previews(), "{context}");
             #[cfg(feature = "tiff")]
@@ -1664,7 +1669,8 @@ fn a_duplicate_thumbnail_pair_goes_too() {
             .read(&file)
             .unwrap();
         assert!(exif.has_previews(), "{load_thumbnail}");
-        exif.remove_previews();
+        // The thumbnail, held or as IFD1's references, is one image.
+        assert_eq!(exif.remove_previews().image_count(), 1, "{load_thumbnail}");
         assert!(!exif.has_previews(), "{load_thumbnail}");
         #[cfg(feature = "tiff")]
         {
@@ -1693,6 +1699,7 @@ fn the_same_bytes_decoded_as_a_block_lose_every_image() {
     );
     let tags: Vec<_> = removed.data_references.iter().map(|e| e.tag()).collect();
     assert_eq!(tags, [Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS]);
+    assert_eq!(removed.image_count(), 4);
     assert!(!exif.has_previews());
     // A JPEG file whose APP1 holds the block reads the same way.
     #[cfg(feature = "jpeg")]

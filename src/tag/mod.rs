@@ -117,10 +117,11 @@ impl Tag {
         self.info().map(|info| info.category())
     }
 
-    /// Whether the tag holds the offset or length of image data: strips,
-    /// tiles or a JPEG (`StripOffsets`, `TileByteCounts`,
-    /// `JPEGInterchangeFormat` and the like). The writer keeps these
-    /// consistent with the data it copies, and [`Exif::retain`] keeps them.
+    /// Whether the tag holds the offset or length of strips, tiles or a JPEG.
+    ///
+    /// These are `StripOffsets`, `TileByteCounts`, `JPEGInterchangeFormat`
+    /// and the like. The writer keeps them consistent with the data it
+    /// copies, and [`Exif::retain`] keeps them.
     ///
     /// [`Exif::retain`]: crate::Exif::retain
     #[must_use]
@@ -587,8 +588,9 @@ impl TagInfo {
         self.origin
     }
 
-    /// Returns the Exif version that introduced the tag, when known and 2.3
-    /// or later.
+    /// Returns the Exif version that introduced the tag, if 2.3 or later.
+    ///
+    /// `None` for an older tag, or one whose version is not known.
     #[must_use]
     pub const fn since(&self) -> Option<Version> {
         self.since
