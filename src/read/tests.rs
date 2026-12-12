@@ -14,6 +14,8 @@ use crate::test_util::files::ORIENTED_TIFF;
 use crate::test_util::files::jpeg::jpeg_with;
 #[cfg(all(feature = "jxl", feature = "std"))]
 use crate::test_util::files::jxl::{BROTLI_EXIF, bx, jxl};
+#[cfg(any(feature = "jpeg", feature = "tiff", feature = "jxl-brob"))]
+use crate::test_util::files::tiff::{ASCII, Tiff};
 #[cfg(any(feature = "jpeg", feature = "tiff", feature = "std"))]
 use crate::test_util::read_both;
 #[cfg(any(feature = "jpeg", feature = "tiff", feature = "jxl-brob"))]
@@ -62,6 +64,15 @@ fn exif_after_the_scan_is_read_and_removed() {
     ));
 }
 
+/// A block whose IFD0 holds one entry, a Make (ASCII) whose 100 bytes
+/// would sit at TIFF offset 10_000, far out of bounds.
+#[cfg(any(feature = "jpeg", feature = "tiff"))]
+fn make_out_of_bounds() -> alloc::vec::Vec<u8> {
+    let mut t = Tiff::new();
+    let ifd0 = t.ifd(&[(0x010F, ASCII, 100, 10_000)], 0);
+    t.root(ifd0)
+}
+
 #[test]
 #[cfg(feature = "tiff")]
 fn reads_a_bare_block_with_or_without_its_jpeg_header() {
@@ -77,8 +88,7 @@ fn reads_a_bare_block_with_or_without_its_jpeg_header() {
         (exif, diagnostics)
     );
     // Offsets are relative to the block, after its header.
-    let mut broken = ORIENTED_TIFF.to_vec();
-    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let broken = make_out_of_bounds();
     let offset = |data: &[u8]| {
         let (_, d) = ExifReader::new().read(data).unwrap();
         d.iter().next().and_then(|d| d.offset)
@@ -121,9 +131,7 @@ fn a_decoded_block_has_no_offsets() {
 
     use crate::test_util::files::png::chunk;
 
-    // An entry whose value lies outside the block.
-    let mut broken = ORIENTED_TIFF.to_vec();
-    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let broken = make_out_of_bounds();
     let png = |chunk: Vec<u8>| {
         let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
         data.extend(chunk);
@@ -154,9 +162,7 @@ fn a_decoded_block_has_no_offsets() {
 #[test]
 #[cfg(all(feature = "jxl-brob", feature = "std", feature = "tiff"))]
 fn a_strict_error_in_a_brob_block_is_at_its_box() {
-    // An entry whose value lies outside the block.
-    let mut broken = ORIENTED_TIFF.to_vec();
-    broken[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let broken = make_out_of_bounds();
     let (data, _) = jxl_with_prefixed_brob(&broken);
     // The signature and `ftyp` boxes come first.
     let at = 12 + 20;
@@ -217,10 +223,7 @@ fn no_exif_and_unknown_format() {
 #[test]
 #[cfg(feature = "jpeg")]
 fn ifd_offsets_are_file_relative() {
-    // Replace Orientation with a Make (ASCII) whose 100 bytes would sit
-    // at TIFF offset 10_000, far out of bounds.
-    let mut tiff = ORIENTED_TIFF.to_vec();
-    tiff[10..22].copy_from_slice(&[0x0F, 0x01, 2, 0, 100, 0, 0, 0, 0x10, 0x27, 0, 0]);
+    let tiff = make_out_of_bounds();
     let mut app1 = b"Exif\0\0".to_vec();
     app1.extend_from_slice(&tiff);
     let jpeg = jpeg_with(&app1);
@@ -422,10 +425,12 @@ fn brotli_exif_with_a_jpeg_header_is_its_own_source() {
     // IFD0 { Make = "Canon" }, out of line, then vendor bytes the model does
     // not account for, which a write with the source keeps in place. Written
     // against its own block, unchanged, the block comes back as it was.
-    let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
-    tiff.extend_from_slice(&[0x0F, 0x01, 2, 0, 6, 0, 0, 0, 26, 0, 0, 0]);
-    tiff.extend_from_slice(&[0, 0, 0, 0]);
-    tiff.extend_from_slice(b"Canon\0vendor data");
+    let mut t = Tiff::new();
+    let ifd0 = t.ifd(&[(0x010F, ASCII, 6, 0)], 0);
+    let make = t.blob(b"Canon\0");
+    t.patch(Tiff::field(ifd0, 0), make);
+    t.raw(b"vendor data");
+    let tiff = t.root(ifd0);
     let (data, _) = jxl_with_prefixed_brob(&tiff);
     let (exif, _) = ExifReader::new().read(&data).unwrap();
     let out = crate::ExifWriter::new().write(&exif, &data).unwrap();

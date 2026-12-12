@@ -7,62 +7,12 @@ use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
 use crate::ifd::Owner;
 use crate::tag::Orientation;
+use crate::test_util::files::tiff::{ASCII, LONG, RATIONAL, SHORT, Tiff, UNDEFINED, UTF8};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
 use crate::{ExifReader, ExifWriter, Limits, tag};
 
-/// Builds little-endian TIFF blocks. Children are written before parents,
-/// so offsets are known when the parent is written; only IFD0 is patched in.
-struct Tiff(Vec<u8>);
-
-/// `(tag, type, count, field)`; `field` is the value-or-offset as a LE u32.
-type E = (u16, u16, u32, u32);
-
-const SHORT: u16 = 3;
-const LONG: u16 = 4;
-const ASCII: u16 = 2;
-const RATIONAL: u16 = 5;
-const UNDEFINED: u16 = 7;
-const UTF8: u16 = 129;
-
-impl Tiff {
-    fn new() -> Self {
-        Self(b"II\x2a\0\0\0\0\0".to_vec())
-    }
-
-    fn pos(&self) -> u32 {
-        u32::try_from(self.0.len()).unwrap()
-    }
-
-    fn blob(&mut self, bytes: &[u8]) -> u32 {
-        let at = self.pos();
-        self.0.extend_from_slice(bytes);
-        if self.0.len() % 2 == 1 {
-            self.0.push(0);
-        }
-        at
-    }
-
-    fn ifd(&mut self, entries: &[E], next: u32) -> u32 {
-        let at = self.pos();
-        self.0
-            .extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
-        for &(tag, ty, count, field) in entries {
-            self.0.extend_from_slice(&tag.to_le_bytes());
-            self.0.extend_from_slice(&ty.to_le_bytes());
-            self.0.extend_from_slice(&count.to_le_bytes());
-            self.0.extend_from_slice(&field.to_le_bytes());
-        }
-        self.0.extend_from_slice(&next.to_le_bytes());
-        at
-    }
-
-    fn root(mut self, ifd0: u32) -> Vec<u8> {
-        self.0[4..8].copy_from_slice(&ifd0.to_le_bytes());
-        self.0
-    }
-}
-
+/// A field holding exactly `bytes`, in a little-endian block.
 fn inline(bytes: [u8; 4]) -> u32 {
     u32::from_le_bytes(bytes)
 }
@@ -1247,9 +1197,8 @@ fn unreferenced_data_is_reported() {
     let mut t = Tiff::new();
     let secret = t.blob(b"\0\0Jane Roe\0\0");
     t.blob(&[0; 6]);
-    let make = t.blob(b"Canon");
-    // `blob` padded the odd-length value with a zero; make it junk.
-    t.0[(make + 5) as usize] = b'!';
+    // The odd-length value, padded with junk rather than a zero.
+    let make = t.raw(b"Canon!");
     let ifd0 = t.ifd(&[(0x010F, ASCII, 5, make)], 0);
     let junk = t.blob(b"!!");
     let data = t.root(ifd0);

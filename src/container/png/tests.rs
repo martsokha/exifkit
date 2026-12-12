@@ -949,6 +949,7 @@ mod blocks {
     use crate::container::blocks::tests::*;
     use crate::container::{BlockKind, blocks, retain_blocks};
     use crate::test_util::files::png::chunk;
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
     fn sample() -> Vec<u8> {
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -979,8 +980,8 @@ mod blocks {
         let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
         for (kind, payload) in [
             (b"IHDR", &[0u8; 13][..]),
-            (b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
-            (b"eXIf", b"MM\0*\0\0\0\x08\0\0\0\0\0\0"),
+            (b"eXIf", EMPTY_TIFF),
+            (b"eXIf", EMPTY_TIFF_BE),
             (b"IDAT", &[1, 2, 3]),
             (b"IEND", &[]),
         ] {

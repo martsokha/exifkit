@@ -1,4 +1,5 @@
 mod blocks {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use crate::ExifReader;
@@ -8,6 +9,7 @@ mod blocks {
     use crate::ifd::{IfdKind, Owner};
     use crate::tag::Tag;
     use crate::test_util::files::contains;
+    use crate::test_util::files::tiff::{ASCII, BYTE, Entry, LONG, SHORT, Tiff, UNDEFINED};
 
     /// Strips `data` with `keep`, as a slice and (with `std`) as a stream,
     /// which must give the same file and removed list. A TIFF strip rewrites
@@ -44,35 +46,24 @@ mod blocks {
     }
 
     /// IFD0 with ImageWidth, XMLPacket, IPTCNAA, Photoshop and
-    /// InterColorProfile, each value 6 bytes after the IFD.
+    /// InterColorProfile, the last four's 6-byte values before it.
     fn sample() -> Vec<u8> {
-        let tags: [(u16, u16); 5] = [
-            (0x0100, 3),
-            (0x02BC, 1),
-            (0x83BB, 7),
-            (0x8649, 1),
-            (0x8773, 7),
-        ];
-        let mut out = b"II*\0\x08\0\0\0".to_vec();
-        out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
-        let values = 8 + 2 + 12 * tags.len() as u32 + 4;
-        for (i, (tag, ty)) in tags.iter().enumerate() {
-            out.extend_from_slice(&tag.to_le_bytes());
-            out.extend_from_slice(&ty.to_le_bytes());
-            if *tag == 0x0100 {
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&64u32.to_le_bytes());
-            } else {
-                out.extend_from_slice(&6u32.to_le_bytes());
-                out.extend_from_slice(&(values + 6 * i as u32).to_le_bytes());
-            }
-        }
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&[0; 6]); // ImageWidth's slot, unused
-        for value in [b"<x:x/>", b"iptc!!", b"8BIM!!", b"icc!!!"] {
-            out.extend_from_slice(value);
-        }
-        out
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let iptc = t.blob(b"iptc!!");
+        let photoshop = t.blob(b"8BIM!!");
+        let icc = t.blob(b"icc!!!");
+        let ifd0 = t.ifd(
+            &[
+                (0x0100, SHORT, 1, 64),
+                (0x02BC, BYTE, 6, xmp),
+                (0x83BB, UNDEFINED, 6, iptc),
+                (0x8649, BYTE, 6, photoshop),
+                (0x8773, UNDEFINED, 6, icc),
+            ],
+            0,
+        );
+        t.root(ifd0)
     }
 
     #[test]
@@ -98,24 +89,23 @@ mod blocks {
     }
 
     /// A TIFF of IFDs given as `(tag, type, value)` lists, chained in
-    /// order. Values of 4 bytes or less are inline; longer ones follow each
-    /// IFD; `tag` 0x8769 with `value` empty points to the next IFD as an
-    /// Exif IFD instead of chaining it.
+    /// order, IFD0 first. Values of 4 bytes or less are inline; longer ones
+    /// follow each IFD; `tag` 0x8769 with `value` empty points to the next
+    /// IFD as an Exif IFD instead of chaining it.
     fn chain(ifds: &[&[(u16, u16, &[u8])]]) -> Vec<u8> {
-        let mut out = b"II*\0\x08\0\0\0".to_vec();
-        for (index, entries) in ifds.iter().enumerate() {
-            let start = out.len() as u32;
-            let table = 2 + 12 * entries.len() as u32 + 4;
-            let mut values = Vec::new();
-            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            let mut exif_at = None;
-            for (tag, ty, value) in entries.iter() {
-                out.extend_from_slice(&tag.to_le_bytes());
-                out.extend_from_slice(&ty.to_le_bytes());
-                if *tag == 0x8769 {
-                    out.extend_from_slice(&1u32.to_le_bytes());
-                    exif_at = Some(out.len());
-                    out.extend_from_slice(&[0; 4]);
+        let mut t = Tiff::new();
+        let mut ifd0 = None;
+        // The field that is to point at the next IFD.
+        let mut link = None;
+        for entries in ifds {
+            let mut fields: Vec<Entry> = Vec::new();
+            let mut longer = Vec::new();
+            let mut exif = None;
+            for (index, &(tag, ty, value)) in entries.iter().enumerate() {
+                let index = u32::try_from(index).unwrap();
+                if tag == 0x8769 {
+                    exif = Some(index);
+                    fields.push((tag, ty, 1, 0));
                     continue;
                 }
                 // The count is in values of the type, not bytes.
@@ -125,51 +115,62 @@ mod blocks {
                     5 | 10 | 12 => 8,
                     _ => 1,
                 };
-                out.extend_from_slice(&((value.len() / size) as u32).to_le_bytes());
-                if value.len() <= 4 {
+                let count = u32::try_from(value.len() / size).unwrap();
+                let field = if value.len() <= 4 {
                     // Inline, in the entry's value field.
                     let mut field = [0u8; 4];
                     field[..value.len()].copy_from_slice(value);
-                    out.extend_from_slice(&field);
-                    continue;
-                }
-                out.extend_from_slice(&(start + table + values.len() as u32).to_le_bytes());
-                values.extend_from_slice(value);
+                    t.inline(field)
+                } else {
+                    longer.push((index, value));
+                    0
+                };
+                fields.push((tag, ty, count, field));
             }
-            let next_at = out.len();
-            out.extend_from_slice(&[0; 4]);
-            out.extend_from_slice(&values);
-            let next = out.len() as u32;
-            if index + 1 < ifds.len() {
-                let field = exif_at.unwrap_or(next_at);
-                out[field..field + 4].copy_from_slice(&next.to_le_bytes());
+            let at = t.ifd(&fields, 0);
+            for (index, value) in longer {
+                let value = t.blob(value);
+                t.patch(Tiff::field(at, index), value);
             }
+            if let Some(link) = link {
+                t.patch(link, at);
+            }
+            ifd0.get_or_insert(at);
+            let entries = u32::try_from(entries.len()).unwrap();
+            link = Some(match exif {
+                Some(index) => Tiff::field(at, index),
+                None => Tiff::next(at, entries),
+            });
         }
-        out
+        t.root(ifd0.unwrap())
     }
 
     #[test]
     fn short_pointers_are_followed() {
         // Big-endian IFD0 with a GPS pointer stored as SHORT, to a GPS
         // IFD with one entry (GPSVersionID).
-        let mut data = b"MM\0*\0\0\0\x08".to_vec();
-        data.extend_from_slice(&[0, 1, 0x88, 0x25, 0, 3, 0, 0, 0, 1, 0, 26, 0, 0, 0, 0, 0, 0]);
-        data.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 2, 3, 0, 0, 0, 0, 0, 0]);
+        let mut t = Tiff::big_endian();
+        let version = t.inline([2, 3, 0, 0]);
+        let gps = t.ifd(&[(0x0000, BYTE, 4, version)], 0);
+        let pointer = t.short(u16::try_from(gps).unwrap());
+        let ifd0 = t.ifd(&[(0x8825, SHORT, 1, pointer)], 0);
+        let data = t.root(ifd0);
         let found = blocks(&data).unwrap();
         assert_eq!(kinds(&found), [BlockKind::Exif]);
-        assert_eq!(found[0].range, 26..26 + 2 + 12 + 4);
+        let gps = u64::from(gps);
+        assert_eq!(found[0].range, gps..gps + 2 + 12 + 4);
     }
 
     #[test]
     fn too_many_ifds_is_an_error_not_a_shorter_list() {
-        // 1,025 empty IFDs in a chain, the last holding XMP.
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        for n in 0..crate::container::tiff::blocks::MAX_IFDS {
-            let next = 8 + 6 * (n as u32 + 1);
-            data.extend_from_slice(&0u16.to_le_bytes());
-            data.extend_from_slice(&next.to_le_bytes());
+        // 1,025 IFDs in a chain: 1,024 empty ones, then one holding XMP.
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let mut next = t.ifd(&[(0x02BC, BYTE, 6, xmp)], 0);
+        for _ in 0..crate::container::tiff::blocks::MAX_IFDS {
+            next = t.ifd(&[], next);
         }
-        data.extend(&chain(&[&[(0x02BC, 1, b"<x:x/>")]])[8..]);
+        let data = t.root(next);
         assert!(matches!(
             blocks(&data),
             Err(Error::LimitExceeded(crate::diagnostic::Limit::Ifds))
@@ -180,30 +181,23 @@ mod blocks {
     fn repeated_sub_ifd_offsets_are_queued_once() {
         // IFD0 whose SubIFDs list one empty IFD 100,000 times.
         const COUNT: u32 = 100_000;
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
-        data.extend_from_slice(&COUNT.to_le_bytes());
-        data.extend_from_slice(&26u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        let target = 26 + 4 * COUNT;
-        for _ in 0..COUNT {
-            data.extend_from_slice(&target.to_le_bytes());
-        }
-        data.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let mut t = Tiff::new();
+        let empty = t.ifd(&[], 0);
+        let table = t.longs(&vec![empty; COUNT as usize]);
+        let ifd0 = t.ifd(&[(0x014A, LONG, COUNT, table)], 0);
+        let data = t.root(ifd0);
         assert!(blocks(&data).unwrap().is_empty());
     }
 
     #[test]
     fn a_pointer_table_past_the_end_is_skipped_unread() {
-        // IFD0 whose SubIFDs claim 2^30 offsets in a 26-byte file: nothing
-        // is read or allocated for them, and nothing is listed.
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
-        data.extend_from_slice(&(1u32 << 30).to_le_bytes());
-        data.extend_from_slice(&8u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
+        // IFD0 whose SubIFDs claim 2^30 offsets, at IFD0 itself, in a file
+        // of just that IFD: nothing is read or allocated for them, and
+        // nothing is listed.
+        let mut t = Tiff::new();
+        let ifd0 = t.pos();
+        t.ifd(&[(0x014A, LONG, 1 << 30, ifd0)], 0);
+        let data = t.root(ifd0);
         assert!(blocks(&data).unwrap().is_empty());
     }
 
@@ -212,26 +206,13 @@ mod blocks {
         // IFD0 with 65 SubIFDs, the last holding XMP: the model reads
         // 64, so it could not remove that XMP.
         const COUNT: u32 = 65;
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
-        data.extend_from_slice(&COUNT.to_le_bytes());
-        data.extend_from_slice(&26u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        let first = 26 + 4 * COUNT;
-        for n in 0..COUNT {
-            data.extend_from_slice(&(first + 6 * n).to_le_bytes());
-        }
-        for _ in 0..COUNT - 1 {
-            data.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        }
-        // The last SubIFD: XMLPacket, 6 bytes right after it.
-        let at = first + 6 * (COUNT - 1);
-        data.extend_from_slice(&1u16.to_le_bytes());
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0]);
-        data.extend_from_slice(&(at + 18).to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(b"<x:x/>");
+        let mut t = Tiff::new();
+        let mut sub_ifds: Vec<u32> = (0..COUNT - 1).map(|_| t.ifd(&[], 0)).collect();
+        let xmp = t.blob(b"<x:x/>");
+        sub_ifds.push(t.ifd(&[(0x02BC, BYTE, 6, xmp)], 0));
+        let table = t.longs(&sub_ifds);
+        let ifd0 = t.ifd(&[(0x014A, LONG, COUNT, table)], 0);
+        let data = t.root(ifd0);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
         assert!(matches!(
             retain_blocks(&data, rendering),
@@ -258,9 +239,11 @@ mod blocks {
         let (out, _) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
         // An IFD that points at itself is visited once.
-        let mut looped = chain(&[&[(0x02BC, 1, b"<x:x/>")]]);
-        let next_at = 8 + 2 + 12;
-        looped[next_at..next_at + 4].copy_from_slice(&8u32.to_le_bytes());
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.pos();
+        t.ifd(&[(0x02BC, BYTE, 6, xmp)], ifd0);
+        let looped = t.root(ifd0);
         assert_eq!(kinds(&blocks(&looped).unwrap()), [Xmp]);
     }
 
@@ -306,17 +289,19 @@ mod blocks {
     #[test]
     fn listed_ranges_stay_inside_the_file() {
         use BlockKind::*;
-        // An Exif pointer to a one-entry IFD at offset 38, cut short by the
-        // end of the 42-byte file, and an XMP value past the end.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 0xFF, 0, 0, 0]);
-        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[1, 0, 0, 0]);
+        // IFD0 with an XMP value past the end, and an Exif pointer to a
+        // one-entry IFD cut short by the end of the file: its entry count
+        // and two bytes of the entry are all there is.
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, 0xFF), (0x8769, LONG, 1, 0)], 0);
+        let exif = t.raw(&[1, 0, 0, 0]);
+        t.patch(Tiff::field(ifd0, 1), exif);
+        let data = t.root(ifd0);
         let len = data.len() as u64;
+        assert!(len < 0xFF);
         let found = blocks(&data).unwrap();
         assert_eq!(kinds(&found), [Exif]);
-        assert_eq!(found[0].range, 38..len);
+        assert_eq!(found[0].range, u64::from(exif)..len);
         assert!(found.iter().all(|b| b.range.end <= len));
     }
 
@@ -324,16 +309,13 @@ mod blocks {
     fn every_entry_sharing_a_removed_value_goes() {
         // Two pages whose XMP entries point at the same bytes: one block,
         // and removing it removes both entries.
-        let mut data = chain(&[&[(0x02BC, 1, b"<a:a/>")], &[(0x02BC, 1, b"<b:b/>")]]);
-        let listed = blocks(&data).unwrap();
-        let first = listed[0].range.start as u32;
-        // Point page 2's XMP at page 1's value.
-        let second = listed[1].range.start as u32;
-        let field = data
-            .windows(4)
-            .rposition(|w| w == second.to_le_bytes())
-            .unwrap();
-        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        let mut t = Tiff::new();
+        let shared = t.blob(b"<a:a/>");
+        // Page 2's own value, which nothing points at.
+        t.blob(b"<b:b/>");
+        let ifd1 = t.ifd(&[(0x02BC, BYTE, 6, shared)], 0);
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, shared)], ifd1);
+        let data = t.root(ifd0);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
         // Page 2's own `<b:b/>` is referenced by nothing, even in the input,
         // so like any unreferenced bytes it stays where it was.
@@ -363,16 +345,16 @@ mod blocks {
 
     #[test]
     fn an_inline_copy_the_model_lacks_is_an_error() {
-        // IFD0 { SubIFDs, IPTC "ab" inline }, and a SubIFD the model drops
-        // (its first entry has an invalid type) holding IPTC "cd" inline.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
-        data.extend_from_slice(&[0xBB, 0x83, 7, 0, 2, 0, 0, 0, b'a', b'b', 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[2, 0]);
-        data.extend_from_slice(&[0x00, 0x01, 99, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-        data.extend_from_slice(&[0xBB, 0x83, 7, 0, 2, 0, 0, 0, b'c', b'd', 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
+        // IFD0 { SubIFDs, IPTC "ab" inline }, and after it a SubIFD the
+        // model drops (its first entry has an invalid type) holding IPTC
+        // "cd" inline. IFD0 comes first, so its copy is listed first.
+        let mut t = Tiff::new();
+        let ab = t.inline(*b"ab\0\0");
+        let ifd0 = t.ifd(&[(0x014A, LONG, 1, 0), (0x83BB, UNDEFINED, 2, ab)], 0);
+        let cd = t.inline(*b"cd\0\0");
+        let sub_ifd = t.ifd(&[(0x0100, 99, 1, 0), (0x83BB, UNDEFINED, 2, cd)], 0);
+        t.patch(Tiff::field(ifd0, 0), sub_ifd);
+        let data = t.root(ifd0);
         let listed = blocks(&data).unwrap();
         assert_eq!(kinds(&listed), [BlockKind::Iptc, BlockKind::Iptc]);
         let (in_ifd0, in_sub_ifd) = (listed[0].range.clone(), listed[1].range.clone());
@@ -396,14 +378,11 @@ mod blocks {
 
         // Two pages' XMP entries start at the same offset, 6 and 8 bytes
         // long: two blocks, and rejecting one keeps the other.
-        let mut data = chain(&[&[(0x02BC, 1, b"<a:a/>")], &[(0x02BC, 1, b"<bb:bb/>")]]);
-        let listed = blocks(&data).unwrap();
-        let (first, second) = (listed[0].range.start as u32, listed[1].range.start as u32);
-        let field = data
-            .windows(4)
-            .rposition(|w| w == second.to_le_bytes())
-            .unwrap();
-        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        let mut t = Tiff::new();
+        let at = t.blob(b"<a:a/>!!");
+        let ifd1 = t.ifd(&[(0x02BC, BYTE, 8, at)], 0);
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, at)], ifd1);
+        let data = t.root(ifd0);
         let listed = blocks(&data).unwrap();
         assert_eq!(kinds(&listed), [BlockKind::Xmp, BlockKind::Xmp]);
         let short = listed
@@ -456,24 +435,16 @@ mod blocks {
     /// `count` chained IFDs, each with a SubIFDs table of `n` offsets, all
     /// to one empty IFD: at the same place, or each 4 bytes after the last.
     fn shared_tables(count: u32, n: u32, overlapping: bool) -> Vec<u8> {
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        let table = 8 + 18 * count;
+        let mut t = Tiff::new();
+        let empty = t.ifd(&[], 0);
         let entries = n + if overlapping { count } else { 0 };
-        let empty = table + 4 * entries;
-        for i in 0..count {
+        let table = t.longs(&vec![empty; entries as usize]);
+        let mut next = 0;
+        for i in (0..count).rev() {
             let start = table + if overlapping { 4 * i } else { 0 };
-            let next = if i + 1 < count { 8 + 18 * (i + 1) } else { 0 };
-            data.extend_from_slice(&1u16.to_le_bytes());
-            data.extend_from_slice(&[0x4A, 0x01, 4, 0]);
-            data.extend_from_slice(&n.to_le_bytes());
-            data.extend_from_slice(&start.to_le_bytes());
-            data.extend_from_slice(&next.to_le_bytes());
+            next = t.ifd(&[(0x014A, LONG, n, start)], next);
         }
-        for _ in 0..entries {
-            data.extend_from_slice(&empty.to_le_bytes());
-        }
-        data.extend_from_slice(&[0; 6]);
-        data
+        t.root(next)
     }
 
     #[test]
@@ -491,19 +462,18 @@ mod blocks {
     fn copies_with_the_same_bytes_strip_as_one() {
         // IFD0 holding ICC twice, both pointing at the same bytes (listed
         // once), and XMP: removing the XMP keeps the ICC profile.
-        let mut data = chain(&[&[
-            (0x02BC, 1, b"<x:x/>"),
-            (0x8773, 7, b"icc!!!"),
-            (0x8773, 7, b"other!"),
-        ]]);
-        let listed = blocks(&data).unwrap();
-        let icc: Vec<_> = listed.iter().filter(|b| b.kind == BlockKind::Icc).collect();
-        let (first, second) = (icc[0].range.start as u32, icc[1].range.start as u32);
-        let field = data
-            .windows(4)
-            .rposition(|w| w == second.to_le_bytes())
-            .unwrap();
-        data[field..field + 4].copy_from_slice(&first.to_le_bytes());
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let icc = t.blob(b"icc!!!");
+        let ifd0 = t.ifd(
+            &[
+                (0x02BC, BYTE, 6, xmp),
+                (0x8773, UNDEFINED, 6, icc),
+                (0x8773, UNDEFINED, 6, icc),
+            ],
+            0,
+        );
+        let data = t.root(ifd0);
         assert_eq!(
             kinds(&blocks(&data).unwrap()),
             [BlockKind::Xmp, BlockKind::Icc]
@@ -522,17 +492,11 @@ mod blocks {
 
         // Page 1's XMP is 16 bytes; page 2's, 6 bytes inside it. Rejecting
         // the outer one keeps the inner one.
-        let mut data = chain(&[
-            &[(0x02BC, 1, b"<x:xmpmeta/>....")],
-            &[(0x02BC, 1, b"<b:b/>")],
-        ]);
-        let listed = blocks(&data).unwrap();
-        let (outer, inner) = (listed[0].range.start as u32, listed[1].range.start as u32);
-        let field = data
-            .windows(4)
-            .rposition(|w| w == inner.to_le_bytes())
-            .unwrap();
-        data[field..field + 4].copy_from_slice(&(outer + 2).to_le_bytes());
+        let mut t = Tiff::new();
+        let outer = t.blob(b"<x:xmpmeta/>....");
+        let ifd1 = t.ifd(&[(0x02BC, BYTE, 6, outer + 2)], 0);
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 16, outer)], ifd1);
+        let data = t.root(ifd0);
         let listed = blocks(&data).unwrap();
         assert_eq!(listed[1].range, u64::from(outer + 2)..u64::from(outer + 8));
         let outer = listed[0].range.clone();
@@ -549,27 +513,23 @@ mod blocks {
 
     #[test]
     fn a_table_read_as_short_and_as_long_is_read_both_ways() {
-        // The same 8 bytes at 34, read first as 2 LONG offsets (by IFD0,
-        // pointing past the file) and then as 4 SHORT ones (by IFD1,
-        // pointing at 128, 8, 192 and 8). Only the SHORT reading reaches the
-        // IFD at 128, which holds XMP: it must not be skipped as a table
-        // already read.
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        // IFD0 at 8: SubIFDs LONG, count 2, at 34; next IFD at 50.
-        data.extend_from_slice(&[1, 0, 0x4A, 0x01, 4, 0, 2, 0, 0, 0, 34, 0, 0, 0, 50, 0, 0, 0]);
-        // 26..34: unused; 34..42: the table.
-        data.extend_from_slice(&[0; 8]);
-        data.extend_from_slice(&[128, 0, 8, 0, 192, 0, 8, 0]);
-        // 42..50: unused.
-        data.extend_from_slice(&[0; 8]);
-        // IFD1 at 50: SubIFDs SHORT, count 4, at 34.
-        data.extend_from_slice(&[1, 0, 0x4A, 0x01, 3, 0, 4, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0]);
-        data.resize(128, 0);
-        // At 128: an IFD holding XMP; at 192: an empty one.
-        data.extend_from_slice(&[1, 0, 0xBC, 0x02, 1, 0, 6, 0, 0, 0, 146, 0, 0, 0, 0, 0, 0, 0]);
-        data.extend_from_slice(b"<x:x/>");
-        data.resize(192, 0);
-        data.extend_from_slice(&[0; 6]);
+        // The same 8 bytes, read first as 2 LONG offsets (by IFD0) and then
+        // as 4 SHORT ones (by IFD1): an IFD holding XMP, IFD0, an empty IFD
+        // and IFD0 again. Read as LONGs, IFD0's offset is each one's high
+        // half, so both point past the file. Only the SHORT reading reaches
+        // the IFD holding XMP: it must not be skipped as a table already
+        // read.
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(&[(0x014A, LONG, 2, 0)], 0);
+        let xmp = t.blob(b"<x:x/>");
+        let with_xmp = t.ifd(&[(0x02BC, BYTE, 6, xmp)], 0);
+        let empty = t.ifd(&[], 0);
+        let table = t.shorts(&[with_xmp, ifd0, empty, ifd0].map(|at| u16::try_from(at).unwrap()));
+        let ifd1 = t.ifd(&[(0x014A, SHORT, 4, table)], 0);
+        t.patch(Tiff::field(ifd0, 0), table);
+        t.patch(Tiff::next(ifd0, 1), ifd1);
+        let data = t.root(ifd0);
+        assert!(data.len() < 1 << 16);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
 
@@ -611,35 +571,26 @@ mod blocks {
 
     #[test]
     fn a_pointer_with_no_values_points_nowhere() {
-        // An Exif pointer declaring 0 values, its field naming offset 26,
-        // where an empty IFD sits: it is not a pointer, so nothing is
-        // listed.
-        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        data.extend_from_slice(&[0x69, 0x87, 4, 0, 0, 0, 0, 0, 26, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[0; 6]);
+        // An Exif pointer declaring 0 values, its field naming an empty
+        // IFD: it is not a pointer, so nothing is listed.
+        let mut t = Tiff::new();
+        let empty = t.ifd(&[], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 0, empty)], 0);
+        let data = t.root(ifd0);
         assert!(blocks(&data).unwrap().is_empty());
     }
 
     #[test]
     fn repeated_blocks_are_listed_once_whatever_lies_between() {
-        // XMP on pages 1 and 3 and ICC on page 2, all three at page 1's
-        // value: XMP, ICC, XMP at one range. Listed once each, and
-        // removing the XMP keeps the ICC.
-        let mut data = chain(&[
-            &[(0x02BC, 1, b"<x:x/>")],
-            &[(0x8773, 7, b"icc!!!")],
-            &[(0x02BC, 1, b"<y:y/>")],
-        ]);
-        let listed = blocks(&data).unwrap();
-        let at = listed[0].range.start as u32;
-        for other in [listed[1].range.start as u32, listed[2].range.start as u32] {
-            let field = data
-                .windows(4)
-                .rposition(|w| w == other.to_le_bytes())
-                .unwrap();
-            data[field..field + 4].copy_from_slice(&at.to_le_bytes());
-        }
+        // XMP on pages 1 and 3 and ICC on page 2, all three at one value:
+        // XMP, ICC, XMP at one range. Listed once each, and removing the
+        // XMP keeps the ICC.
+        let mut t = Tiff::new();
+        let at = t.blob(b"<x:x/>");
+        let ifd2 = t.ifd(&[(0x02BC, BYTE, 6, at)], 0);
+        let ifd1 = t.ifd(&[(0x8773, UNDEFINED, 6, at)], ifd2);
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, at)], ifd1);
+        let data = t.root(ifd0);
         let listed = blocks(&data).unwrap();
         assert_eq!(listed.len(), 2, "{listed:?}");
         let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
@@ -683,75 +634,55 @@ mod blocks {
         block.kind != BlockKind::Xmp
     }
 
-    /// An entry: `(tag, type, count, field)`.
-    type Field = (u16, u16, u32, u32);
-
-    /// A little-endian TIFF of `ifds` laid out from offset 8, each a list
-    /// of `(tag, type, count, field)` entries and a next-IFD offset, with
-    /// `tail` after them. Offsets are given by the caller.
-    fn laid_out(ifds: &[(&[Field], u32)], tail: &[u8]) -> Vec<u8> {
-        let mut out = b"II*\0\x08\0\0\0".to_vec();
-        for (entries, next) in ifds {
-            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, ty, count, field) in entries.iter() {
-                out.extend_from_slice(&tag.to_le_bytes());
-                out.extend_from_slice(&ty.to_le_bytes());
-                out.extend_from_slice(&count.to_le_bytes());
-                out.extend_from_slice(&field.to_le_bytes());
-            }
-            out.extend_from_slice(&next.to_le_bytes());
-        }
-        out.extend_from_slice(tail);
-        out
-    }
-
     #[test]
     fn an_exif_gps_or_interop_pointer_the_rewrite_would_drop_or_move_refuses_the_strip() {
-        let version = u32::from_le_bytes(*b"0232");
-        // IFD0 (XMP, Exif) at 8, IFD1 at 38 pointing at the same Exif IFD
-        // at 56, the XMP at 74: the model holds that Exif IFD once, in
-        // IFD0's set, so the rewrite would drop IFD1's pointer.
-        let shared = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 74), (0x8769, 4, 1, 56)], 38),
-                (&[(0x8769, 4, 1, 56)], 0),
-                (&[(0x9000, 7, 4, version)], 0),
-            ],
-            b"<x:x/>",
-        );
-        // IFD0 (XMP, Exif) at 8, its Exif IFD at 38 holding the GPS pointer
-        // to the GPS IFD at 56: the rewrite would move it under IFD0.
-        let misplaced = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 74), (0x8769, 4, 1, 38)], 0),
-                (&[(0x8825, 4, 1, 56)], 0),
-                (&[(0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0"))], 0),
-            ],
-            b"<x:x/>",
-        );
-        let r98 = u32::from_le_bytes(*b"R98\0");
-        // IFD0 (XMP, Exif) at 8 and IFD1 (Exif) at 38, whose Exif IFDs at 56
-        // and 74 both point at the Interop IFD at 92, the XMP at 110: the
-        // model holds it once, in IFD0's set, so IFD1's link would go.
-        let shared_interop = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 110), (0x8769, 4, 1, 56)], 38),
-                (&[(0x8769, 4, 1, 74)], 0),
-                (&[(0xA005, 4, 1, 92)], 0),
-                (&[(0xA005, 4, 1, 92)], 0),
-                (&[(0x0001, 2, 4, r98)], 0),
-            ],
-            b"<x:x/>",
-        );
-        // IFD0 (XMP, an Interop pointer) at 8, the Interop IFD at 38: the
-        // rewrite would move it under an Exif IFD.
-        let misplaced_interop = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 56), (0xA005, 4, 1, 38)], 0),
-                (&[(0x0001, 2, 4, r98)], 0),
-            ],
-            b"<x:x/>",
-        );
+        // IFD0 (XMP, Exif) chained to IFD1 (Exif), both pointing at the same
+        // Exif IFD: the model holds that Exif IFD once, in IFD0's set, so
+        // the rewrite would drop IFD1's pointer.
+        let shared = {
+            let mut t = Tiff::new();
+            let version = t.inline(*b"0232");
+            let exif = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+            let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+            let xmp = t.blob(b"<x:x/>");
+            let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, exif)], ifd1);
+            t.root(ifd0)
+        };
+        // IFD0 (XMP, Exif), its Exif IFD holding the GPS pointer: the
+        // rewrite would move it under IFD0.
+        let misplaced = {
+            let mut t = Tiff::new();
+            let north = t.inline(*b"N\0\0\0");
+            let gps = t.ifd(&[(0x0001, ASCII, 2, north)], 0);
+            let exif = t.ifd(&[(0x8825, LONG, 1, gps)], 0);
+            let xmp = t.blob(b"<x:x/>");
+            let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, exif)], 0);
+            t.root(ifd0)
+        };
+        // IFD0 (XMP, Exif) chained to IFD1 (Exif), whose Exif IFDs both
+        // point at one Interop IFD: the model holds it once, in IFD0's set,
+        // so IFD1's link would go.
+        let shared_interop = {
+            let mut t = Tiff::new();
+            let r98 = t.inline(*b"R98\0");
+            let interop = t.ifd(&[(0x0001, ASCII, 4, r98)], 0);
+            let exif0 = t.ifd(&[(0xA005, LONG, 1, interop)], 0);
+            let exif1 = t.ifd(&[(0xA005, LONG, 1, interop)], 0);
+            let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+            let xmp = t.blob(b"<x:x/>");
+            let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, exif0)], ifd1);
+            t.root(ifd0)
+        };
+        // IFD0 (XMP, an Interop pointer) and its Interop IFD: the rewrite
+        // would move it under an Exif IFD.
+        let misplaced_interop = {
+            let mut t = Tiff::new();
+            let r98 = t.inline(*b"R98\0");
+            let interop = t.ifd(&[(0x0001, ASCII, 4, r98)], 0);
+            let xmp = t.blob(b"<x:x/>");
+            let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0xA005, LONG, 1, interop)], 0);
+            t.root(ifd0)
+        };
         for data in [shared, misplaced, shared_interop, misplaced_interop] {
             assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
             assert!(matches!(
@@ -763,12 +694,12 @@ mod blocks {
 
     #[test]
     fn a_tiff_read_cut_short_by_a_limit_is_not_rewritten() {
-        // IFD0 at 8, IFD1 at 26: with one IFD allowed, the read stops
-        // before the second page, which a rewrite would lose.
-        let data = laid_out(
-            &[(&[(0x0100, 3, 1, 8)], 26), (&[(0x0100, 3, 1, 4)], 0)],
-            b"",
-        );
+        // IFD0 chained to IFD1: with one IFD allowed, the read stops before
+        // the second page, which a rewrite would lose.
+        let mut t = Tiff::new();
+        let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 4)], 0);
+        let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
+        let data = t.root(ifd0);
         let limits = crate::Limits::DEFAULT.max_ifds(1);
         let (exif, _) = ExifReader::new().limits(limits).read(&data).unwrap();
         assert!(exif.ifd(IfdKind::Thumbnail).is_none());
@@ -785,16 +716,15 @@ mod blocks {
 
     #[test]
     fn a_pointer_tag_is_read_in_its_ifds_namespace() {
-        // IFD0 (XMP, GPS) at 8, its GPS IFD at 38 holding private tag 0xA005
-        // as LONG 8, the XMP at 56. In a GPS IFD that is GPS data, not an
-        // Interop pointer to IFD0: the strip holds.
-        let data = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 56), (0x8825, 4, 1, 38)], 0),
-                (&[(0xA005, 4, 1, 8)], 0),
-            ],
-            b"<x:x/>",
-        );
+        // IFD0 (XMP, GPS), its GPS IFD holding private tag 0xA005 as a LONG
+        // naming IFD0. In a GPS IFD that is GPS data, not an Interop pointer
+        // to IFD0: the strip holds.
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8825, LONG, 1, 0)], 0);
+        let gps = t.ifd(&[(0xA005, LONG, 1, ifd0)], 0);
+        t.patch(Tiff::field(ifd0, 1), gps);
+        let data = t.root(ifd0);
         let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
@@ -804,30 +734,28 @@ mod blocks {
 
     #[test]
     fn a_pointer_whose_further_offset_reaches_an_ifd_refuses_the_strip() {
-        // IFD0 (XMP at 82, an Exif pointer of two offsets at 74) at 8, then
-        // IFDs at 38 and 56. Only the first is read and written back.
-        let version = u32::from_le_bytes(*b"0232");
-        let with = |second: u32| {
-            let mut tail = Vec::new();
-            tail.extend_from_slice(&38u32.to_le_bytes());
-            tail.extend_from_slice(&second.to_le_bytes());
-            tail.extend_from_slice(b"<x:x/>");
-            laid_out(
-                &[
-                    (&[(0x02BC, 1, 6, 82), (0x8769, 4, 2, 74)], 0),
-                    (&[(0x9000, 7, 4, version)], 0),
-                    (&[(0x9000, 7, 4, version)], 0),
-                ],
-                &tail,
-            )
+        // IFD0 (XMP, an Exif pointer of two offsets) and two IFDs; the
+        // pointer's first offset is the first IFD, its second is `second`
+        // of the two IFDs' offsets. Only the first is read and written back.
+        let with = |second: fn(u32, u32) -> u32| {
+            let mut t = Tiff::new();
+            let version = t.inline(*b"0232");
+            let first = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+            let other = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+            let offsets = t.longs(&[first, second(first, other)]);
+            let xmp = t.blob(b"<x:x/>");
+            let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 2, offsets)], 0);
+            t.root(ifd0)
         };
         assert!(matches!(
-            retain_blocks(&with(56), with_exif_but_not_xmp),
+            retain_blocks(&with(|_, other| other), with_exif_but_not_xmp),
             Err(Error::Unsupported { what }) if what.contains("pointer")
         ));
         // The same IFD twice, an offset into the header (0, as padding) or
         // one past the file loses nothing.
-        for second in [38, 0, 4, 0xFFFF0] {
+        let seconds: [fn(u32, u32) -> u32; 4] =
+            [|first, _| first, |_, _| 0, |_, _| 4, |_, _| 0xFFFF0];
+        for second in seconds {
             let (_, removed) = retain_blocks(&with(second), with_exif_but_not_xmp).unwrap();
             assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         }
@@ -835,26 +763,23 @@ mod blocks {
 
     #[test]
     fn a_pointer_whose_value_runs_past_the_file_is_dropped_unscanned() {
-        // IFD0 (XMP at 82, an Exif pointer of four offsets at 74) at 8,
-        // then IFDs at 38 and 56. The pointer's value runs two bytes past
-        // the end of the file, so the reader rejects it without following
-        // it, and the rewrite drops it. Its in-file offsets are not
-        // scanned: the second, 56, reaches an IFD, and would refuse the
-        // strip were the pointer read.
-        let version = u32::from_le_bytes(*b"0232");
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&38u32.to_le_bytes());
-        tail.extend_from_slice(&56u32.to_le_bytes());
-        tail.extend_from_slice(b"<x:x/>");
-        let data = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 82), (0x8769, 4, 4, 74)], 0),
-                (&[(0x9000, 7, 4, version)], 0),
-                (&[(0x9000, 7, 4, version)], 0),
-            ],
-            &tail,
-        );
-        assert_eq!(data.len(), 88);
+        // IFD0 (XMP, an Exif pointer of four offsets) and two IFDs; the
+        // pointer's value holds the two IFDs' offsets, and only the 6-byte
+        // XMP follows it, so it runs two bytes past the end of the file.
+        // The reader rejects it without following it, and the rewrite drops
+        // it. Its in-file offsets are not scanned: the second reaches an
+        // IFD, and would refuse the strip were the pointer read.
+        let mut t = Tiff::new();
+        let version = t.inline(*b"0232");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, 0), (0x8769, LONG, 4, 0)], 0);
+        let first = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+        let second = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+        let offsets = t.longs(&[first, second]);
+        let xmp = t.blob(b"<x:x/>");
+        t.patch(Tiff::field(ifd0, 0), xmp);
+        t.patch(Tiff::field(ifd0, 1), offsets);
+        let data = t.root(ifd0);
+        assert_eq!(data.len() + 2, (offsets + 4 * 4) as usize);
         let (_, diagnostics) = ExifReader::new().read(&data).unwrap();
         assert!(
             diagnostics
@@ -870,26 +795,25 @@ mod blocks {
     #[test]
     fn a_read_cut_short_is_refused_before_its_pointers_are_scanned() {
         // IFD0 (65 SubIFDs, one past the limit; XMP; an Exif pointer of
-        // two offsets, to the IFDs at 50 and 68) at 8. The read stopped at
-        // the limit, which is what is reported: the pointers are not read
-        // again past what the read did.
-        let version = u32::from_le_bytes(*b"0232");
-        let mut tail = Vec::new();
-        tail.extend_from_slice(&50u32.to_le_bytes());
-        tail.extend_from_slice(&68u32.to_le_bytes());
-        tail.extend_from_slice(&[0; 65 * 4]);
-        tail.extend_from_slice(b"<x:x/>");
-        let data = laid_out(
+        // two offsets, to two IFDs). The read stopped at the limit, which
+        // is what is reported: the pointers are not read again past what
+        // the read did.
+        let mut t = Tiff::new();
+        let version = t.inline(*b"0232");
+        let first = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+        let second = t.ifd(&[(0x9000, UNDEFINED, 4, version)], 0);
+        let exif = t.longs(&[first, second]);
+        let sub_ifds = t.blob(&[0; 65 * 4]);
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(
             &[
-                (
-                    &[(0x014A, 4, 65, 94), (0x02BC, 1, 6, 354), (0x8769, 4, 2, 86)],
-                    0,
-                ),
-                (&[(0x9000, 7, 4, version)], 0),
-                (&[(0x9000, 7, 4, version)], 0),
+                (0x014A, LONG, 65, sub_ifds),
+                (0x02BC, BYTE, 6, xmp),
+                (0x8769, LONG, 2, exif),
             ],
-            &tail,
+            0,
         );
+        let data = t.root(ifd0);
         assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
         assert!(matches!(
             retain_blocks(&data, with_exif_but_not_xmp),
@@ -899,17 +823,16 @@ mod blocks {
 
     #[test]
     fn a_pages_own_interop_ifd_is_kept() {
-        // IFD0 (XMP) at 8, IFD1 at 26 → its Exif IFD at 44 → its Interop
-        // IFD at 62, the XMP at 80: each link is where the rewrite puts it.
-        let data = laid_out(
-            &[
-                (&[(0x02BC, 1, 6, 80)], 26),
-                (&[(0x8769, 4, 1, 44)], 0),
-                (&[(0xA005, 4, 1, 62)], 0),
-                (&[(0x0001, 2, 4, u32::from_le_bytes(*b"R98\0"))], 0),
-            ],
-            b"<x:x/>",
-        );
+        // IFD0 (XMP) → IFD1 → its Exif IFD → its Interop IFD: each link is
+        // where the rewrite puts it.
+        let mut t = Tiff::new();
+        let r98 = t.inline(*b"R98\0");
+        let interop = t.ifd(&[(0x0001, ASCII, 4, r98)], 0);
+        let exif = t.ifd(&[(0xA005, LONG, 1, interop)], 0);
+        let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp)], ifd1);
+        let data = t.root(ifd0);
         let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
@@ -919,12 +842,12 @@ mod blocks {
 
     #[test]
     fn an_exif_pointer_out_of_bounds_does_not_refuse_the_strip() {
-        // IFD0 (XMP at 38, an Exif pointer past the end): the pointer leads
+        // IFD0 (XMP, an Exif pointer past the end): the pointer leads
         // nowhere, so the rewrite drops nothing with it.
-        let data = laid_out(
-            &[(&[(0x02BC, 1, 6, 38), (0x8769, 4, 1, 0xFFFF0)], 0)],
-            b"<x:x/>",
-        );
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, 0xFFFF0)], 0);
+        let data = t.root(ifd0);
         let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         assert!(blocks(&out).unwrap().is_empty());
@@ -935,13 +858,11 @@ mod blocks {
         // IFD0 { SubIFDs, XMP } and a SubIFD with no blocks whose first
         // entry has an invalid type: the model drops it, so would the
         // rewrite.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[1, 0]);
-        data.extend_from_slice(&[0x00, 0x01, 99, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
+        let mut t = Tiff::new();
+        let sub_ifd = t.ifd(&[(0x0100, 99, 1, 0)], 0);
+        let xmp = t.inline(*b"<x>\0");
+        let ifd0 = t.ifd(&[(0x014A, LONG, 1, sub_ifd), (0x02BC, BYTE, 3, xmp)], 0);
+        let data = t.root(ifd0);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
@@ -951,13 +872,14 @@ mod blocks {
 
     #[test]
     fn an_exif_pointer_stored_as_bytes_is_listed() {
-        // IFD0's Exif pointer as one BYTE (offset 26), as some writers store
-        // it and the model reads it: its Exif IFD is listed, so a strip that
-        // rejects Exif is refused.
-        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        data.extend_from_slice(&[0x69, 0x87, 1, 0, 1, 0, 0, 0, 26, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[0; 6]);
+        // IFD0's Exif pointer as one BYTE, as some writers store it and the
+        // model reads it: its Exif IFD is listed, so a strip that rejects
+        // Exif is refused.
+        let mut t = Tiff::new();
+        let empty = t.ifd(&[], 0);
+        let pointer = t.inline([u8::try_from(empty).unwrap(), 0, 0, 0]);
+        let ifd0 = t.ifd(&[(0x8769, BYTE, 1, pointer)], 0);
+        let data = t.root(ifd0);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Exif]);
         assert!(matches!(
             retain_blocks(&data, rendering),
@@ -967,56 +889,58 @@ mod blocks {
 
     #[test]
     fn a_subifd_two_ifds_share_refuses_the_strip() {
-        // IFD0 { SubIFDs → 56, XMP } chained to IFD1 { SubIFDs → 56 }, and an
-        // empty IFD at 56: the model keeps one link to it, so the rewrite
-        // would drop the other.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
-        data.extend_from_slice(&[38, 0, 0, 0]);
-        data.extend_from_slice(&[1, 0]);
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[0; 6]);
-        assert_eq!(data.len(), 62);
+        // IFD0 { SubIFDs, XMP } chained to IFD1 { SubIFDs }, both SubIFDs
+        // naming one empty IFD: the model keeps one link to it, so the
+        // rewrite would drop the other.
+        let mut t = Tiff::new();
+        let empty = t.ifd(&[], 0);
+        let ifd1 = t.ifd(&[(0x014A, LONG, 1, empty)], 0);
+        let xmp = t.inline(*b"<x>\0");
+        let ifd0 = t.ifd(&[(0x014A, LONG, 1, empty), (0x02BC, BYTE, 3, xmp)], ifd1);
+        let data = t.root(ifd0);
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
         ));
     }
 
-    /// IFD0 with XMP, chained to IFD1 with JPEGInterchangeFormat at each of
-    /// `offsets` and a length of 4, and a 4-byte thumbnail at 74 (IFD1's
-    /// entries are three, so the thumbnail follows IFD1 at 74 either way).
-    fn with_thumbnail_offsets(offsets: [u32; 2]) -> Vec<u8> {
-        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 26, 0, 0, 0]);
-        data.extend_from_slice(&32u32.to_le_bytes());
-        data.extend_from_slice(b"<x:x/>");
-        data.extend_from_slice(&3u16.to_le_bytes());
-        for offset in offsets {
-            data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0]);
-            data.extend_from_slice(&offset.to_le_bytes());
-        }
-        data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(data.len(), 74);
-        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
-        data
+    /// IFD0 with XMP, chained to IFD1 with JPEGInterchangeFormat twice and
+    /// a length of 4: the first offset at a 4-byte thumbnail, the second at
+    /// the same thumbnail if `same`, else at four other bytes.
+    fn with_two_thumbnail_offsets(same: bool) -> Vec<u8> {
+        let mut t = Tiff::new();
+        let thumbnail = t.blob(b"\xFF\xD8\xFF\xD9");
+        let elsewhere = t.blob(&[0; 4]);
+        let second = if same { thumbnail } else { elsewhere };
+        let ifd1 = t.ifd(
+            &[
+                (0x0201, LONG, 1, thumbnail),
+                (0x0201, LONG, 1, second),
+                (0x0202, LONG, 1, 4),
+            ],
+            0,
+        );
+        let xmp = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp)], ifd1);
+        t.root(ifd0)
     }
 
     #[test]
     fn a_removed_block_sharing_bytes_with_a_strip_refuses_the_strip() {
         // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
-        // and the one strip the same 6 bytes at 50: the writer would free
-        // the strip with the XMP.
-        let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 50, 0, 0, 0]);
-        data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
-        data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(data.len(), 50);
-        data.extend_from_slice(b"<x:x/>");
+        // and the one strip the same 6 bytes: the writer would free the
+        // strip with the XMP.
+        let mut t = Tiff::new();
+        let shared = t.blob(b"<x:x/>");
+        let ifd0 = t.ifd(
+            &[
+                (0x02BC, BYTE, 6, shared),
+                (0x0111, LONG, 1, shared),
+                (0x0117, LONG, 1, 6),
+            ],
+            0,
+        );
+        let data = t.root(ifd0);
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { what }) if what.contains("image data")
@@ -1028,38 +952,40 @@ mod blocks {
     #[test]
     fn a_removed_block_apart_from_the_strips_goes() {
         // IFD0 { XMLPacket, StripOffsets, StripByteCounts }, the XMP value
-        // and the strip 6 bytes each at 50 and 56, in either order: they
-        // share no bytes, so the XMP goes and the strip stays.
-        for (xmp_at, strip_at) in [(50u32, 56u32), (56, 50)] {
-            let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
-            data.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0]);
-            data.extend_from_slice(&xmp_at.to_le_bytes());
-            data.extend_from_slice(&[0x11, 0x01, 4, 0, 1, 0, 0, 0]);
-            data.extend_from_slice(&strip_at.to_le_bytes());
-            data.extend_from_slice(&[0x17, 0x01, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
-            data.extend_from_slice(&0u32.to_le_bytes());
-            assert_eq!(data.len(), 50);
-            let (first, second): (&[u8], &[u8]) = if xmp_at < strip_at {
-                (b"<x:x/>", b"PIXELS")
+        // and the strip 6 bytes each, one after the other, in either order:
+        // they share no bytes, so the XMP goes and the strip stays.
+        for xmp_first in [true, false] {
+            let mut t = Tiff::new();
+            let (xmp_at, strip_at) = if xmp_first {
+                let xmp = t.blob(b"<x:x/>");
+                (xmp, t.blob(b"PIXELS"))
             } else {
-                (b"PIXELS", b"<x:x/>")
+                let strip = t.blob(b"PIXELS");
+                (t.blob(b"<x:x/>"), strip)
             };
-            data.extend_from_slice(first);
-            data.extend_from_slice(second);
+            let ifd0 = t.ifd(
+                &[
+                    (0x02BC, BYTE, 6, xmp_at),
+                    (0x0111, LONG, 1, strip_at),
+                    (0x0117, LONG, 1, 6),
+                ],
+                0,
+            );
+            let data = t.root(ifd0);
             let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
             assert_eq!(kinds(&removed), [BlockKind::Xmp]);
             let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
             assert!(exif.entry(Tag::XML_PACKET).is_none());
             let offsets = exif.entry(Tag::STRIP_OFFSETS).unwrap().value();
             let at = usize::try_from(offsets.u32s().next().unwrap()).unwrap();
-            assert_eq!(out.get(at..at + 6), Some(&b"PIXELS"[..]), "{xmp_at}");
+            assert_eq!(out.get(at..at + 6), Some(&b"PIXELS"[..]), "{xmp_first}");
         }
     }
 
     #[test]
     fn two_different_thumbnail_offsets_refuse_the_strip() {
         // The second offset points elsewhere: the rewrite would lose it.
-        let data = with_thumbnail_offsets([74, 70]);
+        let data = with_two_thumbnail_offsets(false);
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
@@ -1070,7 +996,7 @@ mod blocks {
     fn two_equal_thumbnail_offsets_strip() {
         // The same offset twice: nothing is lost, so stripping the XMP works
         // and keeps the thumbnail.
-        let data = with_thumbnail_offsets([74, 74]);
+        let data = with_two_thumbnail_offsets(true);
         let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Xmp).unwrap();
         assert_eq!(kinds(&removed), [BlockKind::Xmp]);
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
@@ -1079,16 +1005,15 @@ mod blocks {
 
     #[test]
     fn an_ifd_chained_after_a_subifd_refuses_the_strip() {
-        // IFD0 { SubIFDs → 38, XMP }; the SubIFD at 38 chains to an empty
-        // IFD at 44, which the model does not follow: the rewrite would make
-        // it unreachable.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 44, 0, 0, 0]);
-        data.extend_from_slice(&[0; 6]);
-        assert_eq!(data.len(), 50);
+        // IFD0 { SubIFDs, XMP }; the SubIFD, empty, chains to another empty
+        // IFD, which the model does not follow: the rewrite would make it
+        // unreachable.
+        let mut t = Tiff::new();
+        let chained = t.ifd(&[], 0);
+        let sub_ifd = t.ifd(&[], chained);
+        let xmp = t.inline(*b"<x>\0");
+        let ifd0 = t.ifd(&[(0x014A, LONG, 1, sub_ifd), (0x02BC, BYTE, 3, xmp)], 0);
+        let data = t.root(ifd0);
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
@@ -1097,17 +1022,15 @@ mod blocks {
 
     #[test]
     fn an_exif_ifd_two_pages_share_refuses_the_strip() {
-        // IFD0 { Exif → 56, XMP } chained to IFD1 { Exif → 56 }: the rewrite
-        // keeps only IFD0's pointer, so page 2 would lose its Exif.
-        let mut data = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        data.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
-        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
-        data.extend_from_slice(&[38, 0, 0, 0]);
-        data.extend_from_slice(&[1, 0]);
-        data.extend_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.extend_from_slice(&[0; 6]);
-        assert_eq!(data.len(), 62);
+        // IFD0 { XMP, Exif } chained to IFD1 { Exif }, both pointing at one
+        // Exif IFD: the rewrite keeps only IFD0's pointer, so page 2 would
+        // lose its Exif.
+        let mut t = Tiff::new();
+        let exif = t.ifd(&[], 0);
+        let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let xmp = t.inline(*b"<x>\0");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 3, xmp), (0x8769, LONG, 1, exif)], ifd1);
+        let data = t.root(ifd0);
         assert!(matches!(
             retain_blocks(&data, with_exif_but_not_xmp),
             Err(Error::Unsupported { .. })
@@ -1149,15 +1072,16 @@ mod large {
     use crate::container::blocks_from;
     use crate::error::Error;
     use crate::test_util::files::EMPTY_TIFF;
+    use crate::test_util::files::tiff::{BYTE, LONG, Tiff};
     use crate::test_util::streams::{FailingStream, Sparse};
 
     #[test]
     fn a_subifd_table_crossing_4_gib_is_an_error() {
         // IFD0's SubIFDs: 4 LONGs at 2^32 - 8, in a file 8 bytes past
         // 4 GiB. The last two cannot be read with a TIFF offset.
-        let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        head.extend_from_slice(&[0x4A, 0x01, 4, 0, 4, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF]);
-        head.extend_from_slice(&[0, 0, 0, 0]);
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(&[(0x014A, LONG, 4, 0xFFFF_FFF8)], 0);
+        let head = t.root(ifd0);
         let stream = Sparse::new(head, Vec::new(), (1 << 32) + 8);
         assert!(matches!(blocks_from(stream), Err(Error::Malformed { .. })));
     }
@@ -1166,9 +1090,10 @@ mod large {
     fn a_tiff_of_4_gib_is_not_rewritten() {
         // IFD0 with XMP, in a file 4 GiB long: listing works, but neither a
         // strip nor a write rewrites it.
-        let mut head = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        head.extend_from_slice(&[0xBC, 0x02, 1, 0, 3, 0, 0, 0, b'<', b'x', b'>', 0]);
-        head.extend_from_slice(&[0, 0, 0, 0]);
+        let mut t = Tiff::new();
+        let xmp = t.inline(*b"<x>\0");
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 3, xmp)], 0);
+        let head = t.root(ifd0);
         let stream = || Sparse::new(head.clone(), Vec::new(), 1 << 32);
         assert_eq!(blocks_from(stream()).unwrap().len(), 1);
         let unsupported =
@@ -1184,10 +1109,11 @@ mod large {
     #[test]
     fn a_failed_read_in_a_subifd_table_is_an_io_error() {
         // IFD0's SubIFDs: 2 LONGs at 8192, a page the stream cannot read.
-        let mut data = b"II*\0\x08\0\0\0\x01\0".to_vec();
-        data.extend_from_slice(&[0x4A, 0x01, 4, 0, 2, 0, 0, 0, 0, 0x20, 0, 0]);
-        data.extend_from_slice(&[0, 0, 0, 0]);
-        data.resize(8192 + 8, 0);
+        const TABLE: u32 = 8192;
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(&[(0x014A, LONG, 2, TABLE)], 0);
+        let mut data = t.root(ifd0);
+        data.resize(TABLE as usize + 8, 0);
         let stream = FailingStream::new(&data, 4096);
         let result = blocks_from(stream);
         assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
@@ -1217,46 +1143,38 @@ mod own_file {
     use crate::ifd::{Entry, IfdKind};
     use crate::tag::Tag;
     use crate::test_util::files::contains;
+    use crate::test_util::files::tiff::{LONG, SHORT, Tiff};
     use crate::value::Value;
     use crate::{Exif, ExifReader, ExifWriter};
 
-    /// Where IFD0's next-IFD field sits in [`tiff`]: after the header and
-    /// nine entries.
-    const NEXT_IFD_AT: usize = 8 + 2 + 9 * 12;
-    /// Where [`tiff`]'s strip starts: right after IFD0.
-    const STRIP_AT: usize = NEXT_IFD_AT + 4;
-
-    /// A one-row, 8-bit grayscale TIFF holding `pixels`, in one strip after
-    /// IFD0.
-    fn tiff(pixels: &[u8]) -> Vec<u8> {
+    /// A one-row, 8-bit grayscale TIFF holding `pixels` in one strip, its
+    /// IFD0 chained to the IFD `ifd1` appends and returns (0 for none);
+    /// `ifd1` is given the strip's offset.
+    fn tiff_with(pixels: &[u8], ifd1: impl FnOnce(&mut Tiff, u32) -> u32) -> Vec<u8> {
+        let mut t = Tiff::new();
+        let strip = t.blob(pixels);
+        let next = ifd1(&mut t, strip);
         let width = u32::try_from(pixels.len()).unwrap();
-        let entries: [(u16, u16, u32); 9] = [
-            (0x0100, 4, width),
-            (0x0101, 3, 1),
-            (0x0102, 3, 8),
-            (0x0103, 3, 1),
-            (0x0106, 3, 1),
-            (0x0111, 4, STRIP_AT as u32),
-            (0x0115, 3, 1),
-            (0x0116, 3, 1),
-            (0x0117, 4, width),
-        ];
-        let mut data = b"II*\0\x08\0\0\0".to_vec();
-        data.extend_from_slice(&9u16.to_le_bytes());
-        for (tag, ty, value) in entries {
-            data.extend_from_slice(&tag.to_le_bytes());
-            data.extend_from_slice(&ty.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            if ty == 3 {
-                data.extend_from_slice(&u16::try_from(value).unwrap().to_le_bytes());
-                data.extend_from_slice(&[0, 0]);
-            } else {
-                data.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        data.extend_from_slice(&[0; 4]);
-        data.extend_from_slice(pixels);
-        data
+        let ifd0 = t.ifd(
+            &[
+                (0x0100, LONG, 1, width),
+                (0x0101, SHORT, 1, 1),
+                (0x0102, SHORT, 1, 8),
+                (0x0103, SHORT, 1, 1),
+                (0x0106, SHORT, 1, 1),
+                (0x0111, LONG, 1, strip),
+                (0x0115, SHORT, 1, 1),
+                (0x0116, SHORT, 1, 1),
+                (0x0117, LONG, 1, width),
+            ],
+            next,
+        );
+        t.root(ifd0)
+    }
+
+    /// [`tiff_with`] and no IFD1.
+    fn tiff(pixels: &[u8]) -> Vec<u8> {
+        tiff_with(pixels, |_, _| 0)
     }
 
     fn read(data: &[u8]) -> Exif {
@@ -1274,22 +1192,20 @@ mod own_file {
         data[at as usize..(at + len) as usize].to_vec()
     }
 
-    /// [`tiff`] with IFD1 holding a 4-byte JPEG thumbnail after the strip.
+    /// IFD1 holding a JPEG thumbnail for each of `thumbnails`: their
+    /// offsets, then as many 4-byte lengths as `lengths` says.
+    fn thumbnails(t: &mut Tiff, thumbnails: &[&[u8; 4]], lengths: usize) -> u32 {
+        let mut entries: Vec<_> = thumbnails
+            .iter()
+            .map(|jpeg| (0x0201, LONG, 1, t.blob(*jpeg)))
+            .collect();
+        entries.extend((0..lengths).map(|_| (0x0202, LONG, 1, 4)));
+        t.ifd(&entries, 0)
+    }
+
+    /// [`tiff`] with IFD1 holding a 4-byte JPEG thumbnail.
     fn with_thumbnail(pixels: &[u8]) -> Vec<u8> {
-        let mut data = tiff(pixels);
-        let ifd1 = u32::try_from(data.len()).unwrap();
-        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
-        let jpeg_at = ifd1 + 2 + 2 * 12 + 4;
-        data.extend_from_slice(&2u16.to_le_bytes());
-        for (tag, value) in [(0x0201u16, jpeg_at), (0x0202, 4)] {
-            data.extend_from_slice(&tag.to_le_bytes());
-            data.extend_from_slice(&4u16.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&[0; 4]);
-        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
-        data
+        tiff_with(pixels, |t, _| thumbnails(t, &[b"\xFF\xD8\xFF\xD9"], 1))
     }
 
     #[test]
@@ -1324,10 +1240,9 @@ mod own_file {
     fn a_thumbnail_overlapping_the_image_keeps_the_image() {
         // IFD1's thumbnail reference points at the strip: removing the
         // reference must not free the strip's bytes.
-        let mut data = with_thumbnail(&[7, 8, 9]);
-        let ifd1 = data.len() - 4 - 4 - 2 * 12 - 2;
-        let field = ifd1 + 2 + 8;
-        data[field..field + 4].copy_from_slice(&u32::try_from(STRIP_AT).unwrap().to_le_bytes());
+        let data = tiff_with(&[7, 8, 9], |t, strip| {
+            t.ifd(&[(0x0201, LONG, 1, strip), (0x0202, LONG, 1, 4)], 0)
+        });
         let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
@@ -1337,24 +1252,9 @@ mod own_file {
     #[test]
     fn every_copy_of_an_unextracted_thumbnail_is_freed() {
         // IFD1 references two thumbnails, by two offset/length pairs.
-        let mut data = tiff(&[7, 8, 9]);
-        let ifd1 = u32::try_from(data.len()).unwrap();
-        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
-        let first = ifd1 + 2 + 4 * 12 + 4;
-        data.extend_from_slice(&4u16.to_le_bytes());
-        for (tag, value) in [
-            (0x0201u16, first),
-            (0x0201, first + 4),
-            (0x0202, 4),
-            (0x0202, 4),
-        ] {
-            data.extend_from_slice(&tag.to_le_bytes());
-            data.extend_from_slice(&4u16.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&[0; 4]);
-        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9");
+        let data = tiff_with(&[7, 8, 9], |t, _| {
+            thumbnails(t, &[b"\xFF\xD8\x01\xD9", b"\xFF\xD8\x02\xD9"], 2)
+        });
         let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
@@ -1368,25 +1268,17 @@ mod own_file {
     fn only_a_known_thumbnail_pair_is_freed() {
         // Three offsets and two lengths: only the first pair is known to
         // belong together, so the other two spans stay.
-        let mut data = tiff(&[7, 8, 9]);
-        let ifd1 = u32::try_from(data.len()).unwrap();
-        data[NEXT_IFD_AT..STRIP_AT].copy_from_slice(&ifd1.to_le_bytes());
-        let first = ifd1 + 2 + 5 * 12 + 4;
-        data.extend_from_slice(&5u16.to_le_bytes());
-        for (tag, value) in [
-            (0x0201u16, first),
-            (0x0201, first + 4),
-            (0x0201, first + 8),
-            (0x0202, 4),
-            (0x0202, 4),
-        ] {
-            data.extend_from_slice(&tag.to_le_bytes());
-            data.extend_from_slice(&4u16.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(&[0; 4]);
-        data.extend_from_slice(b"\xFF\xD8\x01\xD9\xFF\xD8\x02\xD9\xFF\xD8\x03\xD9");
+        let data = tiff_with(&[7, 8, 9], |t, _| {
+            thumbnails(
+                t,
+                &[
+                    b"\xFF\xD8\x01\xD9",
+                    b"\xFF\xD8\x02\xD9",
+                    b"\xFF\xD8\x03\xD9",
+                ],
+                2,
+            )
+        });
         let (mut exif, _) = ExifReader::new().load_thumbnail(false).read(&data).unwrap();
         assert_eq!(exif.strip(crate::Strip::THUMBNAIL), 1);
         let out = ExifWriter::new().write(&exif, &data).unwrap();
