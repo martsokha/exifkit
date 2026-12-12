@@ -1591,6 +1591,95 @@ fn a_page_moved_into_ifd1_stays_a_page() {
 }
 
 #[test]
+fn a_thumbnail_ifd_with_a_full_resolution_sub_ifd_keeps_it() {
+    // The last IFD1, unmarked, holds a thumbnail and a full-resolution
+    // SubIFD: the thumbnail goes, and IFD1 stays for its SubIFD.
+    let mut t = Tiff::new();
+    let full = t.blob(FULL);
+    let sub = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, full),
+            (0x0117, LONG, 1, 8),
+        ],
+        0,
+    );
+    let thumb = t.blob(THUMB);
+    let ifd1 = t.ifd(
+        &[
+            (0x014A, LONG, 1, sub),
+            (0x0201, LONG, 1, thumb),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+        ],
+        0,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    for load_thumbnail in [true, false] {
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .read(&file)
+            .unwrap();
+        let removed = exif.remove_previews();
+        assert!(removed.ifds.is_empty(), "{load_thumbnail}");
+        assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{load_thumbnail}");
+        assert!(exif.ifd(IfdKind::SubIfd(0)).is_some(), "{load_thumbnail}");
+        assert!(!exif.has_previews(), "{load_thumbnail}");
+        #[cfg(feature = "tiff")]
+        {
+            let out = ExifWriter::new().write(&exif, &file).unwrap();
+            assert!(contains(&out, FULL), "{load_thumbnail}: the image went");
+            assert!(!contains(&out, THUMB), "{load_thumbnail}");
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_thumbnail_pair_goes_too() {
+    // IFD1 holds two JPEG pairs; the reader takes out the first, the
+    // second stays a duplicate. A page follows, so IFD1 stays, and both
+    // thumbnails go.
+    const OTHER: &[u8] = b"2NDTHUMB";
+    let mut t = Tiff::new();
+    let page = t.blob(FULL);
+    let ifd2 = t.ifd(&[(0x0111, LONG, 1, page), (0x0117, LONG, 1, 8)], 0);
+    let thumb = t.blob(THUMB);
+    let other = t.blob(OTHER);
+    let ifd1 = t.ifd(
+        &[
+            (0x0201, LONG, 1, thumb),
+            (0x0201, LONG, 1, other),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+            (0x0202, LONG, 1, 8),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    for load_thumbnail in [true, false] {
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .read(&file)
+            .unwrap();
+        assert!(exif.has_previews(), "{load_thumbnail}");
+        exif.remove_previews();
+        assert!(!exif.has_previews(), "{load_thumbnail}");
+        #[cfg(feature = "tiff")]
+        {
+            let out = ExifWriter::new().write(&exif, &file).unwrap();
+            assert!(contains(&out, FULL), "{load_thumbnail}");
+            assert!(!contains(&out, THUMB), "{load_thumbnail}");
+            assert!(
+                !contains(&out, OTHER),
+                "{load_thumbnail}: the duplicate stayed"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_same_bytes_decoded_as_a_block_lose_every_image() {
     // Decoded, the TIFF's bytes are a block whose pixels are elsewhere:
     // every image in it, IFD0's own data included, is a copy.

@@ -775,8 +775,15 @@ impl Exif {
                     .ifds
                     .iter()
                     .any(|ifd| matches!(ifd.kind, IfdKind::Chain(_)));
+                // A SubIFD still under IFD1 is no preview, and would go
+                // with it: IFD1 stays for it.
+                let sub_ifds = self.ifds.iter().any(|ifd| {
+                    matches!(ifd.kind, IfdKind::SubIfd(_))
+                        && self.written_parent(ifd.kind) == Some(IfdKind::Thumbnail)
+                });
                 if emptied
                     && last
+                    && !sub_ifds
                     && self.ifd(IfdKind::Thumbnail).is_some_and(|ifd1| {
                         !ifd1
                             .entries
@@ -871,7 +878,10 @@ impl Exif {
                 || (only_data && self.is_full_resolution(IfdKind::Thumbnail))
         });
         let ifd1_jpeg = !ifd1_page_jpeg
-            && page_ifd1.is_some_and(|ifd1| ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_some());
+            && page_ifd1.is_some_and(|ifd1| {
+                // Duplicates too: the reader takes out the first pair only.
+                ifd1.copies(Tag::JPEG_INTERCHANGE_FORMAT).next().is_some()
+            });
         Previews {
             images,
             ifd0_data: self.pixels == Pixels::Elsewhere,
