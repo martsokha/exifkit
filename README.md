@@ -32,7 +32,8 @@ Read, edit and write Exif metadata in pure Rust.
   and so do the packed values `Flash`, `ComponentsConfiguration`,
   `YCbCrSubSampling` and `CfaPattern`. `exif.gps()` gives
   coordinates, altitude, speed, directions and distances with the units
-  and references their tags give.
+  and references their tags give, and `exif.set_coordinates`,
+  `set_altitude` and the like write them back, references included.
 - **Readable**: an entry prints with its unit, as `ExposureTime: 1/250 s`,
   `FNumber: f/7.1` or `LensSpecification: 24-70 mm f/2.8`, and APEX values
   are converted: `exif.exposure_time()` and `exif.f_number()` fall back to

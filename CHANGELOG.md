@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- GPS setters mirror the `Gps` getters, as `set_date_time*` mirror
+  `date_time*`: `Exif::set_coordinates` and `set_destination_coordinates`
+  (degrees, minutes and seconds to a ten-thousandth of a second, with the
+  `N`/`S`/`E`/`W` references), `set_altitude`, `set_speed`, `set_track`,
+  `set_image_direction`, `set_destination_bearing`,
+  `set_destination_distance`, `set_status`, `set_measure_mode` and
+  `set_differential`. Each writes IFD0's GPS IFD, a value with its
+  reference, and `None` removes both. `set_altitude` writes the
+  `GPSAltitudeRef` that means its datum under the model's version, and an
+  ellipsoidal height raises the model to 3.0, as `set` does. Values out of
+  range (a latitude past ±90, a direction of 360, a negative speed, a
+  reserved status) are refused, changing nothing. (#54)
+- `Exif::remove_image` removes an image with everything that hangs off it:
+  its IFD, its Exif, GPS and Interoperability IFDs, and every SubIFD under
+  them, and returns the IFDs removed. Removing IFD1 or a page moves the
+  later pages down one, with their sets, SubIFDs and MakerNotes, so the
+  chain stays linked; removing IFD1 removes the thumbnail too. IFD0 is
+  refused. `remove_ifd` still removes one IFD alone. (#56)
+
+### Fixed
+
+- A TIFF file's Exif, GPS or Interop pointer whose value runs past the end
+  of the file is dropped, as the reader drops it, rather than scanned
+  before a strip: what it leads to is neither listed nor kept. A file with
+  one is now stripped rather than refused. (#55)
+
 ## [0.1.0] - 2026-12-12
 
 The first release: reading, editing and writing Exif metadata in pure Rust,

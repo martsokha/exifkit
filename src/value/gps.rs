@@ -551,6 +551,409 @@ impl Gps<'_> {
     }
 }
 
+/// Setters mirroring [`Gps`]'s getters, as [`Exif::set_date_time`] mirrors
+/// [`Exif::date_time`]. Each writes IFD0's GPS IFD, where [`Exif::gps`]
+/// reads, and writes a value with its reference (hemisphere, unit or
+/// north), so the two always agree. `None` removes the value and its
+/// reference from that IFD; other images' GPS IFDs keep theirs. Every
+/// value is checked before anything is written, so one refused changes
+/// nothing.
+impl Exif {
+    /// Sets the latitude and longitude, in decimal degrees: negative for
+    /// south and west.
+    ///
+    /// Writes `GPSLatitude` and `GPSLongitude` as degrees, minutes and
+    /// seconds (to a ten-thousandth of a second, about 3 mm), and
+    /// `GPSLatitudeRef` and `GPSLongitudeRef` as `N` or `S`, `E` or `W`.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set_coordinates(Some((-33.8651, 151.2008)))?;
+    /// let (lat, lon) = exif.gps().coordinates()?.unwrap();
+    /// assert!((lat - -33.8651).abs() < 1e-7 && (lon - 151.2008).abs() < 1e-7);
+    /// // Out of range: nothing is written.
+    /// assert!(exif.set_coordinates(Some((91.0, 0.0))).is_err());
+    /// exif.set_coordinates(None)?;
+    /// assert_eq!(exif.gps().coordinates()?, None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for a latitude outside ±90 or a longitude
+    /// outside ±180, or one that is not finite.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_coordinates(&mut self, coordinates: Option<(f64, f64)>) -> crate::Result<()> {
+        self.set_coordinate_tags(
+            [
+                Tag::GPS_LATITUDE,
+                Tag::GPS_LATITUDE_REF,
+                Tag::GPS_LONGITUDE,
+                Tag::GPS_LONGITUDE_REF,
+            ],
+            coordinates,
+        )
+    }
+
+    /// Sets the latitude and longitude of the destination point, as
+    /// [`Exif::set_coordinates`] sets the image's.
+    ///
+    /// Writes `GPSDestLatitude`, `GPSDestLongitude` and their references.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_coordinates`].
+    pub fn set_destination_coordinates(
+        &mut self,
+        coordinates: Option<(f64, f64)>,
+    ) -> crate::Result<()> {
+        self.set_coordinate_tags(
+            [
+                Tag::GPS_DEST_LATITUDE,
+                Tag::GPS_DEST_LATITUDE_REF,
+                Tag::GPS_DEST_LONGITUDE,
+                Tag::GPS_DEST_LONGITUDE_REF,
+            ],
+            coordinates,
+        )
+    }
+
+    /// Sets the altitude, with the surface it is measured from.
+    ///
+    /// Writes `GPSAltitude` (the distance from the datum) and the
+    /// `GPSAltitudeRef` that means the datum and side under the model's
+    /// Exif version, as [`Gps::altitude`] reads it: 2 or 3 for sea level
+    /// since Exif 3.0, 0 or 1 before. An ellipsoidal height (0 or 1) only
+    /// 3.0 can express, so setting one raises `ExifVersion` to `"0300"`,
+    /// as [`Exif::set`] does for a 3.0 value, rewriting the references
+    /// written before.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::value::{Altitude, AltitudeDatum};
+    ///
+    /// let mut exif = Exif::new();
+    /// let altitude = Altitude { meters: -12.5, datum: AltitudeDatum::Ellipsoid };
+    /// exif.set_altitude(Some(altitude))?;
+    /// assert_eq!(exif.gps().altitude()?, Some(altitude));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for a distance that is not finite, or does
+    /// not fit a RATIONAL.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_altitude(&mut self, altitude: Option<Altitude>) -> crate::Result<()> {
+        let tags = [Tag::GPS_ALTITUDE, Tag::GPS_ALTITUDE_REF];
+        let Some(Altitude { meters, datum }) = altitude else {
+            return self.set_gps_tags(tags, None);
+        };
+        let distance = rational_of(meters.abs()).ok_or(out_of_range(Tag::GPS_ALTITUDE))?;
+        if datum == AltitudeDatum::Ellipsoid {
+            self.raise_to_version_3();
+        }
+        let below = u8::from(meters < 0.0);
+        let reference = match datum {
+            AltitudeDatum::Ellipsoid => below,
+            AltitudeDatum::SeaLevel if self.is_version_3() => below + 2,
+            AltitudeDatum::SeaLevel => below,
+        };
+        self.set_gps_tags(
+            tags,
+            Some([
+                Value::Rational(alloc::vec![distance]),
+                Value::Byte(alloc::vec![reference]),
+            ]),
+        )
+    }
+
+    /// Sets the speed of the GPS receiver, in its unit.
+    ///
+    /// Writes `GPSSpeed` and `GPSSpeedRef` (`K`, `M` or `N`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for a speed that is negative, not finite, or
+    /// does not fit a RATIONAL.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_speed(&mut self, speed: Option<Speed>) -> crate::Result<()> {
+        let values = speed
+            .map(|Speed { value, unit }| {
+                let letter = match unit {
+                    SpeedUnit::KilometersPerHour => "K",
+                    SpeedUnit::MilesPerHour => "M",
+                    SpeedUnit::Knots => "N",
+                };
+                let value = rational_of(value).ok_or(out_of_range(Tag::GPS_SPEED))?;
+                Ok::<_, crate::Error>([Value::Rational(alloc::vec![value]), Value::ascii(letter)])
+            })
+            .transpose()?;
+        self.set_gps_tags([Tag::GPS_SPEED, Tag::GPS_SPEED_REF], values)
+    }
+
+    /// Sets the direction the GPS receiver moves in, with the north it is
+    /// measured from.
+    ///
+    /// Writes `GPSTrack` and `GPSTrackRef` (`T` or `M`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for degrees outside 0 to 360 (360
+    /// excluded), or not finite.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_track(&mut self, track: Option<Direction>) -> crate::Result<()> {
+        self.set_direction([Tag::GPS_TRACK, Tag::GPS_TRACK_REF], track)
+    }
+
+    /// Sets the direction the image was captured in, with the north it is
+    /// measured from.
+    ///
+    /// Writes `GPSImgDirection` and `GPSImgDirectionRef`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_track`].
+    pub fn set_image_direction(&mut self, direction: Option<Direction>) -> crate::Result<()> {
+        self.set_direction(
+            [Tag::GPS_IMG_DIRECTION, Tag::GPS_IMG_DIRECTION_REF],
+            direction,
+        )
+    }
+
+    /// Sets the bearing to the destination point, with the north it is
+    /// measured from.
+    ///
+    /// Writes `GPSDestBearing` and `GPSDestBearingRef`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_track`].
+    pub fn set_destination_bearing(&mut self, bearing: Option<Direction>) -> crate::Result<()> {
+        self.set_direction([Tag::GPS_DEST_BEARING, Tag::GPS_DEST_BEARING_REF], bearing)
+    }
+
+    /// Sets the distance to the destination point, in its unit.
+    ///
+    /// Writes `GPSDestDistance` and `GPSDestDistanceRef` (`K`, `M` or `N`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Exif::set_speed`].
+    pub fn set_destination_distance(&mut self, distance: Option<Distance>) -> crate::Result<()> {
+        let values = distance
+            .map(|Distance { value, unit }| {
+                let letter = match unit {
+                    DistanceUnit::Kilometers => "K",
+                    DistanceUnit::Miles => "M",
+                    DistanceUnit::NauticalMiles => "N",
+                };
+                let value = rational_of(value).ok_or(out_of_range(Tag::GPS_DEST_DISTANCE))?;
+                Ok::<_, crate::Error>([Value::Rational(alloc::vec![value]), Value::ascii(letter)])
+            })
+            .transpose()?;
+        self.set_gps_tags([Tag::GPS_DEST_DISTANCE, Tag::GPS_DEST_DISTANCE_REF], values)
+    }
+
+    /// Sets the status of the GPS receiver: `GPSStatus`, `A` or `V`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for [`GpsStatus::Other`]: a letter the spec
+    /// reserves, which [`Exif::set`] refuses as it refuses any reserved
+    /// value.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_status(&mut self, status: Option<GpsStatus>) -> crate::Result<()> {
+        let values = status
+            .map(|status| match status {
+                GpsStatus::InProgress => Ok([Value::ascii("A")]),
+                GpsStatus::Interrupted => Ok([Value::ascii("V")]),
+                GpsStatus::Other(_) => Err(out_of_range(Tag::GPS_STATUS)),
+            })
+            .transpose()?;
+        self.set_gps_tags([Tag::GPS_STATUS], values)
+    }
+
+    /// Sets the GPS measurement mode: `GPSMeasureMode`, `2` or `3`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for [`GpsMeasureMode::Other`], as
+    /// [`Exif::set_status`].
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_measure_mode(&mut self, mode: Option<GpsMeasureMode>) -> crate::Result<()> {
+        let values = mode
+            .map(|mode| match mode {
+                GpsMeasureMode::TwoDimensional => Ok([Value::ascii("2")]),
+                GpsMeasureMode::ThreeDimensional => Ok([Value::ascii("3")]),
+                GpsMeasureMode::Other(_) => Err(out_of_range(Tag::GPS_MEASURE_MODE)),
+            })
+            .transpose()?;
+        self.set_gps_tags([Tag::GPS_MEASURE_MODE], values)
+    }
+
+    /// Sets whether differential correction was applied:
+    /// `GPSDifferential`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for [`GpsDifferential::Other`], as
+    /// [`Exif::set_status`].
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    pub fn set_differential(&mut self, differential: Option<GpsDifferential>) -> crate::Result<()> {
+        let values = differential
+            .map(|differential| Self::checked(self.context(), Tag::GPS_DIFFERENTIAL, differential))
+            .transpose()?
+            .map(|value| [value]);
+        self.set_gps_tags([Tag::GPS_DIFFERENTIAL], values)
+    }
+
+    /// Sets a pair of coordinates: `tags` are the latitude, its reference,
+    /// the longitude and its reference.
+    fn set_coordinate_tags(
+        &mut self,
+        tags: [Tag; 4],
+        coordinates: Option<(f64, f64)>,
+    ) -> crate::Result<()> {
+        let [latitude, _, longitude, _] = tags;
+        let values = coordinates
+            .map(|(lat, lon)| {
+                let north = dms(lat, 90.0).ok_or(out_of_range(latitude))?;
+                let east = dms(lon, 180.0).ok_or(out_of_range(longitude))?;
+                Ok::<_, crate::Error>([
+                    Value::Rational(north.to_vec()),
+                    Value::ascii(if lat < 0.0 { "S" } else { "N" }),
+                    Value::Rational(east.to_vec()),
+                    Value::ascii(if lon < 0.0 { "W" } else { "E" }),
+                ])
+            })
+            .transpose()?;
+        self.set_gps_tags(tags, values)
+    }
+
+    /// Sets a direction: `tags` are its degrees and its north reference.
+    fn set_direction(&mut self, tags: [Tag; 2], direction: Option<Direction>) -> crate::Result<()> {
+        let [tag, _] = tags;
+        let values = direction
+            .map(|Direction { degrees, reference }| {
+                let letter = match reference {
+                    NorthReference::True => "T",
+                    NorthReference::Magnetic => "M",
+                };
+                if !(0.0..360.0).contains(&degrees) {
+                    return Err(out_of_range(tag));
+                }
+                // Rounded up to 360, a direction just short of it is north.
+                let degrees = rational_of(degrees)
+                    .filter(|r| r.to_f64().is_some_and(|d| d < 360.0))
+                    .unwrap_or(Rational::new(0, 1));
+                Ok([Value::Rational(alloc::vec![degrees]), Value::ascii(letter)])
+            })
+            .transpose()?;
+        self.set_gps_tags(tags, values)
+    }
+
+    /// Sets `tags` to `values` in IFD0's GPS IFD, or removes them all from
+    /// it for `None`. The values are built for their tags, so setting them
+    /// fails only as a bug would.
+    fn set_gps_tags<const N: usize>(
+        &mut self,
+        tags: [Tag; N],
+        values: Option<[Value; N]>,
+    ) -> crate::Result<()> {
+        let Some(values) = values else {
+            for tag in tags {
+                self.remove_in(crate::ifd::IfdKind::GPS, tag);
+            }
+            return Ok(());
+        };
+        for (tag, value) in tags.into_iter().zip(values) {
+            self.set_tag(tag, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The error for a value a GPS setter refuses for `tag`.
+const fn out_of_range(tag: Tag) -> crate::Error {
+    crate::Error::InvalidValue {
+        tag,
+        error: ValueError::OutOfRange,
+    }
+}
+
+/// `x` as an unsigned rational, to a millionth where the numerator fits a
+/// LONG, and to fewer decimals for larger values, reduced by the powers of
+/// ten numerator and denominator share. `None` for a negative or non-finite
+/// `x`, or one past `u32::MAX`.
+fn rational_of(x: f64) -> Option<Rational> {
+    if !(x.is_finite() && x >= 0.0) {
+        return None;
+    }
+    let mut den = 1_000_000u32;
+    let mut num = loop {
+        let scaled = libm::round(x * f64::from(den));
+        if scaled <= f64::from(u32::MAX) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "finite, non-negative and at most u32::MAX"
+            )]
+            break scaled as u32;
+        }
+        if den == 1 {
+            return None;
+        }
+        den /= 10;
+    };
+    while den > 1 && num % 10 == 0 {
+        num /= 10;
+        den /= 10;
+    }
+    Some(Rational::new(num, den))
+}
+
+/// `degrees`' magnitude as degrees, minutes and seconds, the seconds to a
+/// ten-thousandth; `None` if it is not finite or past `max`.
+fn dms(degrees: f64, max: f64) -> Option<[Rational; 3]> {
+    /// Ten-thousandths in a second.
+    const PER_SECOND: u64 = 10_000;
+    if !(degrees.is_finite() && degrees.abs() <= max) {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite, non-negative and at most 180 degrees in ten-thousandths of a second"
+    )]
+    let total = libm::round(degrees.abs() * 3600.0 * PER_SECOND as f64) as u64;
+    let whole = |n: u64| u32::try_from(n).ok();
+    let d = whole(total / (3600 * PER_SECOND))?;
+    let rest = total % (3600 * PER_SECOND);
+    let m = whole(rest / (60 * PER_SECOND))?;
+    let s = rest % (60 * PER_SECOND);
+    // Reduced as `rational_of` reduces.
+    let (mut num, mut den) = (whole(s)?, whole(PER_SECOND)?);
+    while den > 1 && num % 10 == 0 {
+        num /= 10;
+        den /= 10;
+    }
+    Some([
+        Rational::new(d, 1),
+        Rational::new(m, 1),
+        Rational::new(num, den),
+    ])
+}
+
 /// The choice `letter` names, ignoring case.
 fn pick<T: Copy>(letter: u8, choices: &[(u8, T)]) -> Option<T> {
     choices
@@ -564,6 +967,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::ifd::Entry;
     use crate::test_util::internal::exif_with;
 
     fn r(num: u32, den: u32) -> Rational {
@@ -942,5 +1346,266 @@ mod tests {
             exif.set_tag(Tag::GPS_DIFFERENTIAL, GpsDifferential::Other(2))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn setters_read_back_through_the_getters() {
+        let mut exif = Exif::new();
+        exif.set_coordinates(Some((-33.8651, 151.2008))).unwrap();
+        exif.set_destination_coordinates(Some((51.5, -0.1275)))
+            .unwrap();
+        let speed = Speed {
+            value: 12.5,
+            unit: SpeedUnit::Knots,
+        };
+        exif.set_speed(Some(speed)).unwrap();
+        let direction = |degrees, reference| Direction { degrees, reference };
+        exif.set_track(Some(direction(90.25, NorthReference::Magnetic)))
+            .unwrap();
+        exif.set_image_direction(Some(direction(359.99, NorthReference::True)))
+            .unwrap();
+        exif.set_destination_bearing(Some(direction(0.0, NorthReference::True)))
+            .unwrap();
+        let distance = Distance {
+            value: 3.75,
+            unit: DistanceUnit::Miles,
+        };
+        exif.set_destination_distance(Some(distance)).unwrap();
+        exif.set_status(Some(GpsStatus::Interrupted)).unwrap();
+        exif.set_measure_mode(Some(GpsMeasureMode::ThreeDimensional))
+            .unwrap();
+        exif.set_differential(Some(GpsDifferential::Corrected))
+            .unwrap();
+
+        let gps = exif.gps();
+        let (lat, lon) = gps.coordinates().unwrap().unwrap();
+        assert!((lat - -33.8651).abs() < 1e-7, "{lat}");
+        assert!((lon - 151.2008).abs() < 1e-7, "{lon}");
+        let (lat, lon) = gps.destination_coordinates().unwrap().unwrap();
+        assert!((lat - 51.5).abs() < 1e-7 && (lon - -0.1275).abs() < 1e-7);
+        assert_eq!(gps.speed(), Ok(Some(speed)));
+        assert_eq!(
+            gps.track(),
+            Ok(Some(direction(90.25, NorthReference::Magnetic)))
+        );
+        assert_eq!(
+            gps.image_direction(),
+            Ok(Some(direction(359.99, NorthReference::True)))
+        );
+        assert_eq!(
+            gps.destination_bearing(),
+            Ok(Some(direction(0.0, NorthReference::True)))
+        );
+        assert_eq!(gps.destination_distance(), Ok(Some(distance)));
+        assert_eq!(gps.status(), Ok(Some(GpsStatus::Interrupted)));
+        assert_eq!(
+            gps.measure_mode(),
+            Ok(Some(GpsMeasureMode::ThreeDimensional))
+        );
+        assert_eq!(gps.differential(), Ok(Some(GpsDifferential::Corrected)));
+        // As stored: degrees and minutes whole, the seconds reduced, the
+        // references as one-letter ASCII.
+        let value = |tag| exif.entry(tag).map(|e| e.value().clone());
+        assert_eq!(
+            value(Tag::GPS_LATITUDE),
+            Some(Value::Rational(vec![r(33, 1), r(51, 1), r(5436, 100)]))
+        );
+        assert_eq!(value(Tag::GPS_LATITUDE_REF), Some(Value::ascii("S")));
+        assert_eq!(value(Tag::GPS_LONGITUDE_REF), Some(Value::ascii("E")));
+        assert_eq!(
+            value(Tag::GPS_SPEED),
+            Some(Value::Rational(vec![r(125, 10)]))
+        );
+        assert_eq!(value(Tag::GPS_SPEED_REF), Some(Value::ascii("N")));
+        // Everything went in IFD0's GPS IFD.
+        assert!(
+            exif.ifds()
+                .iter()
+                .all(|ifd| matches!(ifd.kind(), crate::ifd::IfdKind::GPS))
+        );
+    }
+
+    #[test]
+    fn none_removes_a_value_with_its_reference() {
+        use crate::ifd::{IfdKind, Owner};
+        let mut exif = Exif::new();
+        exif.set_coordinates(Some((1.0, 2.0))).unwrap();
+        exif.set_speed(Some(Speed {
+            value: 1.0,
+            unit: SpeedUnit::Knots,
+        }))
+        .unwrap();
+        exif.set_status(Some(GpsStatus::InProgress)).unwrap();
+        // Another image's GPS IFD keeps its own.
+        let page = IfdKind::Gps(Owner::Chain(2));
+        exif.ifd_mut(page)
+            .insert(Entry::new(Tag::GPS_SPEED_REF, Value::ascii("K")))
+            .unwrap();
+        exif.set_coordinates(None).unwrap();
+        exif.set_speed(None).unwrap();
+        exif.set_status(None).unwrap();
+        let gps = exif.ifd(IfdKind::GPS).unwrap();
+        assert!(gps.is_empty(), "{:?}", gps.entries());
+        assert!(exif.ifd(page).unwrap().entry(Tag::GPS_SPEED_REF).is_some());
+        // Removing from a model without a GPS IFD makes none.
+        let mut empty = Exif::new();
+        empty.set_altitude(None).unwrap();
+        assert!(empty.ifds().is_empty());
+    }
+
+    #[test]
+    fn out_of_range_values_change_nothing() {
+        use crate::Error;
+        let mut exif = Exif::new();
+        exif.set_coordinates(Some((10.0, 20.0))).unwrap();
+        let before = exif.clone();
+        let refused = |result: crate::Result<()>, tag| {
+            assert!(
+                matches!(result, Err(Error::InvalidValue { tag: t, error: ValueError::OutOfRange }) if t == tag),
+                "{tag:?}"
+            );
+        };
+        refused(exif.set_coordinates(Some((90.5, 0.0))), Tag::GPS_LATITUDE);
+        refused(
+            exif.set_coordinates(Some((0.0, -180.5))),
+            Tag::GPS_LONGITUDE,
+        );
+        refused(
+            exif.set_coordinates(Some((f64::NAN, 0.0))),
+            Tag::GPS_LATITUDE,
+        );
+        refused(
+            exif.set_destination_coordinates(Some((0.0, f64::INFINITY))),
+            Tag::GPS_DEST_LONGITUDE,
+        );
+        let altitude = |meters| Altitude {
+            meters,
+            datum: AltitudeDatum::Ellipsoid,
+        };
+        refused(
+            exif.set_altitude(Some(altitude(f64::NAN))),
+            Tag::GPS_ALTITUDE,
+        );
+        refused(exif.set_altitude(Some(altitude(1e10))), Tag::GPS_ALTITUDE);
+        let speed = |value| Speed {
+            value,
+            unit: SpeedUnit::Knots,
+        };
+        refused(exif.set_speed(Some(speed(-1.0))), Tag::GPS_SPEED);
+        let direction = |degrees| Direction {
+            degrees,
+            reference: NorthReference::True,
+        };
+        refused(exif.set_track(Some(direction(360.0))), Tag::GPS_TRACK);
+        refused(
+            exif.set_image_direction(Some(direction(-0.5))),
+            Tag::GPS_IMG_DIRECTION,
+        );
+        refused(
+            exif.set_destination_distance(Some(Distance {
+                value: f64::INFINITY,
+                unit: DistanceUnit::Kilometers,
+            })),
+            Tag::GPS_DEST_DISTANCE,
+        );
+        refused(
+            exif.set_status(Some(GpsStatus::Other(b'X'))),
+            Tag::GPS_STATUS,
+        );
+        refused(
+            exif.set_measure_mode(Some(GpsMeasureMode::Other(b'4'))),
+            Tag::GPS_MEASURE_MODE,
+        );
+        assert!(matches!(
+            exif.set_differential(Some(GpsDifferential::Other(2))),
+            Err(Error::InvalidValue { .. })
+        ));
+        // A refused ellipsoidal height did not raise the version either.
+        assert_eq!(exif, before);
+    }
+
+    #[test]
+    fn rounding_carries_and_stays_in_range() {
+        // Just short of a whole minute and of a whole degree: the seconds
+        // round up into them, never to 60.
+        let dms = |deg| dms(deg, 180.0).unwrap();
+        assert_eq!(dms(10.0 + 59.99999999 / 60.0), [r(11, 1), r(0, 1), r(0, 1)]);
+        assert_eq!(dms(179.999999999), [r(180, 1), r(0, 1), r(0, 1)]);
+        assert_eq!(rational_of(0.1), Some(r(1, 10)));
+        assert_eq!(rational_of(5000.0), Some(r(5000, 1)));
+        // Past a millionth's room in a LONG: fewer decimals.
+        assert_eq!(rational_of(123_456.789), Some(r(123_456_789, 1000)));
+        assert_eq!(rational_of(4_294_967_295.0), Some(r(u32::MAX, 1)));
+        assert_eq!(rational_of(4_294_967_296.0), None);
+        // A direction that rounds up to 360 is north.
+        let mut exif = Exif::new();
+        exif.set_track(Some(Direction {
+            degrees: 359.999_999_9,
+            reference: NorthReference::True,
+        }))
+        .unwrap();
+        assert_eq!(
+            exif.entry(Tag::GPS_TRACK).map(|e| e.value().clone()),
+            Some(Value::Rational(vec![r(0, 1)]))
+        );
+    }
+
+    #[test]
+    fn altitude_reference_follows_the_version() {
+        let sea = |meters| Altitude {
+            meters,
+            datum: AltitudeDatum::SeaLevel,
+        };
+        let ellipsoid = |meters| Altitude {
+            meters,
+            datum: AltitudeDatum::Ellipsoid,
+        };
+        let reference = |exif: &Exif| exif.entry(Tag::GPS_ALTITUDE_REF).map(|e| e.value().clone());
+        // No version: sea level is 0 or 1, as before 3.0.
+        let mut exif = Exif::new();
+        exif.set_altitude(Some(sea(-4.5))).unwrap();
+        assert_eq!(reference(&exif), Some(Value::Byte(vec![1])));
+        assert_eq!(exif.gps().altitude(), Ok(Some(sea(-4.5))));
+        assert_eq!(exif.exif_version(), None);
+        // 3.0: sea level is 2 or 3.
+        let mut exif = Exif::new();
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+            .unwrap();
+        exif.set_altitude(Some(sea(4.5))).unwrap();
+        assert_eq!(reference(&exif), Some(Value::Byte(vec![2])));
+        assert_eq!(exif.gps().altitude(), Ok(Some(sea(4.5))));
+        // An ellipsoidal height raises 2.32 to 3.0, and the page that
+        // follows IFD0's version keeps its sea-level meaning.
+        use crate::ifd::{IfdKind, Owner};
+        let page = IfdKind::Gps(Owner::Chain(2));
+        let mut exif = Exif::new();
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+            .unwrap();
+        exif.ifd_mut(IfdKind::Chain(2));
+        let gps = exif.ifd_mut(page);
+        gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(vec![0])))
+            .unwrap();
+        gps.insert(Entry::new(
+            Tag::GPS_ALTITUDE,
+            Value::Rational(vec![r(7, 1)]),
+        ))
+        .unwrap();
+        exif.set_altitude(Some(ellipsoid(-3.0))).unwrap();
+        assert!(exif.is_version_3());
+        assert_eq!(reference(&exif), Some(Value::Byte(vec![1])));
+        assert_eq!(exif.gps().altitude(), Ok(Some(ellipsoid(-3.0))));
+        assert_eq!(
+            exif.ifd(page)
+                .unwrap()
+                .entry(Tag::GPS_ALTITUDE_REF)
+                .map(Entry::value),
+            Some(&Value::Byte(vec![2]))
+        );
+        // Sea level again, now under 3.0.
+        exif.set_altitude(Some(sea(-3.0))).unwrap();
+        assert_eq!(reference(&exif), Some(Value::Byte(vec![3])));
+        exif.set_altitude(None).unwrap();
+        assert_eq!(exif.gps().altitude(), Ok(None));
+        assert_eq!(reference(&exif), None);
     }
 }
