@@ -117,10 +117,14 @@ impl Tag {
         self.info().map(|info| info.category())
     }
 
-    /// Whether the tag holds the offset or length of image data, which the
-    /// writer keeps consistent with the data it copies.
+    /// Whether the tag holds the offset or length of image data: strips,
+    /// tiles or a JPEG (`StripOffsets`, `TileByteCounts`,
+    /// `JPEGInterchangeFormat` and the like). The writer keeps these
+    /// consistent with the data it copies, and [`Exif::retain`] keeps them.
+    ///
+    /// [`Exif::retain`]: crate::Exif::retain
     #[must_use]
-    pub(crate) fn is_data_reference(self) -> bool {
+    pub fn is_data_reference(self) -> bool {
         self.info()
             .is_some_and(|info| info.role().is_data_reference())
     }

@@ -1295,3 +1295,54 @@ fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
     assert_eq!(out.get(strip..strip + 4), Some(&b"PAGE"[..]));
     assert_eq!(back.thumbnail(), Some(THUMB));
 }
+
+#[test]
+fn removed_images_take_their_bytes() {
+    // IFD0 { Orientation, StripOffsets, StripByteCounts } at 8, chained to
+    // IFD1 { JPEGInterchangeFormat, Length } at 50, then a preview strip
+    // at 80 and the thumbnail after it: a JPEG's Exif holding both.
+    const PREVIEW: &[u8] = b"PREVIEWSTRIP";
+    let thumb_at = 80 + PREVIEW.len() as u32;
+    let mut source = b"II*\0\x08\0\0\0".to_vec();
+    let entry = |data: &mut Vec<u8>, tag: u16, ty: u16, value: u32| {
+        data.extend_from_slice(&tag.to_le_bytes());
+        data.extend_from_slice(&ty.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&value.to_le_bytes());
+    };
+    source.extend_from_slice(&3u16.to_le_bytes());
+    entry(&mut source, 0x0112, 3, 1);
+    entry(&mut source, 0x0111, 4, 80);
+    entry(&mut source, 0x0117, 4, PREVIEW.len() as u32);
+    source.extend_from_slice(&50u32.to_le_bytes());
+    source.extend_from_slice(&2u16.to_le_bytes());
+    entry(&mut source, 0x0201, 4, thumb_at);
+    entry(&mut source, 0x0202, 4, THUMB.len() as u32);
+    source.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(source.len(), 80);
+    source.extend_from_slice(PREVIEW);
+    source.extend_from_slice(THUMB);
+    for load_thumbnail in [true, false] {
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .read(&source)
+            .unwrap();
+        assert!(exif.has_images());
+        exif.strip(Strip::IMAGES);
+        let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+        assert!(
+            !contains(&out, PREVIEW),
+            "{load_thumbnail}: the preview stayed"
+        );
+        assert!(
+            !contains(&out, THUMB),
+            "{load_thumbnail}: the thumbnail stayed"
+        );
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert!(!back.has_images(), "{load_thumbnail}");
+        assert_eq!(
+            back.get(crate::tag::ORIENTATION).unwrap(),
+            Some(crate::tag::Orientation::Normal)
+        );
+    }
+}

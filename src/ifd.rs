@@ -558,6 +558,51 @@ impl Ifd {
     }
 }
 
+/// What [`Exif::remove_image`] or [`Exif::remove_images`] took out of the
+/// model: enough to report what went, or to put it back with
+/// [`Exif::insert_ifd`] and [`Exif::set_thumbnail`].
+///
+/// [`Exif::remove_image`]: crate::Exif::remove_image
+/// [`Exif::remove_images`]: crate::Exif::remove_images
+/// [`Exif::insert_ifd`]: crate::Exif::insert_ifd
+/// [`Exif::set_thumbnail`]: crate::Exif::set_thumbnail
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemovedImages {
+    /// The IFDs removed, sorted by kind: each image's own, its Exif, GPS
+    /// and Interoperability IFDs, and its SubIFDs.
+    pub ifds: Vec<Ifd>,
+    /// The IFD1 thumbnail the model held, if it went. One the reader did
+    /// not extract is referenced from IFD1 instead, by entries in
+    /// [`RemovedImages::ifds`].
+    pub thumbnail: Option<Vec<u8>>,
+    /// The image-data references removed from IFD0's set (strips, tiles, a
+    /// JPEG), whose data in a JPEG's or PNG's Exif block is a preview:
+    /// [`Exif::remove_images`] only.
+    ///
+    /// [`Exif::remove_images`]: crate::Exif::remove_images
+    pub data_references: Vec<Entry>,
+}
+
+impl RemovedImages {
+    /// Whether nothing was removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ifds.is_empty() && self.thumbnail.is_none() && self.data_references.is_empty()
+    }
+
+    /// How many entries went: those of the removed IFDs (their duplicates
+    /// included) and the data references. The thumbnail is not an entry.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.ifds
+            .iter()
+            .map(|ifd| ifd.entries.len() + ifd.duplicates.len())
+            .sum::<usize>()
+            + self.data_references.len()
+    }
+}
+
 /// Where an IFD sorts, compared field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank {

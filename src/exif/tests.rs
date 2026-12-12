@@ -1375,7 +1375,7 @@ fn removing_a_page_moves_the_later_ones_down() {
     use crate::ifd::Owner;
     let mut exif = pages();
     let removed = exif.remove_image(Owner::Chain(3)).unwrap();
-    let kinds: Vec<_> = removed.iter().map(|ifd| ifd.kind()).collect();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
     assert_eq!(
         kinds,
         [
@@ -1422,9 +1422,13 @@ fn removing_ifd1_drops_the_thumbnail_and_makes_page_2_ifd1() {
     use crate::ifd::Owner;
     let mut exif = pages();
     let removed = exif.remove_image(Owner::Thumbnail).unwrap();
+    // The thumbnail is reported with IFD1, so a caller can tell it went.
+    assert_eq!(removed.thumbnail.as_deref(), Some(&b"\xFF\xD8\xFF\xD9"[..]));
+    assert!(removed.data_references.is_empty());
+    assert_eq!(removed.entry_count(), 1);
     assert_eq!(
         layout(&Exif {
-            ifds: removed,
+            ifds: removed.ifds,
             ..Exif::new()
         }),
         [(IfdKind::Thumbnail, None, 1)]
@@ -1457,12 +1461,16 @@ fn removing_the_last_page_or_a_sub_ifd_moves_nothing() {
     let mut exif = pages();
     let before = layout(&exif);
     let removed = exif.remove_image(Owner::Chain(4)).unwrap();
-    assert_eq!(removed.len(), 4, "page 4, its Exif and GPS IFDs, SubIFD 2");
+    assert_eq!(
+        removed.ifds.len(),
+        4,
+        "page 4, its Exif and GPS IFDs, SubIFD 2"
+    );
     assert_eq!(exif.ifds().len(), before.len() - 4);
     assert!(exif.ifd(IfdKind::Chain(3)).is_some());
     // A SubIFD takes the SubIFDs under it, and frees its number only.
     let removed = exif.remove_image(Owner::SubIfd(0)).unwrap();
-    let kinds: Vec<_> = removed.iter().map(|ifd| ifd.kind()).collect();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
     assert_eq!(
         kinds,
         [
@@ -1491,7 +1499,9 @@ fn removing_a_thumbnail_without_its_ifd_still_moves_the_pages() {
         .insert(short(Tag::IMAGE_WIDTH, 2))
         .unwrap();
     assert_eq!(exif.unlinked(), None);
-    assert!(exif.remove_image(Owner::Thumbnail).unwrap().is_empty());
+    let removed = exif.remove_image(Owner::Thumbnail).unwrap();
+    assert!(removed.ifds.is_empty());
+    assert!(removed.thumbnail.is_some());
     assert_eq!(exif.thumbnail(), None);
     assert!(exif.ifd(IfdKind::Chain(2)).is_none());
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());
@@ -1507,9 +1517,15 @@ fn removing_a_page_already_gone_closes_its_gap() {
     exif.remove_ifd(IfdKind::Chain(3));
     assert_eq!(exif.unlinked(), Some(IfdKind::Chain(4)));
     let removed = exif.remove_image(Owner::Chain(3)).unwrap();
-    assert!(removed.iter().all(|ifd| ifd.kind() != IfdKind::Chain(3)));
     assert!(
         removed
+            .ifds
+            .iter()
+            .all(|ifd| ifd.kind() != IfdKind::Chain(3))
+    );
+    assert!(
+        removed
+            .ifds
             .iter()
             .any(|ifd| ifd.kind() == IfdKind::Exif(Owner::Chain(3)))
     );

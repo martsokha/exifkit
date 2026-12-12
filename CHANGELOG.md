@@ -30,11 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `magnetic`, `Distance::kilometers`, `miles` and `nautical_miles`. (#54)
 - `Exif::remove_image` removes an image with everything that hangs off it:
   its IFD, its Exif, GPS and Interoperability IFDs, and every SubIFD under
-  them, and returns the IFDs removed. Removing IFD1 or a page moves the
+  them, and returns what went as a `RemovedImages`: the IFDs, and the
+  thumbnail when IFD1 goes, so a caller can report both. Removing IFD1 or a page moves the
   later pages down one, with their sets, SubIFDs and MakerNotes, so the
   chain stays linked, and a gap an earlier `remove_ifd` left at that page
   closes; removing IFD1 removes the thumbnail too. IFD0 is
   refused. `remove_ifd` still removes one IFD alone. (#56)
+- `Exif::remove_images` removes every image an Exif block describes but
+  IFD0 (the thumbnail, pages and SubIFDs, with their sets) and the
+  references IFD0's set holds to image data (strips, tiles, a JPEG), which
+  in a JPEG's or PNG's Exif block point at a preview of the pixels; written
+  with the source, their bytes go too. It returns what went, as
+  `RemovedImages`, and `Exif::has_images` tells whether anything is left
+  to remove. `Strip::IMAGES` does the same in `Exif::strip`; it is not in
+  `Strip::ALL`, and none of it is for a TIFF file, whose IFD0 data and
+  pages are its own pixels. `Tag::is_data_reference` is public. (#59)
 
 ### Fixed
 

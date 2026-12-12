@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::{Entry, Ifd, IfdKind, Owner};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner, RemovedImages};
 use crate::tag::{Namespace, Tag, TagOf, Version};
 use crate::tiff::ByteOrder;
 use crate::value::{Context, Decode, Encode, IntoKeyValue, UnicodeForm, Value, ValueError};
@@ -530,7 +530,8 @@ impl Exif {
     }
 
     /// Removes the image `owner` with everything that hangs off it, and
-    /// returns the IFDs removed, sorted by kind.
+    /// returns what went: the IFDs, sorted by kind, and for IFD1 the
+    /// thumbnail.
     ///
     /// That is the image's own IFD, its Exif, GPS and Interoperability
     /// IFDs, and every SubIFD under any of them, with its own set and
@@ -563,7 +564,7 @@ impl Exif {
     /// exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)));
     ///
     /// let removed = exif.remove_image(Owner::Thumbnail)?;
-    /// let kinds: Vec<_> = removed.iter().map(Ifd::kind).collect();
+    /// let kinds: Vec<_> = removed.ifds.iter().map(Ifd::kind).collect();
     /// assert_eq!(kinds, [IfdKind::Thumbnail, IfdKind::Exif(Owner::Thumbnail)]);
     /// // IFD2 and its Exif IFD moved down to IFD1's place.
     /// let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
@@ -578,7 +579,7 @@ impl Exif {
     ///
     /// [`Error::Unsupported`] for [`Owner::Primary`]: every other IFD
     /// hangs off IFD0. To empty the model, start from [`Exif::new`].
-    pub fn remove_image(&mut self, owner: Owner) -> Result<Vec<Ifd>> {
+    pub fn remove_image(&mut self, owner: Owner) -> Result<RemovedImages> {
         if owner == Owner::Primary {
             return Err(Error::Unsupported {
                 what: "removing IFD0, which every other IFD hangs off",
@@ -611,18 +612,96 @@ impl Exif {
             Owner::Chain(n) => Some(n),
             Owner::Primary | Owner::SubIfd(_) => None,
         };
-        let (removed, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
-            .into_iter()
-            .partition(|ifd| owners.contains(&ifd.kind.owner()));
-        self.ifds = kept;
-        self.maker_notes.retain(|set, _| !owners.contains(set));
+        let mut removed = self.remove_sets(|set| owners.contains(&set));
         if owner == Owner::Thumbnail {
-            self.thumbnail = None;
+            removed.thumbnail = self.thumbnail.take();
         }
         if let Some(page) = page {
             self.close_chain_gap(page);
         }
         Ok(removed)
+    }
+
+    /// Removes every image but IFD0's, with everything that hangs off each,
+    /// and the references IFD0's set holds to image data, and returns what
+    /// went.
+    ///
+    /// For an Exif block whose container keeps the pixels elsewhere (a JPEG,
+    /// PNG, WebP, HEIF or JPEG XL file), every image the block describes is
+    /// a copy of them, usually a preview of the unedited original: the IFD1
+    /// thumbnail, held or referenced, later pages, SubIFDs, and strips,
+    /// tiles or a JPEG that IFD0 or its Exif IFD points into the block.
+    /// This removes them all, as [`Strip::IMAGES`] does; written with the
+    /// source, their bytes go with their references.
+    ///
+    /// **Not for a TIFF file** (or a raw file): its IFD0 data is the file's
+    /// own pixels, and its pages and SubIFDs its images.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::IfdKind;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.ifd_mut(IfdKind::Primary);
+    /// exif.set_thumbnail(Some(b"\xFF\xD8\xFF\xD9".to_vec()));
+    /// exif.ifd_mut(IfdKind::SubIfd(0));
+    /// assert!(exif.has_images());
+    ///
+    /// let removed = exif.remove_images();
+    /// assert!(removed.thumbnail.is_some());
+    /// assert_eq!(removed.ifds.len(), 2); // IFD1 and SubIFD 0
+    /// assert!(!exif.has_images());
+    /// ```
+    ///
+    /// [`Strip::IMAGES`]: crate::Strip::IMAGES
+    pub fn remove_images(&mut self) -> RemovedImages {
+        let mut removed = self.remove_sets(|set| set != Owner::Primary);
+        removed.thumbnail = self.thumbnail.take();
+        for ifd in self
+            .ifds
+            .iter_mut()
+            .filter(|ifd| ifd.namespace() == Namespace::Main)
+        {
+            for list in [&mut ifd.entries, &mut ifd.duplicates] {
+                let (references, kept) = core::mem::take(list)
+                    .into_iter()
+                    .partition(|entry: &Entry| entry.tag.is_data_reference());
+                *list = kept;
+                removed.data_references.extend::<Vec<Entry>>(references);
+            }
+        }
+        removed
+    }
+
+    /// Whether [`Exif::remove_images`] would remove anything: a thumbnail,
+    /// an image other than IFD0, or a reference IFD0's set holds to image
+    /// data. For checking a stripped block of a JPEG or another container
+    /// that keeps its pixels elsewhere.
+    #[must_use]
+    pub fn has_images(&self) -> bool {
+        self.thumbnail.is_some()
+            || self.ifds.iter().any(|ifd| {
+                ifd.kind.owner() != Owner::Primary
+                    || ifd
+                        .entries
+                        .iter()
+                        .chain(&ifd.duplicates)
+                        .any(|entry| entry.tag.is_data_reference())
+            })
+    }
+
+    /// Removes every IFD whose set `removed` names, with the sets' tracked
+    /// MakerNotes, and returns them, sorted by kind.
+    fn remove_sets(&mut self, removed: impl Fn(Owner) -> bool) -> RemovedImages {
+        let (ifds, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
+            .into_iter()
+            .partition(|ifd| removed(ifd.kind.owner()));
+        self.ifds = kept;
+        self.maker_notes.retain(|&set, _| !removed(set));
+        RemovedImages {
+            ifds,
+            ..RemovedImages::default()
+        }
     }
 
     /// Moves every page after the IFD0 chain's place `gap` (1 for IFD1)
