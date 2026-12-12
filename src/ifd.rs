@@ -558,12 +558,12 @@ impl Ifd {
     }
 }
 
-/// What [`Exif::remove_image`] or [`Exif::remove_images`] took out of the
+/// What [`Exif::remove_image`] or [`Exif::remove_previews`] took out of the
 /// model: enough to report what went, or to put it back with
 /// [`Exif::insert_ifd`] and [`Exif::set_thumbnail`].
 ///
 /// [`Exif::remove_image`]: crate::Exif::remove_image
-/// [`Exif::remove_images`]: crate::Exif::remove_images
+/// [`Exif::remove_previews`]: crate::Exif::remove_previews
 /// [`Exif::insert_ifd`]: crate::Exif::insert_ifd
 /// [`Exif::set_thumbnail`]: crate::Exif::set_thumbnail
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -578,9 +578,9 @@ pub struct RemovedImages {
     pub thumbnail: Option<Vec<u8>>,
     /// The image-data references removed from IFD0's set (strips, tiles, a
     /// JPEG), whose data in a JPEG's or PNG's Exif block is a preview:
-    /// [`Exif::remove_images`] only.
+    /// [`Exif::remove_previews`] only.
     ///
-    /// [`Exif::remove_images`]: crate::Exif::remove_images
+    /// [`Exif::remove_previews`]: crate::Exif::remove_previews
     pub data_references: Vec<Entry>,
 }
 

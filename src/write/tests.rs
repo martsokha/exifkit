@@ -1297,7 +1297,7 @@ fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
 }
 
 #[test]
-fn removed_images_take_their_bytes() {
+fn removed_previews_take_their_bytes() {
     // IFD0 { Orientation, StripOffsets, StripByteCounts } at 8, chained to
     // IFD1 { JPEGInterchangeFormat, Length } at 50, then a preview strip
     // at 80 and the thumbnail after it: a JPEG's Exif holding both.
@@ -1327,8 +1327,8 @@ fn removed_images_take_their_bytes() {
             .load_thumbnail(load_thumbnail)
             .read(&source)
             .unwrap();
-        assert!(exif.has_images());
-        exif.strip(Strip::IMAGES);
+        assert!(exif.has_previews());
+        exif.remove_previews();
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(
             !contains(&out, PREVIEW),
@@ -1339,7 +1339,7 @@ fn removed_images_take_their_bytes() {
             "{load_thumbnail}: the thumbnail stayed"
         );
         let (back, _) = ExifReader::new().read(&out).unwrap();
-        assert!(!back.has_images(), "{load_thumbnail}");
+        assert!(!back.has_previews(), "{load_thumbnail}");
         assert_eq!(
             back.get(crate::tag::ORIENTATION).unwrap(),
             Some(crate::tag::Orientation::Normal)

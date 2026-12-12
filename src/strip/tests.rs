@@ -134,11 +134,7 @@ fn nothing_removes_nothing() {
 #[test]
 fn all_is_every_group_but_unknown() {
     for (flag, name) in Strip::FLAGS {
-        assert_eq!(
-            Strip::ALL.contains(flag),
-            flag != Strip::UNKNOWN && flag != Strip::IMAGES,
-            "{name}"
-        );
+        assert_eq!(Strip::ALL.contains(flag), flag != Strip::UNKNOWN, "{name}");
     }
 }
 
@@ -229,11 +225,11 @@ fn an_empty_strip_is_no_pages_data() {
     assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_some());
 }
 
-/// A JPEG's Exif with every kind of image: IFD0 pointing at a preview by
+/// A JPEG's Exif with every kind of preview: IFD0 pointing at a preview by
 /// strips and by a JPEG (one copy repeated), its Exif IFD holding a
 /// misplaced tile reference and a SubIFD, a held thumbnail in IFD1 with its
 /// own Exif IFD, and page 2 with a GPS IFD.
-fn with_images() -> Exif {
+fn with_previews() -> Exif {
     let long = |tag, v| Entry::new(tag, Value::Long(alloc::vec![v]));
     let mut exif = photo();
     let ifd0 = exif.ifd_mut(IfdKind::Primary);
@@ -263,10 +259,10 @@ fn with_images() -> Exif {
 }
 
 #[test]
-fn images_go_every_one_and_ifd0s_data_with_them() {
-    let mut exif = with_images();
-    assert!(exif.has_images());
-    let removed = exif.remove_images();
+fn previews_go_every_one_and_ifd0s_data_with_them() {
+    let mut exif = with_previews();
+    assert!(exif.has_previews());
+    let removed = exif.remove_previews();
     let kinds: alloc::vec::Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
     assert_eq!(
         kinds,
@@ -294,47 +290,23 @@ fn images_go_every_one_and_ifd0s_data_with_them() {
     // IFD1's Compression, IFD1's Exif ExposureTime, page 2's ImageWidth,
     // and the six references.
     assert_eq!(removed.entry_count(), 2 + 6);
-    assert!(!exif.has_images());
+    assert!(!exif.has_previews());
     assert_eq!(exif.unlinked(), None);
     // IFD0's set keeps everything else.
     assert!(has(&exif, Tag::MAKE));
     assert!(has(&exif, Tag::ORIENTATION));
     assert!(exif.ifd(IfdKind::GPS).is_some());
     // Nothing is left to remove.
-    assert!(exif.remove_images().is_empty());
+    assert!(exif.remove_previews().is_empty());
 }
 
 #[test]
-fn images_is_a_strip_group_outside_all() {
-    let mut exif = with_images();
-    let mut by_method = exif.clone();
-    let removed = by_method.remove_images();
-    // The entries, and the thumbnail as one.
-    assert_eq!(exif.strip(Strip::IMAGES), removed.entry_count() + 1);
-    assert_eq!(exif, by_method);
-    assert_eq!(format!("{:?}", Strip::IMAGES), "Strip(IMAGES)");
-    // `ALL` keeps the pages, SubIFDs and IFD0's data, taking only the
-    // thumbnail.
-    let mut exif = with_images();
-    exif.strip(Strip::ALL);
-    assert!(exif.has_images());
-    assert!(exif.thumbnail().is_none());
-    assert!(exif.ifd(IfdKind::Chain(2)).is_some());
-    assert!(
-        exif.ifd(IfdKind::Primary)
-            .unwrap()
-            .entry(Tag::STRIP_OFFSETS)
-            .is_some()
-    );
-}
-
-#[test]
-fn a_block_without_images_has_none() {
+fn a_block_without_previews_has_none() {
     let mut exif = photo();
     exif.set_thumbnail(None);
     exif.remove_ifd(IfdKind::Thumbnail);
-    assert!(!exif.has_images());
-    assert!(exif.remove_images().is_empty());
+    assert!(!exif.has_previews());
+    assert!(exif.remove_previews().is_empty());
     assert!(Tag::STRIP_OFFSETS.is_data_reference());
     assert!(!Tag::ORIENTATION.is_data_reference());
 }

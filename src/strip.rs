@@ -49,14 +49,12 @@ use crate::tag::{Category, Tag};
 pub struct Strip(u16);
 
 impl Strip {
-    /// Every group but [`UNKNOWN`] and [`IMAGES`]; not for a raw file.
+    /// Every group but [`UNKNOWN`]; not for a raw file.
     ///
-    /// What is left is how the pixels are stored and shown, the structure,
-    /// the tags the table does not know, and the images the block describes
-    /// besides the thumbnail. See above for raw files.
+    /// What is left is how the pixels are stored and shown, the structure, and
+    /// the tags the table does not know. See above for raw files.
     ///
     /// [`UNKNOWN`]: Self::UNKNOWN
-    /// [`IMAGES`]: Self::IMAGES
     pub const ALL: Self = Self(
         Self::LOCATION.0
             | Self::TIME.0
@@ -85,7 +83,7 @@ impl Strip {
     /// XMP, IPTC and Photoshop image resources.
     pub const EMBEDDED: Self = Self(1 << 7);
     /// Every flag, by name.
-    const FLAGS: [(Self, &'static str); 13] = [
+    const FLAGS: [(Self, &'static str); 12] = [
         (Self::LOCATION, "LOCATION"),
         (Self::TIME, "TIME"),
         (Self::DEVICE, "DEVICE"),
@@ -98,20 +96,7 @@ impl Strip {
         (Self::PERSONAL, "PERSONAL"),
         (Self::THUMBNAIL, "THUMBNAIL"),
         (Self::UNKNOWN, "UNKNOWN"),
-        (Self::IMAGES, "IMAGES"),
     ];
-    /// Every image but IFD0's, with everything that hangs off each, and
-    /// IFD0's references to image data, as [`Exif::remove_images`] removes
-    /// them; not in [`ALL`].
-    ///
-    /// For a JPEG, PNG, WebP, HEIF or JPEG XL file, whose pixels are outside
-    /// the Exif block: any image the block describes is a copy of them.
-    /// **Not for a TIFF or raw file**, whose IFD0 data, pages and SubIFDs
-    /// are the file's own images.
-    ///
-    /// [`Exif::remove_images`]: crate::Exif::remove_images
-    /// [`ALL`]: Self::ALL
-    pub const IMAGES: Self = Self(1 << 12);
     /// Where: every GPS IFD (IFD0's, and a page's or SubIFD's own), every
     /// tag in it (known or not) included.
     pub const LOCATION: Self = Self(1 << 0);
@@ -152,10 +137,7 @@ impl Strip {
     ///
     /// [`LOCATION`]: Self::LOCATION
     pub const TIME: Self = Self(1 << 1);
-    /// Tags the tag table does not know; not in [`ALL`], nor is
-    /// [`IMAGES`].
-    ///
-    /// [`IMAGES`]: Self::IMAGES
+    /// Tags the tag table does not know; not in [`ALL`].
     ///
     /// In a TIFF or raw file, an unknown tag in an image IFD may be needed to
     /// decode the image (DNG tags, for example).
@@ -269,10 +251,6 @@ impl Exif {
     /// ```
     pub fn strip(&mut self, what: Strip) -> usize {
         let mut removed = 0;
-        if what.contains(Strip::IMAGES) {
-            let images = self.remove_images();
-            removed += images.entry_count() + usize::from(images.thumbnail.is_some());
-        }
         if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
             removed += 1;
         }

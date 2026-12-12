@@ -622,20 +622,22 @@ impl Exif {
         Ok(removed)
     }
 
-    /// Removes every image but IFD0's, with everything that hangs off each,
-    /// and the references IFD0's set holds to image data, and returns what
-    /// went.
+    /// Removes every preview an Exif block holds of pixels kept elsewhere:
+    /// every image but IFD0's, with everything that hangs off each, and the
+    /// references IFD0's set holds to image data. Returns what went.
     ///
     /// For an Exif block whose container keeps the pixels elsewhere (a JPEG,
     /// PNG, WebP, HEIF or JPEG XL file), every image the block describes is
     /// a copy of them, usually a preview of the unedited original: the IFD1
     /// thumbnail, held or referenced, later pages, SubIFDs, and strips,
     /// tiles or a JPEG that IFD0 or its Exif IFD points into the block.
-    /// This removes them all, as [`Strip::IMAGES`] does; written with the
-    /// source, their bytes go with their references.
+    /// This removes them all; written with the source, their bytes go with
+    /// their references. IFD0 itself stays, with the rest of its metadata.
     ///
     /// **Not for a TIFF file** (or a raw file): its IFD0 data is the file's
-    /// own pixels, and its pages and SubIFDs its images.
+    /// own pixels, and its pages and SubIFDs its images. Nothing in the
+    /// model tells the two apart, so the caller, who knows the container,
+    /// decides; [`Exif::strip`] never removes image data.
     ///
     /// ```
     /// use exifkit::Exif;
@@ -645,16 +647,15 @@ impl Exif {
     /// exif.ifd_mut(IfdKind::Primary);
     /// exif.set_thumbnail(Some(b"\xFF\xD8\xFF\xD9".to_vec()));
     /// exif.ifd_mut(IfdKind::SubIfd(0));
-    /// assert!(exif.has_images());
+    /// assert!(exif.has_previews());
     ///
-    /// let removed = exif.remove_images();
+    /// let removed = exif.remove_previews();
     /// assert!(removed.thumbnail.is_some());
     /// assert_eq!(removed.ifds.len(), 2); // IFD1 and SubIFD 0
-    /// assert!(!exif.has_images());
+    /// assert!(!exif.has_previews());
     /// ```
     ///
-    /// [`Strip::IMAGES`]: crate::Strip::IMAGES
-    pub fn remove_images(&mut self) -> RemovedImages {
+    pub fn remove_previews(&mut self) -> RemovedImages {
         let mut removed = self.remove_sets(|set| set != Owner::Primary);
         removed.thumbnail = self.thumbnail.take();
         for ifd in self
@@ -673,12 +674,12 @@ impl Exif {
         removed
     }
 
-    /// Whether [`Exif::remove_images`] would remove anything: a thumbnail,
+    /// Whether [`Exif::remove_previews`] would remove anything: a thumbnail,
     /// an image other than IFD0, or a reference IFD0's set holds to image
-    /// data. For checking a stripped block of a JPEG or another container
-    /// that keeps its pixels elsewhere.
+    /// data. For checking the Exif block of a JPEG or another container
+    /// that keeps its pixels elsewhere, after a redaction.
     #[must_use]
-    pub fn has_images(&self) -> bool {
+    pub fn has_previews(&self) -> bool {
         self.thumbnail.is_some()
             || self.ifds.iter().any(|ifd| {
                 ifd.kind.owner() != Owner::Primary
