@@ -309,6 +309,25 @@ fn diagnostics_name_sub_ifds_as_renumbered() {
 }
 
 #[test]
+fn an_ifds_own_exif_ifd_is_its_own_whatever_its_entry_order() {
+    // IFD0 stores its Exif pointer before its SubIFDs (unsorted), and its
+    // SubIFD points at the same Exif IFD. That Exif IFD is IFD0's.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd), (0x014A, LONG, 1, sub)], 0);
+    let (exif, _) = read(&t.root(ifd0));
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::Exif(Owner::SubIfd(0))).is_none());
+    // Read where the spec places it, as `get` reads it.
+    let declared = exif.get(tag::EXIF_VERSION).unwrap();
+    assert_eq!(
+        declared.as_ref().map(<[u8; 4]>::as_slice),
+        Some(&b"0232"[..])
+    );
+}
+
+#[test]
 fn an_exif_ifd_two_sets_share_is_read_once() {
     // IFD1 points at IFD0's Exif IFD: a shared link, not a cycle.
     let mut t = Tiff::new();

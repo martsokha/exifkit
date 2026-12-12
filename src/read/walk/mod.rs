@@ -481,6 +481,12 @@ impl<'a, 'o> Walker<'a, 'o> {
         let Some(thumbnail) = self.read_entries(&mut ifd, &raw, task) else {
             return;
         };
+        // Its own Exif, GPS and Interop IFDs are walked before its SubIFDs
+        // (on top of the stack, in the order found), whatever order its
+        // entries are in: one a SubIFD shares goes to this IFD's set.
+        if let Some(queued) = self.stack.get_mut(mark..) {
+            queued.sort_by_key(|task| !matches!(task.kind, IfdKind::SubIfd(_)));
+        }
         self.thumbnail(&mut ifd, thumbnail);
         for tag in ifd.normalize() {
             self.report(

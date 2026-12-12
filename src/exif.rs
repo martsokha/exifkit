@@ -516,6 +516,13 @@ impl Exif {
     }
 
     /// Removes and returns the IFD of the given kind.
+    ///
+    /// Only that IFD goes. An IFD that hangs off it stays, unlinked: the
+    /// Exif, GPS and Interoperability IFDs of an image whose own IFD is
+    /// removed, the SubIFDs under it, and for IFD1 or a page every later
+    /// page. Writing the model then fails with [`Error::UnlinkedIfd`]
+    /// naming one, so remove those too, or put the IFD back with
+    /// [`Exif::insert_ifd`].
     pub fn remove_ifd(&mut self, kind: IfdKind) -> Option<Ifd> {
         let index = position(&self.ifds, kind).ok()?;
         Some(self.ifds.remove(index))
@@ -694,7 +701,7 @@ impl Exif {
     fn remap_altitude_ref(&mut self, legacy: impl Fn(Owner) -> bool) {
         let following = self.following_main();
         for gps in self.ifds.iter_mut().filter(|ifd| {
-            matches!(ifd.kind, IfdKind::Gps(owner) if following.contains(&owner) && legacy(owner))
+            matches!(ifd.kind, IfdKind::Gps(owner) if following.binary_search(&owner).is_ok() && legacy(owner))
         }) {
             Self::remap_altitude_ref_in(gps);
         }
@@ -748,7 +755,7 @@ impl Exif {
         let following = self.following_main();
         for ifd in self.ifds.iter_mut().filter(|ifd| {
             let owner = ifd.kind.owner();
-            following.contains(&owner)
+            following.binary_search(&owner).is_ok()
                 && (ifd.kind == owner.kind()
                     || matches!(ifd.kind, IfdKind::Exif(_) | IfdKind::Gps(_)))
         }) {
@@ -1099,7 +1106,7 @@ impl Exif {
     }
 
     /// The owners of the model's sets that follow IFD0's version, IFD0's
-    /// own included.
+    /// own included, sorted (for `binary_search`).
     fn following_main(&self) -> Vec<Owner> {
         let mut owners: Vec<Owner> = self.ifds.iter().map(|ifd| ifd.kind.owner()).collect();
         owners.sort_unstable();
