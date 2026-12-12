@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 
 - `Exif::gps_mut` gives a `GpsMut`, which writes what `Exif::gps` reads:
@@ -217,5 +219,6 @@ TIFF 6.0.
 - Checked against ExifTool on a corpus of real files, fuzzed, and
   benchmarked against kamadak-exif and little_exif (`bench/`).
 
-[Unreleased]: https://github.com/martsokha/exifkit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/martsokha/exifkit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/martsokha/exifkit/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/martsokha/exifkit/releases/tag/v0.1.0
