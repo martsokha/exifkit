@@ -7,21 +7,21 @@ affect the main build.
 ```bash
 cargo install cargo-fuzz
 cargo +nightly fuzz list
-cargo +nightly fuzz run tiff_parse -- -malloc_limit_mb=64 -max_total_time=600
+cargo +nightly fuzz run tiff-parse -- -malloc_limit_mb=64 -max_total_time=600
 ```
 
 | Target        | Checks                                                     |
 |---------------|------------------------------------------------------------|
 | `write`       | Writing back into any readable file keeps every writable entry and leaves every byte outside the Exif data unchanged |
 | `roundtrip`   | Writing any readable block keeps every writable entry, `encoded_len` is exact, and rewriting is stable |
-| `read_any`    | `ExifReader::read` never panics on any file (JPEG, TIFF, PNG, WebP, HEIF, JPEG XL, Canon CR3, legacy PNG text), and `read_from` agrees with it |
-| `tiff_parse`  | Reading a bare Exif block and `Display` never panic; strict mode fails exactly when lenient mode reports an error |
-| `tag_lookup`  | Lookups by id and by name never panic and agree            |
+| `read-any`    | `ExifReader::read` never panics on any file (JPEG, TIFF, PNG, WebP, HEIF, JPEG XL, Canon CR3, legacy PNG text), and `read_from` agrees with it |
+| `tiff-parse`  | Reading a bare Exif block and `Display` never panic; strict mode fails exactly when lenient mode reports an error |
+| `tag-lookup`  | Lookups by id and by name never panic and agree            |
 
 `-malloc_limit_mb=64` fails the run on any single allocation over 64 MB,
 which is how allocation-amplification bugs show up. Don't cap total RSS
 tightly: AddressSanitizer's quarantine and shadow memory grow over a long
 run regardless of what exifkit allocates. When a run
 finds a crash, minimize it (`cargo fuzz tmin`) and commit the input as a
-regression test: every bug fix adds a fixture or a corpus entry. Seed `read_any` and `write` with whole sample files, and `tiff_parse`
+regression test: every bug fix adds a fixture or a corpus entry. Seed `read-any` and `write` with whole sample files, and `tiff-parse`
 and `roundtrip` with TIFF blocks extracted from them.

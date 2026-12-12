@@ -33,9 +33,9 @@ jobs:
         target:
           - write
           - roundtrip
-          - read_any
-          - tiff_parse
-          - tag_lookup
+          - read-any
+          - tiff-parse
+          - tag-lookup
 
     steps:
       - name: Checkout
