@@ -1,9 +1,11 @@
 mod blocks {
     use alloc::vec::Vec;
 
+    use crate::ExifReader;
     use crate::container::blocks::tests::*;
     use crate::container::{Block, BlockKind, blocks, retain_blocks};
     use crate::error::Error;
+    use crate::ifd::{IfdKind, Owner};
     use crate::tag::Tag;
     use crate::test_util::files::contains;
 
@@ -646,9 +648,10 @@ mod blocks {
     }
 
     #[test]
-    fn exif_on_a_later_page_refuses_the_strip() {
-        // Page 1 with XMP, page 2 pointing at an Exif IFD: the rewrite would
-        // move that Exif under page 1, so stripping the XMP is refused.
+    fn exif_on_a_later_page_is_kept() {
+        // IFD0 with XMP, IFD1 pointing at its own Exif IFD: the rewrite
+        // keeps that Exif under IFD1, so stripping the XMP holds. It used
+        // to be refused, as the model moved every Exif IFD under IFD0.
         let data = chain(&[
             &[(0x02BC, 1, b"<x:x/>")],
             &[(0x8769, 4, b"")],
@@ -658,11 +661,15 @@ mod blocks {
             kinds(&blocks(&data).unwrap()),
             [BlockKind::Xmp, BlockKind::Exif]
         );
-        assert!(matches!(
-            retain_blocks(&data, with_exif_but_not_xmp),
-            Err(Error::Unsupported { .. })
-        ));
-        // On page 1, it is kept where it is.
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Exif]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        assert!(exif.ifd(IfdKind::EXIF).is_none());
+        let page = exif.ifd(IfdKind::Exif(Owner::Thumbnail)).unwrap();
+        assert_eq!(page.parent(), Some(IfdKind::Thumbnail));
+        assert!(page.entry(Tag::EXIF_VERSION).is_some());
+        // On IFD0, it is kept where it is.
         let data = chain(&[
             &[(0x02BC, 1, b"<x:x/>"), (0x8769, 4, b"")],
             &[(0x9000, 7, b"0232")],
@@ -674,6 +681,219 @@ mod blocks {
 
     fn with_exif_but_not_xmp(block: &crate::container::Block) -> bool {
         block.kind != BlockKind::Xmp
+    }
+
+    /// An entry: `(tag, type, count, field)`.
+    type Field = (u16, u16, u32, u32);
+
+    /// A little-endian TIFF of `ifds` laid out from offset 8, each a list
+    /// of `(tag, type, count, field)` entries and a next-IFD offset, with
+    /// `tail` after them. Offsets are given by the caller.
+    fn laid_out(ifds: &[(&[Field], u32)], tail: &[u8]) -> Vec<u8> {
+        let mut out = b"II*\0\x08\0\0\0".to_vec();
+        for (entries, next) in ifds {
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, field) in entries.iter() {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&field.to_le_bytes());
+            }
+            out.extend_from_slice(&next.to_le_bytes());
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    #[test]
+    fn an_exif_gps_or_interop_pointer_the_rewrite_would_drop_or_move_refuses_the_strip() {
+        let version = u32::from_le_bytes(*b"0232");
+        // IFD0 (XMP, Exif) at 8, IFD1 at 38 pointing at the same Exif IFD
+        // at 56, the XMP at 74: the model holds that Exif IFD once, in
+        // IFD0's set, so the rewrite would drop IFD1's pointer.
+        let shared = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 74), (0x8769, 4, 1, 56)], 38),
+                (&[(0x8769, 4, 1, 56)], 0),
+                (&[(0x9000, 7, 4, version)], 0),
+            ],
+            b"<x:x/>",
+        );
+        // IFD0 (XMP, Exif) at 8, its Exif IFD at 38 holding the GPS pointer
+        // to the GPS IFD at 56: the rewrite would move it under IFD0.
+        let misplaced = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 74), (0x8769, 4, 1, 38)], 0),
+                (&[(0x8825, 4, 1, 56)], 0),
+                (&[(0x0001, 2, 2, u32::from_le_bytes(*b"N\0\0\0"))], 0),
+            ],
+            b"<x:x/>",
+        );
+        let r98 = u32::from_le_bytes(*b"R98\0");
+        // IFD0 (XMP, Exif) at 8 and IFD1 (Exif) at 38, whose Exif IFDs at 56
+        // and 74 both point at the Interop IFD at 92, the XMP at 110: the
+        // model holds it once, in IFD0's set, so IFD1's link would go.
+        let shared_interop = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 110), (0x8769, 4, 1, 56)], 38),
+                (&[(0x8769, 4, 1, 74)], 0),
+                (&[(0xA005, 4, 1, 92)], 0),
+                (&[(0xA005, 4, 1, 92)], 0),
+                (&[(0x0001, 2, 4, r98)], 0),
+            ],
+            b"<x:x/>",
+        );
+        // IFD0 (XMP, an Interop pointer) at 8, the Interop IFD at 38: the
+        // rewrite would move it under an Exif IFD.
+        let misplaced_interop = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 56), (0xA005, 4, 1, 38)], 0),
+                (&[(0x0001, 2, 4, r98)], 0),
+            ],
+            b"<x:x/>",
+        );
+        for data in [shared, misplaced, shared_interop, misplaced_interop] {
+            assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
+            assert!(matches!(
+                retain_blocks(&data, with_exif_but_not_xmp),
+                Err(Error::Unsupported { what }) if what.contains("pointer")
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tiff_read_cut_short_by_a_limit_is_not_rewritten() {
+        // IFD0 at 8, IFD1 at 26: with one IFD allowed, the read stops
+        // before the second page, which a rewrite would lose.
+        let data = laid_out(
+            &[(&[(0x0100, 3, 1, 8)], 26), (&[(0x0100, 3, 1, 4)], 0)],
+            b"",
+        );
+        let limits = crate::Limits::DEFAULT.max_ifds(1);
+        let (exif, _) = ExifReader::new().limits(limits).read(&data).unwrap();
+        assert!(exif.ifd(IfdKind::Thumbnail).is_none());
+        assert!(matches!(
+            crate::ExifWriter::new().write(&exif, &data),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Ifds))
+        ));
+        // Read whole, it is rewritten.
+        let (exif, _) = ExifReader::new().read(&data).unwrap();
+        let out = crate::ExifWriter::new().write(&exif, &data).unwrap();
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert!(back.ifd(IfdKind::Thumbnail).is_some());
+    }
+
+    #[test]
+    fn a_pointer_tag_is_read_in_its_ifds_namespace() {
+        // IFD0 (XMP, GPS) at 8, its GPS IFD at 38 holding private tag 0xA005
+        // as LONG 8, the XMP at 56. In a GPS IFD that is GPS data, not an
+        // Interop pointer to IFD0: the strip holds.
+        let data = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 56), (0x8825, 4, 1, 38)], 0),
+                (&[(0xA005, 4, 1, 8)], 0),
+            ],
+            b"<x:x/>",
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let gps = exif.ifd(IfdKind::GPS).unwrap();
+        assert!(gps.entries().iter().any(|e| e.tag().id() == 0xA005));
+    }
+
+    #[test]
+    fn a_pointer_whose_further_offset_reaches_an_ifd_refuses_the_strip() {
+        // IFD0 (XMP at 82, an Exif pointer of two offsets at 74) at 8, then
+        // IFDs at 38 and 56. Only the first is read and written back.
+        let version = u32::from_le_bytes(*b"0232");
+        let with = |second: u32| {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&38u32.to_le_bytes());
+            tail.extend_from_slice(&second.to_le_bytes());
+            tail.extend_from_slice(b"<x:x/>");
+            laid_out(
+                &[
+                    (&[(0x02BC, 1, 6, 82), (0x8769, 4, 2, 74)], 0),
+                    (&[(0x9000, 7, 4, version)], 0),
+                    (&[(0x9000, 7, 4, version)], 0),
+                ],
+                &tail,
+            )
+        };
+        assert!(matches!(
+            retain_blocks(&with(56), with_exif_but_not_xmp),
+            Err(Error::Unsupported { what }) if what.contains("pointer")
+        ));
+        // The same IFD twice, an offset into the header (0, as padding) or
+        // one past the file loses nothing.
+        for second in [38, 0, 4, 0xFFFF0] {
+            let (_, removed) = retain_blocks(&with(second), with_exif_but_not_xmp).unwrap();
+            assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        }
+    }
+
+    #[test]
+    fn a_read_cut_short_is_refused_before_its_pointers_are_scanned() {
+        // IFD0 (65 SubIFDs, one past the limit; XMP; an Exif pointer of
+        // two offsets, to the IFDs at 50 and 68) at 8. The read stopped at
+        // the limit, which is what is reported: the pointers are not read
+        // again past what the read did.
+        let version = u32::from_le_bytes(*b"0232");
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&50u32.to_le_bytes());
+        tail.extend_from_slice(&68u32.to_le_bytes());
+        tail.extend_from_slice(&[0; 65 * 4]);
+        tail.extend_from_slice(b"<x:x/>");
+        let data = laid_out(
+            &[
+                (
+                    &[(0x014A, 4, 65, 94), (0x02BC, 1, 6, 354), (0x8769, 4, 2, 86)],
+                    0,
+                ),
+                (&[(0x9000, 7, 4, version)], 0),
+                (&[(0x9000, 7, 4, version)], 0),
+            ],
+            &tail,
+        );
+        assert!(kinds(&blocks(&data).unwrap()).contains(&BlockKind::Xmp));
+        assert!(matches!(
+            retain_blocks(&data, with_exif_but_not_xmp),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::SubIfds))
+        ));
+    }
+
+    #[test]
+    fn a_pages_own_interop_ifd_is_kept() {
+        // IFD0 (XMP) at 8, IFD1 at 26 → its Exif IFD at 44 → its Interop
+        // IFD at 62, the XMP at 80: each link is where the rewrite puts it.
+        let data = laid_out(
+            &[
+                (&[(0x02BC, 1, 6, 80)], 26),
+                (&[(0x8769, 4, 1, 44)], 0),
+                (&[(0xA005, 4, 1, 62)], 0),
+                (&[(0x0001, 2, 4, u32::from_le_bytes(*b"R98\0"))], 0),
+            ],
+            b"<x:x/>",
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let interop = exif.ifd(IfdKind::Interop(Owner::Thumbnail)).unwrap();
+        assert!(interop.entry(Tag::INTEROPERABILITY_INDEX).is_some());
+    }
+
+    #[test]
+    fn an_exif_pointer_out_of_bounds_does_not_refuse_the_strip() {
+        // IFD0 (XMP at 38, an Exif pointer past the end): the pointer leads
+        // nowhere, so the rewrite drops nothing with it.
+        let data = laid_out(
+            &[(&[(0x02BC, 1, 6, 38), (0x8769, 4, 1, 0xFFFF0)], 0)],
+            b"<x:x/>",
+        );
+        let (out, removed) = retain_blocks(&data, with_exif_but_not_xmp).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Xmp]);
+        assert!(blocks(&out).unwrap().is_empty());
     }
 
     #[test]
@@ -1238,7 +1458,7 @@ mod own_file {
         );
         assert_eq!(back.get_tag::<u16>(Tag::ORIENTATION).unwrap(), Some(6));
         assert!(back.entry(Tag::DATE_TIME_ORIGINAL).is_some());
-        assert!(back.ifd(IfdKind::Gps).is_some());
+        assert!(back.ifd(IfdKind::GPS).is_some());
         assert!(back.entry(Tag::MAKER_NOTE).is_none());
         assert_eq!(back.get_tag::<u32>(Tag::IMAGE_WIDTH).unwrap(), Some(3));
         assert_eq!(strip_of(&out), [7, 8, 9]);

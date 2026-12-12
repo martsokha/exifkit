@@ -99,3 +99,33 @@ fn offsets_and_subsec() {
     assert_eq!(padded.nanos(), 50_000_000);
     assert_eq!(padded.to_string(), "05");
 }
+
+#[test]
+fn a_date_time_is_built_in_two_checked_steps() {
+    let date = DateTime::date(2026, 12, 12).unwrap();
+    assert_eq!(date.to_string(), "2026-12-12 00:00:00");
+    let at = date.at(23, 59, 60).unwrap();
+    assert_eq!(at.to_string(), "2026-12-12 23:59:60");
+    // Out of range, at each edge.
+    for (y, m, d) in [
+        (10_000, 1, 1),
+        (2026, 0, 1),
+        (2026, 13, 1),
+        (2026, 1, 0),
+        (2026, 1, 32),
+    ] {
+        assert_eq!(DateTime::date(y, m, d), None, "{y}-{m}-{d}");
+    }
+    for (h, m, s) in [(24, 0, 0), (0, 60, 0), (0, 0, 61)] {
+        assert_eq!(date.at(h, m, s), None, "{h}:{m}:{s}");
+    }
+    // The optional parts.
+    let full = at
+        .with_subsec(SubSec::from_nanos(120_000_000).unwrap())
+        .with_offset(Offset::from_minutes(-90).unwrap());
+    assert_eq!(full.to_string(), "2026-12-12 23:59:60.12-01:30");
+    // And it is what a setter writes and a getter reads back.
+    let mut exif = crate::Exif::new();
+    exif.set_date_time_original(full).unwrap();
+    assert_eq!(exif.date_time_original(), Ok(Some(full)));
+}

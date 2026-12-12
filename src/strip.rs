@@ -97,7 +97,8 @@ impl Strip {
         (Self::THUMBNAIL, "THUMBNAIL"),
         (Self::UNKNOWN, "UNKNOWN"),
     ];
-    /// Where: the GPS IFD, every tag in it (known or not) included.
+    /// Where: every GPS IFD (IFD0's, and a page's or SubIFD's own), every
+    /// tag in it (known or not) included.
     pub const LOCATION: Self = Self(1 << 0);
     /// The vendor MakerNote: [`Category::Vendor`].
     pub const MAKER_NOTE: Self = Self(1 << 8);
@@ -253,11 +254,16 @@ impl Exif {
         if what.contains(Strip::THUMBNAIL) && self.remove_thumbnail() {
             removed += 1;
         }
-        // The whole GPS IFD: every tag in it is a location, known or not.
-        if what.contains(Strip::LOCATION)
-            && let Some(gps) = self.remove_ifd(IfdKind::Gps)
-        {
-            removed += gps.entries.len() + gps.duplicates.len();
+        // Every GPS IFD, whole: every tag in one is a location, known or
+        // not, and each page or SubIFD can have its own.
+        if what.contains(Strip::LOCATION) {
+            self.ifds.retain(|ifd| {
+                let gps = matches!(ifd.kind, IfdKind::Gps(_));
+                if gps {
+                    removed += ifd.entries.len() + ifd.duplicates.len();
+                }
+                !gps
+            });
         }
         removed + self.retain(|_, entry| !what.removes(entry.tag))
     }

@@ -15,6 +15,11 @@ use crate::tag::{Namespace, Role, Tag};
 use crate::value::{Flash, FromValue, RawCopyright, Strings, Value, write_text};
 
 /// Which IFD in the Exif graph an entry lives in: IFD0, Exif, GPS and so on.
+///
+/// The Exif, GPS and Interoperability IFDs name the IFD whose set they
+/// belong to: IFD0's are [`IfdKind::EXIF`], [`IfdKind::GPS`] and
+/// [`IfdKind::INTEROP`], and a later page or a SubIFD can have its own, as
+/// in a multi-page TIFF or a DNG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -25,30 +30,66 @@ pub enum IfdKind {
     Thumbnail,
     /// IFD2 and later in the IFD0 chain (multi-page TIFF). Holds the chain index.
     Chain(u16),
-    /// The Exif IFD, pointed to by `ExifIFDPointer` (0x8769).
-    Exif,
-    /// The GPS IFD, pointed to by `GPSInfoIFDPointer` (0x8825).
-    Gps,
-    /// The Interoperability IFD, pointed to by tag 0xA005.
+    /// The Exif IFD of an `Owner`, pointed to by `ExifIFDPointer` (0x8769).
+    Exif(Owner),
+    /// The GPS IFD of an `Owner`, pointed to by `GPSInfoIFDPointer` (0x8825).
+    Gps(Owner),
+    /// The Interoperability IFD of an `Owner`, pointed to by tag 0xA005.
     ///
-    /// The tag is `InteroperabilityIFDPointer`.
-    Interop,
+    /// The tag is `InteroperabilityIFDPointer`, in the `Owner`'s Exif IFD.
+    Interop(Owner),
     /// A SubIFD, pointed to by `SubIFDs` (0x014A). Holds its index.
     SubIfd(u16),
 }
 
+/// The IFD an Exif, GPS or Interoperability IFD belongs to: the image
+/// whose metadata it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Owner {
+    /// IFD0, the main image.
+    Primary,
+    /// IFD1.
+    Thumbnail,
+    /// IFD2 and later in the IFD0 chain.
+    Chain(u16),
+    /// A SubIFD.
+    SubIfd(u16),
+}
+
+impl Owner {
+    /// The kind of the owning IFD.
+    #[must_use]
+    pub const fn kind(self) -> IfdKind {
+        match self {
+            Self::Primary => IfdKind::Primary,
+            Self::Thumbnail => IfdKind::Thumbnail,
+            Self::Chain(n) => IfdKind::Chain(n),
+            Self::SubIfd(n) => IfdKind::SubIfd(n),
+        }
+    }
+}
+
 /// The IFD's name: `IFD0`, `IFD1`, `IFD2` and on for the chain, `Exif IFD`,
-/// `GPS IFD`, `Interoperability IFD`, and `SubIFD 0` and on.
+/// `GPS IFD`, `Interoperability IFD`, and `SubIFD 0` and on. The Exif, GPS
+/// and Interoperability IFDs of another image than IFD0's name it:
+/// `Exif IFD of IFD2`.
 impl fmt::Display for IfdKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Primary => f.write_str("IFD0"),
-            Self::Thumbnail => f.write_str("IFD1"),
-            Self::Chain(n) => write!(f, "IFD{n}"),
-            Self::Exif => f.write_str("Exif IFD"),
-            Self::Gps => f.write_str("GPS IFD"),
-            Self::Interop => f.write_str("Interoperability IFD"),
-            Self::SubIfd(n) => write!(f, "SubIFD {n}"),
+        let (name, owner) = match *self {
+            Self::Primary => return f.write_str("IFD0"),
+            Self::Thumbnail => return f.write_str("IFD1"),
+            Self::Chain(n) => return write!(f, "IFD{n}"),
+            Self::SubIfd(n) => return write!(f, "SubIFD {n}"),
+            Self::Exif(owner) => ("Exif IFD", owner),
+            Self::Gps(owner) => ("GPS IFD", owner),
+            Self::Interop(owner) => ("Interoperability IFD", owner),
+        };
+        f.write_str(name)?;
+        match owner {
+            Owner::Primary => Ok(()),
+            owner => write!(f, " of {}", owner.kind()),
         }
     }
 }
@@ -253,20 +294,21 @@ impl TryFrom<IfdRepr> for Ifd {
 
     /// Refuses what a read never gives and the writer cannot place: an
     /// entry of another namespace (a GPS tag in IFD0, say), an IFD pointer,
-    /// an unknown value of a type a read decodes, a chain IFD
-    /// numbered below 2 (IFD0 and IFD1 have kinds of their own), a parent
-    /// other than the kind's own, or a SubIFD hanging off itself or an IFD
+    /// an unknown value of a type a read decodes, a chain IFD (or the
+    /// owner of an Exif, GPS or Interoperability IFD) numbered below 2
+    /// (IFD0 and IFD1 have kinds of their own), a parent other than the
+    /// kind's own, or a SubIFD hanging off itself or an IFD
     /// outside the main namespace. Sorts the entries, moving repeated tags
     /// to the duplicates, as a read leaves them. Whether a SubIFD's parent
     /// exists is checked with the whole model.
     fn try_from(repr: IfdRepr) -> core::result::Result<Self, Self::Error> {
-        if matches!(repr.kind, IfdKind::Chain(n) if n < 2) {
+        if matches!(repr.kind.owner(), Owner::Chain(n) if n < 2) {
             return Err("a chain IFD is numbered from 2");
         }
         let parent_ok = match repr.kind {
-            IfdKind::SubIfd(_) => repr
+            IfdKind::SubIfd(n) => repr
                 .parent
-                .is_some_and(|parent| parent != repr.kind && parent.namespace() == Namespace::Main),
+                .is_some_and(|parent| Ifd::sub_ifd(n, parent).is_some()),
             kind => repr.parent == kind.default_parent(),
         };
         if !parent_ok {
@@ -318,6 +360,8 @@ impl Eq for Ifd {}
 
 impl Ifd {
     /// Creates an empty IFD of `kind`, under the parent that kind usually has.
+    ///
+    /// A SubIFD made so hangs off IFD0; [`Ifd::sub_ifd`] hangs one elsewhere.
     #[must_use]
     pub const fn new(kind: IfdKind) -> Self {
         Self {
@@ -327,6 +371,33 @@ impl Ifd {
             entries: Vec::new(),
             duplicates: Vec::new(),
         }
+    }
+
+    /// Creates an empty SubIFD `number` under `parent`, which lists it in its
+    /// `SubIFDs` tag: IFD0, IFD1, a page, another SubIFD or an Exif IFD, as a
+    /// DNG nests them.
+    ///
+    /// `None` for a parent that cannot hold SubIFDs (a GPS or
+    /// Interoperability IFD), or the SubIFD itself.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::{Ifd, IfdKind};
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.ifd_mut(IfdKind::SubIfd(0));
+    /// let nested = Ifd::sub_ifd(1, IfdKind::SubIfd(0)).expect("a SubIFD can hold one");
+    /// exif.insert_ifd(nested);
+    /// let parent = exif.ifd(IfdKind::SubIfd(1)).and_then(Ifd::parent);
+    /// assert_eq!(parent, Some(IfdKind::SubIfd(0)));
+    /// ```
+    #[must_use]
+    pub fn sub_ifd(number: u16, parent: IfdKind) -> Option<Self> {
+        let kind = IfdKind::SubIfd(number);
+        (parent != kind && parent.namespace() == Namespace::Main).then(|| Self {
+            parent: Some(parent),
+            ..Self::new(kind)
+        })
     }
 
     /// Returns which IFD this is: IFD0, the Exif IFD, a SubIFD and so on.
@@ -487,49 +558,123 @@ impl Ifd {
     }
 }
 
+/// Where an IFD sorts, compared field by field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank {
+    /// Its owner's place among the kinds of owner (IFD0, IFD1, the chain,
+    /// SubIFDs), as the order ranks them.
+    pub(crate) owner: u8,
+    /// The owner's number: a page's or a SubIFD's, else 0.
+    pub(crate) index: u16,
+    /// Its place in the owner's set: the owner itself (0), then its Exif
+    /// (1), Interoperability (2) and GPS (3) IFDs.
+    pub(crate) member: u8,
+}
+
 impl IfdKind {
-    /// A stable order for IFD kinds that are not SubIFDs.
-    pub(crate) const fn read_order(self) -> u8 {
+    /// IFD0's Exif IFD, the main image's.
+    pub const EXIF: Self = Self::Exif(Owner::Primary);
+    /// IFD0's GPS IFD, the main image's.
+    pub const GPS: Self = Self::Gps(Owner::Primary);
+    /// IFD0's Interoperability IFD, the main image's.
+    pub const INTEROP: Self = Self::Interop(Owner::Primary);
+
+    /// The image whose set this IFD is in: the owner of an Exif, GPS or
+    /// Interoperability IFD, else the IFD itself.
+    pub(crate) const fn owner(self) -> Owner {
         match self {
-            Self::Primary => 0,
-            Self::Exif => 1,
-            Self::Interop => 2,
-            Self::Gps => 3,
-            Self::Thumbnail => 4,
-            Self::Chain(_) => 5,
-            Self::SubIfd(_) => 6,
+            Self::Primary => Owner::Primary,
+            Self::Thumbnail => Owner::Thumbnail,
+            Self::Chain(n) => Owner::Chain(n),
+            Self::SubIfd(n) => Owner::SubIfd(n),
+            Self::Exif(owner) | Self::Gps(owner) | Self::Interop(owner) => owner,
         }
     }
 
-    /// Where the writer puts this IFD: IFD0's subtree first, the thumbnail
-    /// and chain last, so the thumbnail blob (written after all tables)
-    /// sits at the end.
-    pub(crate) const fn write_rank(self) -> (u8, u16) {
+    /// The same kind in `owner`'s set: an Exif, GPS or Interoperability IFD
+    /// moved to that set; any other kind unchanged.
+    pub(crate) const fn in_set_of(self, owner: Owner) -> Self {
         match self {
-            Self::Primary => (0, 0),
-            Self::Exif => (1, 0),
-            Self::Interop => (2, 0),
-            Self::Gps => (3, 0),
-            Self::SubIfd(n) => (4, n),
-            Self::Thumbnail => (5, 0),
-            Self::Chain(n) => (6, n),
+            Self::Exif(_) => Self::Exif(owner),
+            Self::Gps(_) => Self::Gps(owner),
+            Self::Interop(_) => Self::Interop(owner),
+            other => other,
         }
     }
 
-    /// The parent an IFD of this kind normally has.
+    /// This kind with its SubIFD number mapped by `f`: a SubIFD's own, or
+    /// that of the SubIFD whose set an Exif, GPS or Interoperability IFD is
+    /// in. Any other kind is unchanged.
+    pub(crate) fn map_sub_ifd(self, f: impl Fn(u16) -> u16) -> Self {
+        match self {
+            Self::SubIfd(n) => Self::SubIfd(f(n)),
+            other => match other.owner() {
+                Owner::SubIfd(n) => other.in_set_of(Owner::SubIfd(f(n))),
+                _ => other,
+            },
+        }
+    }
+
+    /// Where an IFD of this kind sorts: by its owner, placed as `owner`
+    /// ranks the four kinds of owner (IFD0, IFD1, the chain, SubIFDs), then
+    /// the owner itself before its Exif, Interoperability and GPS IFDs.
+    fn rank(self, owner: fn(Owner) -> u8) -> Rank {
+        let set = self.owner();
+        let index = match set {
+            Owner::Chain(n) | Owner::SubIfd(n) => n,
+            Owner::Primary | Owner::Thumbnail => 0,
+        };
+        let member = match self {
+            Self::Exif(_) => 1,
+            Self::Interop(_) => 2,
+            Self::Gps(_) => 3,
+            _ => 0,
+        };
+        Rank {
+            owner: owner(set),
+            index,
+            member,
+        }
+    }
+
+    /// A stable order: IFD0's set, IFD1's, the chain's, then SubIFDs'.
+    pub(crate) fn read_order(self) -> Rank {
+        self.rank(|owner| match owner {
+            Owner::Primary => 0,
+            Owner::Thumbnail => 1,
+            Owner::Chain(_) => 2,
+            Owner::SubIfd(_) => 3,
+        })
+    }
+
+    /// Where the writer puts this IFD: IFD0's set and SubIFDs' first, the
+    /// thumbnail's and the chain's last, so the thumbnail blob (written
+    /// after all tables) sits at the end.
+    pub(crate) fn write_rank(self) -> Rank {
+        self.rank(|owner| match owner {
+            Owner::Primary => 0,
+            Owner::SubIfd(_) => 1,
+            Owner::Thumbnail => 2,
+            Owner::Chain(_) => 3,
+        })
+    }
+
+    /// The parent an IFD of this kind normally has: its owner for an Exif
+    /// or GPS IFD, the owner's Exif IFD for an Interoperability IFD.
     pub(crate) const fn default_parent(self) -> Option<Self> {
         match self {
             Self::Primary | Self::Thumbnail | Self::Chain(_) => None,
-            Self::Exif | Self::Gps | Self::SubIfd(_) => Some(Self::Primary),
-            Self::Interop => Some(Self::Exif),
+            Self::SubIfd(_) => Some(Self::Primary),
+            Self::Exif(owner) | Self::Gps(owner) => Some(owner.kind()),
+            Self::Interop(owner) => Some(Self::Exif(owner)),
         }
     }
 
     /// The tag namespace of an IFD of this kind.
     pub(crate) const fn namespace(self) -> Namespace {
         match self {
-            Self::Gps => Namespace::Gps,
-            Self::Interop => Namespace::Interop,
+            Self::Gps(_) => Namespace::Gps,
+            Self::Interop(_) => Namespace::Interop,
             _ => Namespace::Main,
         }
     }

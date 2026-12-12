@@ -569,9 +569,9 @@ impl Ifd {
         match self {
             Self::Primary => "IfdKind::Primary",
             Self::Thumbnail => "IfdKind::Thumbnail",
-            Self::Exif => "IfdKind::Exif",
-            Self::Gps => "IfdKind::Gps",
-            Self::Interop => "IfdKind::Interop",
+            Self::Exif => "IfdKind::EXIF",
+            Self::Gps => "IfdKind::GPS",
+            Self::Interop => "IfdKind::INTEROP",
             Self::SubIfd => "IfdKind::SubIfd(0)",
         }
     }

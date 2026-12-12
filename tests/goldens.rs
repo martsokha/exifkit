@@ -57,17 +57,17 @@ fn ifds_for(exif: &Exif, group: &str) -> Option<Vec<IfdKind>> {
         "IFD0" => vec![IfdKind::Primary],
         "IFD1" => vec![IfdKind::Thumbnail],
         "IFD2" => vec![IfdKind::Chain(2)],
-        "ExifIFD" => vec![IfdKind::Exif],
-        "GPS" => vec![IfdKind::Gps],
-        "InteropIFD" => vec![IfdKind::Interop],
+        "ExifIFD" => vec![IfdKind::EXIF],
+        "GPS" => vec![IfdKind::GPS],
+        "InteropIFD" => vec![IfdKind::INTEROP],
         _ => return None,
     })
 }
 
 fn namespace(kind: IfdKind) -> Namespace {
     match kind {
-        IfdKind::Gps => Namespace::Gps,
-        IfdKind::Interop => Namespace::Interop,
+        IfdKind::GPS => Namespace::Gps,
+        IfdKind::INTEROP => Namespace::Interop,
         _ => Namespace::Main,
     }
 }
@@ -433,9 +433,9 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
             IfdKind::Primary => "IFD0",
             IfdKind::Thumbnail => "IFD1",
             IfdKind::Chain(2) => "IFD2",
-            IfdKind::Exif => "ExifIFD",
-            IfdKind::Gps => "GPS",
-            IfdKind::Interop => "InteropIFD",
+            IfdKind::EXIF => "ExifIFD",
+            IfdKind::GPS => "GPS",
+            IfdKind::INTEROP => "InteropIFD",
             IfdKind::SubIfd(_) => "SubIFD",
             _ => continue,
         };

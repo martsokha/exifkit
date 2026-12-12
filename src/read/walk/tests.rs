@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use super::{MAX_BAD_ENTRIES, *};
 use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
+use crate::ifd::Owner;
 use crate::tag::Orientation;
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
@@ -105,7 +106,7 @@ fn reads_a_well_formed_block() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
     let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
-    assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Gps]);
+    assert_eq!(kinds, [IfdKind::Primary, IfdKind::EXIF, IfdKind::GPS]);
 
     assert_eq!(exif.get_tag::<String>(Tag::MAKE), Ok(Some("Canon".into())));
     assert_eq!(
@@ -162,8 +163,220 @@ fn pointer_cycle_terminates() {
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_at)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::Cycle]);
-    assert!(exif.ifd(IfdKind::Exif).is_some());
-    assert!(exif.ifd(IfdKind::Interop).is_none());
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::INTEROP).is_none());
+}
+
+/// IFD0 → Exif IFD (version 0300), IFD1, and IFD2 (a page) → its own Exif
+/// IFD (version 0231) and GPS IFD.
+fn pages_with_their_own_exif() -> Vec<u8> {
+    let mut t = Tiff::new();
+    let exif0 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0300"))], 0);
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
+    let gps2 = t.ifd(&[(0x0001, ASCII, 2, inline(*b"S\0\0\0"))], 0);
+    let ifd2 = t.ifd(
+        &[
+            (0x0100, SHORT, 1, 8),
+            (0x8769, LONG, 1, exif2),
+            (0x8825, LONG, 1, gps2),
+        ],
+        0,
+    );
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    t.root(ifd0)
+}
+
+/// `tag`'s value in IFD `kind`, as text.
+fn text_in(exif: &Exif, kind: IfdKind, tag: Tag) -> Option<String> {
+    Some(exif.ifd(kind)?.entry(tag)?.value().to_string())
+}
+
+#[test]
+fn each_page_reads_its_own_exif_and_gps() {
+    // A second Exif IFD used to be a `DuplicateIfd`, dropped with its tags.
+    let (exif, diagnostics) = read(&pages_with_their_own_exif());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let page = Owner::Chain(2);
+    let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            IfdKind::Primary,
+            IfdKind::Thumbnail,
+            IfdKind::Chain(2),
+            IfdKind::EXIF,
+            IfdKind::Exif(page),
+            IfdKind::Gps(page),
+        ]
+    );
+    let version = |kind| text_in(&exif, kind, Tag::EXIF_VERSION);
+    assert_eq!(version(IfdKind::EXIF).as_deref(), Some("0300"));
+    assert_eq!(version(IfdKind::Exif(page)).as_deref(), Some("0231"));
+    let parent = |kind| exif.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::Exif(page)), Some(IfdKind::Chain(2)));
+    assert_eq!(parent(IfdKind::Gps(page)), Some(IfdKind::Chain(2)));
+
+    // Written back, each page points at its own.
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert!(back.1.is_empty(), "{:?}", back.1);
+    assert_eq!(back.0, exif);
+}
+
+#[test]
+fn a_page_exif_alone_is_not_the_main_one() {
+    // Only IFD2 has an Exif IFD: it used to be read as IFD0's, and written
+    // back under IFD0.
+    let mut t = Tiff::new();
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
+    let ifd2 = t.ifd(&[(0x8769, LONG, 1, exif2)], 0);
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(exif.ifd(IfdKind::EXIF).is_none());
+    assert!(exif.ifd(IfdKind::Exif(Owner::Chain(2))).is_some());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap()).0;
+    assert_eq!(back, exif);
+}
+
+#[test]
+fn a_sub_ifd_has_its_own_exif_and_sub_ifds_under_it() {
+    // IFD0 → SubIFD → its Exif IFD → a SubIFD of that Exif IFD, as a DNG
+    // may nest them. The first SubIFDs pointer is invalid, so numbering
+    // has to be redone and must follow the set's owner too.
+    let mut t = Tiff::new();
+    let inner = t.ifd(&[(0x0100, SHORT, 1, 4)], 0);
+    let exif_sub = t.ifd(
+        &[
+            (0x014A, LONG, 1, inner),
+            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+        ],
+        0,
+    );
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_sub)], 0);
+    let mut offsets = vec![0xFFu8, 0xFF, 0, 0];
+    offsets.extend_from_slice(&sub.to_le_bytes());
+    let list = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
+    let (exif, _) = read(&t.root(ifd0));
+    let set = IfdKind::Exif(Owner::SubIfd(0));
+    let parent = |kind| exif.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::SubIfd(0)), Some(IfdKind::Primary));
+    assert_eq!(parent(set), Some(IfdKind::SubIfd(0)));
+    assert_eq!(parent(IfdKind::SubIfd(1)), Some(set));
+    assert!(exif.ifd(IfdKind::EXIF).is_none());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert!(back.1.is_empty(), "{:?}", back.1);
+    assert_eq!(back.0, exif);
+}
+
+#[test]
+fn diagnostics_name_sub_ifds_as_renumbered() {
+    // The first SubIFDs pointer is invalid, so the SubIFD read as SubIFD 1
+    // is SubIFD 0 once renumbered, and so is its Exif IFD. A tag misplaced
+    // there is reported in the IFDs the model holds.
+    let mut t = Tiff::new();
+    let exif_sub = t.ifd(
+        &[
+            (0x0112, SHORT, 1, 6),
+            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+        ],
+        0,
+    );
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_sub)], 0);
+    let mut offsets = vec![0xFFu8, 0xFF, 0, 0];
+    offsets.extend_from_slice(&sub.to_le_bytes());
+    let list = t.blob(&offsets);
+    let ifd0 = t.ifd(&[(0x014A, LONG, 2, list)], 0);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    let set = IfdKind::Exif(Owner::SubIfd(0));
+    assert!(exif.ifd(set).is_some());
+    let misplaced: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::MisplacedTag { .. }))
+        .map(|d| (d.ifd, d.kind))
+        .collect();
+    assert_eq!(
+        misplaced,
+        [(
+            Some(set),
+            DiagnosticKind::MisplacedTag {
+                expected: IfdKind::SubIfd(0)
+            }
+        )]
+    );
+}
+
+#[test]
+fn an_ifds_own_exif_ifd_is_its_own_whatever_its_entry_order() {
+    // IFD0 stores its Exif pointer before its SubIFDs (unsorted), and its
+    // SubIFD points at the same Exif IFD. That Exif IFD is IFD0's.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd), (0x014A, LONG, 1, sub)], 0);
+    let (exif, _) = read(&t.root(ifd0));
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::Exif(Owner::SubIfd(0))).is_none());
+    // Read where the spec places it, as `get` reads it.
+    let declared = exif.get(tag::EXIF_VERSION).unwrap();
+    assert_eq!(
+        declared.as_ref().map(<[u8; 4]>::as_slice),
+        Some(&b"0232"[..])
+    );
+}
+
+#[test]
+fn an_exif_ifd_two_sets_share_is_read_once() {
+    // IFD1 points at IFD0's Exif IFD: a shared link, not a cycle.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(exif.ifd(IfdKind::EXIF).is_some());
+    assert!(exif.ifd(IfdKind::Exif(Owner::Thumbnail)).is_none());
+    // A GPS pointer to that IFD is still a cycle.
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let ifd1 = t.ifd(&[(0x8825, LONG, 1, exif_ifd)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
+    let (_, diagnostics) = read(&t.root(ifd0));
+    assert_eq!(kinds(&diagnostics), [DiagnosticKind::Cycle]);
+}
+
+#[test]
+fn a_page_misplaced_tag_belongs_in_its_own_set() {
+    // An Exif tag in IFD2 belongs in IFD2's Exif IFD, and an IFD0 tag in
+    // IFD2's Exif IFD belongs in IFD2.
+    let mut t = Tiff::new();
+    let exposure = t.blob(&[1, 0, 0, 0, 60, 0, 0, 0]);
+    let exif2 = t.ifd(&[(0x0112, SHORT, 1, 1)], 0);
+    let ifd2 = t.ifd(
+        &[(0x829A, RATIONAL, 1, exposure), (0x8769, LONG, 1, exif2)],
+        0,
+    );
+    let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
+    let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
+    let (_, diagnostics) = read(&t.root(ifd0));
+    let mut expected: Vec<_> = diagnostics.iter().map(|d| (d.ifd, d.kind)).collect();
+    expected.sort_by_key(|&(ifd, _)| ifd);
+    let misplaced = |expected| DiagnosticKind::MisplacedTag { expected };
+    assert_eq!(
+        expected,
+        [
+            (
+                Some(IfdKind::Chain(2)),
+                misplaced(IfdKind::Exif(Owner::Chain(2)))
+            ),
+            (
+                Some(IfdKind::Exif(Owner::Chain(2))),
+                misplaced(IfdKind::Chain(2))
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -249,7 +462,7 @@ fn invalid_first_entry_means_a_corrupt_ifd() {
     let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1), (0x8825, LONG, 1, gps)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::CorruptIfd]);
-    assert!(exif.ifd(IfdKind::Gps).is_none());
+    assert!(exif.ifd(IfdKind::GPS).is_none());
     assert_eq!(exif.get_tag::<u16>(Tag::ORIENTATION), Ok(Some(1)));
 }
 
@@ -422,7 +635,7 @@ fn misplaced_tag_is_kept_where_it_was_found() {
     assert_eq!(
         kinds(&diagnostics),
         [DiagnosticKind::MisplacedTag {
-            expected: IfdKind::Exif
+            expected: IfdKind::EXIF
         }]
     );
     // Not where the spec places it, so not read as if it were: it is read
@@ -669,6 +882,188 @@ fn tracked_maker_note_follows_sub_ifd_renumbering() {
 }
 
 #[test]
+fn each_set_keeps_its_own_offset_schema() {
+    // IFD0's Exif IFD has the MakerNote and its schema; the page's Exif
+    // IFD, read after it, has a schema of its own, which must not take the
+    // place of IFD0's.
+    const SLONG: u16 = 9;
+    let mut t = Tiff::new();
+    let note = t.blob(&[7; 9]);
+    let exif0 = t.ifd(&[(0x927C, UNDEFINED, 9, note), (0xEA1D, SLONG, 1, 100)], 0);
+    let exif1 = t.ifd(&[(0xEA1D, SLONG, 1, 200)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    let (exif, diagnostics) = read(&t.root(ifd0));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(exif.offset_schema(), Some(100));
+}
+
+/// IFD0 → its Exif IFD, and IFD1 → its own Exif IFD, each with a MakerNote
+/// and an `OffsetSchema` (100 and 200). With `shared`, both MakerNotes
+/// point at the same bytes.
+fn two_maker_notes(shared: bool) -> Vec<u8> {
+    const SLONG: u16 = 9;
+    let mut t = Tiff::new();
+    let note0 = t.blob(&[7; 9]);
+    let note1 = if shared { note0 } else { t.blob(&[8; 9]) };
+    let exif0 = t.ifd(&[(0x927C, UNDEFINED, 9, note0), (0xEA1D, SLONG, 1, 100)], 0);
+    let exif1 = t.ifd(&[(0x927C, UNDEFINED, 9, note1), (0xEA1D, SLONG, 1, 200)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
+    t.root(ifd0)
+}
+
+/// Each tracked MakerNote's IFD, source offset and `OffsetSchema`, by set.
+fn tracked(exif: &Exif) -> Vec<(Owner, IfdKind, u32, Option<i32>)> {
+    exif.maker_notes
+        .iter()
+        .map(|(&owner, o)| (owner, o.ifd, o.range.start, o.offset_schema))
+        .collect()
+}
+
+/// The `OffsetSchema` written in IFD `kind` of `data`, as `back` (read from
+/// it) places that IFD, from the bytes: the reader keeps it out of the model.
+fn written_schema(data: &[u8], back: &Exif, kind: IfdKind) -> Option<i32> {
+    let view = crate::tiff::View::new(data, ByteOrder::LittleEndian);
+    let raw = crate::tiff::RawIfd::parse(view, back.ifd(kind)?.offset()?)?;
+    let entry = raw.entries().find(|e| e.tag == 0xEA1D)?;
+    let at = usize::try_from(entry.offset()).ok()? + 8;
+    Some(i32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+#[test]
+fn each_set_tracks_its_own_maker_note() {
+    let (exif, diagnostics) = read(&two_maker_notes(false));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let [(o0, k0, _, s0), (o1, k1, _, s1)] = tracked(&exif)[..] else {
+        panic!("{:?}", tracked(&exif));
+    };
+    assert_eq!((o0, k0, s0), (Owner::Primary, IfdKind::EXIF, Some(100)));
+    assert_eq!(
+        (o1, k1, s1),
+        (Owner::Thumbnail, IfdKind::Exif(Owner::Thumbnail), Some(200))
+    );
+}
+
+#[test]
+fn an_edit_in_place_keeps_every_maker_note_and_schema() {
+    let data = two_maker_notes(false);
+    let (mut exif, _) = read(&data);
+    exif.set(tag::ARTIST, "exifkit").unwrap();
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    assert_eq!(tracked(&back), tracked(&exif));
+    // Each set's schema is written in its own Exif IFD.
+    let page = IfdKind::Exif(Owner::Thumbnail);
+    assert_eq!(written_schema(&out, &back, IfdKind::EXIF), Some(100));
+    assert_eq!(written_schema(&out, &back, page), Some(200));
+}
+
+#[test]
+fn moved_maker_notes_each_record_their_own_move() {
+    let (exif, _) = read(&two_maker_notes(false));
+    let options = ExifWriter::new().maker_note(crate::MakerNotePolicy::Move);
+    let once = options.encode(&exif).unwrap();
+    let (back, diagnostics) = read(&once);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let before = tracked(&exif);
+    let after = tracked(&back);
+    assert_eq!(after.len(), 2);
+    for ((owner, kind, from, base), (owner2, kind2, to, schema)) in before.into_iter().zip(after) {
+        assert_eq!((owner, kind), (owner2, kind2));
+        let moved = i64::from(to) - i64::from(from);
+        assert_eq!(
+            schema.map(i64::from),
+            Some(i64::from(base.unwrap()) + moved),
+            "{owner:?}"
+        );
+    }
+    assert_eq!(options.encode(&back).unwrap(), once, "and is stable");
+}
+
+#[test]
+fn of_two_maker_notes_sharing_bytes_the_first_sets_keeps_its_place() {
+    let data = two_maker_notes(true);
+    let (exif, _) = read(&data);
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    let before = tracked(&exif);
+    let after = tracked(&back);
+    // IFD0's keeps its offset and schema; IFD1's moves, and says so.
+    assert_eq!(after[0], before[0]);
+    let (_, _, from, base) = before[1];
+    let (_, _, to, schema) = after[1];
+    assert_ne!(to, from);
+    let moved = i64::from(to) - i64::from(from);
+    assert_eq!(
+        schema.map(i64::from),
+        Some(i64::from(base.unwrap()) + moved)
+    );
+    // Required to keep its place, IFD1's cannot.
+    let strict = ExifWriter::new()
+        .source(&data)
+        .maker_note(crate::MakerNotePolicy::RequireAnchored);
+    assert!(matches!(
+        strict.encode(&exif),
+        Err(Error::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn a_maker_note_over_image_data_is_not_anchored_there() {
+    // The MakerNote's bytes are also IFD0's strip. Replaced, it cannot keep
+    // its place without writing over the pixels: it moves.
+    let mut t = Tiff::new();
+    let pixels = t.blob(&[7; 9]);
+    let exif_ifd = t.ifd(&[(0x927C, UNDEFINED, 9, pixels)], 0);
+    let ifd0 = t.ifd(
+        &[
+            (0x0111, LONG, 1, pixels),
+            (0x0117, LONG, 1, 9),
+            (0x8769, LONG, 1, exif_ifd),
+        ],
+        0,
+    );
+    let data = t.root(ifd0);
+    let (mut exif, _) = read(&data);
+    exif.ifd_mut(IfdKind::EXIF)
+        .insert(Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![9; 9])))
+        .unwrap();
+    let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
+    let (back, _) = read(&out);
+    let at = back
+        .ifd(IfdKind::Primary)
+        .and_then(|ifd| ifd.entry(Tag::STRIP_OFFSETS))
+        .and_then(|e| u32::from_value(e.value()).ok())
+        .unwrap();
+    let at = usize::try_from(at).unwrap();
+    assert_eq!(out[at..at + 9], [7; 9], "the pixels are as they were");
+    let note = back
+        .ifd(IfdKind::EXIF)
+        .and_then(|ifd| ifd.entry(Tag::MAKER_NOTE));
+    assert_eq!(note.map(Entry::value), Some(&Value::Undefined(vec![9; 9])));
+}
+
+#[test]
+fn a_pages_maker_note_has_its_schema_in_the_pages_exif_ifd() {
+    // The only MakerNote is the page's: moved, its schema goes in the
+    // page's Exif IFD, not in an IFD0 Exif IFD made up for it.
+    let mut t = Tiff::new();
+    let note = t.blob(&[7; 9]);
+    let exif1 = t.ifd(&[(0x927C, UNDEFINED, 9, note)], 0);
+    let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif1)], 0);
+    let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1)], ifd1);
+    let (exif, _) = read(&t.root(ifd0));
+    let options = ExifWriter::new().maker_note(crate::MakerNotePolicy::Move);
+    let once = options.encode(&exif).unwrap();
+    let (back, diagnostics) = read(&once);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(back.ifd(IfdKind::EXIF).is_none());
+    assert!(back.offset_schema().is_some(), "the move is recorded");
+    assert_eq!(options.encode(&back).unwrap(), once, "and is stable");
+}
+
+#[test]
 fn sub_ifd_limit_is_per_parent_across_duplicate_tags() {
     // Found by fuzzing: two SubIFDs tags each under the limit gave one IFD
     // more children than the limit; the writer merges them into one tag,
@@ -782,7 +1177,7 @@ fn malformed_offset_schema_is_dropped() {
         [(DiagnosticKind::CountMismatch { found: 2 }, None)]
     );
     assert_eq!(exif.offset_schema(), None);
-    assert!(exif.ifd(IfdKind::Exif).unwrap().is_empty());
+    assert!(exif.ifd(IfdKind::EXIF).unwrap().is_empty());
 }
 
 #[test]

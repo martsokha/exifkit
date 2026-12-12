@@ -16,11 +16,11 @@ use crate::container::InputExt;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, MakerNoteOrigin};
-use crate::ifd::{Entry, IfdKind};
+use crate::ifd::{Entry, IfdKind, Owner};
 use crate::read::{Budget, ExifReader, ImageDataScan};
 use crate::tag::Tag;
 use crate::tiff::{ByteOrder, Header};
-use crate::value::{UnicodeForm, Value};
+use crate::value::Value;
 
 /// The extended type of the `uuid` box Canon keeps the metadata in.
 const CANON: [u8; 16] = [
@@ -119,9 +119,9 @@ impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
                     located.exif.get_or_insert(b.data);
                     continue;
                 }
-                b"CMT2" => Part::Ifd(IfdKind::Exif),
+                b"CMT2" => Part::Ifd(IfdKind::EXIF),
                 b"CMT3" => Part::MakerNote,
-                b"CMT4" => Part::Ifd(IfdKind::Gps),
+                b"CMT4" => Part::Ifd(IfdKind::GPS),
                 b"THMB" => Part::Thumbnail,
                 _ => continue,
             };
@@ -183,9 +183,10 @@ pub(crate) fn join(
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     exif.layout = None;
-    // The IFD blocks are walked first: the file's Exif version, which says
-    // what form its `UNICODE` text takes, may be in any of them.
-    let mut walked = Vec::new();
+    // Every IFD block is joined first, then converted: the file's Exif
+    // version, which says what form its `UNICODE` text takes, may be in any
+    // of them, and a GPS block has none of its own.
+    let mut adopted = Vec::new();
     for (part, range) in parts {
         let Part::Ifd(kind) = *part else {
             continue;
@@ -196,23 +197,19 @@ pub(crate) fn join(
             diagnostics.push(Diagnostic::new(DiagnosticKind::CorruptIfd).at(range.start));
             continue;
         };
+        let from = other.byte_order();
+        let mut duplicates = 0;
+        let kinds = adopt(exif, other, &mut more, || duplicates += 1);
         more.rebase(Some(range.start));
         diagnostics.extend(more);
-        walked.push((other, range.start));
-    }
-    // Joined first, then converted: the joined model's version says what
-    // form its `UNICODE` text takes, a GPS block having none of its own.
-    let mut adopted = Vec::new();
-    for (other, at) in walked {
-        let from = other.byte_order();
-        let kinds = adopt(exif, other, || {
-            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(at));
-        });
+        for _ in 0..duplicates {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::DuplicateIfd).at(range.start));
+        }
         adopted.extend(kinds.into_iter().map(|kind| (kind, from)));
     }
-    let unicode = UnicodeForm::of_version(exif.exif_version());
     let to = exif.byte_order();
     for (kind, from) in adopted {
+        let unicode = exif.context_in(kind).unicode;
         let ifd = exif.ifd_mut(kind);
         for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
             entry.value.reorder(entry.tag, from, to, unicode);
@@ -234,16 +231,17 @@ pub(crate) fn join(
             Part::Ifd(_) => {}
             Part::MakerNote => match maker_note(&bytes) {
                 None => diagnostics.push(at(DiagnosticKind::CorruptIfd)),
-                Some((order, ..)) if order != exif.byte_order() => {}
-                Some((_, note, _)) if !budget.take(note.len()) => diagnostics.push(over_budget),
-                Some((_, note, range)) => {
+                Some(cmt3) if cmt3.order != exif.byte_order() => {}
+                Some(cmt3) if !budget.take(cmt3.note.len()) => diagnostics.push(over_budget),
+                Some(Cmt3 { note, range, .. }) => {
                     let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
-                    if exif.ifd_mut(IfdKind::Exif).insert(entry).is_ok() {
-                        exif.maker_note_origin = Some(MakerNoteOrigin {
-                            ifd: IfdKind::Exif,
+                    if exif.ifd_mut(IfdKind::EXIF).insert(entry).is_ok() {
+                        let origin = MakerNoteOrigin {
+                            ifd: IfdKind::EXIF,
                             range,
                             offset_schema: None,
-                        });
+                        };
+                        exif.maker_notes.insert(Owner::Primary, origin);
                     }
                 }
             },
@@ -257,17 +255,23 @@ pub(crate) fn join(
     Ok(())
 }
 
-/// Moves the IFDs of `other`, read from a block of its own, into `exif`,
-/// and returns the kinds moved. One of a kind `exif` already has is left
-/// out, with every IFD under it (they are its own, not the one kept's),
-/// and `duplicate` called for it. Its SubIFDs are numbered after those
-/// `exif` has, the parent links and the MakerNote's IFD with them, so two
-/// blocks' `SubIFD 0`s stay apart. Values whose bytes depend on the byte
-/// order are left in `other`'s, for [`join`] to convert; a MakerNote in
-/// another byte order than `exif`'s, whose IFD cannot be, is left out, as
-/// a `CMT3` one is. A MakerNote kept keeps its origin, unless `exif`
-/// already tracks one.
-fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKind> {
+/// Moves the IFDs of `other`, read from a block of its own, into `exif`, and
+/// returns the kinds moved. One of a kind `exif` already has is left out, with
+/// every IFD under it (they are its own, not the one kept's), and `duplicate`
+/// called for it. Its SubIFDs are numbered after those `exif` has, and their
+/// Exif, GPS and Interoperability IFDs, the parent links, the tracked
+/// MakerNotes' IFDs and the IFDs `diagnostics` (the block's) name with them, so
+/// two blocks' `SubIFD 0`s stay apart. Values whose bytes depend on the byte
+/// order are left in `other`'s, for [`join`] to convert; a MakerNote in another
+/// byte order than `exif`'s, whose IFD cannot be, is left out, as a `CMT3` one
+/// is. A MakerNote kept keeps its origin, unless `exif` already tracks one in
+/// its set.
+fn adopt(
+    exif: &mut Exif,
+    other: Exif,
+    diagnostics: &mut Diagnostics,
+    mut duplicate: impl FnMut(),
+) -> Vec<IfdKind> {
     let first_free = exif
         .ifds
         .iter()
@@ -277,18 +281,19 @@ fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKi
         })
         .max()
         .unwrap_or(0);
-    let renumber = |kind: IfdKind| match kind {
-        IfdKind::SubIfd(n) => IfdKind::SubIfd(n.saturating_add(first_free)),
-        kind => kind,
-    };
+    // A SubIFD's set follows it.
+    let renumber = |kind: IfdKind| kind.map_sub_ifd(|n| n.saturating_add(first_free));
+    diagnostics.remap(renumber);
     let same_order = other.byte_order() == exif.byte_order();
-    let origin = other
-        .maker_note_origin
+    let origins: Vec<MakerNoteOrigin> = other
+        .maker_notes
+        .into_values()
         .filter(|_| same_order)
         .map(|origin| MakerNoteOrigin {
             ifd: renumber(origin.ifd),
             ..origin
-        });
+        })
+        .collect();
     // Each IFD's parent, to find what is under one left out.
     let parents: Vec<(IfdKind, Option<IfdKind>)> = other
         .ifds
@@ -337,22 +342,33 @@ fn adopt(exif: &mut Exif, other: Exif, mut duplicate: impl FnMut()) -> Vec<IfdKi
         let kind = ifd.kind;
         *exif.ifd_mut(kind) = ifd;
     }
-    if exif.maker_note_origin.is_none()
-        && let Some(origin) = origin.filter(|o| adopted.contains(&o.ifd))
-    {
-        exif.maker_note_origin = Some(origin);
+    for origin in origins.into_iter().filter(|o| adopted.contains(&o.ifd)) {
+        exif.maker_notes.entry(origin.ifd.owner()).or_insert(origin);
     }
     adopted
 }
 
-/// The MakerNote a `CMT3` block holds: its byte order, its bytes from its
-/// IFD on, and their range in the block, from which its offsets count.
-/// `None` for a block that is not a TIFF block.
-fn maker_note(block: &[u8]) -> Option<(ByteOrder, &[u8], Range<u32>)> {
+/// The MakerNote a `CMT3` block holds.
+struct Cmt3<'a> {
+    /// The block's byte order, which the MakerNote's is.
+    order: ByteOrder,
+    /// Its bytes, from its IFD on.
+    note: &'a [u8],
+    /// Their range in the block, from whose header its offsets count.
+    range: Range<u32>,
+}
+
+/// The MakerNote a `CMT3` block holds; `None` for a block that is not a
+/// TIFF block.
+fn maker_note(block: &[u8]) -> Option<Cmt3<'_>> {
     let header = Header::parse(block).ok()?;
     let note = block.get(usize::try_from(header.ifd0_offset).ok()?..)?;
     let end = u32::try_from(block.len()).ok()?;
-    Some((header.byte_order, note, header.ifd0_offset..end))
+    Some(Cmt3 {
+        order: header.byte_order,
+        note,
+        range: header.ifd0_offset..end,
+    })
 }
 
 /// The JPEG a `THMB` box payload holds: in version 0, after the version

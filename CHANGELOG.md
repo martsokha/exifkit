@@ -93,7 +93,20 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `Exif`: IFDs (`Ifd`, `IfdKind`) of entries (`Entry`) holding `Value`s of
   every TIFF and Exif type, including UTF-8 (129), with exact rationals and
   `Value::Unknown` for unknown types. Equality compares content, not layout.
-  SubIFDs are numbered canonically, so the numbers survive a write.
+  SubIFDs are numbered canonically, so the numbers survive a write. A model is
+  built with `Exif::new` or `Exif::with_byte_order`, and an IFD put in with
+  `Exif::insert_ifd`, the counterpart of `remove_ifd`: one of `Ifd::new`, or a
+  SubIFD under another IFD than IFD0 from `Ifd::sub_ifd`. A page or a SubIFD
+  can have its own Exif, GPS and Interoperability IFDs, as in a multi-page
+  TIFF or a DNG: `IfdKind::Exif(Owner)` and the like name whose they are, and
+  `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is read, written under
+  its owner and stripped like IFD0's. `Exif::get` and the typed accessors read
+  IFD0's set; `Exif::get_in` reads another's, as
+  `get_in(IfdKind::Exif(Owner::Chain(2)), tag::DATE_TIME_ORIGINAL)`, and
+  `Exif::copies` and `Exif::remove` cover every set. A set's `UNICODE` text is
+  read and converted as its own `ExifVersion` says, else IFD0's (raising
+  IFD0's across 3.0 converts a set that follows it, as it does IFD0's), and a
+  MakerNote's `OffsetSchema` is kept in its own set's Exif IFD. (#19)
 - `Tag`, `Namespace` and `TagInfo`, generated from `data/tags.toml`: the
   IFD0/IFD1, Exif, GPS and Interoperability tags up to Exif 3.1, checked
   against CIPA DC-008-2026, and the TIFF 6.0 tags that describe how pixels
@@ -103,11 +116,11 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   `TagInfo::is_personal` marks the tags that can identify a person. `TagInfo`
   is read through methods, so its representation can change. (#14)
 - Standard traits: `Tag` parses from its name (`FromStr`, `UnknownTag`);
-  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`;
-  `3.1`), and diagnostics name IFDs that way; `Type` converts from and to
-  its `u16` id, and `DevelopmentType` from and to its SHORT. `Version`'s
-  minor is in hundredths, as `ExifVersion` writes it (2.3 is
-  `Version::new(2, 30)`), so versions order as decimals.
+  `IfdKind`, `DiagnosticKind` and `Version` display (`IFD0`, `GPS IFD`,
+  `Exif IFD of IFD2`; `3.1`), and diagnostics name IFDs that way; `Type`
+  converts from and to its `u16` id, and `DevelopmentType` from and to its
+  SHORT. `Version`'s minor is in hundredths, as `ExifVersion` writes it (2.3
+  is `Version::new(2, 30)`), so versions order as decimals.
   `container::Format::detect` tells a file's format from its first bytes.
   (#16)
 - Typed access through typed keys: the `tag` module has a `TagOf<T>` for
@@ -149,31 +162,33 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   does the same for `UserComment` and the GPS text tags, whose `text`
   stops at the first NUL too: every string, `UNICODE` text split on
   U+0000, trailing blanks trimmed; `None` for JIS. (#45)
-- `DateTime`, `Offset` and `SubSec`, merged from and written to the
-  sub-second and offset tags; `Gps` with latitude, longitude and altitude,
-  and the measurements their ASCII references qualify: `speed` (`Speed`,
-  `SpeedUnit`), `track`, `image_direction` and `destination_bearing`
-  (`Direction`, `NorthReference`), `destination_distance` (`Distance`,
-  `DistanceUnit`), `destination_latitude`, `destination_longitude` and
-  `destination_coordinates`, `status` (`GpsStatus`), `measure_mode`
-  (`GpsMeasureMode`) and `differential`. A coordinate reference is read by
-  its first letter, and a missing, empty or non-text one is taken as north
-  or east; the destination's references have no default in the spec, so
-  they are taken the same way. A unit or north reference must be one
-  letter: missing or empty, it is the spec's default (kilometers, true
-  north); not text, a `ValueError::WrongType`; another letter or longer
-  text (`"km"`), `ValueError::Invalid`. A status or measurement mode the
-  spec reserves is kept as `Other`. Types whose name alone would be vague
-  take a `Gps` prefix (`GpsStatus`, `GpsMeasureMode`, `GpsDifferential`);
-  `EncodedText` for `UserComment` and the GPS text tags; `Copyright`.
-  `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher (as
-  Exif 3.0 defines it; UTF-16 written by older tools is still read) and
+- `DateTime`, `Offset` and `SubSec`, merged from and written to the sub-second
+  and offset tags; a `DateTime` is built in two checked steps,
+  `DateTime::date(2026, 12, 12)` then `at(14, 30, 0)`, each `None`
+  out of range, with `with_subsec` and `with_offset` for the rest; `Gps` with
+  latitude, longitude and altitude, and the measurements their ASCII
+  references qualify: `speed` (`Speed`, `SpeedUnit`), `track`,
+  `image_direction` and `destination_bearing` (`Direction`, `NorthReference`),
+  `destination_distance` (`Distance`, `DistanceUnit`), `destination_latitude`,
+  `destination_longitude` and `destination_coordinates`, `status`
+  (`GpsStatus`), `measure_mode` (`GpsMeasureMode`) and `differential`. A
+  coordinate reference is read by its first letter, and a missing, empty or
+  non-text one is taken as north or east; the destination's references have no
+  default in the spec, so they are taken the same way. A unit or north
+  reference must be one letter: missing or empty, it is the spec's default
+  (kilometers, true north); not text, a `ValueError::WrongType`; another
+  letter or longer text (`"km"`), `ValueError::Invalid`. A status or
+  measurement mode the spec reserves is kept as `Other`. Types whose name
+  alone would be vague take a `Gps` prefix (`GpsStatus`, `GpsMeasureMode`,
+  `GpsDifferential`); `EncodedText` for `UserComment` and the GPS text tags;
+  `Copyright`. `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher
+  (as Exif 3.0 defines it; UTF-16 written by older tools is still read) and
   UTF-16 below (`UnicodeForm`). `EncodedText::new` builds a value with
-  non-ASCII text as UTF-8; setting it, or non-ASCII text, on an
-  encoded-text tag with `Exif::set` raises the model to 3.0 (inserting the
-  value with `Exif::insert` does not). Raising a model across 3.0, by
-  `set`, by setting `ExifVersion` or by `merge`, rewrites its UTF-16
-  `UNICODE` text as UTF-8; text a NUL would cut short is refused.
+  non-ASCII text as UTF-8; setting it, or non-ASCII text, on an encoded-text
+  tag with `Exif::set` raises the model to 3.0 (inserting the value with
+  `Exif::insert` does not). Raising a model across 3.0, by `set`, by setting
+  `ExifVersion` or by `merge`, rewrites its UTF-16 `UNICODE` text as UTF-8;
+  text a NUL would cut short is refused.
 - Exif 3.1's typed values: `LearningPolicy` for `LearningOptOutIn`
   (`LearningUsage`, `LearningIntention`), its SHORTs in the block's byte
   order, and `DevelopmentType`
@@ -257,9 +272,22 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   kept as stored. (#16)
 - `MakerNotePolicy` (`Anchor`, `RequireAnchored`, `Move`, `Drop`): the
   MakerNote keeps its offset; when it moves, `OffsetSchema` records how far.
+  Each image's MakerNote (IFD0's, a page's, a SubIFD's) is tracked apart:
+  kept in place, or moved with the move recorded in its own Exif IFD. Of
+  two whose bytes overlap, IFD0's keeps its place. (#53) One that overlaps
+  image data cannot keep its place over it.
+- Every IFD is linked from IFD0 through IFDs the model holds: a model
+  built by hand with a page whose predecessor is missing, an Exif, GPS or
+  Interoperability IFD whose page, IFD1 or SubIFD is, or a SubIFD whose
+  parent is, is refused with `Error::UnlinkedIfd` naming it, rather than
+  written with empty IFDs made up to link it (an empty page is a broken
+  TIFF). Only IFD0, IFD1 for a thumbnail and an Interoperability IFD's Exif
+  IFD are made up when missing. (#49)
 - A TIFF file is rewritten only from metadata read from it: a model from
   another file, or without the file's image data references, is refused
-  rather than copying the image from the wrong offsets.
+  rather than copying the image from the wrong offsets. So is one whose read
+  stopped at a limit (`Error::LimitExceeded`), which lacks what lay past it,
+  a later page or a SubIFD's image among them.
 - JPEG checks the 64 KiB APP1 limit, keeps the MPF index valid, and
   removes every Exif segment but the one it writes: a later copy, which
   readers do not take, would keep what the model no longer holds. (#33) PNG
@@ -330,14 +358,15 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   A model serializes its content, not where things sat in the source. One
   deserialized is refused if a read could not give it and the writer could
   not place it (two IFDs of a kind, a tag in another IFD's namespace, an IFD
-  with a parent it cannot have, a SubIFD whose parents loop), and is sorted
-  as a read leaves it. `Offset` and `SubSec` are the text the tags hold
-  (`"+09:00"`, `"05"`), and only that exact text is read back. In a text
-  format a NaN or infinite float is its bit pattern in hex, so it survives
-  with its payload; a binary format carries the float itself. An
-  `EncodedText`'s encoding must match the prefix its bytes would carry;
-  the text itself is not checked, since a read keeps bytes its encoding
-  does not allow (an `Ascii` comment with byte 255, say).
+  with a parent it cannot have, one the writer refuses as unlinked, such as
+  an Exif, GPS or Interoperability IFD whose owner it lacks or a SubIFD
+  whose parents loop), and is sorted as a read leaves it. `Offset` and
+  `SubSec` are the text the tags hold (`"+09:00"`, `"05"`), and only that
+  exact text is read back. In a text format a NaN or infinite float is its bit
+  pattern in hex, so it survives with its payload; a binary format carries the
+  float itself. An `EncodedText`'s encoding must match the prefix its bytes
+  would carry; the text itself is not checked, since a read keeps bytes its
+  encoding does not allow (an `Ascii` comment with byte 255, say).
 - `jiff`: conversions between `DateTime` and `jiff`'s `civil::DateTime`,
   `Timestamp` and `ZonedDateTime` (the last two need the offset, else
   `ValueError::NoOffset`), and between `Offset` and `tz::Offset`. A

@@ -5,10 +5,20 @@ use alloc::vec::Vec;
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Value;
 
+/// A value as an IFD entry stores it.
+pub(crate) struct Encoded {
+    /// Its field type.
+    pub(crate) ty: Type,
+    /// How many values of `ty` it holds.
+    pub(crate) count: u32,
+    /// The values, in the byte order asked for.
+    pub(crate) bytes: Vec<u8>,
+}
+
 impl Value {
-    /// The field type, count and encoded bytes of the value, or `None` for
+    /// The value as an IFD entry stores it, or `None` for
     /// [`Value::Unknown`], which cannot be written.
-    pub(crate) fn encode(&self, order: ByteOrder) -> Option<(Type, u32, Vec<u8>)> {
+    pub(crate) fn encode(&self, order: ByteOrder) -> Option<Encoded> {
         let ty = self.ty()?;
         let count = u32::try_from(self.count()).ok()?;
         let mut out = Vec::new();
@@ -37,7 +47,11 @@ impl Value {
             Value::Double(v) => v.iter().for_each(|&x| order.put_u64(&mut out, x.to_bits())),
             Value::Unknown { .. } => return None,
         }
-        Some((ty, count, out))
+        Some(Encoded {
+            ty,
+            count,
+            bytes: out,
+        })
     }
 
     /// The length of the bytes [`Value::encode`] gives, without encoding;
@@ -75,7 +89,7 @@ mod tests {
         ];
         for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
             for value in &values {
-                let (ty, count, bytes) = value.encode(order).unwrap();
+                let Encoded { ty, count, bytes } = value.encode(order).unwrap();
                 assert_eq!(usize::try_from(count).unwrap(), value.count());
                 assert_eq!(bytes.len(), value.count() * usize::from(ty.size()));
                 assert_eq!(

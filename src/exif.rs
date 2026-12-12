@@ -1,10 +1,11 @@
 //! The Exif model: its IFDs, the thumbnail, and where things sat in the
 //! block it was read from.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner};
 use crate::tag::{Namespace, Tag, TagOf, Version};
 use crate::tiff::ByteOrder;
 use crate::value::{Context, Decode, Encode, IntoKeyValue, UnicodeForm, Value, ValueError};
@@ -30,13 +31,15 @@ pub struct Exif {
     pub(crate) thumbnail: Option<Vec<u8>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) layout: Option<SourceLayout>,
+    /// The MakerNote the reader tracked in each set, by the set's owner: a
+    /// page's or a SubIFD's moves, and is described, apart from IFD0's.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) maker_note_origin: Option<MakerNoteOrigin>,
+    pub(crate) maker_notes: BTreeMap<Owner, MakerNoteOrigin>,
 }
 
 /// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
 /// a tag in whichever of the two the target already has it in.
-const PRIMARY_AND_EXIF: [IfdKind; 2] = [IfdKind::Primary, IfdKind::Exif];
+const PRIMARY_AND_EXIF: [IfdKind; 2] = [IfdKind::Primary, IfdKind::EXIF];
 
 /// An [`Exif`] as serialized, checked before it becomes one.
 #[cfg(feature = "serde")]
@@ -51,11 +54,9 @@ struct ExifRepr {
 impl TryFrom<ExifRepr> for Exif {
     type Error = &'static str;
 
-    /// Refuses two IFDs of the same kind, a page of the IFD0 chain whose
-    /// predecessor is not in the model, and a SubIFD whose parent is not
-    /// (IFD0 always is: the writer writes it) or that leads back to itself.
-    /// Sorts the IFDs as a read does, and gives a thumbnail its IFD1, as
-    /// [`Exif::set_thumbnail`] does.
+    /// Refuses two IFDs of the same kind, and an IFD the writer would refuse
+    /// as [`Error::UnlinkedIfd`]. Sorts the IFDs as a read does, and gives a
+    /// thumbnail its IFD1, as [`Exif::set_thumbnail`] does.
     fn try_from(mut repr: ExifRepr) -> core::result::Result<Self, Self::Error> {
         if repr.thumbnail.is_some() && !repr.ifds.iter().any(|ifd| ifd.kind == IfdKind::Thumbnail) {
             repr.ifds.push(Ifd::new(IfdKind::Thumbnail));
@@ -68,62 +69,15 @@ impl TryFrom<ExifRepr> for Exif {
         {
             return Err("two IFDs of the same kind");
         }
-        let ifds = &repr.ifds;
-        let index = |kind: IfdKind| ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok();
-        for ifd in ifds {
-            // The writer links each page to the one before it.
-            if let IfdKind::Chain(_) = ifd.kind
-                && let Some(before) = ifd.kind.prev_in_chain()
-                && index(before).is_none()
-            {
-                return Err("a chain IFD's predecessor is not in the model");
-            }
-        }
-        // Up the SubIFD parents: each must exist, and the walk must not come
-        // back to an IFD on its own path. Each IFD is walked once.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Seen {
-            No,
-            OnPath,
-            Checked,
-        }
-        let mut seen = alloc::vec![Seen::No; ifds.len()];
-        let mut path = Vec::new();
-        for start in 0..ifds.len() {
-            let mut at = start;
-            while let Some(ifd) = ifds.get(at)
-                && let IfdKind::SubIfd(_) = ifd.kind
-            {
-                match seen.get(at) {
-                    Some(Seen::Checked) => break,
-                    Some(Seen::OnPath) => return Err("SubIFD parents loop"),
-                    _ => {}
-                }
-                if let Some(slot) = seen.get_mut(at) {
-                    *slot = Seen::OnPath;
-                }
-                path.push(at);
-                match ifd.parent {
-                    Some(IfdKind::Primary) => break,
-                    parent => {
-                        at = parent
-                            .and_then(index)
-                            .ok_or("a SubIFD's parent is not in the model")?;
-                    }
-                }
-            }
-            for i in path.drain(..) {
-                if let Some(slot) = seen.get_mut(i) {
-                    *slot = Seen::Checked;
-                }
-            }
-        }
         let mut exif = Self {
             byte_order: repr.byte_order,
             ifds: repr.ifds,
             ..Self::new()
         };
         exif.set_thumbnail(repr.thumbnail);
+        if exif.unlinked().is_some() {
+            return Err("an IFD is not linked from IFD0");
+        }
         Ok(exif)
     }
 }
@@ -148,11 +102,15 @@ pub(crate) struct SourceLayout {
     ///
     /// [`ExifWriter::preserve_unreferenced(false)`]: crate::ExifWriter::preserve_unreferenced
     pub(crate) referenced: Option<Vec<core::ops::Range<u32>>>,
+    /// The first limit the read stopped at, if any: the model lacks what lay
+    /// past it (IFDs, entries, values), so a rewrite of the file from it
+    /// would lose that, image data included.
+    pub(crate) limit: Option<crate::diagnostic::Limit>,
 }
 
-/// Where the MakerNote the reader tracked sat, relative to the TIFF header
+/// Where a MakerNote the reader tracked sat, relative to the TIFF header
 /// its internal offsets count from, and how far an earlier writer had moved
-/// it.
+/// it: one per set, as each set's Exif IFD has its own `OffsetSchema`.
 ///
 /// Unlike [`SourceLayout`], this holds wherever the model is written: it
 /// describes the MakerNote's own offsets, not the block. A writer keeps the
@@ -164,7 +122,8 @@ pub(crate) struct MakerNoteOrigin {
     pub(crate) ifd: IfdKind,
     /// Where its data sat.
     pub(crate) range: core::ops::Range<u32>,
-    /// The source's `OffsetSchema`: how far an earlier writer moved it.
+    /// Its set's `OffsetSchema` in the source: how far an earlier writer
+    /// moved it.
     pub(crate) offset_schema: Option<i32>,
 }
 
@@ -179,13 +138,19 @@ fn version_of(value: &Value) -> Option<Version> {
     }
 }
 
+/// Where the IFD of kind `kind` is in `ifds`, sorted by kind, as
+/// [`slice::binary_search`] gives it: `Err` if missing, with where it would go.
+fn position(ifds: &[Ifd], kind: IfdKind) -> core::result::Result<usize, usize> {
+    ifds.binary_search_by_key(&kind, |ifd| ifd.kind)
+}
+
 /// The IFD [`Exif::insert`] puts `tag` in: the one the spec places it in,
 /// else its namespace's (IFD0 for the main namespace).
 fn home(tag: Tag) -> IfdKind {
     tag.info().map_or(
         match tag.namespace() {
-            Namespace::Gps => IfdKind::Gps,
-            Namespace::Interop => IfdKind::Interop,
+            Namespace::Gps => IfdKind::GPS,
+            Namespace::Interop => IfdKind::INTEROP,
             _ => IfdKind::Primary,
         },
         |info| info.ifd(),
@@ -217,12 +182,24 @@ impl Exif {
     /// Creates empty metadata in little-endian byte order.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_byte_order(ByteOrder::LittleEndian)
+    }
+
+    /// Creates empty metadata in byte order `order`.
+    ///
+    /// The values whose bytes depend on it (UCS-2 text, `CFAPattern` and
+    /// the like, as [`Context`] says) are then read and written in it. An
+    /// [`ExifWriter`] writes in it unless told otherwise.
+    ///
+    /// [`ExifWriter`]: crate::ExifWriter
+    #[must_use]
+    pub const fn with_byte_order(order: ByteOrder) -> Self {
         Self {
-            byte_order: ByteOrder::LittleEndian,
+            byte_order: order,
             ifds: Vec::new(),
             thumbnail: None,
             layout: None,
-            maker_note_origin: None,
+            maker_notes: BTreeMap::new(),
         }
     }
 
@@ -245,8 +222,7 @@ impl Exif {
     /// Returns the IFD of the given kind, if present.
     #[must_use]
     pub fn ifd(&self, kind: IfdKind) -> Option<&Ifd> {
-        self.ifds
-            .binary_search_by_key(&kind, |ifd| ifd.kind())
+        position(&self.ifds, kind)
             .ok()
             .and_then(|i| self.ifds.get(i))
     }
@@ -257,8 +233,8 @@ impl Exif {
     /// [`Exif::set`] and [`Exif::insert`] put it.
     ///
     /// A copy elsewhere (misplaced, which the reader reports as
-    /// [`MisplacedTag`], or another image's, in IFD1 or a later page) is not
-    /// looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
+    /// [`MisplacedTag`], or another image's, in IFD1, a later page or a
+    /// SubIFD, or in one's own Exif or GPS IFD) is not looked at: find those with [`Exif::copies`] or [`Ifd::entry`].
     ///
     /// `tag` is a [`Tag`] or a typed key such as [`tag::ARTIST`]: every lookup
     /// and removal takes either. What each one covers:
@@ -294,8 +270,8 @@ impl Exif {
     /// are not looked in.
     pub(crate) fn main_entry(&self, tag: Tag) -> Option<&Entry> {
         let home = tag.info().map(|info| info.ifd());
-        let [first, second] = if home == Some(IfdKind::Exif) {
-            [IfdKind::Exif, IfdKind::Primary]
+        let [first, second] = if home == Some(IfdKind::EXIF) {
+            [IfdKind::EXIF, IfdKind::Primary]
         } else {
             PRIMARY_AND_EXIF
         };
@@ -313,6 +289,85 @@ impl Exif {
         {
             ifd.remove(tag);
         }
+    }
+
+    /// The IFD whose pointer tag leads to `kind` in the written block.
+    pub(crate) fn written_parent(&self, kind: IfdKind) -> Option<IfdKind> {
+        match kind {
+            IfdKind::Primary | IfdKind::Thumbnail | IfdKind::Chain(_) => kind.prev_in_chain(),
+            IfdKind::Exif(_) | IfdKind::Gps(_) | IfdKind::Interop(_) => kind.default_parent(),
+            IfdKind::SubIfd(_) => Some(
+                self.ifd(kind)
+                    .and_then(Ifd::parent)
+                    .unwrap_or(IfdKind::Primary),
+            ),
+        }
+    }
+
+    /// The first IFD the writer cannot link from IFD0, if any.
+    ///
+    /// The writer reaches each IFD through its [`written_parent`]s, and makes
+    /// up only the parents that are valid without the model's entries: IFD0,
+    /// IFD1 for a thumbnail, and the Exif IFD an Interoperability IFD hangs
+    /// off. Any other parent must be in the model, and SubIFD parents must not
+    /// loop.
+    ///
+    /// [`written_parent`]: Self::written_parent
+    pub(crate) fn unlinked(&self) -> Option<IfdKind> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Seen {
+            No,
+            OnPath,
+            Linked,
+        }
+        // The next IFD up that the model holds, by its place in `ifds`, past
+        // the parents the writer makes up: `Some(None)` at the top (IFD0),
+        // `None` at a parent that is missing.
+        let up = |mut kind: IfdKind| loop {
+            let Some(parent) = self.written_parent(kind) else {
+                return Some(None);
+            };
+            if let Ok(at) = position(&self.ifds, parent) {
+                return Some(Some(at));
+            }
+            let made_up = parent == IfdKind::Primary
+                || (parent == IfdKind::Thumbnail && self.thumbnail.is_some())
+                || matches!((kind, parent), (IfdKind::Interop(_), IfdKind::Exif(_)));
+            if !made_up {
+                return None;
+            }
+            kind = parent;
+        };
+        // By place in `ifds`, so each IFD is walked once without a set.
+        let mut seen = alloc::vec![Seen::No; self.ifds.len()];
+        let mut path = Vec::new();
+        for (start, ifd) in self.ifds.iter().enumerate() {
+            let mut at = Some(start);
+            while let Some(i) = at {
+                match seen.get(i) {
+                    Some(Seen::Linked) => break,
+                    Some(Seen::OnPath) => return Some(ifd.kind),
+                    _ => {}
+                }
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = Seen::OnPath;
+                }
+                path.push(i);
+                let Some(held) = self.ifds.get(i) else {
+                    break;
+                };
+                match up(held.kind) {
+                    Some(next) => at = next,
+                    None => return Some(ifd.kind),
+                }
+            }
+            for i in path.drain(..) {
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = Seen::Linked;
+                }
+            }
+        }
+        None
     }
 
     /// Returns the value of `key` in the IFD the spec places its tag in.
@@ -356,14 +411,16 @@ impl Exif {
     pub fn get_in<T: Decode>(&self, ifd: IfdKind, key: TagOf<T>) -> Result<Option<T>, ValueError> {
         self.ifd(ifd)
             .and_then(|ifd| ifd.entry(key.tag()))
-            .map(|entry| T::decode(entry.value(), self.context()))
+            .map(|entry| T::decode(entry.value(), self.context_in(ifd)))
             .transpose()
     }
 
     /// Decodes `entry` as `key`'s value; `None` if it is another tag's.
     ///
     /// The entry is one found by [`Exif::entries`], [`Exif::copies`] or an
-    /// [`Ifd`] of this model.
+    /// [`Ifd`] of this model. `UNICODE` text is read as the main image's
+    /// Exif version says: for another image's, whose own Exif IFD may
+    /// declare another version, use [`Exif::get_in`] with its IFD.
     ///
     /// # Errors
     ///
@@ -377,13 +434,23 @@ impl Exif {
 
     /// What reading and writing a value of this model needs.
     ///
-    /// That is its byte order, and the form its `UNICODE` text takes.
+    /// That is its byte order, and the form the main image's `UNICODE` text
+    /// takes. Another image's own Exif IFD may declare another version: its
+    /// values are read with [`Exif::get_in`].
     #[must_use]
     pub fn context(&self) -> Context {
-        Context::new(
-            self.byte_order,
-            UnicodeForm::of_version(self.exif_version()),
-        )
+        self.context_in(IfdKind::Primary)
+    }
+
+    /// What reading and writing a value of IFD `kind` needs: the byte order,
+    /// and the form `UNICODE` text takes as its set's version says, else the
+    /// main image's, as a file usually declares it once. A page whose Exif
+    /// IFD declares 3.0 has UTF-8 text even when IFD0's declares 2.32.
+    pub(crate) fn context_in(&self, kind: IfdKind) -> Context {
+        let version = self
+            .version_in(kind.owner())
+            .or_else(|| self.exif_version());
+        Context::new(self.byte_order, UnicodeForm::of_version(version))
     }
 
     /// Iterates over every entry with the IFD it is in.
@@ -399,25 +466,25 @@ impl Exif {
         self.thumbnail.as_deref()
     }
 
-    /// Returns the TIFF-relative offset of the MakerNote data in the source,
-    /// as the reader recorded it.
+    /// Returns the TIFF-relative offset of the first tracked MakerNote's
+    /// data in the source (IFD0's set's first), as the reader recorded it.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn maker_note_offset(&self) -> Option<u32> {
-        Some(self.maker_note_origin.as_ref()?.range.start)
+        Some(self.maker_notes.values().next()?.range.start)
     }
 
-    /// Returns the source's `OffsetSchema` (0xEA1D): how far an earlier
-    /// writer moved the MakerNote.
+    /// Returns the first tracked MakerNote's `OffsetSchema` (0xEA1D) in the
+    /// source: how far an earlier writer moved it.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn offset_schema(&self) -> Option<i32> {
-        self.maker_note_origin.as_ref()?.offset_schema
+        self.maker_notes.values().next()?.offset_schema
     }
 
     /// Returns the IFD of the given kind, creating it if it is missing.
     pub fn ifd_mut(&mut self, kind: IfdKind) -> &mut Ifd {
-        let index = match self.ifds.binary_search_by_key(&kind, |ifd| ifd.kind) {
+        let index = match position(&self.ifds, kind) {
             Ok(i) => i,
             Err(i) => {
                 self.ifds.insert(i, Ifd::new(kind));
@@ -429,9 +496,35 @@ impl Exif {
         &mut self.ifds[index]
     }
 
+    /// Inserts `ifd`, and returns the IFD of its kind it replaces, if any.
+    ///
+    /// As [`Exif::remove_ifd`] takes one out, this puts one in: built with
+    /// [`Ifd::new`] or [`Ifd::sub_ifd`], or taken from another model. Its
+    /// parent must be in the model when it is written, else the writer
+    /// refuses it ([`Error::UnlinkedIfd`]).
+    pub fn insert_ifd(&mut self, ifd: Ifd) -> Option<Ifd> {
+        match position(&self.ifds, ifd.kind) {
+            Ok(index) => self
+                .ifds
+                .get_mut(index)
+                .map(|held| core::mem::replace(held, ifd)),
+            Err(index) => {
+                self.ifds.insert(index, ifd);
+                None
+            }
+        }
+    }
+
     /// Removes and returns the IFD of the given kind.
+    ///
+    /// Only that IFD goes. An IFD that hangs off it stays, unlinked: the
+    /// Exif, GPS and Interoperability IFDs of an image whose own IFD is
+    /// removed, the SubIFDs under it, and for IFD1 or a page every later
+    /// page. Writing the model then fails with [`Error::UnlinkedIfd`]
+    /// naming one, so remove those too, or put the IFD back with
+    /// [`Exif::insert_ifd`].
     pub fn remove_ifd(&mut self, kind: IfdKind) -> Option<Ifd> {
-        let index = self.ifds.binary_search_by_key(&kind, |ifd| ifd.kind).ok()?;
+        let index = position(&self.ifds, kind).ok()?;
         Some(self.ifds.remove(index))
     }
 
@@ -471,7 +564,7 @@ impl Exif {
     /// The tag's duplicates in that IFD go too; other IFDs' copies stay. A
     /// missing IFD is left missing, where [`Exif::ifd_mut`] would create it.
     pub fn remove_in(&mut self, ifd: IfdKind, tag: impl Into<Tag>) -> Option<Entry> {
-        let index = self.ifds.binary_search_by_key(&ifd, |own| own.kind).ok()?;
+        let index = position(&self.ifds, ifd).ok()?;
         self.ifds.get_mut(index)?.remove(tag)
     }
 
@@ -543,7 +636,7 @@ impl Exif {
         }
         // Raised across 3.0, by the value or as `ExifVersion` itself.
         if !is_v3(before) && is_v3(self.exif_version()) {
-            self.remap_altitude_ref();
+            self.remap_altitude_ref(|_| true);
             // All but the value just set, which is the caller's.
             let set = (home(tag), tag);
             self.transcode_legacy_text(|kind, text, duplicate| duplicate || (kind, text) != set);
@@ -576,7 +669,7 @@ impl Exif {
     /// `"0300"` otherwise.
     fn require_version_3(&mut self) {
         let declared = self
-            .ifd(IfdKind::Exif)
+            .ifd(IfdKind::EXIF)
             .and_then(|ifd| ifd.entry(Tag::EXIF_VERSION))
             .map(Entry::value);
         if let Some(value @ Value::Undefined(bytes)) = declared
@@ -596,17 +689,26 @@ impl Exif {
         ));
     }
 
-    /// Rewrites the GPS IFD's `GPSAltitudeRef` from its meaning before Exif
-    /// 3.0 to its meaning since: 0 (above sea level) becomes 2 and 1 (below)
-    /// becomes 3, in the same type. Called when the model's version is
-    /// raised across 3.0, which redefined 0 and 1 as ellipsoidal height.
-    /// Other values are left alone. A `GPSAltitude` without a reference,
-    /// above sea level before 3.0 (the reference defaults to 0), gets the
-    /// reference 2, as BYTE.
-    fn remap_altitude_ref(&mut self) {
-        let Some(gps) = self.ifds.iter_mut().find(|ifd| ifd.kind == IfdKind::Gps) else {
-            return;
-        };
+    /// Rewrites `GPSAltitudeRef` from its meaning before Exif 3.0 to its
+    /// meaning since, in IFD0's GPS IFD and in that of every set that follows
+    /// IFD0's version ([`Exif::follows_main`]), where `legacy` says, for the
+    /// set's owner, that its reference was written before 3.0: 0 (above sea
+    /// level) becomes 2 and 1 (below) becomes 3, in the same type. Called when
+    /// the model's version is raised across 3.0, which redefined 0 and 1 as
+    /// ellipsoidal height. Other values are left alone. A `GPSAltitude`
+    /// without a reference, above sea level before 3.0 (the reference
+    /// defaults to 0), gets the reference 2, as BYTE.
+    fn remap_altitude_ref(&mut self, legacy: impl Fn(Owner) -> bool) {
+        let following = self.following_main();
+        for gps in self.ifds.iter_mut().filter(|ifd| {
+            matches!(ifd.kind, IfdKind::Gps(owner) if following.binary_search(&owner).is_ok() && legacy(owner))
+        }) {
+            Self::remap_altitude_ref_in(gps);
+        }
+    }
+
+    /// [`Exif::remap_altitude_ref`] in one GPS IFD.
+    fn remap_altitude_ref_in(gps: &mut Ifd) {
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
             let _ = gps.insert(Entry::new(
                 Tag::GPS_ALTITUDE_REF,
@@ -637,23 +739,26 @@ impl Exif {
         }
     }
 
-    /// Rewrites the main image's encoded text (`UserComment` and the GPS text
-    /// tags, in IFD0, the Exif IFD and the GPS IFD, duplicates included) that
-    /// has the `UNICODE` code and was written before Exif 3.0, from UTF-16 to
-    /// UTF-8, as 3.0 defines it, or to the `ASCII` code for ASCII text, as
-    /// [`EncodedText::new`] encodes it. Called when the model's version is
-    /// raised across 3.0. `legacy` says, for an entry's IFD and tag and whether
-    /// it is a duplicate, whether it was written before 3.0. Text that does not
-    /// decode whole stays as it is.
+    /// Rewrites encoded text (`UserComment` and the GPS text tags, in the
+    /// owner, the Exif IFD and the GPS IFD of IFD0's set and of every set
+    /// that follows IFD0's version ([`Exif::follows_main`]), duplicates
+    /// included) that has the `UNICODE` code and was written before Exif 3.0,
+    /// from UTF-16 to UTF-8, as 3.0 defines it, or to the `ASCII` code for
+    /// ASCII text, as [`EncodedText::new`] encodes it. Called when the model's
+    /// version is raised across 3.0. `legacy` says, for an entry's IFD and tag
+    /// and whether it is a duplicate, whether it was written before 3.0. Text
+    /// that does not decode whole stays as it is.
     ///
     /// [`EncodedText::new`]: crate::value::EncodedText::new
     fn transcode_legacy_text(&mut self, mut legacy: impl FnMut(IfdKind, Tag, bool) -> bool) {
         let order = self.byte_order;
-        for ifd in self
-            .ifds
-            .iter_mut()
-            .filter(|ifd| matches!(ifd.kind, IfdKind::Primary | IfdKind::Exif | IfdKind::Gps))
-        {
+        let following = self.following_main();
+        for ifd in self.ifds.iter_mut().filter(|ifd| {
+            let owner = ifd.kind.owner();
+            following.binary_search(&owner).is_ok()
+                && (ifd.kind == owner.kind()
+                    || matches!(ifd.kind, IfdKind::Exif(_) | IfdKind::Gps(_)))
+        }) {
             let kind = ifd.kind;
             let entries = ifd.entries.iter_mut().map(|entry| (entry, false));
             let duplicates = ifd.duplicates.iter_mut().map(|entry| (entry, true));
@@ -801,7 +906,7 @@ impl Exif {
             let kind = ifd.kind;
             if !matches!(
                 kind,
-                IfdKind::Primary | IfdKind::Exif | IfdKind::Gps | IfdKind::Interop
+                IfdKind::Primary | IfdKind::EXIF | IfdKind::GPS | IfdKind::INTEROP
             ) {
                 continue;
             }
@@ -828,8 +933,8 @@ impl Exif {
                         text_from_donor.push((to, entry.tag));
                     }
                     altitude_ref_from_donor |=
-                        to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE_REF;
-                    altitude_from_donor |= to == IfdKind::Gps && entry.tag == Tag::GPS_ALTITUDE;
+                        to == IfdKind::GPS && entry.tag == Tag::GPS_ALTITUDE_REF;
+                    altitude_from_donor |= to == IfdKind::GPS && entry.tag == Tag::GPS_ALTITUDE;
                 }
             }
         }
@@ -841,7 +946,7 @@ impl Exif {
             && other.entry(Tag::GPS_ALTITUDE_REF).is_none()
         {
             let implicit = Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(alloc::vec![0]));
-            altitude_ref_from_donor = self.merge_insert(IfdKind::Gps, implicit);
+            altitude_ref_from_donor = self.merge_insert(IfdKind::GPS, implicit);
         }
         // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
         // only 3.0 can say: the result declares it, as for copied UTF-8.
@@ -854,13 +959,22 @@ impl Exif {
         if version_3 {
             self.require_version_3();
         }
-        let written_under = if altitude_ref_from_donor {
-            other.exif_version()
-        } else {
-            before
-        };
-        if is_v3(self.exif_version()) && !is_v3(written_under) {
-            self.remap_altitude_ref();
+        // A reference written before 3.0 in a 3.0 result means sea level:
+        // IFD0's was written under the donor's version if copied, else the
+        // target's; another set's, under the target's.
+        if is_v3(self.exif_version()) {
+            let written_under = if altitude_ref_from_donor {
+                other.exif_version()
+            } else {
+                before
+            };
+            self.remap_altitude_ref(|owner| {
+                !is_v3(if owner == Owner::Primary {
+                    written_under
+                } else {
+                    before
+                })
+            });
         }
         // Text written before 3.0, the target's or a copied one, becomes
         // UTF-8 in a 3.0 result. A copy replaced the target's duplicates.
@@ -890,7 +1004,7 @@ impl Exif {
         other: &Self,
         keep: &mut impl FnMut(IfdKind, &Entry) -> bool,
     ) -> bool {
-        let Some((kind, entry)) = [IfdKind::Exif, IfdKind::Primary]
+        let Some((kind, entry)) = [IfdKind::EXIF, IfdKind::Primary]
             .into_iter()
             .find_map(|kind| Some((kind, other.ifd(kind)?.entry(Tag::EXIF_VERSION)?)))
         else {
@@ -980,7 +1094,32 @@ impl Exif {
     /// else IFD0's (not IFD1's, a SubIFD's or a later page's). `None` if
     /// neither has one, or it is not four ASCII digits.
     pub(crate) fn exif_version(&self) -> Option<Version> {
-        let entry = [IfdKind::Exif, IfdKind::Primary]
+        self.version_in(Owner::Primary)
+    }
+
+    /// Whether `owner`'s set follows IFD0's version: IFD0's own, and any
+    /// other that declares none of its own. Its values are read as IFD0's
+    /// version says ([`Exif::context_in`]), so raising IFD0's across 3.0
+    /// rewrites them as it does IFD0's; a set with its own version keeps it.
+    fn follows_main(&self, owner: Owner) -> bool {
+        owner == Owner::Primary || self.version_in(owner).is_none()
+    }
+
+    /// The owners of the model's sets that follow IFD0's version, IFD0's
+    /// own included, sorted (for `binary_search`).
+    fn following_main(&self) -> Vec<Owner> {
+        let mut owners: Vec<Owner> = self.ifds.iter().map(|ifd| ifd.kind.owner()).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners.retain(|&owner| self.follows_main(owner));
+        owners
+    }
+
+    /// The version `owner`'s set declares: its Exif IFD's `ExifVersion`,
+    /// else the owner's own. `None` if neither has one, or it is not four
+    /// ASCII digits.
+    fn version_in(&self, owner: Owner) -> Option<Version> {
+        let entry = [IfdKind::Exif(owner), owner.kind()]
             .into_iter()
             .find_map(|kind| self.ifd(kind)?.entry(Tag::EXIF_VERSION))?;
         version_of(entry.value())

@@ -60,6 +60,12 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
             Some(source) => source,
             None => self.input,
         };
+        // A model a limit cut short lacks IFDs, entries or values of the
+        // file, a later page's or SubIFD's image data among them: rewriting
+        // the file from it would lose them.
+        if let Some(limit) = exif.layout.as_ref().and_then(|layout| layout.limit) {
+            return Err(Error::LimitExceeded(limit));
+        }
         let len = input.known_len()?;
         addressable(len)?;
         View::with(input, len, |view, header| {
@@ -157,7 +163,7 @@ const fn cannot_remove_exif() -> Error {
     }
 }
 
-/// Whether `tag` is IFD0's pointer to the Exif or the GPS IFD.
+/// Whether `tag` is a pointer to an Exif or a GPS IFD.
 const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
     matches!(tag, Tag::EXIF_IFD_POINTER | Tag::GPS_INFO_IFD_POINTER)
 }

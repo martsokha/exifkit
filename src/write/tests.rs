@@ -1,6 +1,6 @@
 //! ExifWriter tests.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 
@@ -102,7 +102,116 @@ fn missing_parents_are_created() {
     let exif = exif_with(&[(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98"))]);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     let kinds: Vec<IfdKind> = back.ifds().iter().map(|i| i.kind()).collect();
-    assert_eq!(kinds, [IfdKind::Primary, IfdKind::Exif, IfdKind::Interop]);
+    assert_eq!(kinds, [IfdKind::Primary, IfdKind::EXIF, IfdKind::INTEROP]);
+}
+
+#[test]
+fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
+    use crate::ifd::Owner;
+    let refused = |exif: &Exif, kind: IfdKind| {
+        let writer = ExifWriter::new();
+        for err in [
+            writer.encode(exif).unwrap_err(),
+            writer.encoded_len(exif).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::UnlinkedIfd { kind: k } if k == kind),
+                "{err:?}"
+            );
+        }
+    };
+    // A page with no pages before it: IFD1 and IFD2 would be empty pages.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Chain(3));
+    refused(&exif, IfdKind::Chain(3));
+    assert_eq!(
+        ExifWriter::new().encode(&exif).unwrap_err().to_string(),
+        "IFD3 is not linked from IFD0"
+    );
+    // A page's Exif IFD, on a file of one page.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(vec![Rational::new(1, 60)]),
+        ))
+        .unwrap();
+    refused(&exif, IfdKind::Exif(Owner::Chain(2)));
+    // And its Interoperability IFD, whose Exif IFD alone could be made up.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::Interop(Owner::Chain(2)))
+        .insert(Entry::new(Tag::INTEROPERABILITY_INDEX, Value::ascii("R98")))
+        .unwrap();
+    refused(&exif, IfdKind::Interop(Owner::Chain(2)));
+    // A SubIFD whose parent SubIFD was removed.
+    let mut exif = camera();
+    exif.ifd_mut(IfdKind::SubIfd(0));
+    exif.insert_ifd(crate::ifd::Ifd::sub_ifd(1, IfdKind::SubIfd(0)).unwrap());
+    assert!(ExifWriter::new().encode(&exif).is_ok());
+    exif.remove_ifd(IfdKind::SubIfd(0));
+    refused(&exif, IfdKind::SubIfd(1));
+    // SubIFDs that hang off each other.
+    exif.insert_ifd(crate::ifd::Ifd::sub_ifd(0, IfdKind::SubIfd(1)).unwrap());
+    refused(&exif, IfdKind::SubIfd(0));
+    // With the pages before it, a page and its Exif IFD are written. IFD1
+    // is written for the thumbnail even when the model lacks it, as
+    // `remove_ifd` can leave it.
+    let mut exif = camera();
+    assert!(exif.thumbnail().is_some());
+    exif.remove_ifd(IfdKind::Thumbnail);
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+        .unwrap();
+    exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(vec![Rational::new(1, 60)]),
+        ))
+        .unwrap();
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    assert_eq!(back.thumbnail(), exif.thumbnail());
+    assert_eq!(
+        back.get_in(IfdKind::Exif(Owner::Chain(2)), tag::EXPOSURE_TIME),
+        Ok(Some(Rational::new(1, 60)))
+    );
+}
+
+#[test]
+fn an_ifd_built_by_hand_is_inserted_and_written() {
+    use crate::ifd::{Ifd, Owner};
+    // A SubIFD under IFD0's Exif IFD, as a DNG may nest one, and a SubIFD
+    // under it.
+    let mut exif = camera();
+    let mut sub = Ifd::sub_ifd(0, IfdKind::EXIF).unwrap();
+    sub.insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+        .unwrap();
+    assert!(exif.insert_ifd(sub).is_none());
+    exif.insert_ifd(Ifd::sub_ifd(1, IfdKind::SubIfd(0)).unwrap());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    let parent = |kind| back.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::SubIfd(0)), Some(IfdKind::EXIF));
+    assert_eq!(parent(IfdKind::SubIfd(1)), Some(IfdKind::SubIfd(0)));
+    // One of a kind the model holds is replaced and handed back.
+    let old = exif.insert_ifd(Ifd::new(IfdKind::SubIfd(0))).unwrap();
+    assert!(old.entry(Tag::IMAGE_WIDTH).is_some());
+    // A GPS or Interop IFD cannot hold SubIFDs, nor a SubIFD itself.
+    for parent in [
+        IfdKind::GPS,
+        IfdKind::Interop(Owner::Primary),
+        IfdKind::SubIfd(2),
+    ] {
+        assert!(Ifd::sub_ifd(2, parent).is_none(), "{parent}");
+    }
+}
+
+#[test]
+fn a_model_built_in_big_endian_is_written_so() {
+    let mut exif = Exif::with_byte_order(ByteOrder::BigEndian);
+    assert_eq!(exif.context().order, ByteOrder::BigEndian);
+    exif.set(tag::MAKE, "Canon").unwrap();
+    let bytes = ExifWriter::new().encode(&exif).unwrap();
+    assert_eq!(&bytes[..2], b"MM");
+    assert_eq!(read(&bytes).byte_order(), ByteOrder::BigEndian);
 }
 
 #[test]
@@ -190,7 +299,7 @@ fn moved_maker_note_records_offset_schema() {
 #[test]
 fn an_offset_schema_that_overflows_fails_encoded_len_too() {
     let (mut exif, _) = with_maker_note();
-    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(i32::MAX);
+    exif.maker_notes.values_mut().next().unwrap().offset_schema = Some(i32::MAX);
     // New data before the MakerNote moves it forward, past what the schema
     // can record.
     exif.insert(Entry::new(
@@ -210,7 +319,7 @@ fn an_offset_schema_that_overflows_fails_encoded_len_too() {
 fn anchoring_falls_back_or_fails() {
     let (mut exif, _) = with_maker_note();
     // Inside the header: cannot anchor there.
-    exif.maker_note_origin.as_mut().unwrap().range.start = 4;
+    exif.maker_notes.values_mut().next().unwrap().range.start = 4;
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert!(
         back.offset_schema().is_some(),
@@ -354,7 +463,7 @@ fn editing_rejects_managed_and_misplaced_tags() {
 #[test]
 fn offset_schema_is_kept_when_anchored() {
     let (mut exif, _) = with_maker_note();
-    exif.maker_note_origin.as_mut().unwrap().offset_schema = Some(-12);
+    exif.maker_notes.values_mut().next().unwrap().offset_schema = Some(-12);
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
     assert_eq!(back.offset_schema(), Some(-12));
 }
@@ -411,7 +520,7 @@ fn removed_values_do_not_leak_into_the_output() {
     let (source, mut exif) = written_camera();
     assert!(contains(&source, b"SECRET"));
     exif.remove(Tag::IMAGE_DESCRIPTION);
-    exif.remove_ifd(IfdKind::Gps);
+    exif.remove_ifd(IfdKind::GPS);
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
     assert!(!contains(&out, b"SECRET"), "removed text survived");
     let latitude = 1234u32.to_le_bytes();

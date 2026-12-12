@@ -282,12 +282,82 @@ impl DateTime {
         Ok(Some(parsed))
     }
 
+    /// Midnight at the start of the given day, with no sub-seconds or offset.
+    ///
+    /// Add the time with [`DateTime::at`], and sub-seconds and an offset
+    /// with [`DateTime::with_subsec`] and [`DateTime::with_offset`]:
+    ///
+    /// ```
+    /// use exifkit::value::{DateTime, Offset};
+    ///
+    /// let taken = DateTime::date(2026, 12, 12)
+    ///     .and_then(|date| date.at(14, 30, 0))
+    ///     .expect("in range")
+    ///     .with_offset(Offset::from_minutes(60).expect("in range"));
+    /// assert_eq!(taken.to_string(), "2026-12-12 14:30:00+01:00");
+    /// ```
+    ///
+    /// `None` for a year past 9999, a month outside 1–12 or a day outside
+    /// 1–31. The day is not checked against the month, as a read does not.
+    ///
+    /// The names follow `jiff`'s `civil::date(…).at(…)`. With the `jiff`
+    /// feature, a `jiff` date and time converts too, with `DateTime::try_from`.
+    #[must_use]
+    pub const fn date(year: u16, month: u8, day: u8) -> Option<Self> {
+        let date = Self {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            subsec: None,
+            offset: None,
+        };
+        if date.is_valid() { Some(date) } else { None }
+    }
+
+    /// This date at the given time of day.
+    ///
+    /// `None` for an hour past 23, a minute past 59 or a second past 60 (a
+    /// leap second).
+    #[must_use]
+    pub const fn at(self, hour: u8, minute: u8, second: u8) -> Option<Self> {
+        let at = Self {
+            hour,
+            minute,
+            second,
+            ..self
+        };
+        if at.is_valid() { Some(at) } else { None }
+    }
+
+    /// This date and time with sub-seconds, written to `SubSecTime*`.
+    #[must_use]
+    pub const fn with_subsec(self, subsec: SubSec) -> Self {
+        Self {
+            subsec: Some(subsec),
+            ..self
+        }
+    }
+
+    /// This date and time at a UTC offset, written to `OffsetTime*`.
+    #[must_use]
+    pub const fn with_offset(self, offset: Offset) -> Self {
+        Self {
+            offset: Some(offset),
+            ..self
+        }
+    }
+
     /// Whether the date and time are in range: month 1–12, day 1–31, hour
     /// 0–23, minute 0–59, second 0–60 (a leap second), and a year of at
     /// most four digits.
-    pub(crate) fn is_valid(&self) -> bool {
-        (1..=12).contains(&self.month)
-            && (1..=31).contains(&self.day)
+    pub(crate) const fn is_valid(&self) -> bool {
+        self.month >= 1
+            && self.month <= 12
+            && self.day >= 1
+            && self.day <= 31
             && self.hour <= 23
             && self.minute <= 59
             && self.second <= 60

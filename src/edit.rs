@@ -174,7 +174,7 @@ impl Exif {
         self.set_date_time(edit.time)?;
         // Only the main image's: another page describes other pixels.
         for ifd in &mut self.ifds {
-            if matches!(ifd.kind(), IfdKind::Primary | IfdKind::Exif) {
+            if matches!(ifd.kind(), IfdKind::Primary | IfdKind::EXIF) {
                 for tag in STALE_AFTER_IMAGE_EDIT {
                     ifd.remove(tag);
                 }

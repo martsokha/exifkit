@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, MakerNoteOrigin, SourceLayout};
-use crate::ifd::{Entry, Ifd, IfdKind};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner, Rank};
 use crate::ranges::{merge_ranges, subtract};
 use crate::read::ExifReader;
 use crate::tag::{Namespace, Role, Tag};
@@ -40,7 +40,7 @@ enum Unread {
 
 /// What [`Walker::admit`] reads, which decides how a refusal is reported.
 #[derive(Debug, Clone, Copy)]
-enum Owner {
+enum Admitted {
     /// The value of `tag`, in the entry at offset `at`.
     Entry { tag: Tag, at: u32 },
     /// The IFD1 JPEG thumbnail.
@@ -52,9 +52,9 @@ enum Owner {
 struct SubIfdSlots {
     /// The number the next SubIFD gets.
     next: u16,
-    /// For each SubIFD number handed out: its parent and its index in the
-    /// parent's `SubIFDs` list. Used to renumber SubIFDs canonically.
-    slots: BTreeMap<u16, (IfdKind, u16)>,
+    /// For each SubIFD number handed out, where it hangs. Used to renumber
+    /// SubIFDs canonically.
+    slots: BTreeMap<u16, Slot>,
     /// How many SubIFD numbers each parent has been handed.
     per_parent: BTreeMap<IfdKind, usize>,
 }
@@ -75,15 +75,23 @@ impl SubIfdSlots {
         let count = self.per_parent.entry(parent).or_insert(0);
         let index = u16::try_from(*count).unwrap_or(u16::MAX);
         *count = count.saturating_add(1);
-        self.slots.insert(number, (parent, index));
+        self.slots.insert(number, Slot { parent, index });
         self.next = next;
         Some(number)
     }
 
-    /// The parent of SubIFD `number`, and its index in the parent's list.
-    fn slot(&self, number: u16) -> Option<(IfdKind, u16)> {
+    /// Where SubIFD `number` hangs.
+    fn slot(&self, number: u16) -> Option<Slot> {
         self.slots.get(&number).copied()
     }
+}
+
+/// Where a SubIFD hangs: its parent, and its index in the parent's
+/// `SubIFDs` lists.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    parent: IfdKind,
+    index: u16,
 }
 
 /// Where things sat in the source block, for the writer: the ranges the
@@ -96,9 +104,11 @@ struct LayoutTracker {
     /// The MakerNote data read, which the model references but the writer
     /// does not rewrite from it, so it is not in `free`.
     maker_notes: Vec<Range<u32>>,
-    /// Each IFD's first out-of-line MakerNote: `(offset, length)`.
-    maker_note_candidates: BTreeMap<IfdKind, (u32, u32)>,
-    offset_schema: Option<i32>,
+    /// Each IFD's first out-of-line MakerNote's range.
+    maker_note_candidates: BTreeMap<IfdKind, Range<u32>>,
+    /// Each set's `OffsetSchema`, by its owner: a page's MakerNote moved
+    /// apart from IFD0's, so its schema is its own.
+    offset_schemas: BTreeMap<Owner, i32>,
     thumbnail_at: Option<u32>,
 }
 
@@ -110,7 +120,7 @@ impl LayoutTracker {
             free: Vec::new(),
             maker_notes: Vec::new(),
             maker_note_candidates: BTreeMap::new(),
-            offset_schema: None,
+            offset_schemas: BTreeMap::new(),
             thumbnail_at: None,
         }
     }
@@ -138,52 +148,69 @@ impl LayoutTracker {
         (start < end).then_some(start..end)
     }
 
-    /// Renames the IFDs the MakerNote candidates sit in, after SubIFDs are
-    /// renumbered.
+    /// Renames the IFDs the MakerNote candidates and schemas sit in, after
+    /// SubIFDs are renumbered.
     fn remap(&mut self, remap: impl Fn(IfdKind) -> IfdKind) {
         let candidates = core::mem::take(&mut self.maker_note_candidates);
         self.maker_note_candidates = candidates.into_iter().map(|(k, v)| (remap(k), v)).collect();
+        let schemas = core::mem::take(&mut self.offset_schemas);
+        self.offset_schemas = schemas
+            .into_iter()
+            .map(|(owner, schema)| (remap(owner.kind()).owner(), schema))
+            .collect();
     }
 
-    /// The layout of the source, and the origin of the MakerNote the writer
-    /// anchors, chosen among those in `ifds`.
-    fn finish(self, ifds: &BTreeMap<IfdKind, Ifd>) -> (SourceLayout, Option<MakerNoteOrigin>) {
-        let origin =
-            Self::choose_maker_note(&self.maker_note_candidates, ifds).map(|(ifd, range)| {
-                MakerNoteOrigin {
-                    ifd,
-                    range,
-                    offset_schema: self.offset_schema,
-                }
-            });
+    /// The layout of the source, and the MakerNotes the writer tracks, one
+    /// per set among those in `ifds`, each with its set's `OffsetSchema`.
+    fn finish(
+        self,
+        ifds: &BTreeMap<IfdKind, Ifd>,
+    ) -> (SourceLayout, BTreeMap<Owner, MakerNoteOrigin>) {
+        let maker_notes = self.choose_maker_notes(ifds);
         let layout = SourceLayout {
             len: self.len,
             free: merge_ranges(self.free),
             thumbnail: self.thumbnail_at,
             referenced: None,
+            limit: None,
         };
-        (layout, origin)
+        (layout, maker_notes)
     }
 
-    /// Picks the MakerNote the writer anchors: the Exif IFD's, else the one
-    /// in the first IFD in canonical order. The choice depends only on the
-    /// model, never on where IFDs sat in the file, so it survives a write.
-    fn choose_maker_note(
-        candidates: &BTreeMap<IfdKind, (u32, u32)>,
+    /// Picks the MakerNote the writer tracks in each set: the set's Exif
+    /// IFD's, else the one in its first IFD in canonical order. The choice
+    /// depends only on the model, never on where IFDs sat in the file, so it
+    /// survives a write.
+    fn choose_maker_notes(
+        &self,
         ifds: &BTreeMap<IfdKind, Ifd>,
-    ) -> Option<(IfdKind, Range<u32>)> {
-        let order = |kind: &IfdKind| {
-            let inner = match *kind {
-                IfdKind::Chain(n) | IfdKind::SubIfd(n) => n,
-                _ => 0,
-            };
-            (u8::from(*kind != IfdKind::Exif), kind.read_order(), inner)
+    ) -> BTreeMap<Owner, MakerNoteOrigin> {
+        let order = |kind: IfdKind| {
+            (
+                u8::from(kind != IfdKind::Exif(kind.owner())),
+                kind.read_order(),
+            )
         };
-        candidates
+        let mut chosen: BTreeMap<Owner, MakerNoteOrigin> = BTreeMap::new();
+        for (&ifd, range) in self
+            .maker_note_candidates
             .iter()
             .filter(|(kind, _)| ifds.contains_key(kind))
-            .min_by_key(|(kind, _)| order(kind))
-            .map(|(&kind, &(at, len))| (kind, at..at.saturating_add(len)))
+        {
+            let owner = ifd.owner();
+            if chosen
+                .get(&owner)
+                .is_none_or(|held| order(ifd) < order(held.ifd))
+            {
+                let origin = MakerNoteOrigin {
+                    ifd,
+                    range: range.clone(),
+                    offset_schema: self.offset_schemas.get(&owner).copied(),
+                };
+                chosen.insert(owner, origin);
+            }
+        }
+        chosen
     }
 }
 
@@ -292,26 +319,26 @@ impl<'a, 'o> Walker<'a, 'o> {
         );
         let len = self.layout.len;
         let maker_notes = merge_ranges(core::mem::take(&mut self.layout.maker_notes));
-        let (mut layout, maker_note_origin) = self.layout.finish(&self.ifds);
+        let (mut layout, tracked) = self.layout.finish(&self.ifds);
         let mut exif = Exif {
             byte_order: self.reader.byte_order(),
             ifds: self.ifds.into_values().collect(),
             thumbnail: self.thumbnail,
             layout: None,
-            maker_note_origin,
+            maker_notes: tracked,
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.
-        let limited = self
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d.kind, DiagnosticKind::LimitExceeded(_)));
+        let limit = self.diagnostics.iter().find_map(|d| match d.kind {
+            DiagnosticKind::LimitExceeded(limit) => Some(limit),
+            _ => None,
+        });
         if track {
             let referenced = exif.referenced(len);
             // Telling zeros from data reads the gaps, as much as a block may
             // hold, so a stream is not read whole.
             let mut budget = self.options.limits.max_metadata;
-            let gaps = if limited {
+            let gaps = if limit.is_some() {
                 Vec::new()
             } else {
                 unreferenced(len, &layout.free, &referenced, &maker_notes)
@@ -326,6 +353,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
             layout.referenced = Some(referenced);
         }
+        layout.limit = limit;
         exif.layout = Some(layout);
         let left = Budget {
             ifds: self.budget.ifds.saturating_sub(self.visited.len()),
@@ -338,26 +366,44 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// the parent's `SubIFDs` list. Numbers no longer depend on file layout
     /// or on pointers that failed, so they survive a write and read back.
     fn renumber_sub_ifds(&mut self) {
+        // A SubIFD's place in the tree, from the top: the IFD its branch
+        // starts at, then each step down, a SubIFD by its index in its
+        // parent's list and an Exif, GPS or Interoperability IFD by its
+        // place in its owner's set.
         let path = |mut kind: IfdKind| {
             // Parents always got their number before their children, so this
             // walks strictly downwards; the bound is just a backstop.
             let mut path = Vec::new();
             for _ in 0..=u16::MAX {
-                let IfdKind::SubIfd(n) = kind else {
-                    let chain = if let IfdKind::Chain(n) = kind { n } else { 0 };
-                    path.push((kind.read_order(), chain));
+                if let IfdKind::SubIfd(n) = kind {
+                    let Some(Slot { parent, index }) = self.sub_ifds.slot(n) else {
+                        break;
+                    };
+                    // Past every owner's place: a step down, not a top.
+                    path.push(Rank {
+                        owner: u8::MAX,
+                        index,
+                        member: 0,
+                    });
+                    kind = parent;
+                } else if let Owner::SubIfd(n) = kind.owner()
+                    && kind != IfdKind::SubIfd(n)
+                {
+                    path.push(Rank {
+                        owner: u8::MAX,
+                        index: 0,
+                        member: kind.read_order().member,
+                    });
+                    kind = IfdKind::SubIfd(n);
+                } else {
+                    path.push(kind.read_order());
                     break;
-                };
-                let Some((parent, index)) = self.sub_ifds.slot(n) else {
-                    break;
-                };
-                path.push((u8::MAX, index));
-                kind = parent;
+                }
             }
             path.reverse();
             path
         };
-        let mut subs: Vec<(Vec<(u8, u16)>, u16)> = self
+        let mut subs: Vec<(Vec<Rank>, u16)> = self
             .ifds
             .keys()
             .filter_map(|kind| match kind {
@@ -371,10 +417,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             .enumerate()
             .filter_map(|(new, (_, old))| Some((*old, u16::try_from(new).ok()?)))
             .collect();
-        let remap = |kind: IfdKind| match kind {
-            IfdKind::SubIfd(n) => renumbered.get(&n).map_or(kind, |&m| IfdKind::SubIfd(m)),
-            other => other,
-        };
+        let remap = |kind: IfdKind| kind.map_sub_ifd(|n| renumbered.get(&n).copied().unwrap_or(n));
         let ifds = core::mem::take(&mut self.ifds);
         for (kind, mut ifd) in ifds {
             let kind = remap(kind);
@@ -384,6 +427,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         // Everything else that names a SubIFD must follow.
         self.layout.remap(remap);
+        self.diagnostics.remap(remap);
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
@@ -430,9 +474,19 @@ impl<'a, 'o> Walker<'a, 'o> {
         let mut ifd = Ifd::new(kind);
         ifd.parent = parent;
         ifd.offset = Some(offset);
+        // The pointers the entries queue sit above the next IFD in the
+        // chain, so each IFD's own subtree is walked before the next page's:
+        // an IFD two sets share goes to the first in order, IFD0's first.
+        let mark = self.stack.len();
         let Some(thumbnail) = self.read_entries(&mut ifd, &raw, task) else {
             return;
         };
+        // Its own Exif, GPS and Interop IFDs are walked before its SubIFDs
+        // (on top of the stack, in the order found), whatever order its
+        // entries are in: one a SubIFD shares goes to this IFD's set.
+        if let Some(queued) = self.stack.get_mut(mark..) {
+            queued.sort_by_key(|task| !matches!(task.kind, IfdKind::SubIfd(_)));
+        }
         self.thumbnail(&mut ifd, thumbnail);
         for tag in ifd.normalize() {
             self.report(
@@ -444,12 +498,15 @@ impl<'a, 'o> Walker<'a, 'o> {
         if let Some(next) = raw.next()
             && let Some(next_kind) = kind.next_in_chain()
         {
-            self.stack.push(Task {
-                kind: next_kind,
-                parent: None,
-                offset: next,
-                depth,
-            });
+            self.stack.insert(
+                mark,
+                Task {
+                    kind: next_kind,
+                    parent: None,
+                    offset: next,
+                    depth,
+                },
+            );
         }
         self.ifds.insert(kind, ifd);
     }
@@ -478,8 +535,12 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
             return None;
         }
-        if self.visited.contains_key(&offset) {
-            self.report_at(DiagnosticKind::Cycle, kind, offset);
+        if let Some(&seen) = self.visited.get(&offset) {
+            // An Exif, GPS or Interop IFD another image's set already
+            // holds, shared with it: the model keeps it there.
+            if seen == kind || seen.in_set_of(kind.owner()) != kind {
+                self.report_at(DiagnosticKind::Cycle, kind, offset);
+            }
             return None;
         }
         // Every IFD visited counts, one later found corrupt and dropped too.
@@ -632,13 +693,16 @@ impl<'a, 'o> Walker<'a, 'o> {
         // reported and dropped, like a broken pointer.
         if tag == Tag::OFFSET_SCHEMA {
             match i32::from_value(&value) {
-                Ok(schema) => self.layout.offset_schema = Some(schema),
+                Ok(schema) => {
+                    self.layout.offset_schemas.insert(kind.owner(), schema);
+                }
                 Err(_) => self.check(kind, tag, &value, raw.count),
             }
             return bad;
         }
         // Each IFD's first out-of-line MakerNote (the one a duplicate check
-        // keeps) is a candidate; `choose_maker_note` picks one after the walk.
+        // keeps) is a candidate; `choose_maker_notes` picks one per set after
+        // the walk.
         if tag == Tag::MAKER_NOTE
             && !ifd.entries.iter().any(|e| e.tag == Tag::MAKER_NOTE)
             && let Some(span) = &span
@@ -649,7 +713,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.layout
                 .maker_note_candidates
                 .entry(kind)
-                .or_insert((at, len));
+                .or_insert(at..at.saturating_add(len));
         }
         self.check(kind, tag, &value, raw.count);
         let mut entry = Entry::new(tag, value);
@@ -683,7 +747,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             self.report_tag(DiagnosticKind::ValueTooLarge, kind, tag, Some(at));
             return Err(Unread::Bad);
         };
-        let owner = Owner::Entry {
+        let owner = Admitted::Entry {
             tag,
             at: raw.offset(),
         };
@@ -700,7 +764,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         &mut self,
         kind: IfdKind,
         span: Range<u64>,
-        owner: Owner,
+        owner: Admitted,
     ) -> Result<Cow<'a, [u8]>, Unread> {
         if self.reader.contains(&span) {
             let len = span.end - span.start;
@@ -710,10 +774,10 @@ impl<'a, 'o> Walker<'a, 'o> {
             if size > self.options.limits.max_metadata {
                 let limit = DiagnosticKind::LimitExceeded(Limit::Metadata);
                 match owner {
-                    Owner::Entry { tag, at } => {
+                    Admitted::Entry { tag, at } => {
                         self.report_tag(limit, kind, tag, Some(u64::from(at)));
                     }
-                    Owner::Thumbnail => {
+                    Admitted::Thumbnail => {
                         self.report(Diagnostic::new(limit).in_ifd(kind).at(span.start));
                     }
                 }
@@ -722,7 +786,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             // Out-of-line value data is rewritten from the model, so its
             // source range may be reused. The MakerNote is the exception, and
             // the thumbnail is accounted for once it is read.
-            if let Owner::Entry { tag, .. } = owner
+            if let Admitted::Entry { tag, .. } = owner
                 && len > 4
             {
                 if tag == Tag::MAKER_NOTE {
@@ -739,10 +803,10 @@ impl<'a, 'o> Walker<'a, 'o> {
             }
         }
         match owner {
-            Owner::Entry { tag, .. } => {
+            Admitted::Entry { tag, .. } => {
                 self.report_tag(DiagnosticKind::OutOfBounds, kind, tag, Some(span.start));
             }
-            Owner::Thumbnail => {
+            Admitted::Thumbnail => {
                 self.report(
                     Diagnostic::new(DiagnosticKind::InvalidThumbnail)
                         .in_ifd(kind)
@@ -778,13 +842,17 @@ impl<'a, 'o> Walker<'a, 'o> {
         if !info.count().allows(count) {
             self.report(diagnostic(DiagnosticKind::CountMismatch { found: count }));
         }
-        // IFD0, IFD1 and SubIFDs share TIFF tags; only the Exif IFD is distinct.
+        // IFD0, IFD1 and SubIFDs share TIFF tags; only Exif IFDs are distinct.
         if tag.namespace() == Namespace::Main
-            && (info.ifd() == IfdKind::Exif) != (kind == IfdKind::Exif)
+            && (info.ifd() == IfdKind::EXIF) != matches!(kind, IfdKind::Exif(_))
         {
-            self.report(diagnostic(DiagnosticKind::MisplacedTag {
-                expected: info.ifd(),
-            }));
+            // In the IFD's own set: a page's Exif tag belongs in its Exif
+            // IFD, and an IFD0 tag in its Exif IFD in the page itself.
+            let expected = match info.ifd() {
+                IfdKind::Primary => kind.owner().kind(),
+                home => home.in_set_of(kind.owner()),
+            };
+            self.report(diagnostic(DiagnosticKind::MisplacedTag { expected }));
         }
     }
 
@@ -837,9 +905,13 @@ impl<'a, 'o> Walker<'a, 'o> {
                 self.report_tag(mismatch, kind, tag, None);
             }
             if let Some(offset) = offsets.next() {
-                // Exif, GPS and Interop IFDs have one canonical parent, which
-                // the writer uses; a pointer found elsewhere (a quirk) does
-                // not change that. Only SubIFDs hang off different IFDs.
+                // The IFD the pointer is in decides whose set the target
+                // joins: IFD0's for one in IFD0 or its Exif, GPS or
+                // Interop IFD, a page's or SubIFD's for one under it.
+                // Within a set the parent is the canonical one, which the
+                // writer uses; a pointer found elsewhere in the set (a
+                // quirk: GPS in the Exif IFD, say) does not change that.
+                let target = target.in_set_of(kind.owner());
                 self.stack.push(Task {
                     kind: target,
                     parent: target.default_parent(),
@@ -876,7 +948,7 @@ impl<'a, 'o> Walker<'a, 'o> {
     /// for a budget already exhausted).
     fn extract_thumbnail(&mut self, kind: IfdKind, at: u32, len: u32) -> bool {
         let span = u64::from(at)..u64::from(at) + u64::from(len);
-        let Ok(bytes) = self.admit(kind, span.clone(), Owner::Thumbnail) else {
+        let Ok(bytes) = self.admit(kind, span.clone(), Admitted::Thumbnail) else {
             return false;
         };
         self.thumbnail = Some(bytes.into_owned());

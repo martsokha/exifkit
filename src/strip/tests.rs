@@ -2,7 +2,7 @@ use alloc::format;
 
 use super::Strip;
 use crate::Exif;
-use crate::ifd::{Entry, IfdKind};
+use crate::ifd::{Entry, IfdKind, Owner};
 use crate::tag::{Category, Namespace, Tag};
 use crate::value::Value;
 
@@ -52,8 +52,30 @@ fn has(exif: &Exif, tag: Tag) -> bool {
 fn location_removes_the_gps_ifd_unknown_tags_included() {
     let mut exif = photo();
     assert_eq!(exif.strip(Strip::LOCATION), 2);
-    assert!(exif.ifd(IfdKind::Gps).is_none());
+    assert!(exif.ifd(IfdKind::GPS).is_none());
     assert!(has(&exif, Tag::MAKE));
+}
+
+#[test]
+fn location_removes_every_page_and_sub_ifd_gps_ifd() {
+    // Each image's own GPS IFD is a location too; only IFD0's used to go.
+    let mut exif = photo();
+    exif.ifd_mut(IfdKind::Chain(2));
+    exif.ifd_mut(IfdKind::SubIfd(0));
+    for owner in [Owner::Chain(2), Owner::SubIfd(0)] {
+        exif.ifd_mut(IfdKind::Gps(owner))
+            .insert(Entry::new(
+                Tag::GPS_LATITUDE_REF,
+                Value::Ascii(b"S\0".to_vec()),
+            ))
+            .unwrap();
+    }
+    assert_eq!(exif.strip(Strip::LOCATION), 4);
+    assert!(
+        exif.ifds()
+            .iter()
+            .all(|ifd| !matches!(ifd.kind(), IfdKind::Gps(_)))
+    );
 }
 
 #[test]

@@ -332,7 +332,7 @@ fn edit(
     }
     // `ipma`: the removed items' associations dropped.
     for ipma in meta.iprp.iter().flat_map(|iprp| &iprp.ipma) {
-        if ipma.entries.iter().any(|(id, _)| is_removed(id)) {
+        if ipma.entries.iter().any(|entry| is_removed(&entry.item)) {
             edits.push(
                 ipma.b.start..ipma.b.end,
                 Pieces::from(rebuild_ipma(ipma, &removed)),
@@ -662,13 +662,13 @@ fn rebuild_ipma(ipma: &Ipma, removed: &[u32]) -> Vec<u8> {
     let entries: Vec<_> = ipma
         .entries
         .iter()
-        .filter(|(id, _)| removed.binary_search(id).is_err())
+        .filter(|entry| removed.binary_search(&entry.item).is_err())
         .collect();
     let mut payload = be32(entries.len()).to_vec();
-    for (id, associations) in entries {
-        push_id(&mut payload, *id, ipma.version >= 1);
-        payload.push(u8::try_from(associations.len()).unwrap_or(u8::MAX));
-        for &a in associations {
+    for entry in entries {
+        push_id(&mut payload, entry.item, ipma.version >= 1);
+        payload.push(u8::try_from(entry.associations.len()).unwrap_or(u8::MAX));
+        for &a in &entry.associations {
             if ipma.wide() {
                 payload.extend_from_slice(&a.to_be_bytes());
             } else {

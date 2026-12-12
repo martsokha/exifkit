@@ -81,7 +81,7 @@ fn invalid_models_are_refused() {
         .as_array()
         .unwrap()
         .iter()
-        .position(|ifd| ifd["kind"] == "Gps")
+        .position(|ifd| ifd["kind"] == serde_json::json!({ "Gps": "Primary" }))
         .unwrap();
     let entry = misplaced["ifds"][gps]["entries"][0].clone();
     misplaced["ifds"][0]["entries"]
@@ -158,15 +158,35 @@ fn ifds_the_writer_cannot_place_are_refused() {
     };
     refused(ifd(json!({ "Chain": 0 }), json!(null)), "numbered from 2");
     refused(ifd(json!({ "Chain": 1 }), json!(null)), "numbered from 2");
-    refused(ifd(json!("Interop"), json!("Primary")), "parent");
-    refused(ifd(json!({ "SubIfd": 0 }), json!("Gps")), "parent");
+    refused(
+        ifd(json!({ "Interop": "Primary" }), json!("Primary")),
+        "parent",
+    );
+    refused(
+        ifd(json!({ "SubIfd": 0 }), json!({ "Gps": "Primary" })),
+        "parent",
+    );
+    // A set's IFDs hang off their owner, which must be a page numbered
+    // from 2 and in the model.
+    refused(
+        ifd(json!({ "Exif": { "Chain": 2 } }), json!("Primary")),
+        "parent",
+    );
+    refused(
+        ifd(json!({ "Gps": { "Chain": 1 } }), json!("Thumbnail")),
+        "numbered from 2",
+    );
+    refused(
+        ifd(json!({ "Exif": { "SubIfd": 4 } }), json!({ "SubIfd": 4 })),
+        "not linked",
+    );
     refused(
         ifd(json!({ "SubIfd": 0 }), json!({ "SubIfd": 0 })),
         "parent",
     );
     refused(
         ifd(json!({ "SubIfd": 0 }), json!({ "Chain": 3 })),
-        "not in the model",
+        "not linked",
     );
 
     // Two SubIFDs that hang off each other.
@@ -177,7 +197,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     let err = serde_json::from_value::<Exif>(json)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("loop"), "{err}");
+    assert!(err.contains("not linked"), "{err}");
 
     // What a read gives is accepted: nested SubIFDs, and a later page.
     let mut json = serde_json::to_value(photo()).unwrap();
@@ -185,10 +205,23 @@ fn ifds_the_writer_cannot_place_are_refused() {
     ifds.push(ifd(json!({ "SubIfd": 0 }), json!("Primary")));
     ifds.push(ifd(json!({ "SubIfd": 1 }), json!({ "SubIfd": 0 })));
     ifds.push(ifd(json!({ "Chain": 2 }), json!(null)));
+    // And a page's or SubIFD's own Exif, Interop and GPS IFDs.
+    ifds.push(ifd(
+        json!({ "Exif": { "Chain": 2 } }),
+        json!({ "Chain": 2 }),
+    ));
+    ifds.push(ifd(
+        json!({ "Interop": { "Chain": 2 } }),
+        json!({ "Exif": { "Chain": 2 } }),
+    ));
+    ifds.push(ifd(
+        json!({ "Gps": { "SubIfd": 1 } }),
+        json!({ "SubIfd": 1 }),
+    ));
     serde_json::from_value::<Exif>(json).unwrap();
 
     // A page after a gap in the chain: the writer cannot link it.
-    refused(ifd(json!({ "Chain": 3 }), json!(null)), "predecessor");
+    refused(ifd(json!({ "Chain": 3 }), json!(null)), "not linked");
     let mut json = serde_json::to_value(Exif::new()).unwrap();
     json["ifds"]
         .as_array_mut()
@@ -197,7 +230,7 @@ fn ifds_the_writer_cannot_place_are_refused() {
     let err = serde_json::from_value::<Exif>(json)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("predecessor"), "{err}");
+    assert!(err.contains("not linked"), "{err}");
 }
 
 #[test]
@@ -260,7 +293,11 @@ fn a_long_subifd_chain_is_checked_quickly() {
     }
     let started = std::time::Instant::now();
     serde_json::from_value::<Exif>(json).unwrap();
-    assert!(started.elapsed() < core::time::Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < core::time::Duration::from_secs(1),
+        "took {elapsed:?}"
+    );
 }
 
 #[test]
