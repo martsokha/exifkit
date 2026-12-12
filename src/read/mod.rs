@@ -164,9 +164,11 @@ impl ExifReader {
         self.read_input(&mut Slice(data))
     }
 
-    /// Decodes a bare Exif block: the TIFF structure, with or without the
-    /// `Exif\0\0` it starts with in a JPEG (or a non-standard form of it,
-    /// reported as [`DiagnosticKind::NonStandardExifHeader`]).
+    /// Decodes a bare Exif block: the TIFF structure, with or without a header.
+    ///
+    /// The header is the `Exif\0\0` a block starts with in a JPEG, or a
+    /// non-standard form of it, reported as
+    /// [`DiagnosticKind::NonStandardExifHeader`].
     ///
     /// The counterpart of [`ExifWriter::encode`]. Unlike
     /// [`ExifReader::read`], it never takes the bytes for a TIFF file: a

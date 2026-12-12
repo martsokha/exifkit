@@ -59,8 +59,9 @@ impl Exif {
 }
 
 impl GpsMut<'_> {
-    /// Sets the latitude and longitude, in decimal degrees: negative for
-    /// south and west.
+    /// Sets the latitude and longitude, in decimal degrees.
+    ///
+    /// Negative degrees are south and west.
     ///
     /// Writes `GPSLatitude` and `GPSLongitude` as degrees, minutes and
     /// seconds (to a ten-thousandth of a second, about 3 mm), and
@@ -82,9 +83,10 @@ impl GpsMut<'_> {
         self.remove(COORDINATES);
     }
 
-    /// Sets the latitude and longitude of the destination point, as
-    /// [`GpsMut::set_coordinates`] sets the image's: `GPSDestLatitude`,
-    /// `GPSDestLongitude` and their references.
+    /// Sets the latitude and longitude of the destination point.
+    ///
+    /// It writes `GPSDestLatitude`, `GPSDestLongitude` and their references,
+    /// as [`GpsMut::set_coordinates`] writes the image's.
     ///
     /// # Errors
     ///
@@ -153,8 +155,9 @@ impl GpsMut<'_> {
         self.remove(ALTITUDE);
     }
 
-    /// Sets the speed of the GPS receiver: `GPSSpeed`, and `GPSSpeedRef`
-    /// as `K`, `M` or `N`.
+    /// Sets the speed of the GPS receiver: `GPSSpeed` and `GPSSpeedRef`.
+    ///
+    /// The reference is written as `K`, `M` or `N`.
     ///
     /// # Errors
     ///
@@ -177,8 +180,9 @@ impl GpsMut<'_> {
         self.remove(SPEED);
     }
 
-    /// Sets the direction the GPS receiver moves in: `GPSTrack`, and
-    /// `GPSTrackRef` as `T` or `M`.
+    /// Sets the direction the GPS receiver moves in: `GPSTrack`.
+    ///
+    /// `GPSTrackRef` is written with it, as `T` or `M`.
     ///
     /// # Errors
     ///
@@ -195,8 +199,9 @@ impl GpsMut<'_> {
         self.remove(TRACK);
     }
 
-    /// Sets the direction the image was captured in: `GPSImgDirection`
-    /// and `GPSImgDirectionRef`.
+    /// Sets the direction the image was captured in: `GPSImgDirection`.
+    ///
+    /// `GPSImgDirectionRef` is written with it.
     ///
     /// # Errors
     ///
@@ -210,8 +215,9 @@ impl GpsMut<'_> {
         self.remove(IMAGE_DIRECTION);
     }
 
-    /// Sets the bearing to the destination point: `GPSDestBearing` and
-    /// `GPSDestBearingRef`.
+    /// Sets the bearing to the destination point: `GPSDestBearing`.
+    ///
+    /// `GPSDestBearingRef` is written with it.
     ///
     /// # Errors
     ///
@@ -225,8 +231,9 @@ impl GpsMut<'_> {
         self.remove(BEARING);
     }
 
-    /// Sets the distance to the destination point: `GPSDestDistance`, and
-    /// `GPSDestDistanceRef` as `K`, `M` or `N`.
+    /// Sets the distance to the destination point: `GPSDestDistance`.
+    ///
+    /// `GPSDestDistanceRef` is written with it, as `K`, `M` or `N`.
     ///
     /// # Errors
     ///
@@ -316,9 +323,10 @@ impl GpsMut<'_> {
         self.remove([Tag::GPS_DIFFERENTIAL]);
     }
 
-    /// Removes IFD0's GPS IFD, with every GPS value in it, as
-    /// [`Exif::remove_ifd`] does. Other images' GPS IFDs stay; to remove
-    /// every location the model holds, use [`Exif::strip`] with
+    /// Removes IFD0's GPS IFD, with every GPS value in it.
+    ///
+    /// Works as [`Exif::remove_ifd`] does. Other images' GPS IFDs stay; to
+    /// remove every location the model holds, use [`Exif::strip`] with
     /// [`Strip::LOCATION`].
     ///
     /// [`Strip::LOCATION`]: crate::Strip::LOCATION

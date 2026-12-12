@@ -97,8 +97,9 @@ impl Strip {
         (Self::THUMBNAIL, "THUMBNAIL"),
         (Self::UNKNOWN, "UNKNOWN"),
     ];
-    /// Where: every GPS IFD (IFD0's, and a page's or SubIFD's own), every
-    /// tag in it (known or not) included.
+    /// Where: every GPS IFD, with every tag in it, known or not.
+    ///
+    /// That is IFD0's GPS IFD, and a page's or SubIFD's own.
     pub const LOCATION: Self = Self(1 << 0);
     /// The vendor MakerNote: [`Category::Vendor`].
     pub const MAKER_NOTE: Self = Self(1 << 8);

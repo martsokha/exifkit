@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RemovedImages::image_count`: how many images went, each counted once,
+  without knowing the container (#61).
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
