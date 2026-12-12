@@ -47,8 +47,8 @@ pub use self::decode::{Context, Decode, Encode, IntoKeyValue};
 pub use self::development::DevelopmentType;
 pub use self::flash::{Flash, FlashMode, FlashReturn};
 pub use self::gps::{
-    Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, Gps, GpsMeasureMode, GpsStatus,
-    NorthReference, Speed, SpeedUnit,
+    Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, Gps, GpsMeasureMode, GpsMut,
+    GpsStatus, NorthReference, Speed, SpeedUnit,
 };
 pub use self::into::IntoValue;
 pub use self::learning::LearningPolicy;

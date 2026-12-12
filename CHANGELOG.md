@@ -9,20 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GPS setters mirror the `Gps` getters, as `set_date_time*` mirror
-  `date_time*`: `Exif::set_coordinates` and `set_destination_coordinates`
-  (degrees, minutes and seconds to a ten-thousandth of a second, with the
-  `N`/`S`/`E`/`W` references), `set_altitude`, `set_speed`, `set_track`,
+- `Exif::gps_mut` gives a `GpsMut`, which writes what `Exif::gps` reads:
+  `set_coordinates(51.5, -0.12)` (degrees, minutes and seconds to a
+  ten-thousandth of a second, with the `N`/`S`/`E`/`W` references),
+  `set_destination_coordinates`, `set_altitude`, `set_speed`, `set_track`,
   `set_image_direction`, `set_destination_bearing`,
   `set_destination_distance`, `set_status`, `set_measure_mode` and
-  `set_differential`. Each writes IFD0's GPS IFD, a value with its
-  reference, and `None` removes both. Setting a value adds the
-  `GPSVersionID` the spec requires if the IFD has none (2.4.0.0 from Exif
-  3.0, 2.3.0.0 before). `set_altitude` writes the
+  `set_differential`, each with a `remove_` counterpart, and `clear` for
+  the whole GPS IFD. Each writes IFD0's GPS IFD, a value with its
+  reference, and adds the `GPSVersionID` the spec requires if the IFD has
+  none (2.4.0.0 from Exif 3.0, 2.3.0.0 before). `set_altitude` writes the
   `GPSAltitudeRef` that means its datum under the model's version, and an
   ellipsoidal height raises the model to 3.0, as `set` does. Values out of
   range (a latitude past ±90, a direction of 360, a negative speed, a
-  reserved status) are refused, changing nothing. (#54)
+  reserved status) are refused, changing nothing. The value types have
+  constructors: `Altitude::sea_level` and `ellipsoidal`, `Speed::knots`,
+  `kilometers_per_hour` and `miles_per_hour`, `Direction::true_north` and
+  `magnetic`, `Distance::kilometers`, `miles` and `nautical_miles`. (#54)
 - `Exif::remove_image` removes an image with everything that hangs off it:
   its IFD, its Exif, GPS and Interoperability IFDs, and every SubIFD under
   them, and returns the IFDs removed. Removing IFD1 or a page moves the
