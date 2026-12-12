@@ -146,12 +146,12 @@ fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
     // A SubIFD whose parent SubIFD was removed.
     let mut exif = camera();
     exif.ifd_mut(IfdKind::SubIfd(0));
-    exif.ifd_mut(IfdKind::SubIfd(1)).parent = Some(IfdKind::SubIfd(0));
+    exif.insert_ifd(crate::ifd::Ifd::sub_ifd(1, IfdKind::SubIfd(0)).unwrap());
     assert!(ExifWriter::new().encode(&exif).is_ok());
     exif.remove_ifd(IfdKind::SubIfd(0));
     refused(&exif, IfdKind::SubIfd(1));
     // SubIFDs that hang off each other.
-    exif.ifd_mut(IfdKind::SubIfd(0)).parent = Some(IfdKind::SubIfd(1));
+    exif.insert_ifd(crate::ifd::Ifd::sub_ifd(0, IfdKind::SubIfd(1)).unwrap());
     refused(&exif, IfdKind::SubIfd(0));
     // With the pages before it, a page and its Exif IFD are written. IFD1
     // is written for the thumbnail even when the model lacks it, as
@@ -174,6 +174,44 @@ fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
         back.get_in(IfdKind::Exif(Owner::Chain(2)), tag::EXPOSURE_TIME),
         Ok(Some(Rational::new(1, 60)))
     );
+}
+
+#[test]
+fn an_ifd_built_by_hand_is_inserted_and_written() {
+    use crate::ifd::{Ifd, Owner};
+    // A SubIFD under IFD0's Exif IFD, as a DNG may nest one, and a SubIFD
+    // under it.
+    let mut exif = camera();
+    let mut sub = Ifd::sub_ifd(0, IfdKind::EXIF).unwrap();
+    sub.insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+        .unwrap();
+    assert!(exif.insert_ifd(sub).is_none());
+    exif.insert_ifd(Ifd::sub_ifd(1, IfdKind::SubIfd(0)).unwrap());
+    let back = read(&ExifWriter::new().encode(&exif).unwrap());
+    let parent = |kind| back.ifd(kind).and_then(Ifd::parent);
+    assert_eq!(parent(IfdKind::SubIfd(0)), Some(IfdKind::EXIF));
+    assert_eq!(parent(IfdKind::SubIfd(1)), Some(IfdKind::SubIfd(0)));
+    // One of a kind the model holds is replaced and handed back.
+    let old = exif.insert_ifd(Ifd::new(IfdKind::SubIfd(0))).unwrap();
+    assert!(old.entry(Tag::IMAGE_WIDTH).is_some());
+    // A GPS or Interop IFD cannot hold SubIFDs, nor a SubIFD itself.
+    for parent in [
+        IfdKind::GPS,
+        IfdKind::Interop(Owner::Primary),
+        IfdKind::SubIfd(2),
+    ] {
+        assert!(Ifd::sub_ifd(2, parent).is_none(), "{parent}");
+    }
+}
+
+#[test]
+fn a_model_built_in_big_endian_is_written_so() {
+    let mut exif = Exif::with_byte_order(ByteOrder::BigEndian);
+    assert_eq!(exif.context().order, ByteOrder::BigEndian);
+    exif.set(tag::MAKE, "Canon").unwrap();
+    let bytes = ExifWriter::new().encode(&exif).unwrap();
+    assert_eq!(&bytes[..2], b"MM");
+    assert_eq!(read(&bytes).byte_order(), ByteOrder::BigEndian);
 }
 
 #[test]

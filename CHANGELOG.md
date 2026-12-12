@@ -93,12 +93,15 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
 - `Exif`: IFDs (`Ifd`, `IfdKind`) of entries (`Entry`) holding `Value`s of
   every TIFF and Exif type, including UTF-8 (129), with exact rationals and
   `Value::Unknown` for unknown types. Equality compares content, not layout.
-  SubIFDs are numbered canonically, so the numbers survive a write. A page or
-  a SubIFD can have its own Exif, GPS and Interoperability IFDs, as in a
-  multi-page TIFF or a DNG: `IfdKind::Exif(Owner)` and the like name whose
-  they are, and `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is read,
-  written under its owner and stripped like IFD0's. `Exif::get` and the typed
-  accessors read IFD0's set; `Exif::get_in` reads another's, as
+  SubIFDs are numbered canonically, so the numbers survive a write. A model is
+  built with `Exif::new` or `Exif::with_byte_order`, and an IFD put in with
+  `Exif::insert_ifd`, the counterpart of `remove_ifd`: one of `Ifd::new`, or a
+  SubIFD under another IFD than IFD0 from `Ifd::sub_ifd`. A page or a SubIFD
+  can have its own Exif, GPS and Interoperability IFDs, as in a multi-page
+  TIFF or a DNG: `IfdKind::Exif(Owner)` and the like name whose they are, and
+  `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's. Each is read, written under
+  its owner and stripped like IFD0's. `Exif::get` and the typed accessors read
+  IFD0's set; `Exif::get_in` reads another's, as
   `get_in(IfdKind::Exif(Owner::Chain(2)), tag::DATE_TIME_ORIGINAL)`, and
   `Exif::copies` and `Exif::remove` cover every set. A set's `UNICODE` text is
   read and converted as its own `ExifVersion` says, else IFD0's (raising
@@ -159,31 +162,33 @@ modules: `container`, `diagnostic`, `ifd`, `tag`, `tiff` and `value`.
   does the same for `UserComment` and the GPS text tags, whose `text`
   stops at the first NUL too: every string, `UNICODE` text split on
   U+0000, trailing blanks trimmed; `None` for JIS. (#45)
-- `DateTime`, `Offset` and `SubSec`, merged from and written to the
-  sub-second and offset tags; `Gps` with latitude, longitude and altitude,
-  and the measurements their ASCII references qualify: `speed` (`Speed`,
-  `SpeedUnit`), `track`, `image_direction` and `destination_bearing`
-  (`Direction`, `NorthReference`), `destination_distance` (`Distance`,
-  `DistanceUnit`), `destination_latitude`, `destination_longitude` and
-  `destination_coordinates`, `status` (`GpsStatus`), `measure_mode`
-  (`GpsMeasureMode`) and `differential`. A coordinate reference is read by
-  its first letter, and a missing, empty or non-text one is taken as north
-  or east; the destination's references have no default in the spec, so
-  they are taken the same way. A unit or north reference must be one
-  letter: missing or empty, it is the spec's default (kilometers, true
-  north); not text, a `ValueError::WrongType`; another letter or longer
-  text (`"km"`), `ValueError::Invalid`. A status or measurement mode the
-  spec reserves is kept as `Other`. Types whose name alone would be vague
-  take a `Gps` prefix (`GpsStatus`, `GpsMeasureMode`, `GpsDifferential`);
-  `EncodedText` for `UserComment` and the GPS text tags; `Copyright`.
-  `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher (as
-  Exif 3.0 defines it; UTF-16 written by older tools is still read) and
+- `DateTime`, `Offset` and `SubSec`, merged from and written to the sub-second
+  and offset tags; a `DateTime` is built in two checked steps,
+  `DateTime::date(2026, 12, 12)` then `at(14, 30, 0)`, each `None`
+  out of range, with `with_subsec` and `with_offset` for the rest; `Gps` with
+  latitude, longitude and altitude, and the measurements their ASCII
+  references qualify: `speed` (`Speed`, `SpeedUnit`), `track`,
+  `image_direction` and `destination_bearing` (`Direction`, `NorthReference`),
+  `destination_distance` (`Distance`, `DistanceUnit`), `destination_latitude`,
+  `destination_longitude` and `destination_coordinates`, `status`
+  (`GpsStatus`), `measure_mode` (`GpsMeasureMode`) and `differential`. A
+  coordinate reference is read by its first letter, and a missing, empty or
+  non-text one is taken as north or east; the destination's references have no
+  default in the spec, so they are taken the same way. A unit or north
+  reference must be one letter: missing or empty, it is the spec's default
+  (kilometers, true north); not text, a `ValueError::WrongType`; another
+  letter or longer text (`"km"`), `ValueError::Invalid`. A status or
+  measurement mode the spec reserves is kept as `Other`. Types whose name
+  alone would be vague take a `Gps` prefix (`GpsStatus`, `GpsMeasureMode`,
+  `GpsDifferential`); `EncodedText` for `UserComment` and the GPS text tags;
+  `Copyright`. `UNICODE` text is UTF-8 in a model declaring Exif 3.0 or higher
+  (as Exif 3.0 defines it; UTF-16 written by older tools is still read) and
   UTF-16 below (`UnicodeForm`). `EncodedText::new` builds a value with
-  non-ASCII text as UTF-8; setting it, or non-ASCII text, on an
-  encoded-text tag with `Exif::set` raises the model to 3.0 (inserting the
-  value with `Exif::insert` does not). Raising a model across 3.0, by
-  `set`, by setting `ExifVersion` or by `merge`, rewrites its UTF-16
-  `UNICODE` text as UTF-8; text a NUL would cut short is refused.
+  non-ASCII text as UTF-8; setting it, or non-ASCII text, on an encoded-text
+  tag with `Exif::set` raises the model to 3.0 (inserting the value with
+  `Exif::insert` does not). Raising a model across 3.0, by `set`, by setting
+  `ExifVersion` or by `merge`, rewrites its UTF-16 `UNICODE` text as UTF-8;
+  text a NUL would cut short is refused.
 - Exif 3.1's typed values: `LearningPolicy` for `LearningOptOutIn`
   (`LearningUsage`, `LearningIntention`), its SHORTs in the block's byte
   order, and `DevelopmentType`

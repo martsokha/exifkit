@@ -306,9 +306,9 @@ impl TryFrom<IfdRepr> for Ifd {
             return Err("a chain IFD is numbered from 2");
         }
         let parent_ok = match repr.kind {
-            IfdKind::SubIfd(_) => repr
+            IfdKind::SubIfd(n) => repr
                 .parent
-                .is_some_and(|parent| parent != repr.kind && parent.namespace() == Namespace::Main),
+                .is_some_and(|parent| Ifd::sub_ifd(n, parent).is_some()),
             kind => repr.parent == kind.default_parent(),
         };
         if !parent_ok {
@@ -360,6 +360,8 @@ impl Eq for Ifd {}
 
 impl Ifd {
     /// Creates an empty IFD of `kind`, under the parent that kind usually has.
+    ///
+    /// A SubIFD made so hangs off IFD0; [`Ifd::sub_ifd`] hangs one elsewhere.
     #[must_use]
     pub const fn new(kind: IfdKind) -> Self {
         Self {
@@ -369,6 +371,33 @@ impl Ifd {
             entries: Vec::new(),
             duplicates: Vec::new(),
         }
+    }
+
+    /// Creates an empty SubIFD `number` under `parent`, which lists it in its
+    /// `SubIFDs` tag: IFD0, IFD1, a page, another SubIFD or an Exif IFD, as a
+    /// DNG nests them.
+    ///
+    /// `None` for a parent that cannot hold SubIFDs (a GPS or
+    /// Interoperability IFD), or the SubIFD itself.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::{Ifd, IfdKind};
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.ifd_mut(IfdKind::SubIfd(0));
+    /// let nested = Ifd::sub_ifd(1, IfdKind::SubIfd(0)).expect("a SubIFD can hold one");
+    /// exif.insert_ifd(nested);
+    /// let parent = exif.ifd(IfdKind::SubIfd(1)).and_then(Ifd::parent);
+    /// assert_eq!(parent, Some(IfdKind::SubIfd(0)));
+    /// ```
+    #[must_use]
+    pub fn sub_ifd(number: u16, parent: IfdKind) -> Option<Self> {
+        let kind = IfdKind::SubIfd(number);
+        (parent != kind && parent.namespace() == Namespace::Main).then(|| Self {
+            parent: Some(parent),
+            ..Self::new(kind)
+        })
     }
 
     /// Returns which IFD this is: IFD0, the Exif IFD, a SubIFD and so on.

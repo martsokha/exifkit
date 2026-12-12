@@ -182,8 +182,20 @@ impl Exif {
     /// Creates empty metadata in little-endian byte order.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_byte_order(ByteOrder::LittleEndian)
+    }
+
+    /// Creates empty metadata in byte order `order`.
+    ///
+    /// The values whose bytes depend on it (UCS-2 text, `CFAPattern` and
+    /// the like, as [`Context`] says) are then read and written in it. An
+    /// [`ExifWriter`] writes in it unless told otherwise.
+    ///
+    /// [`ExifWriter`]: crate::ExifWriter
+    #[must_use]
+    pub const fn with_byte_order(order: ByteOrder) -> Self {
         Self {
-            byte_order: ByteOrder::LittleEndian,
+            byte_order: order,
             ifds: Vec::new(),
             thumbnail: None,
             layout: None,
@@ -482,6 +494,25 @@ impl Exif {
         // The index was just found or inserted, so it is in bounds.
         #[allow(clippy::indexing_slicing)]
         &mut self.ifds[index]
+    }
+
+    /// Inserts `ifd`, and returns the IFD of its kind it replaces, if any.
+    ///
+    /// As [`Exif::remove_ifd`] takes one out, this puts one in: built with
+    /// [`Ifd::new`] or [`Ifd::sub_ifd`], or taken from another model. Its
+    /// parent must be in the model when it is written, else the writer
+    /// refuses it ([`Error::UnlinkedIfd`]).
+    pub fn insert_ifd(&mut self, ifd: Ifd) -> Option<Ifd> {
+        match position(&self.ifds, ifd.kind) {
+            Ok(index) => self
+                .ifds
+                .get_mut(index)
+                .map(|held| core::mem::replace(held, ifd)),
+            Err(index) => {
+                self.ifds.insert(index, ifd);
+                None
+            }
+        }
     }
 
     /// Removes and returns the IFD of the given kind.
