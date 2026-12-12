@@ -199,6 +199,22 @@ struct Previews {
     thumbnail: bool,
 }
 
+/// The tags of the entries of `ifd`, its duplicates aside, the writer
+/// cannot write: of unknown type, or a data reference whose data runs past
+/// the end of a source of `source_len` bytes, by the writer's own test.
+/// What [`Exif::remove_unwritable`] removes and [`Exif::has_unwritable`]
+/// finds, with every duplicate.
+fn unwritable(ifd: &Ifd, source_len: Option<u64>) -> impl Iterator<Item = Tag> + '_ {
+    ifd.entries
+        .iter()
+        .filter(move |entry| {
+            matches!(entry.value, Value::Unknown { .. })
+                || source_len
+                    .is_some_and(|len| entry.tag.is_data_reference() && ifd.dangles(entry.tag, len))
+        })
+        .map(|entry| entry.tag)
+}
+
 /// Takes the entries of `ifd` whose tag `which` picks, duplicates
 /// included, and returns them.
 fn take_entries(ifd: &mut Ifd, which: impl Fn(Tag) -> bool) -> Vec<Entry> {
@@ -581,8 +597,9 @@ impl Exif {
         Some(self.ifds.remove(index))
     }
 
-    /// Removes the image `owner` with everything that hangs off it, and
-    /// returns what went: the IFDs, sorted by kind, and for IFD1 the
+    /// Removes the image `owner` with everything that hangs off it.
+    ///
+    /// Returns what went: the IFDs, sorted by kind, and for IFD1 the
     /// thumbnail.
     ///
     /// That is the image's own IFD, its Exif, GPS and Interoperability
@@ -674,8 +691,10 @@ impl Exif {
         Ok(removed)
     }
 
-    /// Removes every preview of the image the model describes, with
-    /// everything that hangs off each, and returns what went.
+    /// Removes every preview of the image the model describes.
+    ///
+    /// Each goes with everything that hangs off it, and the result says what
+    /// went.
     ///
     /// What is a preview depends on where the image's pixels are, which the
     /// model knows from how it was read; the caller need not:
@@ -808,6 +827,7 @@ impl Exif {
                     .data_references
                     .extend(take_entries(ifd, Tag::is_data_reference));
             }
+            removed.ifd0_data = !removed.data_references.is_empty();
         }
         if previews.thumbnail {
             removed.thumbnail = removed.thumbnail.or_else(|| self.thumbnail.take());
@@ -815,8 +835,9 @@ impl Exif {
         removed
     }
 
-    /// Whether [`Exif::remove_previews`] would remove anything. For checking
-    /// a file's metadata after a redaction.
+    /// Whether [`Exif::remove_previews`] would remove anything.
+    ///
+    /// For checking a file's metadata after a redaction.
     ///
     /// It answers for the model as it was read: a bare block read with
     /// [`ExifReader::read`] without its `Exif\0\0` header is the same bytes
@@ -1246,6 +1267,10 @@ impl Exif {
     /// asking `keep`: without them the image cannot be found. Remove one with
     /// [`Ifd::remove`], or the thumbnail with [`strip`]. Emptied IFDs stay.
     ///
+    /// `keep` is asked about every copy of a tag an IFD repeats, so a
+    /// duplicate whose tag passes stays, though the writer never writes it.
+    /// [`Exif::remove_unwritable`] removes such entries.
+    ///
     /// ```
     /// use exifkit::tag::{Category, Orientation, Tag};
     /// use exifkit::{Exif, tag};
@@ -1273,6 +1298,69 @@ impl Exif {
                 ifd.retain(|entry| entry.tag.is_data_reference() || keep(kind, entry))
             })
             .sum()
+    }
+
+    /// Removes the entries the writer cannot write, and returns how many went.
+    ///
+    /// Those are:
+    ///
+    /// - every duplicate ([`Ifd::duplicates`]): a TIFF IFD holds each tag once;
+    /// - every entry of unknown type ([`Value::Unknown`]): its size, and so
+    ///   its data, is unknown;
+    /// - every data reference (strips, tiles, an unextracted thumbnail) whose
+    ///   data runs past the end of the block the model was read from: its
+    ///   offsets would point at other bytes.
+    ///
+    /// A model read from a file holds what the file holds, these included, and
+    /// the writer leaves them out. Once they are removed, the model is what
+    /// [`ExifWriter::write`] writes into that file: reading the result back
+    /// gives an equal model, unless the writer drops the MakerNote
+    /// ([`MakerNotePolicy::Drop`]). So comparing it with the model as read
+    /// tells whether writing changes the metadata. [`Exif::retain`] and
+    /// [`Exif::strip`] keep what they are not asked to remove, written or not.
+    ///
+    /// A model built in code or deserialized was read from no block, so its
+    /// data references are not checked; [`ExifWriter::source`] gives the
+    /// block a writer copies image data from.
+    ///
+    /// Writing frees the data a removed reference alone pointed at, as for
+    /// any removed reference, with [`ExifWriter::preserve_unreferenced`] on
+    /// or off.
+    ///
+    /// [`ExifWriter::write`]: crate::ExifWriter::write
+    /// [`ExifWriter::source`]: crate::ExifWriter::source
+    /// [`ExifWriter::preserve_unreferenced`]: crate::ExifWriter::preserve_unreferenced
+    /// [`MakerNotePolicy::Drop`]: crate::MakerNotePolicy::Drop
+    pub fn remove_unwritable(&mut self) -> usize {
+        let source_len = self.source_len();
+        let mut removed = 0;
+        for ifd in &mut self.ifds {
+            removed += ifd.duplicates.len();
+            ifd.duplicates.clear();
+            let unwritable: Vec<Tag> = unwritable(ifd, source_len).collect();
+            removed += ifd.retain(|entry| !unwritable.contains(&entry.tag));
+        }
+        removed
+    }
+
+    /// Whether [`Exif::remove_unwritable`] would remove anything.
+    ///
+    /// On a model as read, it tells whether writing would leave anything
+    /// out, without cloning the model to call [`Exif::remove_unwritable`] on.
+    /// A file exifkit wrote holds nothing unwritable, so on one read back it
+    /// is `false`.
+    #[must_use]
+    pub fn has_unwritable(&self) -> bool {
+        let source_len = self.source_len();
+        self.ifds
+            .iter()
+            .any(|ifd| !ifd.duplicates.is_empty() || unwritable(ifd, source_len).next().is_some())
+    }
+
+    /// The length of the block the model was read from, which its data
+    /// references must stay within; `None` for a model read from none.
+    fn source_len(&self) -> Option<u64> {
+        self.layout.as_ref().map(|layout| u64::from(layout.len))
     }
 
     /// Copies the entries of `other` that `keep` accepts into this model.

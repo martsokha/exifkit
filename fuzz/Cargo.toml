@@ -30,22 +30,22 @@ doc = false
 bench = false
 
 [[bin]]
-name = "read_any"
-path = "fuzz_targets/read_any.rs"
+name = "read-any"
+path = "fuzz_targets/read-any.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "tiff_parse"
-path = "fuzz_targets/tiff_parse.rs"
+name = "tiff-parse"
+path = "fuzz_targets/tiff-parse.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "tag_lookup"
-path = "fuzz_targets/tag_lookup.rs"
+name = "tag-lookup"
+path = "fuzz_targets/tag-lookup.rs"
 test = false
 doc = false
 bench = false

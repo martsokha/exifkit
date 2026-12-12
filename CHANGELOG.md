@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `RemovedImages::image_count`: how many images went, each counted once,
+  without knowing the container (#61).
+- `Exif::remove_unwritable` removes the entries the writer cannot write:
+  duplicates, entries of unknown type, and data references past the end of
+  the block the model was read from. After it, a model written into the file
+  it was read from reads back equal, so comparing it with the model as read
+  tells whether writing changes the metadata (#63). `Exif::has_unwritable`
+  tells whether it would remove anything, without a copy of the model.
+
+### Removed
+
+- `Ifd::clear_duplicates`: `Exif::remove_unwritable` removes duplicates
+  with the rest of what the writer leaves out.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

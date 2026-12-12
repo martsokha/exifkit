@@ -1319,7 +1319,8 @@ fn removed_previews_take_their_bytes() {
             .decode(&source)
             .unwrap();
         assert!(exif.has_previews());
-        exif.remove_previews();
+        // IFD0's preview strip and the thumbnail, however it was held.
+        assert_eq!(exif.remove_previews().image_count(), 2, "{load_thumbnail}");
         let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
         assert!(
             !contains(&out, PREVIEW),
@@ -1396,6 +1397,7 @@ fn a_tiffs_previews_go_and_its_images_stay() {
             [IfdKind::Thumbnail, IfdKind::SubIfd(0)],
             "{load_thumbnail}"
         );
+        assert_eq!(removed.image_count(), 2, "{load_thumbnail}");
         assert_eq!(removed.thumbnail.is_some(), load_thumbnail);
         // Extracted, the thumbnail's references are the model's; else they
         // are IFD1's entries, and go as its JPEG.
@@ -1445,6 +1447,7 @@ fn a_thumbnail_ifd_with_pages_after_it_keeps_its_place() {
     let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
     assert_eq!(kinds, [IfdKind::SubIfd(0)]);
     assert!(removed.thumbnail.is_some());
+    assert_eq!(removed.image_count(), 2);
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());
     assert!(exif.ifd(IfdKind::Chain(2)).is_some());
     assert!(exif.ifd(IfdKind::Chain(3)).is_some());
@@ -1467,6 +1470,8 @@ fn an_old_style_jpeg_page_marked_full_resolution_keeps_its_jpeg() {
             let context = format!("{marker:?}, {load_thumbnail}");
             assert!(removed.data_references.is_empty(), "{context}");
             assert!(removed.thumbnail.is_none(), "{context}");
+            // SubIFD 0's preview only: the page's JPEG is not one.
+            assert_eq!(removed.image_count(), 1, "{context}");
             assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{context}");
             assert!(!exif.has_previews(), "{context}");
             #[cfg(feature = "tiff")]
@@ -1664,7 +1669,8 @@ fn a_duplicate_thumbnail_pair_goes_too() {
             .read(&file)
             .unwrap();
         assert!(exif.has_previews(), "{load_thumbnail}");
-        exif.remove_previews();
+        // The thumbnail, held or as IFD1's references, is one image.
+        assert_eq!(exif.remove_previews().image_count(), 1, "{load_thumbnail}");
         assert!(!exif.has_previews(), "{load_thumbnail}");
         #[cfg(feature = "tiff")]
         {
@@ -1693,6 +1699,11 @@ fn the_same_bytes_decoded_as_a_block_lose_every_image() {
     );
     let tags: Vec<_> = removed.data_references.iter().map(|e| e.tag()).collect();
     assert_eq!(tags, [Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS]);
+    assert_eq!(removed.image_count(), 4);
+    // IFD0's data counts while its references are there.
+    let mut taken = removed.clone();
+    taken.data_references.clear();
+    assert_eq!(taken.image_count(), 3);
     assert!(!exif.has_previews());
     // A JPEG file whose APP1 holds the block reads the same way.
     #[cfg(feature = "jpeg")]
@@ -1723,4 +1734,69 @@ fn decode_takes_a_block_with_or_without_its_header() {
         ExifReader::new().decode(b"\xFF\xD8\xFF\xE0 not exif"),
         Err(Error::InvalidHeader)
     ));
+}
+
+#[test]
+fn remove_unwritable_leaves_what_the_writer_writes() {
+    use crate::diagnostic::DiagnosticKind;
+    use crate::test_util::files::tiff::ASCII;
+    const KEPT: &[u8] = b"Alice Kept Name\0";
+    const PII: &[u8] = b"SECRET PII NAME\0";
+    // IFD0 repeats `Artist` and holds a `Copyright` of an unknown type;
+    // IFD1's strip lies past the end of the file.
+    let mut t = Tiff::new();
+    let kept = t.blob(KEPT);
+    let pii = t.blob(PII);
+    let image = t.blob(IMAGE);
+    let ifd1 = t.ifd(&[(0x0111, LONG, 1, 0x00FF_FF00), (0x0117, LONG, 1, 8)], 0);
+    let ifd0 = t.ifd(
+        &[
+            (0x0111, LONG, 1, image),
+            (0x0117, LONG, 1, 8),
+            (0x013B, ASCII, 16, kept),
+            (0x013B, ASCII, 16, pii),
+            (0x8298, 99, 1, 0),
+        ],
+        ifd1,
+    );
+    let file = t.root(ifd0);
+    let (read, diagnostics) = ExifReader::new().read(&file).unwrap();
+    let kinds: Vec<_> = diagnostics.iter().map(|d| d.kind).collect();
+    assert!(kinds.contains(&DiagnosticKind::DuplicateTag));
+    assert!(kinds.contains(&DiagnosticKind::UnknownType(99)));
+
+    let mut exif = read.clone();
+    assert!(exif.has_unwritable());
+    // The second `Artist`, the `Copyright`, and IFD1's strip pair.
+    assert_eq!(exif.remove_unwritable(), 4);
+    assert!(!exif.has_unwritable());
+    assert_eq!(exif.remove_unwritable(), 0);
+    let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
+    assert!(ifd0.duplicates().is_empty());
+    assert!(ifd0.entry(Tag::COPYRIGHT).is_none());
+    assert!(ifd0.entry(Tag::STRIP_OFFSETS).is_some());
+    assert_eq!(
+        exif.get(tag::ARTIST).unwrap().as_deref(),
+        Some("Alice Kept Name")
+    );
+    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+    assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_none());
+    assert!(ifd1.entry(Tag::STRIP_BYTE_COUNTS).is_none());
+    // `retain` asks about every copy: the duplicate `Artist` passes, and
+    // stays.
+    let mut retained = read.clone();
+    assert_eq!(retained.retain(|_, entry| entry.tag() == Tag::ARTIST), 1);
+    let duplicates = retained.ifd(IfdKind::Primary).unwrap().duplicates();
+    assert_eq!(duplicates.len(), 1);
+    assert_eq!(duplicates[0].tag(), Tag::ARTIST);
+
+    // The model is now what the writer writes, from it or from the one read.
+    #[cfg(feature = "tiff")]
+    for model in [&exif, &read] {
+        let out = ExifWriter::new().write(model, &file).unwrap();
+        let (back, _) = ExifReader::new().read(&out).unwrap();
+        assert_eq!(back, exif);
+        assert!(!back.has_unwritable());
+        assert!(!contains(&out, b"SECRET"));
+    }
 }

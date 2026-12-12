@@ -26,8 +26,9 @@ use crate::value::{FromValue, IntoValue, Value, ValueError};
 pub struct DevelopmentType {
     /// How far the development departs from the captured scene (high byte).
     pub characteristic: DevelopmentCharacteristic,
-    /// Whether the user's development differs from the factory default
-    /// (low byte).
+    /// Whether the user's development differs from the factory default.
+    ///
+    /// This is the value's low byte.
     pub difference: DevelopmentDifference,
 }
 

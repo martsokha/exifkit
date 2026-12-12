@@ -51,8 +51,9 @@ impl Altitude {
         }
     }
 
-    /// `meters` above (positive) or below (negative) the ellipsoid: the
-    /// height GNSS reports.
+    /// `meters` above (positive) or below (negative) the ellipsoid.
+    ///
+    /// This is the height GNSS reports.
     #[must_use]
     pub const fn ellipsoidal(meters: f64) -> Self {
         Self {

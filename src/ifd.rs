@@ -42,8 +42,7 @@ pub enum IfdKind {
     SubIfd(u16),
 }
 
-/// The IFD an Exif, GPS or Interoperability IFD belongs to: the image
-/// whose metadata it holds.
+/// The image whose metadata an Exif, GPS or Interoperability IFD holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -373,9 +372,10 @@ impl Ifd {
         }
     }
 
-    /// Creates an empty SubIFD `number` under `parent`, which lists it in its
-    /// `SubIFDs` tag: IFD0, IFD1, a page, another SubIFD or an Exif IFD, as a
-    /// DNG nests them.
+    /// Creates an empty SubIFD `number` under `parent`.
+    ///
+    /// The parent lists it in its `SubIFDs` tag. It can be IFD0, IFD1, a page,
+    /// another SubIFD or an Exif IFD, as a DNG nests them.
     ///
     /// `None` for a parent that cannot hold SubIFDs (a GPS or
     /// Interoperability IFD), or the SubIFD itself.
@@ -435,8 +435,11 @@ impl Ifd {
 
     /// Returns the entries whose tag already appeared in the source IFD.
     ///
-    /// That is every occurrence of a tag after the first. They are kept so
-    /// nothing is lost.
+    /// That is every occurrence of a tag after the first. The model keeps them
+    /// as the file holds them; the writer leaves them out, since a TIFF IFD
+    /// holds each tag once. [`Exif::remove_unwritable`] removes them.
+    ///
+    /// [`Exif::remove_unwritable`]: crate::Exif::remove_unwritable
     #[must_use]
     pub fn duplicates(&self) -> &[Entry] {
         &self.duplicates
@@ -508,20 +511,12 @@ impl Ifd {
         })
     }
 
-    /// Removes and returns the entry for `tag`. Duplicates of the tag are
-    /// removed too.
+    /// Removes and returns the entry for `tag`; its duplicates go too.
     pub fn remove(&mut self, tag: impl Into<Tag>) -> Option<Entry> {
         let tag = tag.into();
         self.duplicates.retain(|e| e.tag != tag);
         let index = self.entries.binary_search_by_key(&tag, |e| e.tag).ok()?;
         Some(self.entries.remove(index))
-    }
-
-    /// Drops the duplicate entries kept from the source.
-    ///
-    /// The writer does this anyway, since a TIFF IFD holds each tag once.
-    pub fn clear_duplicates(&mut self) {
-        self.duplicates.clear();
     }
 
     /// Keeps only the entries for which `keep` returns `true`, duplicates
@@ -558,8 +553,9 @@ impl Ifd {
     }
 }
 
-/// What [`Exif::remove_image`] or [`Exif::remove_previews`] took out of the
-/// model: enough to report what went, or to put it back with
+/// What [`Exif::remove_image`] or [`Exif::remove_previews`] took out.
+///
+/// Enough to report what went, or to put it back with
 /// [`Exif::insert_ifd`] and [`Exif::set_thumbnail`].
 ///
 /// [`Exif::remove_image`]: crate::Exif::remove_image
@@ -569,19 +565,27 @@ impl Ifd {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RemovedImages {
-    /// The IFDs removed, sorted by kind: each image's own, its Exif, GPS
-    /// and Interoperability IFDs, and its SubIFDs.
+    /// The IFDs removed, sorted by kind.
+    ///
+    /// Each image's own IFD goes with its Exif, GPS and Interoperability IFDs,
+    /// and its SubIFDs.
     pub ifds: Vec<Ifd>,
-    /// The IFD1 thumbnail the model held, if it went. One the reader did
-    /// not extract is referenced from IFD1 instead, by entries in
-    /// [`RemovedImages::ifds`].
+    /// The IFD1 thumbnail the model held, if it went.
+    ///
+    /// One the reader did not extract is referenced from IFD1 instead, by
+    /// entries in [`RemovedImages::ifds`].
     pub thumbnail: Option<Vec<u8>>,
-    /// The image-data references [`Exif::remove_previews`] removed from an
-    /// IFD it kept: IFD0's set's (strips, tiles, a JPEG) where the pixels
-    /// are outside the block, or a TIFF's IFD1 JPEG thumbnail's.
+    /// The image-data references removed from an IFD that stayed.
+    ///
+    /// [`Exif::remove_previews`] removes IFD0's set's (strips, tiles, a JPEG)
+    /// where the pixels are outside the block, or a TIFF's IFD1 JPEG
+    /// thumbnail's.
     ///
     /// [`Exif::remove_previews`]: crate::Exif::remove_previews
     pub data_references: Vec<Entry>,
+    /// Whether [`RemovedImages::data_references`] are IFD0's set's image
+    /// data, not IFD1's JPEG thumbnail: the entries do not say which.
+    pub(crate) ifd0_data: bool,
 }
 
 impl RemovedImages {
@@ -591,8 +595,9 @@ impl RemovedImages {
         self.ifds.is_empty() && self.thumbnail.is_none() && self.data_references.is_empty()
     }
 
-    /// How many entries went: those of the removed IFDs (their duplicates
-    /// included) and the data references. The thumbnail is not an entry.
+    /// How many entries went: the removed IFDs' and the data references.
+    ///
+    /// The removed IFDs' duplicates count; the thumbnail is not an entry.
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.ifds
@@ -600,6 +605,46 @@ impl RemovedImages {
             .map(|ifd| ifd.entries.len() + ifd.duplicates.len())
             .sum::<usize>()
             + self.data_references.len()
+    }
+
+    /// How many images went, each counted once.
+    ///
+    /// That is every page and SubIFD whose own IFD was removed, the thumbnail
+    /// however the model held it (extracted, in a removed IFD1, or as IFD1's
+    /// JPEG references), and IFD0's image data while its references are in
+    /// [`RemovedImages::data_references`].
+    ///
+    /// An image is its own IFD, as TIFF has it, whether or not that IFD
+    /// points at pixel data: an IFD1 with only metadata tags counts. An
+    /// Exif, GPS or Interoperability IFD removed without its image's own IFD
+    /// does not.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::IfdKind;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.ifd_mut(IfdKind::Primary);
+    /// exif.set_thumbnail(Some(b"\xFF\xD8\xFF\xD9".to_vec()));
+    /// exif.ifd_mut(IfdKind::SubIfd(0));
+    ///
+    /// // IFD1 and the thumbnail it holds are one image, SubIFD 0 another.
+    /// assert_eq!(exif.remove_previews().image_count(), 2);
+    /// ```
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        // An image's own IFD, not an Exif, GPS or Interoperability IFD,
+        // which can go without it.
+        let images = self
+            .ifds
+            .iter()
+            .filter(|ifd| ifd.kind == ifd.kind.owner().kind());
+        let ifd1 = images.clone().any(|ifd| ifd.kind == IfdKind::Thumbnail);
+        let references = !self.data_references.is_empty();
+        let thumbnail_elsewhere = self.thumbnail.is_some() || (!self.ifd0_data && references);
+        images.count()
+            + usize::from(thumbnail_elsewhere && !ifd1)
+            + usize::from(self.ifd0_data && references)
     }
 }
 
