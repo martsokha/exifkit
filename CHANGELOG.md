@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-11
+## [0.1.0] - 2026-12-12
 
 The first release: reading, editing and writing Exif metadata in pure Rust,
 `no_std + alloc` compatible, targeting CIPA DC-008-2026 (Exif 3.1) and
@@ -48,6 +48,13 @@ TIFF 6.0.
 - `Exif` holds IFDs (`Ifd`, `IfdKind`) of entries (`Entry`) whose `Value`s
   cover every TIFF and Exif type, UTF-8 included. Rationals are exact, and
   entries of an unknown type are kept as `Value::Unknown`.
+- A page or a SubIFD, as in a multi-page TIFF or a DNG, can have its own
+  Exif, GPS and Interoperability IFDs: `IfdKind::Exif(Owner)` and the like
+  name whose they are, and `IfdKind::EXIF`, `GPS` and `INTEROP` are IFD0's.
+  Each is read, written under its owner and stripped like IFD0's.
+- A model can be built by hand: `Exif::new` or `Exif::with_byte_order`,
+  `Exif::insert_ifd` with an `Ifd::new` or an `Ifd::sub_ifd`, and dates as
+  `DateTime::date(2026, 12, 12)?.at(14, 30, 0)?`.
 - The tag table (`Tag`, `TagInfo`) has the TIFF 6.0, Exif 3.1, GPS and
   Interoperability tags: types, counts, value enums such as `Orientation`,
   units, Annex H ranks, a `Category`, and whether a tag can identify a
@@ -56,9 +63,9 @@ TIFF 6.0.
   one for every known tag. `Exif::get` and `Exif::set` take them, so a value
   of the wrong type does not compile, and `set` checks the value against
   the tag table. `TagOf::new` makes a key for any other tag.
-- Lookups read the IFD the spec places a tag in, where `set` writes it.
-  `get_in`, `copies`, `remove_in` and `remove` reach other copies on
-  purpose.
+- Lookups read the IFD the spec places a tag in, IFD0's set of them, where
+  `set` writes it. `get_in`, `copies`, `remove_in` and `remove` reach other
+  copies, and other pages' and SubIFDs' sets, on purpose.
 - Typed values: `DateTime` with its sub-seconds and offset, `Gps`
   (coordinates, altitude, speed, directions and distances, with their
   references and units), `EncodedText` for `UserComment` and the GPS text
@@ -103,7 +110,14 @@ TIFF 6.0.
 - `MakerNotePolicy` decides what happens to the MakerNote: by default it
   keeps its offset if it can and moves otherwise, with `OffsetSchema`
   recording how far, since some readers cannot find a moved MakerNote;
-  `RequireAnchored` refuses to move it, and `Drop` leaves it out.
+  `RequireAnchored` refuses to move it, and `Drop` leaves it out. A page's
+  or a SubIFD's own MakerNote is handled the same, its move recorded in its
+  own Exif IFD.
+- Every IFD must be linked from IFD0 through IFDs the model holds: a page
+  whose predecessor is missing, say, is refused with `Error::UnlinkedIfd`
+  rather than linked through made-up empty IFDs. A TIFF file is rewritten
+  only from a model read from it in full, so its image data is never copied
+  from the wrong offsets.
 - Writing in the other byte order converts the numbers inside UNDEFINED
   values too, for the tags whose layout the tag table knows; an unknown
   tag's bytes are copied as they are.
