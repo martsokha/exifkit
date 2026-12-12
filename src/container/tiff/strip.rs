@@ -402,21 +402,21 @@ mod tests {
     use crate::ExifReader;
     use crate::ifd::{Entry, IfdKind};
     use crate::tag::Tag;
+    use crate::test_util::files::tiff::{LONG, Tiff};
     use crate::tiff::{Header, View};
     use crate::value::Value;
 
-    /// IFD0, chained to IFD1 with a 4-byte thumbnail at 50.
-    fn with_thumbnail() -> alloc::vec::Vec<u8> {
-        let mut data = b"II*\0\x08\0\0\0\0\0".to_vec();
-        data.extend_from_slice(&14u32.to_le_bytes());
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
-        data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(data.len(), 44);
-        data.resize(50, 0);
-        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
-        data
+    const JPEG: &[u8] = b"\xFF\xD8\xFF\xD9";
+
+    /// An empty IFD0, chained to IFD1 with a 4-byte thumbnail; the block
+    /// and the thumbnail's offset.
+    fn with_thumbnail() -> (alloc::vec::Vec<u8>, u32) {
+        let mut t = Tiff::new();
+        let jpeg = t.blob(JPEG);
+        let len = u32::try_from(JPEG.len()).unwrap();
+        let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, len)], 0);
+        let ifd0 = t.ifd(&[], ifd1);
+        (t.root(ifd0), jpeg)
     }
 
     #[test]
@@ -424,12 +424,15 @@ mod tests {
         // A copy of the extracted thumbnail's offset or length outside IFD1
         // is an entry of its own, which the rewrite would drop: the
         // thumbnail's values do not stand in for it, as they do in IFD1.
-        let data = with_thumbnail();
+        let (data, jpeg) = with_thumbnail();
         let header = Header::parse(&data).unwrap();
         let view = View::new(&data, header.byte_order);
         for (tag, value) in [
-            (Tag::JPEG_INTERCHANGE_FORMAT, 50),
-            (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 4),
+            (Tag::JPEG_INTERCHANGE_FORMAT, jpeg),
+            (
+                Tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
+                u32::try_from(JPEG.len()).unwrap(),
+            ),
         ] {
             let (mut exif, _) = ExifReader::new().walk(view, header.ifd0_offset);
             assert!(exif.thumbnail().is_some());

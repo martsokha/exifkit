@@ -576,9 +576,9 @@ pub struct RemovedImages {
     /// not extract is referenced from IFD1 instead, by entries in
     /// [`RemovedImages::ifds`].
     pub thumbnail: Option<Vec<u8>>,
-    /// The image-data references removed from IFD0's set (strips, tiles, a
-    /// JPEG), whose data in a JPEG's or PNG's Exif block is a preview:
-    /// [`Exif::remove_previews`] only.
+    /// The image-data references [`Exif::remove_previews`] removed from an
+    /// IFD it kept: IFD0's set's (strips, tiles, a JPEG) where the pixels
+    /// are outside the block, or a TIFF's IFD1 JPEG thumbnail's.
     ///
     /// [`Exif::remove_previews`]: crate::Exif::remove_previews
     pub data_references: Vec<Entry>,

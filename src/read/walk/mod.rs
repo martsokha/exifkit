@@ -326,6 +326,8 @@ impl<'a, 'o> Walker<'a, 'o> {
             thumbnail: self.thumbnail,
             layout: None,
             maker_notes: tracked,
+            // The reader marks a TIFF file's model once it knows it is one.
+            pixels: crate::exif::Pixels::Elsewhere,
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.

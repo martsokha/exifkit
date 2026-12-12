@@ -36,16 +36,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain stays linked, and a gap an earlier `remove_ifd` left at that page
   closes; removing IFD1 removes the thumbnail too. IFD0 is
   refused. `remove_ifd` still removes one IFD alone. (#56)
-- `Exif::remove_previews` removes every preview an Exif block holds of
-  pixels kept elsewhere: every image but IFD0 (the thumbnail, pages and
-  SubIFDs, with their sets) and the references IFD0's set holds to image
-  data (strips, tiles, a JPEG), which in a JPEG's or PNG's block point at a
-  copy of the pixels; written with the source, their bytes go too. It
-  returns what went, as `RemovedImages`, and `Exif::has_previews` tells
-  whether any is left. Not for a TIFF file, whose IFD0 data and pages are
-  its own pixels: the caller knows the container, so it is a method, not a
-  `Strip` group, and `Exif::strip` still never removes image data.
-  `Tag::is_data_reference` is public. (#59)
+- `ExifReader::decode` reads a bare Exif block, with or without its
+  `Exif\0\0` header: the counterpart of `ExifWriter::encode`. Unlike
+  `read`, it never takes the bytes for a TIFF file, which a block without a
+  header is byte for byte, so the model knows its image's pixels are
+  elsewhere. `container::exif`'s blocks are for it.
+- `Exif::remove_previews` removes every preview of the image the model
+  describes, whatever file it came from, and returns what went, as
+  `RemovedImages`; `Exif::has_previews` tells whether any is left. The
+  model knows from how it was read where the image's pixels are. A JPEG,
+  PNG, WebP, HEIF, JPEG XL or CR3 file, a decoded block or a model built
+  in code keeps them outside the Exif block, so every image in it is a
+  copy: the thumbnail, pages and SubIFDs with their sets, and the strips,
+  tiles or JPEG IFD0's set points at. A TIFF or raw file is its own block,
+  so only an image it marks reduced-resolution (`NewSubfileType` bit 0, or
+  `SubfileType` 2) goes, and the thumbnail; IFD0 stays, even where it is a
+  preview, as in most DNG, NEF and ARW files. Written with the source,
+  the removed images' bytes go too. A bare block with no `Exif\0\0`
+  header is byte for byte a TIFF file, so `read` takes it for one, and
+  `remove_previews` then keeps IFD0's data and unmarked images, as a TIFF
+  needs: decode blocks, such as what `container::exif` returns, with
+  `ExifReader::decode`. `Tag::is_data_reference` is public. (#59)
 
 ### Fixed
 
