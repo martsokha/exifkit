@@ -9,6 +9,7 @@ use crate::error::Error;
 use crate::ifd::{Entry, IfdKind};
 use crate::tag::{Namespace, Tag};
 use crate::test_util::files::contains;
+use crate::test_util::files::tiff::{Entry as RawEntry, LONG, SHORT, Tiff};
 use crate::test_util::internal::exif_with;
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{Rational, Value};
@@ -367,32 +368,29 @@ fn an_enlarged_anchored_maker_note_moves_the_value_it_runs_into() {
     }
 }
 
-/// A TIFF with one 16-byte strip at offset 100, as a TIFF file has.
-fn tiff_with_strip() -> Vec<u8> {
-    let mut data = vec![0u8; 116];
-    data[..8].copy_from_slice(b"II*\0\x08\0\0\0");
-    let entries: [(u16, u16, u32, u32); 3] =
-        [(0x0100, 3, 1, 4), (0x0111, 4, 1, 100), (0x0117, 4, 1, 16)];
-    let mut ifd = vec![];
-    ifd.extend_from_slice(&3u16.to_le_bytes());
-    for (tag, ty, count, value) in entries {
-        ifd.extend_from_slice(&tag.to_le_bytes());
-        ifd.extend_from_slice(&ty.to_le_bytes());
-        ifd.extend_from_slice(&count.to_le_bytes());
-        ifd.extend_from_slice(&value.to_le_bytes());
-    }
-    ifd.extend_from_slice(&0u32.to_le_bytes());
-    data[8..8 + ifd.len()].copy_from_slice(&ifd);
-    for (i, byte) in data[100..116].iter_mut().enumerate() {
-        *byte = 0xA0 + u8::try_from(i).unwrap();
-    }
-    data
+/// A TIFF with IFD0 at 8 and, after it, one 16-byte strip, as a TIFF
+/// file has. Returns the file and where the strip is.
+fn tiff_with_strip() -> (Vec<u8>, u32) {
+    let mut t = Tiff::new();
+    let ifd0 = t.ifd(
+        &[
+            (0x0100, SHORT, 1, 4),
+            (0x0111, LONG, 1, 0),
+            (0x0117, LONG, 1, 16),
+        ],
+        0,
+    );
+    let strip: Vec<u8> = (0..16).map(|i| 0xA0 + i).collect();
+    let at = t.blob(&strip);
+    t.patch(Tiff::field(ifd0, 1), at);
+    (t.root(ifd0), at)
 }
 
 #[test]
 fn image_data_needs_the_source_and_stays_in_place() {
-    let source = tiff_with_strip();
+    let (source, strip) = tiff_with_strip();
     let mut exif = read(&source);
+    let range = usize::try_from(strip).unwrap()..usize::try_from(strip).unwrap() + 16;
     assert!(matches!(
         ExifWriter::new().encode(&exif),
         Err(Error::Unsupported { .. })
@@ -401,10 +399,10 @@ fn image_data_needs_the_source_and_stays_in_place() {
     exif.insert(Entry::new(Tag::ARTIST, Value::ascii(&"y".repeat(200))))
         .unwrap();
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
-    assert_eq!(&out[100..116], &source[100..116], "strip copied in place");
+    assert_eq!(out[range.clone()], source[range], "strip copied in place");
     let back = read(&out);
     assert_eq!(back, exif);
-    assert_eq!(back.get_tag::<u32>(Tag::STRIP_OFFSETS), Ok(Some(100)));
+    assert_eq!(back.get_tag::<u32>(Tag::STRIP_OFFSETS), Ok(Some(strip)));
 }
 
 #[test]
@@ -532,8 +530,8 @@ fn removed_values_do_not_leak_into_the_output() {
 fn dangling_data_references_are_dropped_with_the_source() {
     // A strip offset past the end of the source (found by fuzzing: written
     // back unchanged it pointed at unrelated bytes of a larger output).
-    let mut source = tiff_with_strip();
-    source.truncate(100);
+    let (mut source, strip) = tiff_with_strip();
+    source.truncate(usize::try_from(strip).unwrap());
     let (exif, _) = ExifReader::new().read(&source).unwrap();
     assert!(exif.entry(Tag::STRIP_OFFSETS).is_some());
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
@@ -543,42 +541,28 @@ fn dangling_data_references_are_dropped_with_the_source() {
     assert_eq!(back.get_tag::<u16>(Tag::IMAGE_WIDTH), Ok(Some(4)));
 }
 
-/// An Exif block: IFD0 with one inline Orientation, then IFD1 with
-/// `ifd1`'s LONG entries, then `tail`, which starts at [`tail_at`].
-fn block_with_ifd1(ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
-    block_with_ifd1_in(ByteOrder::LittleEndian, ifd1, tail)
+/// An Exif block: `tail` right after the header, then IFD1, of the LONG
+/// entries `ifd1` makes for where the tail is, then IFD0, with one inline
+/// Orientation, chained to IFD1. Returns the block and where the tail is.
+fn block_with_ifd1(tail: &[u8], ifd1: impl FnOnce(u32) -> Vec<(u16, u32)>) -> (Vec<u8>, u32) {
+    block_with_ifd1_in(ByteOrder::LittleEndian, tail, ifd1)
 }
 
 /// [`block_with_ifd1`] in `order`.
-fn block_with_ifd1_in(order: ByteOrder, ifd1: &[(u16, u32)], tail: &[u8]) -> Vec<u8> {
-    let mut data = match order {
-        ByteOrder::LittleEndian => b"II*\0".to_vec(),
-        ByteOrder::BigEndian => b"MM\0*".to_vec(),
-    };
-    order.put_u32(&mut data, 8);
-    order.put_u16(&mut data, 1);
-    order.put_u16(&mut data, 0x0112);
-    order.put_u16(&mut data, 3);
-    order.put_u32(&mut data, 1);
-    order.put_u16(&mut data, 1);
-    data.extend_from_slice(&[0, 0]);
-    order.put_u32(&mut data, 26);
-    order.put_u16(&mut data, u16::try_from(ifd1.len()).unwrap());
-    for &(tag, value) in ifd1 {
-        order.put_u16(&mut data, tag);
-        order.put_u16(&mut data, 4);
-        order.put_u32(&mut data, 1);
-        order.put_u32(&mut data, value);
-    }
-    data.extend_from_slice(&[0; 4]);
-    assert_eq!(data.len(), tail_at(ifd1.len()));
-    data.extend_from_slice(tail);
-    data
-}
-
-/// Where [`block_with_ifd1`]'s tail starts, for `n` IFD1 entries.
-const fn tail_at(n: usize) -> usize {
-    26 + 2 + 12 * n + 4
+fn block_with_ifd1_in(
+    order: ByteOrder,
+    tail: &[u8],
+    ifd1: impl FnOnce(u32) -> Vec<(u16, u32)>,
+) -> (Vec<u8>, u32) {
+    let mut t = Tiff::in_order(order);
+    let at = t.blob(tail);
+    let entries: Vec<_> = ifd1(at)
+        .into_iter()
+        .map(|(tag, value)| (tag, LONG, 1, value))
+        .collect();
+    let ifd1 = t.ifd(&entries, 0);
+    let ifd0 = t.ifd(&[(0x0112, SHORT, 1, t.short(1))], ifd1);
+    (t.root(ifd0), at)
 }
 
 const THUMB: &[u8] = b"\xFF\xD8THUMB\xFF\xD9";
@@ -587,11 +571,10 @@ const ORPHAN: &[u8] = b"ORPHANSECRET";
 /// IFD1 referencing [`THUMB`] by offset and length, then [`ORPHAN`], which
 /// nothing references.
 fn unextracted_thumbnail() -> (Vec<u8>, Exif) {
-    let at = u32::try_from(tail_at(2)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
     let mut tail = THUMB.to_vec();
     tail.extend_from_slice(ORPHAN);
-    let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], &tail);
+    let (source, _) = block_with_ifd1(&tail, |at| vec![(0x0201, at), (0x0202, len)]);
     let (exif, _) = ExifReader::new()
         .load_thumbnail(false)
         .read(&source)
@@ -645,8 +628,7 @@ fn the_data_of_a_removed_reference_is_freed_however_it_was_removed() {
 #[test]
 fn removed_strips_are_freed() {
     // IFD1 holds its image as a strip, not as a JPEG.
-    let at = u32::try_from(tail_at(2)).unwrap();
-    let source = block_with_ifd1(&[(0x0111, at), (0x0117, 6)], b"PIXELS");
+    let (source, _) = block_with_ifd1(b"PIXELS", |at| vec![(0x0111, at), (0x0117, 6)]);
     let (mut exif, _) = ExifReader::new().read(&source).unwrap();
     let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
     assert!(contains(&out, b"PIXELS"));
@@ -686,8 +668,8 @@ fn removed_data_goes_when_the_references_were_not_recorded() {
 fn data_another_reference_shares_stays() {
     // IFD0's strip and IFD1's thumbnail point at the same bytes, the strip
     // in any unsigned type the writer takes.
-    let at = u32::try_from(tail_at(2)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
+    let (source, at) = block_with_ifd1(THUMB, |at| vec![(0x0201, at), (0x0202, len)]);
     let byte = |v: u32| vec![u8::try_from(v).unwrap()];
     let strips: [(Value, Value); 3] = [
         (Value::Long(vec![at]), Value::Long(vec![len])),
@@ -696,7 +678,6 @@ fn data_another_reference_shares_stays() {
     ];
     for (offsets, lengths) in strips {
         let what = format!("{offsets:?}");
-        let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], THUMB);
         let (mut exif, _) = ExifReader::new()
             .load_thumbnail(false)
             .read(&source)
@@ -720,9 +701,15 @@ fn data_another_reference_shares_stays() {
 }
 
 /// A block whose IFD1 holds `ifd1`, read with the thumbnail extracted, and
-/// given an IFD0 strip of `len` bytes at `at`.
-fn with_ifd0_strip(ifd1: &[(u16, u32)], tail: &[u8], at: u32, len: u32) -> (Vec<u8>, Exif) {
-    let source = block_with_ifd1(ifd1, tail);
+/// given an IFD0 strip at the offset and of the length `strip` makes for
+/// where the tail is.
+fn with_ifd0_strip(
+    tail: &[u8],
+    ifd1: impl FnOnce(u32) -> Vec<(u16, u32)>,
+    strip: impl FnOnce(u32) -> (u32, u32),
+) -> (Vec<u8>, Exif) {
+    let (source, tail_at) = block_with_ifd1(tail, ifd1);
+    let (at, len) = strip(tail_at);
     let (mut exif, _) = ExifReader::new().read(&source).unwrap();
     let ifd0 = exif.ifd_mut(IfdKind::Primary);
     ifd0.entries
@@ -736,8 +723,11 @@ fn with_ifd0_strip(ifd1: &[(u16, u32)], tail: &[u8], at: u32, len: u32) -> (Vec<
 #[test]
 fn a_clean_write_copies_overlapping_data_once() {
     // IFD1's strip and IFD0's overlap.
-    let at = u32::try_from(tail_at(2)).unwrap();
-    let (source, exif) = with_ifd0_strip(&[(0x0111, at), (0x0117, 8)], b"PIXELSXY", at + 2, 4);
+    let (source, exif) = with_ifd0_strip(
+        b"PIXELSXY",
+        |at| vec![(0x0111, at), (0x0117, 8)],
+        |at| (at + 2, 4),
+    );
     let clean = ExifWriter::new().preserve_unreferenced(false);
     let out = clean.source(&source).encode(&exif).unwrap();
     assert!(contains(&out, b"PIXELSXY"));
@@ -747,9 +737,12 @@ fn a_clean_write_copies_overlapping_data_once() {
 fn a_clean_write_does_not_copy_what_it_writes() {
     // The extracted thumbnail stays at its offset, which IFD0's strip
     // references too.
-    let at = u32::try_from(tail_at(2)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
-    let (source, exif) = with_ifd0_strip(&[(0x0201, at), (0x0202, len)], THUMB, at, len);
+    let (source, exif) = with_ifd0_strip(
+        THUMB,
+        |at| vec![(0x0201, at), (0x0202, len)],
+        |at| (at, len),
+    );
     assert!(exif.thumbnail().is_some());
     let clean = ExifWriter::new().preserve_unreferenced(false);
     let out = clean.source(&source).encode(&exif).unwrap();
@@ -758,10 +751,10 @@ fn a_clean_write_does_not_copy_what_it_writes() {
 
 #[test]
 fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
-    // IFD1 references from inside the header to the end: the thumbnail's
-    // bytes are its last part.
-    let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
-    let source = block_with_ifd1(&[(0x0201, 4), (0x0202, len)], THUMB);
+    // IFD1 references from inside the header to the thumbnail's end: the
+    // thumbnail's bytes are its last part.
+    let thumb = u32::try_from(THUMB.len()).unwrap();
+    let (source, _) = block_with_ifd1(THUMB, |at| vec![(0x0201, 4), (0x0202, at + thumb - 4)]);
     let (mut exif, _) = ExifReader::new()
         .load_thumbnail(false)
         .read(&source)
@@ -773,11 +766,13 @@ fn a_thumbnail_overlapping_the_header_is_freed_past_it() {
 
 #[test]
 fn a_clean_write_refuses_a_thumbnail_overlapping_the_header() {
-    // IFD1 references from inside the header to the end. The header is
-    // written anew, so the entry would point into it.
-    let len = u32::try_from(tail_at(2) + THUMB.len()).unwrap() - 4;
+    // IFD1 references from inside the header to the thumbnail's end. The
+    // header is written anew, so the entry would point into it.
+    let thumb = u32::try_from(THUMB.len()).unwrap();
     for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
-        let source = block_with_ifd1_in(order, &[(0x0201, 4), (0x0202, len)], THUMB);
+        let (source, _) = block_with_ifd1_in(order, THUMB, |at| {
+            vec![(0x0201, 4), (0x0202, at + thumb - 4)]
+        });
         let (exif, _) = ExifReader::new()
             .load_thumbnail(false)
             .read(&source)
@@ -796,9 +791,15 @@ fn a_clean_write_refuses_a_thumbnail_overlapping_the_header() {
 #[test]
 fn a_thumbnail_past_the_end_is_freed_up_to_it() {
     // IFD1 says the thumbnail runs 11 bytes past the end of the block.
-    let at = u32::try_from(tail_at(2)).unwrap();
+    // The thumbnail is the block's last bytes, so it must come after the
+    // tables: IFD1 points forward at it.
     let len = u32::try_from(THUMB.len()).unwrap() + 11;
-    let source = block_with_ifd1(&[(0x0201, at), (0x0202, len)], THUMB);
+    let mut t = Tiff::new();
+    let ifd1 = t.ifd(&[(0x0201, LONG, 1, 0), (0x0202, LONG, 1, len)], 0);
+    let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 1)], ifd1);
+    let at = t.raw(THUMB);
+    t.patch(Tiff::field(ifd1, 0), at);
+    let source = t.root(ifd0);
     let (mut exif, _) = ExifReader::new().read(&source).unwrap();
     assert!(exif.thumbnail().is_none());
     assert!(
@@ -930,24 +931,24 @@ mod files {
     fn tiff_streams_read_metadata_not_image_data() {
         // IFD0 { ImageWidth, StripOffsets, StripByteCounts, Make } with an 8 MB
         // strip after it.
+        use crate::test_util::files::tiff::ASCII;
         const STRIP: u32 = 8 << 20;
-        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
-        let strip_at: u32 = 8 + 2 + 4 * 12 + 4 + 8;
-        tiff.extend_from_slice(&4u16.to_le_bytes());
-        for (tag, ty, count, value) in [
-            (0x0100u16, 4u16, 1u32, 64u32),
-            (0x010F, 2, 6, strip_at - 8),
-            (0x0111, 4, 1, strip_at),
-            (0x0117, 4, 1, STRIP),
-        ] {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&ty.to_le_bytes());
-            tiff.extend_from_slice(&count.to_le_bytes());
-            tiff.extend_from_slice(&value.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(b"Canon\0\0\0");
-        tiff.extend((0..STRIP).map(|i| i as u8));
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(
+            &[
+                (0x0100, LONG, 1, 64),
+                (0x010F, ASCII, 6, 0),
+                (0x0111, LONG, 1, 0),
+                (0x0117, LONG, 1, STRIP),
+            ],
+            0,
+        );
+        let make = t.blob(b"Canon\0\0\0");
+        t.patch(Tiff::field(ifd0, 1), make);
+        let strip: Vec<u8> = (0..STRIP).map(|i| i as u8).collect();
+        let strip_at = t.blob(&strip);
+        t.patch(Tiff::field(ifd0, 2), strip_at);
+        let tiff = t.root(ifd0);
         let counter = std::rc::Rc::new(core::cell::Cell::new(0));
         let stream = || CountedStream::sharing(&tiff, &counter);
 
@@ -1018,20 +1019,22 @@ mod files {
     fn values_sharing_source_bytes_are_written_once() {
         // Found in review: Make and Model pointing at the same bytes, and
         // Software at a suffix of them, all kept in place by the writer.
-        let mut tiff = b"II*\0\x08\0\0\0\x03\0".to_vec();
-        let text_at: u32 = 8 + 2 + 3 * 12 + 4;
-        for (tag, count, at) in [
-            (0x010Fu16, 8u32, text_at),
-            (0x0110, 8, text_at),
-            (0x0131, 5, text_at + 3),
-        ] {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&2u16.to_le_bytes());
-            tiff.extend_from_slice(&count.to_le_bytes());
-            tiff.extend_from_slice(&at.to_le_bytes());
+        use crate::test_util::files::tiff::ASCII;
+        // IFD0 first, so the block written back unchanged is the same.
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(
+            &[
+                (0x010F, ASCII, 8, 0),
+                (0x0110, ASCII, 8, 0),
+                (0x0131, ASCII, 5, 0),
+            ],
+            0,
+        );
+        let text = t.blob(b"ACME Co\0");
+        for (index, at) in [(0, text), (1, text), (2, text + 3)] {
+            t.patch(Tiff::field(ifd0, index), at);
         }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(b"ACME Co\0");
+        let tiff = t.root(ifd0);
         let (exif, _) = ExifReader::new().read(&tiff).unwrap();
         let out = ExifWriter::new().source(&tiff).encode(&exif).unwrap();
         assert_eq!(ExifReader::new().read(&out).unwrap().0, exif);
@@ -1048,7 +1051,6 @@ mod files {
 #[test]
 fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     use crate::tag::{LearningIntention, LearningUsage};
-    use crate::tiff::ByteOrder;
     use crate::value::LearningPolicy;
 
     let policy = LearningPolicy::new(LearningIntention::OptOut)
@@ -1087,9 +1089,6 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
 
 #[test]
 fn unicode_text_is_converted_only_when_it_is_utf16() {
-    use crate::tiff::ByteOrder;
-
-    let le_order = ByteOrder::LittleEndian;
     let comment = |exif: &Exif| exif.entry(Tag::USER_COMMENT).unwrap().value().clone();
     let text = |exif: &Exif| {
         exif.get(tag::USER_COMMENT)
@@ -1107,17 +1106,21 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
     };
     for (version, stored, swapped) in [
         (&b"0300"[..], utf8.clone(), utf8),
-        (b"0232", utf16(le_order), utf16(le_order.opposite())),
+        (
+            b"0232",
+            utf16(ByteOrder::LittleEndian),
+            utf16(ByteOrder::BigEndian),
+        ),
     ] {
         let exif = exif_with(&[
             (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
             (Tag::USER_COMMENT, stored.clone()),
         ]);
-        assert_eq!(exif.byte_order(), le_order);
+        assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
         assert_eq!(text(&exif), "é");
         // Written in the other byte order.
         let out = ExifWriter::new()
-            .byte_order(le_order.opposite())
+            .byte_order(ByteOrder::BigEndian)
             .encode(&exif)
             .unwrap();
         let back = read(&out);
@@ -1125,7 +1128,7 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
         assert_eq!(text(&back), "é", "{version:?}");
         // Merged into a model of the other byte order.
         let mut target = Exif::new();
-        assert_eq!(target.byte_order(), le_order);
+        assert_eq!(target.byte_order(), ByteOrder::LittleEndian);
         target.merge(&back, |_, _| true);
         assert_eq!(comment(&target), stored, "{version:?}");
         assert_eq!(text(&target), "é", "{version:?}");
@@ -1134,8 +1137,6 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
 
 #[test]
 fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
-    use crate::tiff::ByteOrder;
-
     // U+C3A9 as UTF-16 LE, left in a 3.0 model: swapped, its bytes would
     // be UTF-8 "é".
     let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".to_vec());
@@ -1185,10 +1186,10 @@ fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
 fn an_old_style_jpeg_page_keeps_its_jpeg() {
     // An old-style TIFF page: IFD1's strip and its JPEG are the same bytes,
     // the page's image data. The reader does not take it for a thumbnail.
-    let at = u32::try_from(tail_at(4)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
-    let ifd1 = [(0x0111, at), (0x0117, len), (0x0201, at), (0x0202, len)];
-    let source = block_with_ifd1(&ifd1, THUMB);
+    let (source, _) = block_with_ifd1(THUMB, |at| {
+        vec![(0x0111, at), (0x0117, len), (0x0201, at), (0x0202, len)]
+    });
     let drops: [fn(&mut Exif); 2] = [
         |exif| {
             exif.strip(Strip::THUMBNAIL);
@@ -1218,14 +1219,12 @@ fn an_old_style_jpeg_page_keeps_its_jpeg() {
         assert_eq!(out.get(start..start + THUMB.len()), Some(THUMB), "{i}");
     }
     // A JPEG apart from the strip is a thumbnail, still extracted.
-    let at = u32::try_from(tail_at(4)).unwrap();
-    let strip = at + len;
-    let ifd1 = [(0x0111, strip), (0x0117, 4), (0x0201, at), (0x0202, len)];
     let mut tail = THUMB.to_vec();
     tail.extend_from_slice(b"PAGE");
-    let (exif, _) = ExifReader::new()
-        .read(&block_with_ifd1(&ifd1, &tail))
-        .unwrap();
+    let (source, _) = block_with_ifd1(&tail, |at| {
+        vec![(0x0111, at + len), (0x0117, 4), (0x0201, at), (0x0202, len)]
+    });
+    let (exif, _) = ExifReader::new().read(&source).unwrap();
     assert_eq!(exif.thumbnail(), Some(THUMB));
 }
 
@@ -1237,15 +1236,11 @@ fn a_reference_without_a_length_is_kept_however_long_the_source() {
     // keeping the entry depended on where the offset falls, writing the
     // output again would drop it.
     for counts in [None, Some(0u32)] {
-        let mut block = b"II*\0\x08\0\0\0".to_vec();
-        let entries: u16 = if counts.is_some() { 2 } else { 1 };
-        block.extend(entries.to_le_bytes());
-        block.extend([0x11, 0x01, 4, 0, 1, 0, 0, 0, 200, 0, 0, 0]);
-        if let Some(count) = counts {
-            block.extend([0x17, 0x01, 4, 0, 1, 0, 0, 0]);
-            block.extend(count.to_le_bytes());
-        }
-        block.extend([0; 4]);
+        let mut t = Tiff::new();
+        let mut entries = vec![(0x0111, LONG, 1, 200)];
+        entries.extend(counts.map(|count| (0x0117, LONG, 1, count)));
+        let ifd0 = t.ifd(&entries, 0);
+        let mut block = t.root(ifd0);
         block.resize(256, 0);
         let (exif, _) = ExifReader::new().read(&block).unwrap();
         let writer = |source| {
@@ -1269,12 +1264,12 @@ fn a_reference_without_a_length_is_kept_however_long_the_source() {
 fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
     // IFD1 holds a thumbnail, extracted, and a strip of its own apart from
     // it: the writer writes the thumbnail, but only a source has the strip.
-    let at = u32::try_from(tail_at(4)).unwrap();
     let len = u32::try_from(THUMB.len()).unwrap();
-    let ifd1 = [(0x0111, at + len), (0x0117, 4), (0x0201, at), (0x0202, len)];
     let mut tail = THUMB.to_vec();
     tail.extend_from_slice(b"PAGE");
-    let source = block_with_ifd1(&ifd1, &tail);
+    let (source, _) = block_with_ifd1(&tail, |at| {
+        vec![(0x0111, at + len), (0x0117, 4), (0x0201, at), (0x0202, len)]
+    });
     let (exif, _) = ExifReader::new().read(&source).unwrap();
     assert_eq!(exif.thumbnail(), Some(THUMB));
     assert!(matches!(
@@ -1294,4 +1289,438 @@ fn ifd1_strips_beside_an_extracted_thumbnail_need_the_source() {
     let strip = usize::try_from(strip.unwrap()).unwrap();
     assert_eq!(out.get(strip..strip + 4), Some(&b"PAGE"[..]));
     assert_eq!(back.thumbnail(), Some(THUMB));
+}
+
+#[test]
+fn removed_previews_take_their_bytes() {
+    // A JPEG's Exif holding a preview strip in IFD0 and a thumbnail in
+    // IFD1, each after the tables that point at it.
+    const PREVIEW: &[u8] = b"PREVIEWSTRIP";
+    let len = |data: &[u8]| u32::try_from(data.len()).unwrap();
+    let mut t = Tiff::new();
+    let ifd1 = t.ifd(&[(0x0201, LONG, 1, 0), (0x0202, LONG, 1, len(THUMB))], 0);
+    let ifd0 = t.ifd(
+        &[
+            (0x0112, SHORT, 1, 1),
+            (0x0111, LONG, 1, 0),
+            (0x0117, LONG, 1, len(PREVIEW)),
+        ],
+        ifd1,
+    );
+    let preview = t.blob(PREVIEW);
+    t.patch(Tiff::field(ifd0, 1), preview);
+    let thumb = t.blob(THUMB);
+    t.patch(Tiff::field(ifd1, 0), thumb);
+    let source = t.root(ifd0);
+    for load_thumbnail in [true, false] {
+        // A block, as a JPEG holds it: decoded, its pixels are elsewhere.
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .decode(&source)
+            .unwrap();
+        assert!(exif.has_previews());
+        exif.remove_previews();
+        let out = ExifWriter::new().source(&source).encode(&exif).unwrap();
+        assert!(
+            !contains(&out, PREVIEW),
+            "{load_thumbnail}: the preview stayed"
+        );
+        assert!(
+            !contains(&out, THUMB),
+            "{load_thumbnail}: the thumbnail stayed"
+        );
+        let (back, _) = ExifReader::new().decode(&out).unwrap();
+        assert!(!back.has_previews(), "{load_thumbnail}");
+        assert_eq!(
+            back.get(crate::tag::ORIENTATION).unwrap(),
+            Some(crate::tag::Orientation::Normal)
+        );
+    }
+}
+
+const IMAGE: &[u8] = b"MAINPIXL";
+const SMALL: &[u8] = b"PREVIEW!";
+const FULL: &[u8] = b"FULLRES!";
+
+/// A TIFF file: IFD0, its image marked full-resolution, with two SubIFDs,
+/// a reduced-resolution preview (marked) and a full-resolution image
+/// (unmarked), chained to IFD1 holding a JPEG thumbnail and `ifd1`'s other
+/// entries. `pages` more pages follow IFD1, each with an image.
+fn tiff_with_previews(ifd1: &[RawEntry], pages: usize) -> Vec<u8> {
+    let mut t = Tiff::new();
+    let strip = |t: &mut Tiff, data: &[u8], subfile: u32| -> Vec<RawEntry> {
+        let at = t.blob(data);
+        vec![
+            (0x00FE, LONG, 1, subfile),
+            (0x0111, LONG, 1, at),
+            (0x0117, LONG, 1, 8),
+        ]
+    };
+    let mut next = 0;
+    for _ in 0..pages {
+        let entries = strip(&mut t, FULL, 0);
+        next = t.ifd(&entries, next);
+    }
+    let thumb = t.blob(THUMB);
+    let mut entries = vec![
+        (0x0201, LONG, 1, thumb),
+        (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+    ];
+    entries.extend_from_slice(ifd1);
+    entries.sort_by_key(|entry| entry.0);
+    let ifd1 = t.ifd(&entries, next);
+    let small = strip(&mut t, SMALL, 1);
+    let small = t.ifd(&small, 0);
+    let full = strip(&mut t, FULL, 0);
+    let full = t.ifd(&full, 0);
+    let tables = t.blob(&[small, full].map(u32::to_le_bytes).concat());
+    let mut ifd0 = strip(&mut t, IMAGE, 0);
+    ifd0.push((0x014A, LONG, 2, tables));
+    let ifd0 = t.ifd(&ifd0, ifd1);
+    t.root(ifd0)
+}
+
+#[test]
+fn a_tiffs_previews_go_and_its_images_stay() {
+    let file = tiff_with_previews(&[], 0);
+    for load_thumbnail in [true, false] {
+        let reader = ExifReader::new().load_thumbnail(load_thumbnail);
+        let (mut exif, _) = reader.read(&file).unwrap();
+        assert!(exif.has_previews());
+        let removed = exif.remove_previews();
+        // IFD1 held nothing but the thumbnail, and no page follows it: it
+        // goes whole, rather than stay a page without image data.
+        let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+        assert_eq!(
+            kinds,
+            [IfdKind::Thumbnail, IfdKind::SubIfd(0)],
+            "{load_thumbnail}"
+        );
+        assert_eq!(removed.thumbnail.is_some(), load_thumbnail);
+        // Extracted, the thumbnail's references are the model's; else they
+        // are IFD1's entries, and go as its JPEG.
+        assert_eq!(
+            removed.data_references.len(),
+            if load_thumbnail { 0 } else { 2 }
+        );
+        assert!(!exif.has_previews(), "{load_thumbnail}");
+        // IFD0's image and the full-resolution SubIFD stay.
+        assert!(exif.ifd(IfdKind::SubIfd(1)).is_some());
+        assert!(exif.ifd(IfdKind::Thumbnail).is_none());
+        assert!(
+            exif.ifd(IfdKind::Primary)
+                .unwrap()
+                .entry(Tag::STRIP_OFFSETS)
+                .is_some()
+        );
+        // Written back into the file, which takes the `tiff` feature.
+        #[cfg(feature = "tiff")]
+        {
+            let out = ExifWriter::new().write(&exif, &file).unwrap();
+            assert!(
+                contains(&out, IMAGE) && contains(&out, FULL),
+                "{load_thumbnail}"
+            );
+            assert!(
+                !contains(&out, SMALL),
+                "{load_thumbnail}: the preview stayed"
+            );
+            assert!(
+                !contains(&out, THUMB),
+                "{load_thumbnail}: the thumbnail stayed"
+            );
+            let (back, _) = ExifReader::new().read(&out).unwrap();
+            assert!(!back.has_previews(), "{load_thumbnail}");
+        }
+    }
+}
+
+#[test]
+fn a_thumbnail_ifd_with_pages_after_it_keeps_its_place() {
+    // As in a CR2: pages follow IFD1, and raw decoders find them by their
+    // place in the chain. The thumbnail goes; IFD1 stays where it is.
+    let file = tiff_with_previews(&[], 2);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(kinds, [IfdKind::SubIfd(0)]);
+    assert!(removed.thumbnail.is_some());
+    assert!(exif.ifd(IfdKind::Thumbnail).is_some());
+    assert!(exif.ifd(IfdKind::Chain(2)).is_some());
+    assert!(exif.ifd(IfdKind::Chain(3)).is_some());
+    assert!(!exif.has_previews());
+}
+
+#[test]
+fn an_old_style_jpeg_page_marked_full_resolution_keeps_its_jpeg() {
+    // IFD1 marked full-resolution, by `NewSubfileType` or the old
+    // `SubfileType`, its JPEG its only data: the page's image, not a
+    // thumbnail, whether the reader took it out as one or not.
+    for marker in [(0x00FE, LONG, 1, 0), (0x00FF, SHORT, 1, 1)] {
+        let file = tiff_with_previews(&[marker], 0);
+        for load_thumbnail in [true, false] {
+            let (mut exif, _) = ExifReader::new()
+                .load_thumbnail(load_thumbnail)
+                .read(&file)
+                .unwrap();
+            let removed = exif.remove_previews();
+            let context = format!("{marker:?}, {load_thumbnail}");
+            assert!(removed.data_references.is_empty(), "{context}");
+            assert!(removed.thumbnail.is_none(), "{context}");
+            assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{context}");
+            assert!(!exif.has_previews(), "{context}");
+            #[cfg(feature = "tiff")]
+            {
+                let out = ExifWriter::new().write(&exif, &file).unwrap();
+                assert!(contains(&out, THUMB), "{context}: the page's image went");
+            }
+        }
+    }
+    // Marked reduced-resolution, IFD1 is a preview, and goes whole.
+    let file = tiff_with_previews(&[(0x00FE, LONG, 1, 1)], 0);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let removed = exif.remove_previews();
+    assert!(
+        removed
+            .ifds
+            .iter()
+            .any(|ifd| ifd.kind() == IfdKind::Thumbnail)
+    );
+}
+
+#[test]
+fn a_page_moved_into_ifd1_keeps_its_full_resolution_image() {
+    // IFD1, a reduced-resolution page with a thumbnail, then IFD2, a page
+    // whose pixels are all in its full-resolution SubIFD: IFD1 goes, and
+    // IFD2, moved into its place, stays with its SubIFD.
+    let mut t = Tiff::new();
+    let full = t.blob(FULL);
+    let sub = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, full),
+            (0x0117, LONG, 1, 8),
+        ],
+        0,
+    );
+    let ifd2 = t.ifd(&[(0x00FE, LONG, 1, 0), (0x014A, LONG, 1, sub)], 0);
+    let thumb = t.blob(THUMB);
+    let ifd1 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 1),
+            (0x0201, LONG, 1, thumb),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, image),
+            (0x0117, LONG, 1, 8),
+        ],
+        ifd1,
+    );
+    let file = t.root(ifd0);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let before = exif.ifds().len();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(kinds, [IfdKind::Thumbnail]);
+    assert!(removed.thumbnail.is_some());
+    assert_eq!(exif.ifds().len(), before - 1);
+    assert!(!exif.has_previews());
+    #[cfg(feature = "tiff")]
+    {
+        let out = ExifWriter::new().write(&exif, &file).unwrap();
+        assert!(contains(&out, IMAGE) && contains(&out, FULL));
+        assert!(!contains(&out, THUMB));
+    }
+}
+
+#[test]
+fn a_page_moved_into_ifd1_stays_a_page() {
+    // IFD1, a reduced-resolution page, then IFD2, an unmarked old-style
+    // JPEG page. Moved into IFD1, the page is marked full-resolution, so
+    // it is not taken for a thumbnail by the next removal.
+    const PAGE: &[u8] = b"JPEGPAGE";
+    let mut t = Tiff::new();
+    let page = t.blob(PAGE);
+    let ifd2 = t.ifd(&[(0x0201, LONG, 1, page), (0x0202, LONG, 1, 8)], 0);
+    let small = t.blob(SMALL);
+    let ifd1 = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 1),
+            (0x0111, LONG, 1, small),
+            (0x0117, LONG, 1, 8),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    let (mut exif, _) = ExifReader::new().read(&file).unwrap();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(kinds, [IfdKind::Thumbnail]);
+    assert_eq!(
+        exif.get_in(IfdKind::Thumbnail, tag::NEW_SUBFILE_TYPE),
+        Ok(Some(0))
+    );
+    assert!(!exif.has_previews());
+    assert!(exif.remove_previews().is_empty());
+    assert!(
+        exif.ifd(IfdKind::Thumbnail)
+            .unwrap()
+            .entry(Tag::JPEG_INTERCHANGE_FORMAT)
+            .is_some()
+    );
+    // Written and read again, the reader takes the page's JPEG out as a
+    // thumbnail; it is still the page's, and stays.
+    #[cfg(feature = "tiff")]
+    {
+        let out = ExifWriter::new().write(&exif, &file).unwrap();
+        assert!(contains(&out, PAGE) && !contains(&out, SMALL));
+        let (mut back, _) = ExifReader::new().read(&out).unwrap();
+        assert!(!back.has_previews());
+        assert!(back.remove_previews().is_empty());
+        let again = ExifWriter::new().write(&back, &out).unwrap();
+        assert!(contains(&again, PAGE));
+    }
+}
+
+#[test]
+fn a_thumbnail_ifd_with_a_full_resolution_sub_ifd_keeps_it() {
+    // The last IFD1, unmarked, holds a thumbnail and a full-resolution
+    // SubIFD: the thumbnail goes, and IFD1 stays for its SubIFD.
+    let mut t = Tiff::new();
+    let full = t.blob(FULL);
+    let sub = t.ifd(
+        &[
+            (0x00FE, LONG, 1, 0),
+            (0x0111, LONG, 1, full),
+            (0x0117, LONG, 1, 8),
+        ],
+        0,
+    );
+    let thumb = t.blob(THUMB);
+    let ifd1 = t.ifd(
+        &[
+            (0x014A, LONG, 1, sub),
+            (0x0201, LONG, 1, thumb),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+        ],
+        0,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    for load_thumbnail in [true, false] {
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .read(&file)
+            .unwrap();
+        let removed = exif.remove_previews();
+        assert!(removed.ifds.is_empty(), "{load_thumbnail}");
+        assert!(exif.ifd(IfdKind::Thumbnail).is_some(), "{load_thumbnail}");
+        assert!(exif.ifd(IfdKind::SubIfd(0)).is_some(), "{load_thumbnail}");
+        assert!(!exif.has_previews(), "{load_thumbnail}");
+        #[cfg(feature = "tiff")]
+        {
+            let out = ExifWriter::new().write(&exif, &file).unwrap();
+            assert!(contains(&out, FULL), "{load_thumbnail}: the image went");
+            assert!(!contains(&out, THUMB), "{load_thumbnail}");
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_thumbnail_pair_goes_too() {
+    // IFD1 holds two JPEG pairs; the reader takes out the first, the
+    // second stays a duplicate. A page follows, so IFD1 stays, and both
+    // thumbnails go.
+    const OTHER: &[u8] = b"2NDTHUMB";
+    let mut t = Tiff::new();
+    let page = t.blob(FULL);
+    let ifd2 = t.ifd(&[(0x0111, LONG, 1, page), (0x0117, LONG, 1, 8)], 0);
+    let thumb = t.blob(THUMB);
+    let other = t.blob(OTHER);
+    let ifd1 = t.ifd(
+        &[
+            (0x0201, LONG, 1, thumb),
+            (0x0201, LONG, 1, other),
+            (0x0202, LONG, 1, u32::try_from(THUMB.len()).unwrap()),
+            (0x0202, LONG, 1, 8),
+        ],
+        ifd2,
+    );
+    let image = t.blob(IMAGE);
+    let ifd0 = t.ifd(&[(0x0111, LONG, 1, image), (0x0117, LONG, 1, 8)], ifd1);
+    let file = t.root(ifd0);
+    for load_thumbnail in [true, false] {
+        let (mut exif, _) = ExifReader::new()
+            .load_thumbnail(load_thumbnail)
+            .read(&file)
+            .unwrap();
+        assert!(exif.has_previews(), "{load_thumbnail}");
+        exif.remove_previews();
+        assert!(!exif.has_previews(), "{load_thumbnail}");
+        #[cfg(feature = "tiff")]
+        {
+            let out = ExifWriter::new().write(&exif, &file).unwrap();
+            assert!(contains(&out, FULL), "{load_thumbnail}");
+            assert!(!contains(&out, THUMB), "{load_thumbnail}");
+            assert!(
+                !contains(&out, OTHER),
+                "{load_thumbnail}: the duplicate stayed"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_same_bytes_decoded_as_a_block_lose_every_image() {
+    // Decoded, the TIFF's bytes are a block whose pixels are elsewhere:
+    // every image in it, IFD0's own data included, is a copy.
+    let file = tiff_with_previews(&[], 0);
+    let (mut exif, _) = ExifReader::new().decode(&file).unwrap();
+    let removed = exif.remove_previews();
+    let kinds: Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(
+        kinds,
+        [IfdKind::Thumbnail, IfdKind::SubIfd(0), IfdKind::SubIfd(1)]
+    );
+    let tags: Vec<_> = removed.data_references.iter().map(|e| e.tag()).collect();
+    assert_eq!(tags, [Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS]);
+    assert!(!exif.has_previews());
+    // A JPEG file whose APP1 holds the block reads the same way.
+    #[cfg(feature = "jpeg")]
+    {
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&file);
+        let jpeg = crate::test_util::files::jpeg::jpeg_with(&app1);
+        let (mut from_jpeg, _) = ExifReader::new().read(&jpeg).unwrap();
+        let removed = from_jpeg.remove_previews();
+        assert_eq!(removed.ifds.len(), 3);
+        assert_eq!(removed.data_references.len(), 2);
+    }
+}
+
+#[test]
+fn decode_takes_a_block_with_or_without_its_header() {
+    let file = tiff_with_previews(&[], 0);
+    let mut with_header = b"Exif\0\0".to_vec();
+    with_header.extend_from_slice(&file);
+    let (plain, _) = ExifReader::new().decode(&file).unwrap();
+    let (headed, _) = ExifReader::new().decode(&with_header).unwrap();
+    assert_eq!(plain, headed);
+    // `read` takes a block with its header as a block too.
+    let (mut read, _) = ExifReader::new().read(&with_header).unwrap();
+    assert_eq!(read.remove_previews().ifds.len(), 3);
+    // Not a block: refused, never guessed.
+    assert!(matches!(
+        ExifReader::new().decode(b"\xFF\xD8\xFF\xE0 not exif"),
+        Err(Error::InvalidHeader)
+    ));
 }

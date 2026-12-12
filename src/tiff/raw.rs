@@ -208,28 +208,30 @@ impl<'a> RawEntry<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
+    use crate::test_util::files::tiff::{ASCII, SHORT, Tiff};
     use crate::tiff::ByteOrder;
 
-    /// Header + IFD at 8 with one SHORT entry (Orientation = 6) and one
-    /// out-of-line ASCII entry, then next = 0.
-    const TIFF: &[u8] = &[
-        b'I', b'I', 42, 0, 8, 0, 0, 0, //
-        2, 0, //
-        0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, //
-        0x0F, 0x01, 2, 0, 6, 0, 0, 0, 38, 0, 0, 0, //
-        0, 0, 0, 0, //
-        b'C', b'a', b'n', b'o', b'n', 0,
-    ];
+    /// IFD0 with one SHORT entry (Orientation = 6) and one out-of-line
+    /// ASCII entry (Make = "Canon"), then next = 0; and IFD0's offset.
+    fn tiff() -> (Vec<u8>, u32) {
+        let mut t = Tiff::new();
+        let make = t.blob(b"Canon\0");
+        let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 6), (0x010F, ASCII, 6, make)], 0);
+        (t.root(ifd0), ifd0)
+    }
 
     #[test]
     fn parses_entries_and_data() {
-        let reader = View::new(TIFF, ByteOrder::LittleEndian);
-        let ifd = RawIfd::parse(reader, 8).unwrap();
+        let (tiff, ifd0) = tiff();
+        let reader = View::new(&tiff, ByteOrder::LittleEndian);
+        let ifd = RawIfd::parse(reader, ifd0).unwrap();
         assert_eq!(ifd.len(), 2);
         assert!(!ifd.is_truncated());
         assert_eq!(ifd.next(), None);
-        let entries: alloc::vec::Vec<_> = ifd.entries().collect();
+        let entries: Vec<_> = ifd.entries().collect();
         assert_eq!(entries[0].tag, 0x0112);
         let data = |entry: &RawEntry<'_>| reader.get(entry.span().unwrap());
         assert_eq!(data(&entries[0]).as_deref(), Some(&[6, 0][..]));
@@ -238,8 +240,10 @@ mod tests {
 
     #[test]
     fn truncated_ifd_keeps_what_fits() {
-        let short = &TIFF[..30];
-        let ifd = RawIfd::parse(View::new(short, ByteOrder::LittleEndian), 8).unwrap();
+        // Cut inside entry 1, at its field.
+        let (tiff, ifd0) = tiff();
+        let short = &tiff[..Tiff::field(ifd0, 1) as usize];
+        let ifd = RawIfd::parse(View::new(short, ByteOrder::LittleEndian), ifd0).unwrap();
         assert_eq!(ifd.declared_len(), 2);
         assert_eq!(ifd.len(), 1);
         assert!(ifd.is_truncated());
@@ -248,9 +252,10 @@ mod tests {
 
     #[test]
     fn huge_counts_do_not_allocate_or_panic() {
-        let mut data = TIFF.to_vec();
-        data[14..18].copy_from_slice(&u32::MAX.to_le_bytes()); // count of entry 0
-        let ifd = RawIfd::parse(View::new(&data, ByteOrder::LittleEndian), 8).unwrap();
+        let mut t = Tiff::new();
+        let ifd0 = t.ifd(&[(0x0112, SHORT, u32::MAX, 6)], 0);
+        let data = t.root(ifd0);
+        let ifd = RawIfd::parse(View::new(&data, ByteOrder::LittleEndian), ifd0).unwrap();
         let entry = ifd.entry(0).unwrap();
         assert_eq!(entry.byte_len(), Err(DataError::TooLarge));
         assert_eq!(entry.span(), Err(DataError::TooLarge));

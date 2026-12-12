@@ -20,14 +20,6 @@ use exifkit::{Exif, ExifReader, ExifWriter};
 
 mod common;
 
-/// The MakerNote's bytes, if the model has one.
-fn maker_note(exif: &Exif) -> Option<&[u8]> {
-    match exif.entry(Tag::MAKER_NOTE)?.value() {
-        Value::Undefined(bytes) if !bytes.is_empty() => Some(bytes),
-        _ => None,
-    }
-}
-
 /// Where the MakerNote entry of a TIFF block points: the value offset of
 /// tag 0x927C in the Exif IFD, or else in IFD0. `None` if there is none or
 /// it is inline. Read from the block itself, not the model, so a writer
@@ -178,7 +170,10 @@ fn writer_round_trips_the_corpus() {
                         }
                         // Anchored: the MakerNote entry points where it did,
                         // so offsets inside it still point at the right data.
-                        if maker_note(&exif).is_some() {
+                        let maker_note = exif.entry(Tag::MAKER_NOTE).is_some_and(
+                            |e| matches!(e.value(), Value::Undefined(bytes) if !bytes.is_empty()),
+                        );
+                        if maker_note {
                             anchored += 1;
                             let (was, now) = (maker_note_at(source), maker_note_at(&bytes));
                             if was.is_none() {

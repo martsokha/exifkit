@@ -132,11 +132,16 @@ impl ExifReader {
         self
     }
 
-    /// Reads the Exif data of an image file or bare Exif block in memory.
+    /// Reads the Exif data of an image file in memory.
     ///
-    /// A bare Exif block is the TIFF structure, with or without the `Exif\0\0`
-    /// it starts with in a JPEG (or a non-standard form of it, reported as
-    /// [`DiagnosticKind::NonStandardExifHeader`]).
+    /// A bare Exif block that starts with the `Exif\0\0` it has in a JPEG
+    /// (or a non-standard form of it, reported as
+    /// [`DiagnosticKind::NonStandardExifHeader`]) is read as a block, as
+    /// [`ExifReader::decode`] reads it. Without one, a block is the same
+    /// bytes as a TIFF file, and is read as one: decode a block, such as
+    /// what [`container::exif`] returns, with [`ExifReader::decode`], so
+    /// the model knows its image's pixels are elsewhere (see
+    /// [`Exif::remove_previews`]).
     ///
     /// Offsets in diagnostics are as [`Diagnostic::offset`] says: relative
     /// to the start of `data`, or for a bare block to the TIFF structure
@@ -153,8 +158,47 @@ impl ExifReader {
     ///
     /// [`Limits::max_metadata`]: field@Limits::max_metadata
     /// [`Severity::Error`]: crate::diagnostic::Severity::Error
+    /// [`container::exif`]: crate::container::exif
+    /// [`Exif::remove_previews`]: crate::Exif::remove_previews
     pub fn read(&self, data: &[u8]) -> Result<(Exif, Diagnostics)> {
         self.read_input(&mut Slice(data))
+    }
+
+    /// Decodes a bare Exif block: the TIFF structure, with or without the
+    /// `Exif\0\0` it starts with in a JPEG (or a non-standard form of it,
+    /// reported as [`DiagnosticKind::NonStandardExifHeader`]).
+    ///
+    /// The counterpart of [`ExifWriter::encode`]. Unlike
+    /// [`ExifReader::read`], it never takes the bytes for a TIFF file: a
+    /// block holds the metadata of an image whose pixels are elsewhere, so
+    /// any image it describes is a preview of them, as
+    /// [`Exif::remove_previews`] removes them.
+    ///
+    /// Offsets in diagnostics are relative to the TIFF structure, after any
+    /// header.
+    ///
+    /// ```
+    /// use exifkit::{Exif, ExifReader, ExifWriter, tag};
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.set(tag::ARTIST, "Jane Roe")?;
+    /// let block = ExifWriter::new().encode(&exif)?;
+    /// let (decoded, _) = ExifReader::new().decode(&block)?;
+    /// assert_eq!(decoded, exif);
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidHeader`] if `block` starts with neither an Exif nor
+    /// a TIFF header, and as [`ExifReader::read`] otherwise.
+    ///
+    /// [`ExifWriter::encode`]: crate::ExifWriter::encode
+    /// [`Exif::remove_previews`]: crate::Exif::remove_previews
+    pub fn decode(&self, block: &[u8]) -> Result<(Exif, Diagnostics)> {
+        let head = block.get(..8).unwrap_or(block);
+        let skip = crate::tiff::tiff_start(head).ok_or(Error::InvalidHeader)?;
+        self.read_block(&mut Slice(block), head, skip)
     }
 
     /// Reads the Exif data of an image file from a stream.
@@ -194,29 +238,43 @@ impl ExifReader {
         // A bare block starts with an Exif header, standard if it is JPEG's;
         // a TIFF header alone is a TIFF file, read below.
         if let Some(skip) = crate::tiff::tiff_start(head).filter(|&skip| skip > 0) {
-            let non_standard = !head.get(..skip).is_some_and(crate::tiff::is_exif_header);
-            let mut block = container::Skip::new(input, u64::try_from(skip).unwrap_or(u64::MAX));
-            self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
-            let (exif, walked) = self.walk_input(&mut block, IfdKind::Primary)?;
-            // The block's offsets start after its header, so the header's
-            // diagnostic has none.
-            let mut diagnostics = Diagnostics::default();
-            if non_standard {
-                diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
-            }
-            diagnostics.extend(walked);
-            self.check_strict(&diagnostics, 0)?;
-            return Ok((exif, diagnostics));
+            return self.read_block(input, head, skip);
         }
         match container::Format::detect(head) {
             Some(container::Format::Tiff) => {
-                let (exif, diagnostics) = self.walk_input(input, IfdKind::Primary)?;
+                let (mut exif, diagnostics) = self.walk_input(input)?;
                 self.check_strict(&diagnostics, 0)?;
+                // A TIFF file is its own block: its image data is the pixels.
+                exif.pixels = crate::exif::Pixels::InBlock;
                 Ok((exif, diagnostics))
             }
             Some(format) => self.read_file(input, format),
             None => Err(Error::UnknownFormat),
         }
+    }
+
+    /// Reads a bare Exif block whose TIFF structure starts `skip` bytes into
+    /// `input`, after a header if `skip` is not 0; `head` is its first
+    /// bytes. A block's image is elsewhere, as the model's default says.
+    fn read_block(
+        &self,
+        input: &mut impl container::Input,
+        head: &[u8],
+        skip: usize,
+    ) -> Result<(Exif, Diagnostics)> {
+        let non_standard = skip > 0 && !head.get(..skip).is_some_and(crate::tiff::is_exif_header);
+        let mut block = container::Skip::new(input, u64::try_from(skip).unwrap_or(u64::MAX));
+        self.check_block_len(container::Input::len(&mut block)?.unwrap_or(0))?;
+        let (exif, walked) = self.walk_input(&mut block)?;
+        // The block's offsets start after its header, so the header's
+        // diagnostic has none.
+        let mut diagnostics = Diagnostics::default();
+        if non_standard {
+            diagnostics.push(Diagnostic::new(DiagnosticKind::NonStandardExifHeader));
+        }
+        diagnostics.extend(walked);
+        self.check_strict(&diagnostics, 0)?;
+        Ok((exif, diagnostics))
     }
 
     /// Reads the Exif data of a file of `format` that keeps it in a
@@ -280,16 +338,12 @@ impl ExifReader {
         crate::limits::check_metadata_len(len, self.limits.max_metadata)
     }
 
-    /// Walks the TIFF structure that is all of `input`, its first IFD read
-    /// as one of kind `root`, ignoring [`ExifReader::strict`].
-    fn walk_input(
-        &self,
-        input: &mut dyn container::Input,
-        root: IfdKind,
-    ) -> Result<(Exif, Diagnostics)> {
+    /// Walks the TIFF structure that is all of `input`, from IFD0, ignoring
+    /// [`ExifReader::strict`].
+    fn walk_input(&self, input: &mut dyn container::Input) -> Result<(Exif, Diagnostics)> {
         let len = input.len()?.unwrap_or(0);
         let mut budget = Budget::new(self, usize::try_from(len).unwrap_or(usize::MAX));
-        self.walk_within(input, root, &mut budget)
+        self.walk_within(input, IfdKind::Primary, &mut budget)
     }
 
     /// [`ExifReader::walk_input`], spending from `budget`: what is left of

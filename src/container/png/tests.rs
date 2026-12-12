@@ -5,6 +5,8 @@ mod locate {
     use super::super::*;
     use crate::container::Slice;
     #[cfg(feature = "png-legacy")]
+    use crate::container::blocks::tests::kinds;
+    #[cfg(feature = "png-legacy")]
     use crate::test_util::files::EMPTY_TIFF_BE;
     use crate::test_util::files::png::{chunk, png};
     use crate::test_util::files::{EMPTY_TIFF, ORIENTED_TIFF};
@@ -104,7 +106,6 @@ mod locate {
 
     #[test]
     fn exif_headers_are_skipped_and_reported_at_the_payload() {
-        // An empty IFD0.
         // Every form a JPEG accepts.
         for header in [&b"Exif\0\0"[..], b"Exif\0\x01", b"Exif"] {
             let ihdr = chunk(b"IHDR", &[0; 13]);
@@ -400,12 +401,10 @@ mod locate {
         // The named profile is malformed, so the APP1 one is read: it is
         // the Exif block, the named one the duplicate.
         let data = png(&[app1_profile(EMPTY_TIFF_BE, 0), bad_exif_profile()]);
-        let kinds: Vec<_> = crate::container::blocks(&data)
-            .unwrap()
-            .into_iter()
-            .map(|b| b.kind)
-            .collect();
-        assert_eq!(kinds, [BlockKind::Exif, BlockKind::DuplicateExif]);
+        assert_eq!(
+            kinds(&crate::container::blocks(&data).unwrap()),
+            [BlockKind::Exif, BlockKind::DuplicateExif]
+        );
     }
 
     #[cfg(feature = "png-legacy")]
@@ -592,15 +591,10 @@ mod locate {
     fn listing_blocks_shares_one_budget() {
         // 1,000 bytes tell three; the rest, past the budget, are text.
         let data = spaced_app1_profiles();
-        let kinds: Vec<_> = Png::open(&mut Slice(&data))
-            .blocks_with_cap(1000)
-            .unwrap()
-            .iter()
-            .map(|b| b.kind)
-            .collect();
+        let found = Png::open(&mut Slice(&data)).blocks_with_cap(1000).unwrap();
         let mut expected = alloc::vec![BlockKind::Exif; 3];
         expected.extend([BlockKind::Text; 7]);
-        assert_eq!(kinds, expected);
+        assert_eq!(kinds(&found), expected);
     }
 
     #[cfg(feature = "png-legacy")]
@@ -682,18 +676,6 @@ mod splice {
     use crate::test_util::files::png::{chunk, png};
     use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
-    fn crcs_valid(data: &[u8]) -> bool {
-        let (spans, _) = Png::open(&mut Slice(data))
-            .spans(data.len() as u64)
-            .unwrap();
-        spans.iter().all(|s| {
-            let (start, end) = (s.start as usize, s.end as usize);
-            let body = &data[start + 4..end - 4];
-            let crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
-            crc32(&[body]) == crc
-        })
-    }
-
     #[test]
     fn replaces_in_place_and_inserts_before_idat() {
         let ihdr = chunk(b"IHDR", &[0; 13]);
@@ -704,7 +686,6 @@ mod splice {
             out,
             png(&[ihdr.clone(), chunk(b"eXIf", EMPTY_TIFF_BE), idat.clone()])
         );
-        assert!(crcs_valid(&out));
         let out = splice(&png(&[ihdr.clone(), idat.clone()]), Some(EMPTY_TIFF)).unwrap();
         assert_eq!(out, png(&[ihdr, chunk(b"eXIf", EMPTY_TIFF), idat]));
     }
@@ -948,27 +929,24 @@ mod blocks {
 
     use crate::container::blocks::tests::*;
     use crate::container::{BlockKind, blocks, retain_blocks};
-    use crate::test_util::files::png::chunk;
+    use crate::test_util::files::png::{chunk, png};
+    use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
     fn sample() -> Vec<u8> {
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        for (kind, data) in [
-            (b"IHDR", &[0u8; 13][..]),
-            (b"gAMA", &[0, 0, 0xB1, 0x8F]),
-            (b"eXIf", b"II*\0\x08\0\0\0"),
-            (b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0<x/>"),
-            (b"tEXt", b"Comment\0hello"),
-            (
+        let mut out = png(&[
+            chunk(b"IHDR", &[0; 13]),
+            chunk(b"gAMA", &[0, 0, 0xB1, 0x8F]),
+            chunk(b"eXIf", b"II*\0\x08\0\0\0"),
+            chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0<x/>"),
+            chunk(b"tEXt", b"Comment\0hello"),
+            chunk(
                 b"tEXt",
                 b"Raw profile type APP1\0\nAPP1\n      4\n3c782f3e\n",
             ),
-            (b"tIME", &[7, 0xE9, 1, 1, 0, 0, 0]),
-            (b"vpAg", &[0; 9]),
-            (b"IDAT", &[1, 2, 3]),
-            (b"IEND", &[]),
-        ] {
-            out.extend(chunk(kind, data));
-        }
+            chunk(b"tIME", &[7, 0xE9, 1, 1, 0, 0, 0]),
+            chunk(b"vpAg", &[0; 9]),
+            chunk(b"IDAT", &[1, 2, 3]),
+        ]);
         out.extend_from_slice(b"trailing");
         out
     }
@@ -976,16 +954,12 @@ mod blocks {
     #[test]
     fn only_the_exif_a_reader_takes_is_exif() {
         use BlockKind::*;
-        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
-        for (kind, payload) in [
-            (b"IHDR", &[0u8; 13][..]),
-            (b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
-            (b"eXIf", b"MM\0*\0\0\0\x08\0\0\0\0\0\0"),
-            (b"IDAT", &[1, 2, 3]),
-            (b"IEND", &[]),
-        ] {
-            data.extend(chunk(kind, payload));
-        }
+        let data = png(&[
+            chunk(b"IHDR", &[0; 13]),
+            chunk(b"eXIf", EMPTY_TIFF),
+            chunk(b"eXIf", EMPTY_TIFF_BE),
+            chunk(b"IDAT", &[1, 2, 3]),
+        ]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, DuplicateExif]);
         let (out, removed) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&removed), [DuplicateExif]);
@@ -1115,7 +1089,6 @@ mod peek {
             text.extend_from_slice(alloc::format!("{b:02x}").as_bytes());
         }
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
-        assert!(compressed.len() > 8192);
         let first = |stored: &[u8], compressed: bool| {
             let mut input = crate::container::Slice(stored);
             let len = stored.len() as u64;
@@ -1134,7 +1107,7 @@ mod peek {
 mod raw_text {
     use alloc::vec::Vec;
 
-    use super::text_png as png;
+    use super::text_png;
     use crate::container::blocks::tests::kinds;
     use crate::container::{BlockKind, blocks};
     use crate::{ExifReader, Limits};
@@ -1144,7 +1117,7 @@ mod raw_text {
         // A 14-byte block whose hex text is over twice that: with a cap of
         // exactly the block, it still reads.
         let text = b"\nexif\n      14\n49492a00080000000000000000\n0000\n";
-        let data = png(b"zTXt", b"Raw profile type exif", text);
+        let data = text_png(b"zTXt", b"Raw profile type exif", text);
         let exact = ExifReader::new().limits(Limits::DEFAULT.max_metadata(14));
         assert!(exact.read(&data).is_ok());
     }
@@ -1154,7 +1127,7 @@ mod raw_text {
         // An APP1 profile declaring 4 bytes, with an Exif signature in the
         // hex past them: it is not Exif.
         let text = b"\nAPP1\n4\n45786966000049492a00\n";
-        let data = png(b"tEXt", b"Raw profile type APP1", text);
+        let data = text_png(b"tEXt", b"Raw profile type APP1", text);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Xmp]);
     }
 
@@ -1168,7 +1141,7 @@ mod raw_text {
         for _ in 0..packet {
             text.extend_from_slice(b"20");
         }
-        let data = png(b"tEXt", b"Raw profile type xmp", &text);
+        let data = text_png(b"tEXt", b"Raw profile type xmp", &text);
         let xmp = crate::container::xmp(&data).unwrap().unwrap();
         assert_eq!(xmp.len(), packet);
     }

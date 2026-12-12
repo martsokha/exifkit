@@ -79,11 +79,6 @@ impl SubIfdSlots {
         self.next = next;
         Some(number)
     }
-
-    /// Where SubIFD `number` hangs.
-    fn slot(&self, number: u16) -> Option<Slot> {
-        self.slots.get(&number).copied()
-    }
 }
 
 /// Where a SubIFD hangs: its parent, and its index in the parent's
@@ -326,6 +321,8 @@ impl<'a, 'o> Walker<'a, 'o> {
             thumbnail: self.thumbnail,
             layout: None,
             maker_notes: tracked,
+            // The reader marks a TIFF file's model once it knows it is one.
+            pixels: crate::exif::Pixels::Elsewhere,
         };
         // Without the references, or with data a limit left unread, what is
         // unreferenced is unknown.
@@ -376,7 +373,7 @@ impl<'a, 'o> Walker<'a, 'o> {
             let mut path = Vec::new();
             for _ in 0..=u16::MAX {
                 if let IfdKind::SubIfd(n) = kind {
-                    let Some(Slot { parent, index }) = self.sub_ifds.slot(n) else {
+                    let Some(Slot { parent, index }) = self.sub_ifds.slots.get(&n).copied() else {
                         break;
                     };
                     // Past every owner's place: a step down, not a top.
@@ -430,20 +427,17 @@ impl<'a, 'o> Walker<'a, 'o> {
         self.diagnostics.remap(remap);
     }
 
-    fn report(&mut self, diagnostic: Diagnostic) {
-        self.diagnostics.push(diagnostic);
-    }
-
     /// Reports `kind` in IFD `ifd`, at offset `at`.
     fn report_at(&mut self, kind: DiagnosticKind, ifd: IfdKind, at: u32) {
-        self.report(Diagnostic::new(kind).in_ifd(ifd).at(at));
+        self.diagnostics
+            .push(Diagnostic::new(kind).in_ifd(ifd).at(at));
     }
 
     /// Reports `kind` for `tag` in IFD `ifd`, at offset `at` if one is given.
     fn report_tag(&mut self, kind: DiagnosticKind, ifd: IfdKind, tag: Tag, at: Option<u64>) {
         let mut diagnostic = Diagnostic::new(kind).in_ifd(ifd).for_tag(tag);
         diagnostic.offset = at;
-        self.report(diagnostic);
+        self.diagnostics.push(diagnostic);
     }
 
     /// Charges `bytes` against the allocation budget. Once the budget is
@@ -455,7 +449,8 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         if !self.stopped {
             self.stopped = true;
-            self.report(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Alloc)).in_ifd(kind));
+            self.diagnostics
+                .push(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Alloc)).in_ifd(kind));
         }
         false
     }
@@ -489,7 +484,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         self.thumbnail(&mut ifd, thumbnail);
         for tag in ifd.normalize() {
-            self.report(
+            self.diagnostics.push(
                 Diagnostic::new(DiagnosticKind::DuplicateTag)
                     .in_ifd(kind)
                     .for_tag(tag),
@@ -545,7 +540,8 @@ impl<'a, 'o> Walker<'a, 'o> {
         }
         // Every IFD visited counts, one later found corrupt and dropped too.
         if self.visited.len() >= self.budget.ifds {
-            self.report(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Ifds)).in_ifd(kind));
+            self.diagnostics
+                .push(Diagnostic::new(DiagnosticKind::LimitExceeded(Limit::Ifds)).in_ifd(kind));
             self.stopped = true;
             return None;
         }
@@ -778,7 +774,8 @@ impl<'a, 'o> Walker<'a, 'o> {
                         self.report_tag(limit, kind, tag, Some(u64::from(at)));
                     }
                     Admitted::Thumbnail => {
-                        self.report(Diagnostic::new(limit).in_ifd(kind).at(span.start));
+                        self.diagnostics
+                            .push(Diagnostic::new(limit).in_ifd(kind).at(span.start));
                     }
                 }
                 return Err(Unread::Limit);
@@ -807,7 +804,7 @@ impl<'a, 'o> Walker<'a, 'o> {
                 self.report_tag(DiagnosticKind::OutOfBounds, kind, tag, Some(span.start));
             }
             Admitted::Thumbnail => {
-                self.report(
+                self.diagnostics.push(
                     Diagnostic::new(DiagnosticKind::InvalidThumbnail)
                         .in_ifd(kind)
                         .at(span.start),
@@ -823,13 +820,15 @@ impl<'a, 'o> Walker<'a, 'o> {
         if let Value::Utf8(_) = value
             && value.text().is_none()
         {
-            self.report(diagnostic(DiagnosticKind::InvalidUtf8));
+            self.diagnostics
+                .push(diagnostic(DiagnosticKind::InvalidUtf8));
         }
         if tag == Tag::LEARNING_OPT_OUT_IN
             && let Value::Undefined(bytes) = value
             && crate::value::LearningPolicy::check(bytes, self.reader.byte_order()).is_err()
         {
-            self.report(diagnostic(DiagnosticKind::InvalidValue));
+            self.diagnostics
+                .push(diagnostic(DiagnosticKind::InvalidValue));
         }
         let Some(info) = tag.info() else {
             return;
@@ -837,10 +836,12 @@ impl<'a, 'o> Walker<'a, 'o> {
         if let Some(ty) = value.ty()
             && !info.types().contains(&ty)
         {
-            self.report(diagnostic(DiagnosticKind::TypeMismatch { found: ty }));
+            self.diagnostics
+                .push(diagnostic(DiagnosticKind::TypeMismatch { found: ty }));
         }
         if !info.count().allows(count) {
-            self.report(diagnostic(DiagnosticKind::CountMismatch { found: count }));
+            self.diagnostics
+                .push(diagnostic(DiagnosticKind::CountMismatch { found: count }));
         }
         // IFD0, IFD1 and SubIFDs share TIFF tags; only Exif IFDs are distinct.
         if tag.namespace() == Namespace::Main
@@ -852,7 +853,8 @@ impl<'a, 'o> Walker<'a, 'o> {
                 IfdKind::Primary => kind.owner().kind(),
                 home => home.in_set_of(kind.owner()),
             };
-            self.report(diagnostic(DiagnosticKind::MisplacedTag { expected }));
+            self.diagnostics
+                .push(diagnostic(DiagnosticKind::MisplacedTag { expected }));
         }
     }
 

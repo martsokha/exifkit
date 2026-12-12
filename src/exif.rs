@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
-use crate::ifd::{Entry, Ifd, IfdKind, Owner};
+use crate::ifd::{Entry, Ifd, IfdKind, Owner, RemovedImages};
 use crate::tag::{Namespace, Tag, TagOf, Version};
 use crate::tiff::ByteOrder;
 use crate::value::{Context, Decode, Encode, IntoKeyValue, UnicodeForm, Value, ValueError};
@@ -35,6 +35,27 @@ pub struct Exif {
     /// page's or a SubIFD's moves, and is described, apart from IFD0's.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) maker_notes: BTreeMap<Owner, MakerNoteOrigin>,
+    /// Where the pixels of the image the model describes are, as the reader
+    /// learned: what tells the image from a preview of it.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) pixels: Pixels,
+}
+
+/// Where the pixels of the image an [`Exif`] describes are.
+///
+/// A TIFF or raw file is its own Exif block, so its image data is the
+/// pixels, and only an image marked reduced-resolution is a preview. Any
+/// other file keeps its pixels outside the block, so every image the block
+/// describes is a copy of them: a preview. A model read from a bare block,
+/// built in code or deserialized is the second kind: the writer writes one
+/// into a TIFF file only if it was read from that file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Pixels {
+    /// In the block: the model was read from a TIFF or raw file.
+    InBlock,
+    /// Outside the block, in the file that holds it.
+    #[default]
+    Elsewhere,
 }
 
 /// IFD0 and the Exif IFD, which take the same tags: [`Exif::merge`] puts
@@ -162,6 +183,36 @@ fn is_v3(version: Option<Version>) -> bool {
     version.is_some_and(|v| v >= Version::new(3, 0))
 }
 
+/// The previews [`Exif::remove_previews`] removes; see [`Exif::previews`].
+struct Previews {
+    /// The images that are previews, sorted; each goes with what hangs off
+    /// it.
+    images: Vec<Owner>,
+    /// Whether the image-data references of IFD0's set are a preview's:
+    /// the pixels are elsewhere, so whatever they point at is a copy.
+    ifd0_data: bool,
+    /// Whether IFD1's JPEG references go on their own: in a TIFF, IFD1 is
+    /// a page, and its JPEG, apart from the page's data, a thumbnail.
+    ifd1_jpeg: bool,
+    /// Whether the thumbnail the model holds is a preview: not when it was
+    /// read from a TIFF IFD1 whose JPEG is that page's own image.
+    thumbnail: bool,
+}
+
+/// Takes the entries of `ifd` whose tag `which` picks, duplicates
+/// included, and returns them.
+fn take_entries(ifd: &mut Ifd, which: impl Fn(Tag) -> bool) -> Vec<Entry> {
+    let mut taken = Vec::new();
+    for list in [&mut ifd.entries, &mut ifd.duplicates] {
+        let (picked, kept): (Vec<Entry>, Vec<Entry>) = core::mem::take(list)
+            .into_iter()
+            .partition(|entry| which(entry.tag));
+        *list = kept;
+        taken.extend(picked);
+    }
+    taken
+}
+
 impl PartialEq for Exif {
     fn eq(&self, other: &Self) -> bool {
         self.byte_order == other.byte_order
@@ -200,6 +251,7 @@ impl Exif {
             thumbnail: None,
             layout: None,
             maker_notes: BTreeMap::new(),
+            pixels: Pixels::Elsewhere,
         }
     }
 
@@ -522,10 +574,377 @@ impl Exif {
     /// removed, the SubIFDs under it, and for IFD1 or a page every later
     /// page. Writing the model then fails with [`Error::UnlinkedIfd`]
     /// naming one, so remove those too, or put the IFD back with
-    /// [`Exif::insert_ifd`].
+    /// [`Exif::insert_ifd`]. To remove an image with everything that hangs
+    /// off it, use [`Exif::remove_image`].
     pub fn remove_ifd(&mut self, kind: IfdKind) -> Option<Ifd> {
         let index = position(&self.ifds, kind).ok()?;
         Some(self.ifds.remove(index))
+    }
+
+    /// Removes the image `owner` with everything that hangs off it, and
+    /// returns what went: the IFDs, sorted by kind, and for IFD1 the
+    /// thumbnail.
+    ///
+    /// That is the image's own IFD, its Exif, GPS and Interoperability
+    /// IFDs, and every SubIFD under any of them, with its own set and
+    /// SubIFDs, however deep. A SubIFD's number is left free; other SubIFDs
+    /// keep theirs.
+    ///
+    /// Removing IFD1 or a page moves every later page down one, so the IFD0
+    /// chain stays linked: removing IFD3 of five makes IFD4 the new IFD3,
+    /// with its set, its SubIFDs and its MakerNote. Removing IFD1 removes
+    /// the thumbnail too, as it is IFD1's, and makes IFD2 the new IFD1. A
+    /// JPEG that page referenced (`JPEGInterchangeFormat`) stays one of its
+    /// entries, which the writer keeps as it is, and a reader may then take
+    /// for a thumbnail.
+    ///
+    /// Unlike [`Exif::remove_ifd`], this leaves nothing unlinked. The later
+    /// pages move down even if the page's own IFD is already gone (removed
+    /// with [`Exif::remove_ifd`], say), which closes the gap it left. An
+    /// image the model does not hold, with no page after it, removes and
+    /// moves nothing.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::{Ifd, IfdKind, Owner};
+    ///
+    /// let mut exif = Exif::new();
+    /// for kind in [IfdKind::Primary, IfdKind::Thumbnail, IfdKind::Chain(2)] {
+    ///     exif.ifd_mut(kind);
+    /// }
+    /// exif.ifd_mut(IfdKind::Exif(Owner::Thumbnail));
+    /// exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)));
+    ///
+    /// let removed = exif.remove_image(Owner::Thumbnail)?;
+    /// let kinds: Vec<_> = removed.ifds.iter().map(Ifd::kind).collect();
+    /// assert_eq!(kinds, [IfdKind::Thumbnail, IfdKind::Exif(Owner::Thumbnail)]);
+    /// // IFD2 and its Exif IFD moved down to IFD1's place.
+    /// let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
+    /// assert_eq!(
+    ///     kinds,
+    ///     [IfdKind::Primary, IfdKind::Thumbnail, IfdKind::Exif(Owner::Thumbnail)]
+    /// );
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for [`Owner::Primary`]: every other IFD
+    /// hangs off IFD0. To empty the model, start from [`Exif::new`].
+    pub fn remove_image(&mut self, owner: Owner) -> Result<RemovedImages> {
+        if owner == Owner::Primary {
+            return Err(Error::Unsupported {
+                what: "removing IFD0, which every other IFD hangs off",
+            });
+        }
+        // The sets removed: the image's, then those of the SubIFDs under
+        // an IFD of one removed, however deep, each set once.
+        let mut children: BTreeMap<Owner, Vec<Owner>> = BTreeMap::new();
+        for ifd in &self.ifds {
+            if let IfdKind::SubIfd(n) = ifd.kind
+                && let Some(parent) = self.written_parent(ifd.kind)
+            {
+                children
+                    .entry(parent.owner())
+                    .or_default()
+                    .push(Owner::SubIfd(n));
+            }
+        }
+        let mut owners = alloc::collections::BTreeSet::from([owner]);
+        let mut stack = alloc::vec![owner];
+        while let Some(set) = stack.pop() {
+            for &child in children.get(&set).into_iter().flatten() {
+                if owners.insert(child) {
+                    stack.push(child);
+                }
+            }
+        }
+        let page = match owner {
+            Owner::Thumbnail => Some(1),
+            Owner::Chain(n) => Some(n),
+            Owner::Primary | Owner::SubIfd(_) => None,
+        };
+        let mut removed = self.remove_sets(|set| owners.contains(&set));
+        if owner == Owner::Thumbnail {
+            removed.thumbnail = self.thumbnail.take();
+        }
+        if let Some(page) = page {
+            self.close_chain_gap(page);
+        }
+        Ok(removed)
+    }
+
+    /// Removes every preview of the image the model describes, with
+    /// everything that hangs off each, and returns what went.
+    ///
+    /// What is a preview depends on where the image's pixels are, which the
+    /// model knows from how it was read; the caller need not:
+    ///
+    /// - A JPEG, PNG, WebP, HEIF, JPEG XL or CR3 file keeps its pixels
+    ///   outside its Exif block, so every image the block describes is a
+    ///   copy of them, often of the unedited original: the thumbnail, held
+    ///   or referenced, later pages and SubIFDs, with their sets, and the
+    ///   strips, tiles or JPEG that IFD0 or its Exif IFD points into the
+    ///   block. All go. So for a bare block ([`ExifReader::decode`]) and a
+    ///   model built in code.
+    /// - A TIFF or raw file is its own block, so its image data is the
+    ///   pixels. Only an image it marks as a reduced-resolution copy goes
+    ///   (`NewSubfileType` bit 0, or `SubfileType` 2), with what hangs off
+    ///   it, and the thumbnail, held or referenced as IFD1's JPEG unless
+    ///   that JPEG is the page's own data. Removing a page moves the later
+    ///   ones down, as [`Exif::remove_image`] does. An IFD1 the thumbnail
+    ///   leaves with no image data goes too if it is the last page; if
+    ///   pages follow it stays, empty, as [`Strip::THUMBNAIL`] leaves it,
+    ///   since raw formats such as CR2 find their images by their place in
+    ///   the chain.
+    ///   IFD0 stays even if it is itself a preview, as in most DNG, NEF and
+    ///   ARW files: it is the file's first IFD, which everything hangs off,
+    ///   and a TIFF IFD needs its image data.
+    ///
+    /// IFD0 stays in either case, with the rest of its metadata. Written
+    /// with the source, the removed images' bytes go with their references.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::IfdKind;
+    ///
+    /// let mut exif = Exif::new();
+    /// exif.ifd_mut(IfdKind::Primary);
+    /// exif.set_thumbnail(Some(b"\xFF\xD8\xFF\xD9".to_vec()));
+    /// exif.ifd_mut(IfdKind::SubIfd(0));
+    /// assert!(exif.has_previews());
+    ///
+    /// let removed = exif.remove_previews();
+    /// assert!(removed.thumbnail.is_some());
+    /// assert_eq!(removed.ifds.len(), 2); // IFD1 and SubIFD 0
+    /// assert!(!exif.has_previews());
+    /// ```
+    ///
+    /// [`ExifReader::decode`]: crate::ExifReader::decode
+    /// [`Strip::THUMBNAIL`]: crate::Strip::THUMBNAIL
+    pub fn remove_previews(&mut self) -> RemovedImages {
+        let previews = self.previews();
+        let mut removed = RemovedImages::default();
+        if previews.ifd1_jpeg
+            && let Ok(at) = position(&self.ifds, IfdKind::Thumbnail)
+            && let Some(ifd1) = self.ifds.get_mut(at)
+        {
+            removed.data_references = take_entries(ifd1, |tag| {
+                tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
+            });
+        }
+        match self.pixels {
+            Pixels::Elsewhere => {
+                removed.ifds = self.remove_sets(|set| set != Owner::Primary).ifds;
+            }
+            // Last first, so moving a page down moves none still to go.
+            Pixels::InBlock => {
+                let ifd1_goes = previews.images.contains(&Owner::Thumbnail);
+                let shifts = ifd1_goes && self.ifd(IfdKind::Chain(2)).is_some();
+                for &owner in previews.images.iter().rev() {
+                    if let Ok(images) = self.remove_image(owner) {
+                        removed.ifds.extend(images.ifds);
+                        removed.thumbnail = removed.thumbnail.or(images.thumbnail);
+                    }
+                }
+                // A page moved down into IFD1 would be read as an Exif
+                // thumbnail IFD next time, its JPEG as a thumbnail: unmarked,
+                // it is marked full-resolution, which is what TIFF readers
+                // take a missing `NewSubfileType` to mean.
+                if shifts
+                    && let Some(page) = self
+                        .ifds
+                        .iter_mut()
+                        .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+                    && page.entry(Tag::NEW_SUBFILE_TYPE).is_none()
+                    && page.entry(Tag::SUBFILE_TYPE).is_none()
+                {
+                    let _ = page.insert(Entry::new(
+                        Tag::NEW_SUBFILE_TYPE,
+                        Value::Long(alloc::vec![0]),
+                    ));
+                }
+                // An IFD1 the thumbnail leaves with no image data would be a
+                // TIFF page without any: it goes too, but only as the last
+                // page, since raw formats (CR2) find their images by their
+                // place in the chain, which moving a page down would break.
+                // Only the IFD1 that held the thumbnail: once it has gone,
+                // IFD1 is the page that moved down.
+                let emptied = !ifd1_goes && (previews.thumbnail || previews.ifd1_jpeg);
+                let last = !self
+                    .ifds
+                    .iter()
+                    .any(|ifd| matches!(ifd.kind, IfdKind::Chain(_)));
+                // A SubIFD still under IFD1 is no preview, and would go
+                // with it: IFD1 stays for it.
+                let sub_ifds = self.ifds.iter().any(|ifd| {
+                    matches!(ifd.kind, IfdKind::SubIfd(_))
+                        && self.written_parent(ifd.kind) == Some(IfdKind::Thumbnail)
+                });
+                if emptied
+                    && last
+                    && !sub_ifds
+                    && self.ifd(IfdKind::Thumbnail).is_some_and(|ifd1| {
+                        !ifd1
+                            .entries
+                            .iter()
+                            .any(|entry| entry.tag.is_data_reference())
+                    })
+                    && let Ok(images) = self.remove_image(Owner::Thumbnail)
+                {
+                    removed.ifds.extend(images.ifds);
+                    removed.thumbnail = removed.thumbnail.or(images.thumbnail);
+                }
+                removed.ifds.sort_by_key(|ifd| ifd.kind);
+            }
+        }
+        if previews.ifd0_data {
+            for ifd in self
+                .ifds
+                .iter_mut()
+                .filter(|ifd| ifd.namespace() == Namespace::Main)
+            {
+                removed
+                    .data_references
+                    .extend(take_entries(ifd, Tag::is_data_reference));
+            }
+        }
+        if previews.thumbnail {
+            removed.thumbnail = removed.thumbnail.or_else(|| self.thumbnail.take());
+        }
+        removed
+    }
+
+    /// Whether [`Exif::remove_previews`] would remove anything. For checking
+    /// a file's metadata after a redaction.
+    ///
+    /// It answers for the model as it was read: a bare block read with
+    /// [`ExifReader::read`] without its `Exif\0\0` header is the same bytes
+    /// as a TIFF file, and is checked as one, so IFD0's data and unmarked
+    /// images count as the image, not as previews. Read a block, such as
+    /// what [`container::exif`] returns, with [`ExifReader::decode`].
+    ///
+    /// [`ExifReader::read`]: crate::ExifReader::read
+    /// [`ExifReader::decode`]: crate::ExifReader::decode
+    /// [`container::exif`]: crate::container::exif
+    #[must_use]
+    pub fn has_previews(&self) -> bool {
+        let previews = self.previews();
+        previews.thumbnail
+            || !previews.images.is_empty()
+            || previews.ifd1_jpeg
+            || (previews.ifd0_data
+                && self
+                    .ifds
+                    .iter()
+                    .filter(|ifd| ifd.namespace() == Namespace::Main)
+                    .flat_map(|ifd| ifd.entries.iter().chain(&ifd.duplicates))
+                    .any(|entry| entry.tag.is_data_reference()))
+    }
+
+    /// The previews of the image the model describes, as
+    /// [`Exif::remove_previews`] says what they are: the one place that
+    /// decides, so [`Exif::has_previews`] checks what it removes.
+    fn previews(&self) -> Previews {
+        let mut images: Vec<Owner> = Vec::new();
+        for ifd in &self.ifds {
+            let owner = ifd.kind.owner();
+            if owner == Owner::Primary || images.last() == Some(&owner) {
+                continue;
+            }
+            let preview = match self.pixels {
+                Pixels::Elsewhere => true,
+                Pixels::InBlock => ifd.kind == owner.kind() && self.is_reduced(ifd.kind),
+            };
+            if preview && !images.contains(&owner) {
+                images.push(owner);
+            }
+        }
+        images.sort_unstable();
+        // In a TIFF, IFD1's JPEG, as its entries or as the thumbnail the
+        // reader took out of them, is a thumbnail unless it is the page's
+        // own data: on its strips or tiles, or its only data in an IFD1
+        // marked full-resolution (an old-style JPEG page).
+        let page_ifd1 = self
+            .ifd(IfdKind::Thumbnail)
+            .filter(|_| self.pixels == Pixels::InBlock && !images.contains(&Owner::Thumbnail));
+        let ifd1_page_jpeg = page_ifd1.is_some_and(|ifd1| {
+            let only_data = !ifd1.entries.iter().any(|entry| {
+                entry.tag.is_data_reference()
+                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT
+                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
+            });
+            crate::strip::jpeg_is_page_data(ifd1)
+                || (only_data && self.is_full_resolution(IfdKind::Thumbnail))
+        });
+        let ifd1_jpeg = !ifd1_page_jpeg
+            && page_ifd1.is_some_and(|ifd1| {
+                // Duplicates too: the reader takes out the first pair only.
+                ifd1.copies(Tag::JPEG_INTERCHANGE_FORMAT).next().is_some()
+            });
+        Previews {
+            images,
+            ifd0_data: self.pixels == Pixels::Elsewhere,
+            ifd1_jpeg,
+            thumbnail: self.thumbnail.is_some() && !ifd1_page_jpeg,
+        }
+    }
+
+    /// Whether the image whose own IFD is `kind` says it is full-resolution:
+    /// `NewSubfileType` bit 0 clear, or, without a `NewSubfileType` that
+    /// decodes, the old `SubfileType` 1.
+    fn is_full_resolution(&self, kind: IfdKind) -> bool {
+        match self.get_in(kind, crate::tag::NEW_SUBFILE_TYPE) {
+            Ok(Some(bits)) => bits & 1 == 0,
+            _ => self.get_in(kind, crate::tag::SUBFILE_TYPE).ok().flatten() == Some(1),
+        }
+    }
+
+    /// Whether the image whose own IFD is `kind` says it is a
+    /// reduced-resolution copy of another: `NewSubfileType` bit 0, or the
+    /// old `SubfileType` 2. A value that does not decode says nothing.
+    fn is_reduced(&self, kind: IfdKind) -> bool {
+        let new = self
+            .get_in(kind, crate::tag::NEW_SUBFILE_TYPE)
+            .ok()
+            .flatten()
+            .is_some_and(|bits| bits & 1 == 1);
+        let old = self.get_in(kind, crate::tag::SUBFILE_TYPE).ok().flatten() == Some(2);
+        new || old
+    }
+
+    /// Removes every IFD whose set `removed` names, with the sets' tracked
+    /// MakerNotes, and returns them, sorted by kind.
+    fn remove_sets(&mut self, removed: impl Fn(Owner) -> bool) -> RemovedImages {
+        let (ifds, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
+            .into_iter()
+            .partition(|ifd| removed(ifd.kind.owner()));
+        self.ifds = kept;
+        self.maker_notes.retain(|&set, _| !removed(set));
+        RemovedImages {
+            ifds,
+            ..RemovedImages::default()
+        }
+    }
+
+    /// Moves every page after the IFD0 chain's place `gap` (1 for IFD1)
+    /// down one, with its set, the parents of the SubIFDs under them and
+    /// their tracked MakerNotes, so the chain is linked again once the page
+    /// at `gap` is gone.
+    fn close_chain_gap(&mut self, gap: u16) {
+        let down = |place: u16| if place > gap { place - 1 } else { place };
+        for ifd in &mut self.ifds {
+            ifd.kind = ifd.kind.map_chain(down);
+            ifd.parent = ifd.parent.map(|parent| parent.map_chain(down));
+        }
+        self.ifds.sort_by_key(|ifd| ifd.kind);
+        self.maker_notes = core::mem::take(&mut self.maker_notes)
+            .into_iter()
+            .map(|(set, mut origin)| {
+                origin.ifd = origin.ifd.map_chain(down);
+                (set.kind().map_chain(down).owner(), origin)
+            })
+            .collect();
     }
 
     /// Inserts an entry into the IFD the spec places its tag in.
@@ -635,7 +1054,7 @@ impl Exif {
             self.require_version_3();
         }
         // Raised across 3.0, by the value or as `ExifVersion` itself.
-        if !is_v3(before) && is_v3(self.exif_version()) {
+        if !is_v3(before) && self.is_version_3() {
             self.remap_altitude_ref(|_| true);
             // All but the value just set, which is the caller's.
             let set = (home(tag), tag);
@@ -658,6 +1077,25 @@ impl Exif {
             info.check(&value).map_err(invalid)?;
         }
         Ok(value)
+    }
+
+    /// Raises the model to Exif 3.0, as [`Exif::set`] does for a value only
+    /// 3.0 can express: the Exif IFD declares 3.0 or higher, and if that
+    /// crosses 3.0, every `GPSAltitudeRef` and `UNICODE` text written before
+    /// it is rewritten to keep its meaning.
+    pub(crate) fn raise_to_version_3(&mut self) {
+        let before = self.exif_version();
+        self.require_version_3();
+        if !is_v3(before) {
+            self.remap_altitude_ref(|_| true);
+            self.transcode_legacy_text(|_, _, _| true);
+        }
+    }
+
+    /// Whether the main image's version ([`Exif::exif_version`]) is Exif
+    /// 3.0 or later.
+    pub(crate) fn is_version_3(&self) -> bool {
+        is_v3(self.exif_version())
     }
 
     /// Makes the Exif IFD declare `ExifVersion` 3.0 or higher, as UNDEFINED
@@ -709,6 +1147,7 @@ impl Exif {
 
     /// [`Exif::remap_altitude_ref`] in one GPS IFD.
     fn remap_altitude_ref_in(gps: &mut Ifd) {
+        Self::raise_gps_version_in(gps);
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
             let _ = gps.insert(Entry::new(
                 Tag::GPS_ALTITUDE_REF,
@@ -736,6 +1175,25 @@ impl Exif {
                 _ => continue,
             };
             *reference += 2;
+        }
+    }
+
+    /// Raises a GPS IFD's `GPSVersionID` below 2.4.0.0 to 2.4.0.0: the
+    /// version that gives `GPSAltitudeRef` its Exif 3.0 meaning, 0 and 1
+    /// ellipsoidal height (CIPA DC-008-2026, 4.6.7.1.1). Called where its
+    /// references take that meaning. A missing or malformed one is left
+    /// alone.
+    pub(crate) fn raise_gps_version_in(gps: &mut Ifd) {
+        const V2_4: [u8; 4] = [2, 4, 0, 0];
+        if let Some(entry) = gps
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tag == Tag::GPS_VERSION_ID)
+            && let Value::Byte(bytes) | Value::Undefined(bytes) = &entry.value
+            && bytes.len() == 4
+            && bytes.as_slice() < V2_4.as_slice()
+        {
+            entry.value = Value::Byte(V2_4.to_vec());
         }
     }
 
@@ -951,7 +1409,7 @@ impl Exif {
         // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
         // only 3.0 can say: the result declares it, as for copied UTF-8.
         if altitude_ref_from_donor
-            && is_v3(other.exif_version())
+            && other.is_version_3()
             && matches!(other.gps().altitude_ref(), Ok(0 | 1))
         {
             version_3 = true;
@@ -962,7 +1420,7 @@ impl Exif {
         // A reference written before 3.0 in a 3.0 result means sea level:
         // IFD0's was written under the donor's version if copied, else the
         // target's; another set's, under the target's.
-        if is_v3(self.exif_version()) {
+        if self.is_version_3() {
             let written_under = if altitude_ref_from_donor {
                 other.exif_version()
             } else {
@@ -978,8 +1436,8 @@ impl Exif {
         }
         // Text written before 3.0, the target's or a copied one, becomes
         // UTF-8 in a 3.0 result. A copy replaced the target's duplicates.
-        if is_v3(self.exif_version()) {
-            let donor_legacy = !is_v3(other.exif_version());
+        if self.is_version_3() {
+            let donor_legacy = !other.is_version_3();
             let target_legacy = !is_v3(before);
             self.transcode_legacy_text(|kind, tag, duplicate| {
                 if !duplicate && text_from_donor.contains(&(kind, tag)) {

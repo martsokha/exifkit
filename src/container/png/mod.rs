@@ -89,7 +89,7 @@ impl Chunk {
 }
 
 /// Telling raw profiles apart within one budget of text read, for one
-/// operation: made by [`Png::probe`], it reads the PNG's input, and every
+/// operation: made by [`Probe::new`], it reads the PNG's input, and every
 /// profile it decodes takes its text from the same budget, none read once
 /// the budget is spent. However many profiles a file has, telling them
 /// apart costs at most one profile's worth.
@@ -224,8 +224,7 @@ impl<I: Input> Png<'_, I> {
             }
             return Ok(Located::new(Format::Png, Some(range), Encoding::Raw));
         }
-        Ok(self
-            .probe(cap)
+        Ok(Probe::new(self.input, cap)
             .choose_profile(diagnostics, named, app1)?
             .unwrap_or(Located::new(Format::Png, None, Encoding::Raw)))
     }
@@ -494,7 +493,7 @@ impl<I: Input> Png<'_, I> {
         let (spans, rest) = self.spans(len)?;
         let new_chunk = tiff.map(exif_chunk).transpose()?;
         let mut edits = Edits::default();
-        let mut probe = self.probe(cap);
+        let mut probe = Probe::new(self.input, cap);
         for span in &spans {
             if &span.kind == b"eXIf" || probe.is_raw_profile(&span.chunk())? {
                 edits.remove(span.start..span.end);
@@ -524,7 +523,7 @@ impl<I: Input> Png<'_, I> {
         let len = self.input.known_len()?;
         let (spans, rest) = self.spans(len)?;
         let mut blocks = Vec::new();
-        let mut probe = self.probe(cap);
+        let mut probe = Probe::new(self.input, cap);
         for span in &spans {
             if let Some(kind) = probe.kind(span)? {
                 blocks.push(Block {

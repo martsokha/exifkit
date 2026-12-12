@@ -392,6 +392,7 @@ mod splice {
     use super::super::*;
     use crate::container::{Slice, splice};
     use crate::test_util::files::jpeg::segment;
+    use crate::test_util::files::tiff::{Tiff, UNDEFINED};
     use crate::test_util::files::{EMPTY_TIFF, EMPTY_TIFF_BE};
 
     fn exif(tiff: &[u8]) -> Vec<u8> {
@@ -538,19 +539,20 @@ mod splice {
     /// An MPF segment whose MP Index lists the primary image (offset 0,
     /// [`PRIMARY`] bytes) and one secondary image at `offset`.
     pub(super) fn mpf(offset: u32) -> Vec<u8> {
-        let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
-        tiff.extend_from_slice(&1u16.to_be_bytes());
-        // MPEntry: UNDEFINED, 32 bytes at offset 26.
-        tiff.extend_from_slice(&[0xB0, 0x02, 0, 7, 0, 0, 0, 32, 0, 0, 0, 26]);
-        tiff.extend_from_slice(&0u32.to_be_bytes());
+        // Each MP entry: attributes, size, offset, two dependent images.
+        let mut entries = Vec::new();
         for (size, entry_offset) in [(PRIMARY, 0u32), (0, offset)] {
-            tiff.extend_from_slice(&[0; 4]);
-            tiff.extend_from_slice(&size.to_be_bytes());
-            tiff.extend_from_slice(&entry_offset.to_be_bytes());
-            tiff.extend_from_slice(&[0; 4]);
+            entries.extend_from_slice(&[0; 4]);
+            entries.extend_from_slice(&size.to_be_bytes());
+            entries.extend_from_slice(&entry_offset.to_be_bytes());
+            entries.extend_from_slice(&[0; 4]);
         }
+        let mut t = Tiff::big_endian();
+        let at = t.blob(&entries);
+        let count = u32::try_from(entries.len()).unwrap();
+        let index = t.ifd(&[(0xB002, UNDEFINED, count, at)], 0);
         let mut payload = b"MPF\0".to_vec();
-        payload.extend_from_slice(&tiff);
+        payload.extend_from_slice(&t.root(index));
         segment(APP2, &payload)
     }
 
@@ -570,8 +572,13 @@ mod splice {
             .filter(|s| jpeg.is_mpf(s).unwrap())
             .map(|s| {
                 let mp = &data[s.marker_at as usize + 8..s.end as usize];
-                let u32_at = |at: usize| u32::from_be_bytes(mp[at..at + 4].try_into().unwrap());
-                (u32_at(26 + 4), u32_at(26 + 16 + 8))
+                let u32_at = |at: u32| {
+                    let at = at as usize;
+                    u32::from_be_bytes(mp[at..at + 4].try_into().unwrap())
+                };
+                // The MP Index IFD, then where its MPEntry values are.
+                let entries = u32_at(Tiff::field(u32_at(4), 0));
+                (u32_at(entries + 4), u32_at(entries + 16 + 8))
             })
             .collect()
     }

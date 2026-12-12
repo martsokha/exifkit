@@ -17,7 +17,7 @@ use crate::read::ImageDataScan;
 ///
 /// A JPEG, TIFF, PNG, WebP, HEIF or JPEG XL file.
 ///
-/// These are the bytes [`ExifReader`] decodes: as stored, without the Exif
+/// These are the bytes [`ExifReader::decode`] decodes: as stored, without the Exif
 /// header (`Exif\0\0`) some formats put before them, or decoded if the file
 /// keeps them compressed (JPEG XL `brob`), as hex text (legacy PNG chunks) or
 /// in several pieces (a HEIF item's extents). A TIFF file is its own Exif
@@ -31,6 +31,7 @@ use crate::read::ImageDataScan;
 /// decoded over [`Limits::max_metadata`]'s default.
 ///
 /// [`ExifReader`]: crate::ExifReader
+/// [`ExifReader::decode`]: crate::ExifReader::decode
 /// [`xmp`]: super::xmp
 /// [`Error::Unsupported`]: crate::Error::Unsupported
 /// [`Error::LimitExceeded`]: crate::Error::LimitExceeded

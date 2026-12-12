@@ -294,12 +294,6 @@ fn exiftool_sees_only_the_edit_in_rewritten_files() {
     );
 }
 
-/// `exiftool -b -<tag>`: the raw bytes ExifTool extracts, or `None`.
-fn exiftool_binary(file: &Path, tag: &str) -> Result<Option<Vec<u8>>, String> {
-    let output = exiftool(&["-b", &format!("-{tag}")], file)?;
-    Ok((!output.is_empty()).then_some(output))
-}
-
 /// The XMP packet and ICC profile exifkit extracts match ExifTool's, byte
 /// for byte. Needs ExifTool, so it is ignored by default.
 #[test]
@@ -330,8 +324,9 @@ fn xmp_and_icc_match_exiftool() {
                 &mut icc,
             ),
         ] {
-            let theirs = match exiftool_binary(&file, tag) {
-                Ok(theirs) => theirs,
+            // `exiftool -b -<tag>`: the raw bytes, or nothing.
+            let theirs = match exiftool(&["-b", &format!("-{tag}")], &file) {
+                Ok(theirs) => (!theirs.is_empty()).then_some(theirs),
                 Err(err) => {
                     let _ = writeln!(report, "{name}: {tag}: {err}");
                     continue;

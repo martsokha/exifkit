@@ -80,7 +80,8 @@ impl BlockKind {
 /// holds, shared with it), one with a further offset to an IFD (only the
 /// first is read), or an IFD that a SubIFD, Exif, GPS or Interop IFD chains
 /// to. A pointer to no IFD the model holds (out of bounds) is dropped,
-/// losing nothing.
+/// losing nothing, and so is one whose value runs past the end of the file,
+/// which the reader rejected without following it.
 fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
     let held: BTreeMap<u32, IfdKind> = exif
         .ifds()
@@ -103,14 +104,22 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
                 Tag::INTEROPERABILITY_IFD_POINTER => IfdKind::Interop(owner),
                 _ => return false,
             };
+            // Only a pointer the reader read: one whose whole value is in
+            // the file, as the reader tests it. It dropped any other as
+            // broken, without following it, and so does the rewrite: an IFD
+            // only such a pointer reaches was never read, so nothing is
+            // lost. Every value scanned below is then one the read decoded
+            // and charged, which bounds the scan whatever the file holds.
+            if !e.span().is_ok_and(|span| view.contains(&span)) {
+                return false;
+            }
             let first = e.pointer(0);
             let moved = first.and_then(|at| held.get(&at)).is_some_and(|&reached| {
                 reached != target || target.default_parent() != Some(ifd.kind())
             });
             // Only the first offset is read and written back: another that
             // reaches an IFD, as the reader would take one (past the header,
-            // in bounds), would lose it. Taken while they read, so a count
-            // past the file ends with it.
+            // in bounds), would lose it.
             let dropped = (1..e.count).map_while(|i| e.pointer(i)).any(|at| {
                 Some(at) != first && at >= Header::LEN as u32 && RawIfd::parse(view, at).is_some()
             });
@@ -393,33 +402,25 @@ mod tests {
     use crate::ExifReader;
     use crate::ifd::{Entry, IfdKind};
     use crate::tag::Tag;
+    use crate::test_util::files::tiff::{LONG, Tiff};
     use crate::tiff::{Header, View};
     use crate::value::Value;
-
-    /// IFD0, chained to IFD1 with a 4-byte thumbnail at 50.
-    fn with_thumbnail() -> alloc::vec::Vec<u8> {
-        let mut data = b"II*\0\x08\0\0\0\0\0".to_vec();
-        data.extend_from_slice(&14u32.to_le_bytes());
-        data.extend_from_slice(&2u16.to_le_bytes());
-        data.extend_from_slice(&[0x01, 0x02, 4, 0, 1, 0, 0, 0, 50, 0, 0, 0]);
-        data.extend_from_slice(&[0x02, 0x02, 4, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(data.len(), 44);
-        data.resize(50, 0);
-        data.extend_from_slice(b"\xFF\xD8\xFF\xD9");
-        data
-    }
 
     #[test]
     fn thumbnail_references_repeated_outside_ifd1_are_entries() {
         // A copy of the extracted thumbnail's offset or length outside IFD1
         // is an entry of its own, which the rewrite would drop: the
         // thumbnail's values do not stand in for it, as they do in IFD1.
-        let data = with_thumbnail();
+        // An empty IFD0, chained to IFD1 with a 4-byte thumbnail.
+        let mut t = Tiff::new();
+        let jpeg = t.blob(b"\xFF\xD8\xFF\xD9");
+        let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, 4)], 0);
+        let ifd0 = t.ifd(&[], ifd1);
+        let data = t.root(ifd0);
         let header = Header::parse(&data).unwrap();
         let view = View::new(&data, header.byte_order);
         for (tag, value) in [
-            (Tag::JPEG_INTERCHANGE_FORMAT, 50),
+            (Tag::JPEG_INTERCHANGE_FORMAT, jpeg),
             (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 4),
         ] {
             let (mut exif, _) = ExifReader::new().walk(view, header.ifd0_offset);

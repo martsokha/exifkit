@@ -19,6 +19,192 @@ pub(crate) fn contains(data: &[u8], bytes: &[u8]) -> bool {
     data.windows(bytes.len()).any(|w| w == bytes)
 }
 
+/// TIFF blocks, built to the byte.
+#[allow(
+    dead_code,
+    reason = "each feature's tests use part of the builder, none all of it"
+)]
+pub(crate) mod tiff {
+    use alloc::vec::Vec;
+
+    use crate::tiff::ByteOrder;
+
+    /// Field types, by their TIFF type id.
+    pub(crate) const BYTE: u16 = 1;
+    pub(crate) const ASCII: u16 = 2;
+    pub(crate) const SHORT: u16 = 3;
+    pub(crate) const LONG: u16 = 4;
+    pub(crate) const RATIONAL: u16 = 5;
+    pub(crate) const UNDEFINED: u16 = 7;
+    pub(crate) const SLONG: u16 = 9;
+    pub(crate) const UTF8: u16 = 129;
+
+    /// An IFD entry: `(tag, type, count, field)`. `field` is the entry's
+    /// last four bytes as a `u32` in the block's byte order: a value that
+    /// fits there (a LONG, or a little-endian SHORT), an offset, or any
+    /// bytes from [`Tiff::inline`].
+    pub(crate) type Entry = (u16, u16, u32, u32);
+
+    /// A TIFF block, built by appending: each value or IFD lands at the
+    /// end, and its offset comes back, so a parent written after its
+    /// children points at them without any offset counted by hand. The
+    /// header's IFD0 offset is set last, by [`Tiff::root`].
+    ///
+    /// Nothing is checked, so a test can build what a reader must survive:
+    /// a pointer to the header or past the end, a table shared by two IFDs,
+    /// an IFD that chains to itself. [`Tiff::patch`] sets a field once what
+    /// it points at is known.
+    pub(crate) struct Tiff {
+        data: Vec<u8>,
+        order: ByteOrder,
+    }
+
+    impl Tiff {
+        /// A little-endian block: the header, IFD0's offset still 0.
+        pub(crate) fn new() -> Self {
+            Self::in_order(ByteOrder::LittleEndian)
+        }
+
+        /// A big-endian block.
+        pub(crate) fn big_endian() -> Self {
+            Self::in_order(ByteOrder::BigEndian)
+        }
+
+        /// A block in byte order `order`.
+        pub(crate) fn in_order(order: ByteOrder) -> Self {
+            let mut data = match order {
+                ByteOrder::LittleEndian => b"II*\0".to_vec(),
+                ByteOrder::BigEndian => b"MM\0*".to_vec(),
+            };
+            data.extend_from_slice(&[0; 4]);
+            Self { data, order }
+        }
+
+        /// Where the next value or IFD goes.
+        pub(crate) fn pos(&self) -> u32 {
+            u32::try_from(self.data.len()).unwrap()
+        }
+
+        /// Appends `bytes`, padded to a word boundary as TIFF wants values,
+        /// and returns their offset.
+        pub(crate) fn blob(&mut self, bytes: &[u8]) -> u32 {
+            let at = self.raw(bytes);
+            if self.data.len() % 2 == 1 {
+                self.data.push(0);
+            }
+            at
+        }
+
+        /// Appends `bytes` as they are, unpadded, and returns their offset.
+        pub(crate) fn raw(&mut self, bytes: &[u8]) -> u32 {
+            let at = self.pos();
+            self.data.extend_from_slice(bytes);
+            at
+        }
+
+        /// Appends an IFD of `entries`, in the order given, chained to the
+        /// IFD at `next` (0 for none), and returns its offset.
+        pub(crate) fn ifd(&mut self, entries: &[Entry], next: u32) -> u32 {
+            let at = self.pos();
+            self.u16(u16::try_from(entries.len()).unwrap());
+            for &(tag, ty, count, field) in entries {
+                self.u16(tag);
+                self.u16(ty);
+                self.u32(count);
+                self.u32(field);
+            }
+            self.u32(next);
+            at
+        }
+
+        /// Where the field of entry `index` of the IFD at `ifd` is, for
+        /// [`Tiff::patch`].
+        pub(crate) fn field(ifd: u32, index: u32) -> u32 {
+            ifd + 2 + 12 * index + 8
+        }
+
+        /// Where the next-IFD offset of the IFD at `ifd`, of `entries`
+        /// entries, is, for [`Tiff::patch`].
+        pub(crate) fn next(ifd: u32, entries: u32) -> u32 {
+            ifd + 2 + 12 * entries
+        }
+
+        /// Overwrites the four bytes at `at` with `value`, in the block's
+        /// byte order.
+        pub(crate) fn patch(&mut self, at: u32, value: u32) {
+            let at = usize::try_from(at).unwrap();
+            let bytes = match self.order {
+                ByteOrder::LittleEndian => value.to_le_bytes(),
+                ByteOrder::BigEndian => value.to_be_bytes(),
+            };
+            self.data[at..at + 4].copy_from_slice(&bytes);
+        }
+
+        fn u16(&mut self, v: u16) {
+            let bytes = match self.order {
+                ByteOrder::LittleEndian => v.to_le_bytes(),
+                ByteOrder::BigEndian => v.to_be_bytes(),
+            };
+            self.data.extend_from_slice(&bytes);
+        }
+
+        fn u32(&mut self, v: u32) {
+            let bytes = match self.order {
+                ByteOrder::LittleEndian => v.to_le_bytes(),
+                ByteOrder::BigEndian => v.to_be_bytes(),
+            };
+            self.data.extend_from_slice(&bytes);
+        }
+
+        /// Appends a table of LONG values in the block's byte order, as a
+        /// SubIFDs or pointer entry points at, and returns its offset.
+        pub(crate) fn longs(&mut self, values: &[u32]) -> u32 {
+            let at = self.pos();
+            for &value in values {
+                self.u32(value);
+            }
+            at
+        }
+
+        /// Appends a table of SHORT values in the block's byte order,
+        /// word-padded, and returns its offset.
+        pub(crate) fn shorts(&mut self, values: &[u16]) -> u32 {
+            let at = self.pos();
+            for &value in values {
+                self.u16(value);
+            }
+            if !self.data.len().is_multiple_of(4) {
+                self.u16(0);
+            }
+            at
+        }
+
+        /// The field that holds the one SHORT `value`, whatever the byte
+        /// order: it fills the field's first two bytes.
+        pub(crate) fn short(&self, value: u16) -> u32 {
+            let [a, b] = match self.order {
+                ByteOrder::LittleEndian => value.to_le_bytes(),
+                ByteOrder::BigEndian => value.to_be_bytes(),
+            };
+            self.inline([a, b, 0, 0])
+        }
+
+        /// The field that holds exactly `bytes`, whatever the byte order.
+        pub(crate) fn inline(&self, bytes: [u8; 4]) -> u32 {
+            match self.order {
+                ByteOrder::LittleEndian => u32::from_le_bytes(bytes),
+                ByteOrder::BigEndian => u32::from_be_bytes(bytes),
+            }
+        }
+
+        /// The block, with IFD0 at `ifd0`.
+        pub(crate) fn root(mut self, ifd0: u32) -> Vec<u8> {
+            self.patch(4, ifd0);
+            self.data
+        }
+    }
+}
+
 /// JPEG segments and files.
 #[cfg(feature = "jpeg")]
 pub(crate) mod jpeg {
@@ -148,8 +334,6 @@ pub(crate) mod jxl {
         0x01,
     ];
 
-    pub(crate) use super::bx;
-
     /// The signature and `ftyp` boxes, then `boxes`.
     pub(crate) fn jxl(boxes: &[Vec<u8>]) -> Vec<u8> {
         let mut out = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
@@ -226,23 +410,21 @@ pub(crate) mod heif {
         }
     }
 
-    /// A HEIF file: `ftyp`, `meta` describing the items, an `mdat` holding
-    /// their data, then the boxes in `after`.
+    /// A HEIF file: `ftyp`, `meta` describing the items, then an `mdat`
+    /// holding their data.
     pub(crate) struct File {
         pub(crate) items: Vec<Item>,
         pub(crate) primary: u32,
         /// Item references: type, from, to.
         pub(crate) refs: Vec<([u8; 4], u32, Vec<u32>)>,
-        pub(crate) iloc_version: u8,
+        /// The size of each extent's offset; its length takes 4 bytes.
         pub(crate) offset_size: u8,
-        pub(crate) length_size: u8,
         /// With a base offset, each item's extents count from its first.
         pub(crate) base_offset_size: u8,
         /// Item properties, in order, and which items have them (indexes
         /// from 1).
         pub(crate) properties: Vec<Vec<u8>>,
         pub(crate) associations: Vec<(u32, Vec<u8>)>,
-        pub(crate) after: Vec<Vec<u8>>,
     }
 
     impl File {
@@ -253,13 +435,10 @@ pub(crate) mod heif {
                 primary: items.first().map_or(1, |i| i.id),
                 items,
                 refs: Vec::new(),
-                iloc_version: 1,
                 offset_size: 4,
-                length_size: 4,
                 base_offset_size: 0,
                 properties: Vec::new(),
                 associations: Vec::new(),
-                after: Vec::new(),
             }
         }
 
@@ -276,9 +455,6 @@ pub(crate) mod heif {
                 mdat.extend_from_slice(&item.data);
             }
             out.extend(bx(b"mdat", &mdat));
-            for b in &self.after {
-                out.extend_from_slice(b);
-            }
             out
         }
 
@@ -323,18 +499,13 @@ pub(crate) mod heif {
                 iinf.extend(full(b"infe", 2, 0, &infe));
             }
             body.extend(full(b"iinf", 0, 0, &iinf));
-            let mut iloc = alloc::vec![
-                (self.offset_size << 4) | self.length_size,
-                self.base_offset_size << 4,
-            ];
+            let mut iloc = alloc::vec![(self.offset_size << 4) | 4, self.base_offset_size << 4];
             iloc.extend_from_slice(&u16::try_from(self.items.len()).unwrap().to_be_bytes());
             let (mut in_mdat, mut in_idat) = (mdat_data, 0u64);
             let mut idat = Vec::new();
             for item in &self.items {
                 iloc.extend_from_slice(&u16::try_from(item.id).unwrap().to_be_bytes());
-                if self.iloc_version >= 1 {
-                    iloc.extend_from_slice(&item.method.to_be_bytes());
-                }
+                iloc.extend_from_slice(&item.method.to_be_bytes());
                 iloc.extend_from_slice(&[0, 0]);
                 let at = if item.method == 1 {
                     &mut in_idat
@@ -347,14 +518,14 @@ pub(crate) mod heif {
                 let step = item.data.len().div_ceil(item.extents);
                 for chunk in item.data.chunks(step.max(1)) {
                     Self::sized(&mut iloc, *at - base, self.offset_size);
-                    Self::sized(&mut iloc, chunk.len() as u64, self.length_size);
+                    Self::sized(&mut iloc, chunk.len() as u64, 4);
                     *at += chunk.len() as u64;
                 }
                 if item.method == 1 {
                     idat.extend_from_slice(&item.data);
                 }
             }
-            body.extend(full(b"iloc", self.iloc_version, 0, &iloc));
+            body.extend(full(b"iloc", 1, 0, &iloc));
             if !self.refs.is_empty() {
                 let mut iref = Vec::new();
                 for (kind, from, to) in &self.refs {

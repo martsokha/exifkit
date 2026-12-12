@@ -121,13 +121,12 @@ fn new_text_is_ascii_or_utf8() {
 
 #[test]
 fn text_cut_short_by_nul_is_refused() {
-    let tag = Tag::USER_COMMENT;
     assert_eq!(
-        EncodedText::new("a\0b").into_value(tag),
+        EncodedText::new("a\0b").into_value(Tag::USER_COMMENT),
         Err(ValueError::Invalid)
     );
     assert_eq!(
-        EncodedText::new("é\0b").into_value(tag),
+        EncodedText::new("é\0b").into_value(Tag::USER_COMMENT),
         Err(ValueError::Invalid)
     );
     // Trailing padding stays, so a parsed value round-trips, but for
@@ -139,7 +138,7 @@ fn text_cut_short_by_nul_is_refused() {
     ] {
         let parsed = EncodedText::parse(bytes, ByteOrder::LittleEndian, form).unwrap();
         assert_eq!(
-            parsed.into_value(tag),
+            parsed.into_value(Tag::USER_COMMENT),
             Ok(Value::Undefined(bytes.to_vec())),
             "{bytes:?}"
         );
@@ -149,22 +148,27 @@ fn text_cut_short_by_nul_is_refused() {
         ByteOrder::LittleEndian,
         UnicodeForm::Utf16,
     );
-    assert_eq!(cut.unwrap().into_value(tag), Err(ValueError::Invalid));
+    assert_eq!(
+        cut.unwrap().into_value(Tag::USER_COMMENT),
+        Err(ValueError::Invalid)
+    );
 }
 
 #[test]
 fn parsed_text_is_checked_for_nul_as_it_is_read() {
-    let tag = Tag::USER_COMMENT;
     // Not UTF-8 text (a NUL inside), so read as two UTF-16 units,
     // U+C3A9 and "A" (big-endian, by where the zero byte is), neither
     // a NUL: nothing is cut.
     let bytes = b"UNICODE\0\xC3\xA9\0A";
     let parsed = EncodedText::parse(bytes, ByteOrder::LittleEndian, UnicodeForm::Utf8).unwrap();
     assert_eq!(parsed.text().as_deref(), Some("\u{C3A9}A"));
-    assert_eq!(parsed.into_value(tag), Ok(Value::Undefined(bytes.to_vec())));
+    assert_eq!(
+        parsed.into_value(Tag::USER_COMMENT),
+        Ok(Value::Undefined(bytes.to_vec()))
+    );
     // The same bytes given as a string are UTF-8, cut by the NUL.
     assert_eq!(
-        EncodedText::new("é\0A").into_value(tag),
+        EncodedText::new("é\0A").into_value(Tag::USER_COMMENT),
         Err(ValueError::Invalid)
     );
 }

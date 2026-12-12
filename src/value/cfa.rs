@@ -193,13 +193,23 @@ mod tests {
     use super::*;
     use crate::exif::Exif;
     use crate::tag;
-    use crate::tag::{CfaColor as C, Tag};
+    use crate::tag::{CfaColor, Tag};
     use crate::test_util::internal::exif_with;
     use crate::value::Value;
 
     #[test]
     fn figure_24_decodes_in_both_byte_orders() {
-        let pattern = CfaPattern::new(2, 2, vec![C::Green, C::Red, C::Blue, C::Green]).unwrap();
+        let pattern = CfaPattern::new(
+            2,
+            2,
+            vec![
+                CfaColor::Green,
+                CfaColor::Red,
+                CfaColor::Blue,
+                CfaColor::Green,
+            ],
+        )
+        .unwrap();
         let be = [0, 2, 0, 2, 1, 0, 2, 1];
         let le = [2, 0, 2, 0, 1, 0, 2, 1];
         assert_eq!(pattern.to_bytes(ByteOrder::BigEndian), be);
@@ -216,9 +226,9 @@ mod tests {
             (pattern.columns(), pattern.rows(), pattern.colors().len()),
             (2, 2, 4)
         );
-        assert_eq!(pattern.color(0, 0), Some(C::Green));
-        assert_eq!(pattern.color(0, 1), Some(C::Red));
-        assert_eq!(pattern.color(1, 0), Some(C::Blue));
+        assert_eq!(pattern.color(0, 0), Some(CfaColor::Green));
+        assert_eq!(pattern.color(0, 1), Some(CfaColor::Red));
+        assert_eq!(pattern.color(1, 0), Some(CfaColor::Blue));
         assert_eq!(pattern.color(2, 0), None);
         assert_eq!(pattern.color(0, 2), None);
         assert_eq!(pattern.to_string(), "[Green, Red] [Blue, Green]");
@@ -227,15 +237,15 @@ mod tests {
     #[test]
     fn every_color_and_unknown_codes_round_trip() {
         let colors = [
-            (0, C::Red),
-            (1, C::Green),
-            (2, C::Blue),
-            (3, C::Cyan),
-            (4, C::Magenta),
-            (5, C::Yellow),
-            (6, C::White),
-            (7, C::Other(7)),
-            (255, C::Other(255)),
+            (0, CfaColor::Red),
+            (1, CfaColor::Green),
+            (2, CfaColor::Blue),
+            (3, CfaColor::Cyan),
+            (4, CfaColor::Magenta),
+            (5, CfaColor::Yellow),
+            (6, CfaColor::White),
+            (7, CfaColor::Other(7)),
+            (255, CfaColor::Other(255)),
         ];
         let bytes: Vec<u8> = [9, 0, 1, 0]
             .into_iter()
@@ -258,7 +268,15 @@ mod tests {
         let bytes = [0, 2, 0, 2, 2, 1, 1, 0];
         let pattern = CfaPattern::from_bytes(&bytes, ByteOrder::LittleEndian).unwrap();
         assert_eq!((pattern.columns(), pattern.rows()), (2, 2));
-        assert_eq!(pattern.colors(), [C::Blue, C::Green, C::Green, C::Red]);
+        assert_eq!(
+            pattern.colors(),
+            [
+                CfaColor::Blue,
+                CfaColor::Green,
+                CfaColor::Green,
+                CfaColor::Red
+            ]
+        );
         // Written back, they follow the block's byte order.
         assert_eq!(
             pattern.to_bytes(ByteOrder::LittleEndian),
@@ -268,7 +286,6 @@ mod tests {
 
     #[test]
     fn malformed_patterns_are_refused() {
-        let be = ByteOrder::BigEndian;
         for bytes in [
             &[][..],
             &[0, 2, 0],
@@ -276,30 +293,35 @@ mod tests {
             &[0, 2, 0, 2, 1, 0, 2, 1, 0],
             &[0, 1, 0, 3, 1],
         ] {
-            assert_eq!(CfaPattern::from_bytes(bytes, be), Err(ValueError::Invalid));
+            assert_eq!(
+                CfaPattern::from_bytes(bytes, ByteOrder::BigEndian),
+                Err(ValueError::Invalid)
+            );
         }
         assert_eq!(
-            CfaPattern::new(2, 2, vec![C::Red]),
+            CfaPattern::new(2, 2, vec![CfaColor::Red]),
             Err(ValueError::Invalid)
         );
         // Colors given by code compare as the named ones.
         assert_eq!(
-            CfaPattern::new(1, 1, vec![C::Other(1)]),
-            CfaPattern::new(1, 1, vec![C::Green])
+            CfaPattern::new(1, 1, vec![CfaColor::Other(1)]),
+            CfaPattern::new(1, 1, vec![CfaColor::Green])
         );
         assert_eq!(
-            CfaPattern::new(1, 1, vec![C::Other(1)]).unwrap().colors(),
-            [C::Green]
+            CfaPattern::new(1, 1, vec![CfaColor::Other(1)])
+                .unwrap()
+                .colors(),
+            [CfaColor::Green]
         );
         // An empty pattern follows the layout.
-        let empty = CfaPattern::from_bytes(&[0, 0, 0, 0], be).unwrap();
+        let empty = CfaPattern::from_bytes(&[0, 0, 0, 0], ByteOrder::BigEndian).unwrap();
         assert_eq!((empty.columns(), empty.rows()), (0, 0));
         assert_eq!(empty.to_string(), "");
     }
 
     #[test]
     fn it_is_set_and_read_in_the_models_byte_order() {
-        let pattern = CfaPattern::new(2, 1, vec![C::Cyan, C::Yellow]).unwrap();
+        let pattern = CfaPattern::new(2, 1, vec![CfaColor::Cyan, CfaColor::Yellow]).unwrap();
         let mut exif = Exif::new();
         assert_eq!(exif.get(tag::CFA_PATTERN), Ok(None));
         exif.set(tag::CFA_PATTERN, pattern.clone()).unwrap();
@@ -318,7 +340,7 @@ mod tests {
         let byte = exif_with(&[(Tag::CFA_PATTERN, Value::Byte(vec![1, 0, 1, 0, 6]))]);
         assert_eq!(
             byte.get(tag::CFA_PATTERN),
-            Ok(Some(CfaPattern::new(1, 1, vec![C::White]).unwrap()))
+            Ok(Some(CfaPattern::new(1, 1, vec![CfaColor::White]).unwrap()))
         );
         let cut = exif_with(&[(Tag::CFA_PATTERN, Value::Undefined(vec![0, 2]))]);
         assert_eq!(cut.get(tag::CFA_PATTERN), Err(ValueError::Invalid));

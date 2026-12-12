@@ -45,16 +45,20 @@ use crate::value::ValueError;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "Vec<Set>", into = "Vec<Set>"))]
+#[cfg_attr(
+    feature = "serde",
+    serde(
+        try_from = "Vec<(LearningUsage, LearningIntention)>",
+        into = "Vec<(LearningUsage, LearningIntention)>"
+    )
+)]
 pub struct LearningPolicy {
     /// The catch-all: the first set, for [`LearningUsage::All`].
     all: LearningIntention,
-    /// The specific usages, in stored order, each once.
-    usages: Vec<Set>,
+    /// The specific `(usage, intention)` sets, in stored order, each
+    /// usage once.
+    usages: Vec<(LearningUsage, LearningIntention)>,
 }
-
-/// One `(usage, intention)` set, as stored.
-type Set = (LearningUsage, LearningIntention);
 
 /// The catch-all usage's code.
 const ALL: u16 = 0;
@@ -126,7 +130,7 @@ impl LearningPolicy {
 
     /// Builds a policy from its sets in stored order, checking the spec's
     /// rules: the first is for all usages, and no usage appears twice.
-    fn from_sets(sets: Vec<Set>) -> Result<Self, ValueError> {
+    fn from_sets(sets: Vec<(LearningUsage, LearningIntention)>) -> Result<Self, ValueError> {
         check_codes(sets.iter().map(|&(usage, _)| usage.to_u16()))?;
         let mut sets = sets.into_iter();
         let (_, all) = sets.next().ok_or(ValueError::Invalid)?;

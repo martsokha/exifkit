@@ -297,7 +297,7 @@ impl Exif {
 /// page's own strips or tiles, so the page uses them
 /// ([`Ifd::image_data_overlaps`]). Without a length, the JPEG is its first
 /// byte.
-fn jpeg_is_page_data(ifd1: &Ifd) -> bool {
+pub(crate) fn jpeg_is_page_data(ifd1: &Ifd) -> bool {
     let first = |tag| ifd1.entry(tag).and_then(|e| e.value().u32s().next());
     let Some(at) = first(Tag::JPEG_INTERCHANGE_FORMAT) else {
         return false;

@@ -32,7 +32,9 @@ Read, edit and write Exif metadata in pure Rust.
   and so do the packed values `Flash`, `ComponentsConfiguration`,
   `YCbCrSubSampling` and `CfaPattern`. `exif.gps()` gives
   coordinates, altitude, speed, directions and distances with the units
-  and references their tags give.
+  and references their tags give, and `exif.gps_mut()` writes them back,
+  references included: `set_coordinates(51.5, -0.12)`,
+  `set_altitude(Altitude::sea_level(35.0))`.
 - **Readable**: an entry prints with its unit, as `ExposureTime: 1/250 s`,
   `FNumber: f/7.1` or `LensSpecification: 24-70 mm f/2.8`, and APEX values
   are converted: `exif.exposure_time()` and `exif.f_number()` fall back to
@@ -50,9 +52,9 @@ Read, edit and write Exif metadata in pure Rust.
   loses vendor data only the MakerNote's own offsets reach, so vendor tools
   may no longer read the MakerNote: redact with `MakerNotePolicy::Drop`.
   Rationals are stored exactly.
-- **Files or bare blocks**: `ExifReader` reads image files and bare Exif
-  blocks alike, and `ExifWriter` writes into files or encodes a bare block.
-  Both are configured once and reused.
+- **Files or bare blocks**: `ExifReader::read` reads image files and
+  `decode` bare Exif blocks; `ExifWriter::write` writes into files and
+  `encode` makes a bare block. Both are configured once and reused.
 - **Streaming**: `ExifReader::read_from` reads only the metadata from any
   `Read + Seek`, and `ExifWriter::write_stream` copies image data through
   without holding it in memory. A TIFF or raw file is walked in place.

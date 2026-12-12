@@ -151,10 +151,6 @@ fn text_of(value: &Value) -> Option<String> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// The value list as ExifTool prints it, space separated.
 fn joined(value: &Value) -> Option<String> {
     let numbers = f64s(value)?;
@@ -271,7 +267,11 @@ fn compare_plain(tag: Tag, ours: &Value, theirs: &Json) -> bool {
             }
             // Digests: ExifTool prints BYTE arrays as hex.
             if let Value::Byte(bytes) | Value::Undefined(bytes) = ours
-                && hex(bytes).eq_ignore_ascii_case(text)
+                && bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    .eq_ignore_ascii_case(text)
             {
                 return true;
             }
@@ -440,9 +440,13 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
             _ => continue,
         };
         let id = entry.tag().id();
+        // ExifTool does not list the thumbnail's offset and length under
+        // these groups.
+        let thumbnail_ref = entry.tag() == Tag::JPEG_INTERCHANGE_FORMAT
+            || entry.tag() == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH;
         if skip(entry.tag().namespace(), id)
             || skip_rw2(data, kind, id)
-            || extra_ok(entry.tag())
+            || thumbnail_ref
             || stopped_early(group)
         {
             continue;
@@ -454,11 +458,6 @@ fn check(golden: &Json, data: &[u8], stats: &mut Stats) -> Vec<String> {
         }
     }
     problems
-}
-
-/// Entries exifkit keeps that ExifTool does not list under these groups.
-fn extra_ok(tag: Tag) -> bool {
-    tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
 }
 
 #[derive(Default)]

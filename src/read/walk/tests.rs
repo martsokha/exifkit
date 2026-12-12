@@ -7,65 +7,10 @@ use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
 use crate::ifd::Owner;
 use crate::tag::Orientation;
+use crate::test_util::files::tiff::{ASCII, LONG, RATIONAL, SHORT, SLONG, Tiff, UNDEFINED, UTF8};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
 use crate::{ExifReader, ExifWriter, Limits, tag};
-
-/// Builds little-endian TIFF blocks. Children are written before parents,
-/// so offsets are known when the parent is written; only IFD0 is patched in.
-struct Tiff(Vec<u8>);
-
-/// `(tag, type, count, field)`; `field` is the value-or-offset as a LE u32.
-type E = (u16, u16, u32, u32);
-
-const SHORT: u16 = 3;
-const LONG: u16 = 4;
-const ASCII: u16 = 2;
-const RATIONAL: u16 = 5;
-const UNDEFINED: u16 = 7;
-const UTF8: u16 = 129;
-
-impl Tiff {
-    fn new() -> Self {
-        Self(b"II\x2a\0\0\0\0\0".to_vec())
-    }
-
-    fn pos(&self) -> u32 {
-        u32::try_from(self.0.len()).unwrap()
-    }
-
-    fn blob(&mut self, bytes: &[u8]) -> u32 {
-        let at = self.pos();
-        self.0.extend_from_slice(bytes);
-        if self.0.len() % 2 == 1 {
-            self.0.push(0);
-        }
-        at
-    }
-
-    fn ifd(&mut self, entries: &[E], next: u32) -> u32 {
-        let at = self.pos();
-        self.0
-            .extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
-        for &(tag, ty, count, field) in entries {
-            self.0.extend_from_slice(&tag.to_le_bytes());
-            self.0.extend_from_slice(&ty.to_le_bytes());
-            self.0.extend_from_slice(&count.to_le_bytes());
-            self.0.extend_from_slice(&field.to_le_bytes());
-        }
-        self.0.extend_from_slice(&next.to_le_bytes());
-        at
-    }
-
-    fn root(mut self, ifd0: u32) -> Vec<u8> {
-        self.0[4..8].copy_from_slice(&ifd0.to_le_bytes());
-        self.0
-    }
-}
-
-fn inline(bytes: [u8; 4]) -> u32 {
-    u32::from_le_bytes(bytes)
-}
 
 fn read(data: &[u8]) -> (Exif, Diagnostics) {
     ExifReader::new().read(data).expect("header is valid")
@@ -83,11 +28,11 @@ fn camera() -> Vec<u8> {
     let exif = t.ifd(
         &[
             (0x829A, RATIONAL, 1, exposure),
-            (0x9000, UNDEFINED, 4, inline(*b"0300")),
+            (0x9000, UNDEFINED, 4, t.inline(*b"0300")),
         ],
         0,
     );
-    let gps = t.ifd(&[(0x0001, ASCII, 2, inline(*b"N\0\0\0"))], 0);
+    let gps = t.ifd(&[(0x0001, ASCII, 2, t.inline(*b"N\0\0\0"))], 0);
     let ifd0 = t.ifd(
         &[
             (0x010F, ASCII, 6, make),
@@ -171,9 +116,9 @@ fn pointer_cycle_terminates() {
 /// IFD (version 0231) and GPS IFD.
 fn pages_with_their_own_exif() -> Vec<u8> {
     let mut t = Tiff::new();
-    let exif0 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0300"))], 0);
-    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
-    let gps2 = t.ifd(&[(0x0001, ASCII, 2, inline(*b"S\0\0\0"))], 0);
+    let exif0 = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0300"))], 0);
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0231"))], 0);
+    let gps2 = t.ifd(&[(0x0001, ASCII, 2, t.inline(*b"S\0\0\0"))], 0);
     let ifd2 = t.ifd(
         &[
             (0x0100, SHORT, 1, 8),
@@ -185,11 +130,6 @@ fn pages_with_their_own_exif() -> Vec<u8> {
     let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif0)], ifd1);
     t.root(ifd0)
-}
-
-/// `tag`'s value in IFD `kind`, as text.
-fn text_in(exif: &Exif, kind: IfdKind, tag: Tag) -> Option<String> {
-    Some(exif.ifd(kind)?.entry(tag)?.value().to_string())
 }
 
 #[test]
@@ -210,7 +150,14 @@ fn each_page_reads_its_own_exif_and_gps() {
             IfdKind::Gps(page),
         ]
     );
-    let version = |kind| text_in(&exif, kind, Tag::EXIF_VERSION);
+    let version = |kind| {
+        Some(
+            exif.ifd(kind)?
+                .entry(Tag::EXIF_VERSION)?
+                .value()
+                .to_string(),
+        )
+    };
     assert_eq!(version(IfdKind::EXIF).as_deref(), Some("0300"));
     assert_eq!(version(IfdKind::Exif(page)).as_deref(), Some("0231"));
     let parent = |kind| exif.ifd(kind).and_then(Ifd::parent);
@@ -228,7 +175,7 @@ fn a_page_exif_alone_is_not_the_main_one() {
     // Only IFD2 has an Exif IFD: it used to be read as IFD0's, and written
     // back under IFD0.
     let mut t = Tiff::new();
-    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0231"))], 0);
+    let exif2 = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0231"))], 0);
     let ifd2 = t.ifd(&[(0x8769, LONG, 1, exif2)], 0);
     let ifd1 = t.ifd(&[(0x0100, SHORT, 1, 16)], ifd2);
     let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 8)], ifd1);
@@ -250,7 +197,7 @@ fn a_sub_ifd_has_its_own_exif_and_sub_ifds_under_it() {
     let exif_sub = t.ifd(
         &[
             (0x014A, LONG, 1, inner),
-            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+            (0x9000, UNDEFINED, 4, t.inline(*b"0232")),
         ],
         0,
     );
@@ -280,7 +227,7 @@ fn diagnostics_name_sub_ifds_as_renumbered() {
     let exif_sub = t.ifd(
         &[
             (0x0112, SHORT, 1, 6),
-            (0x9000, UNDEFINED, 4, inline(*b"0232")),
+            (0x9000, UNDEFINED, 4, t.inline(*b"0232")),
         ],
         0,
     );
@@ -313,7 +260,7 @@ fn an_ifds_own_exif_ifd_is_its_own_whatever_its_entry_order() {
     // IFD0 stores its Exif pointer before its SubIFDs (unsorted), and its
     // SubIFD points at the same Exif IFD. That Exif IFD is IFD0's.
     let mut t = Tiff::new();
-    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0232"))], 0);
     let sub = t.ifd(&[(0x0100, SHORT, 1, 2), (0x8769, LONG, 1, exif_ifd)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd), (0x014A, LONG, 1, sub)], 0);
     let (exif, _) = read(&t.root(ifd0));
@@ -331,7 +278,7 @@ fn an_ifds_own_exif_ifd_is_its_own_whatever_its_entry_order() {
 fn an_exif_ifd_two_sets_share_is_read_once() {
     // IFD1 points at IFD0's Exif IFD: a shared link, not a cycle.
     let mut t = Tiff::new();
-    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0232"))], 0);
     let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
     let (exif, diagnostics) = read(&t.root(ifd0));
@@ -340,7 +287,7 @@ fn an_exif_ifd_two_sets_share_is_read_once() {
     assert!(exif.ifd(IfdKind::Exif(Owner::Thumbnail)).is_none());
     // A GPS pointer to that IFD is still a cycle.
     let mut t = Tiff::new();
-    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0232"))], 0);
     let ifd1 = t.ifd(&[(0x8825, LONG, 1, exif_ifd)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
     let (_, diagnostics) = read(&t.root(ifd0));
@@ -455,7 +402,7 @@ fn invalid_first_entry_means_a_corrupt_ifd() {
     let gps = t.ifd(
         &[
             (0x0000, 0x1B00, 1, 0),
-            (0x0001, ASCII, 2, inline(*b"N\0\0\0")),
+            (0x0001, ASCII, 2, t.inline(*b"N\0\0\0")),
         ],
         0,
     );
@@ -655,7 +602,7 @@ fn type_and_count_mismatches_keep_the_value() {
     let ifd0 = t.ifd(
         &[
             (0x0112, LONG, 1, 6),
-            (0x0132, ASCII, 2, inline(*b"x\0\0\0")),
+            (0x0132, ASCII, 2, t.inline(*b"x\0\0\0")),
         ],
         0,
     );
@@ -677,7 +624,7 @@ fn type_and_count_mismatches_keep_the_value() {
 #[test]
 fn shared_pointer_is_not_a_duplicate() {
     let mut t = Tiff::new();
-    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, inline(*b"0232"))], 0);
+    let exif_ifd = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0232"))], 0);
     let ifd1 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], ifd1);
     let (_, diagnostics) = read(&t.root(ifd0));
@@ -842,7 +789,7 @@ fn only_the_kept_maker_note_is_tracked() {
     let long = t.blob(&[1; 10]);
     let exif_ifd = t.ifd(
         &[
-            (0x927C, UNDEFINED, 4, inline(*b"abcd")),
+            (0x927C, UNDEFINED, 4, t.inline(*b"abcd")),
             (0x927C, UNDEFINED, 10, long),
         ],
         0,
@@ -886,7 +833,6 @@ fn each_set_keeps_its_own_offset_schema() {
     // IFD0's Exif IFD has the MakerNote and its schema; the page's Exif
     // IFD, read after it, has a schema of its own, which must not take the
     // place of IFD0's.
-    const SLONG: u16 = 9;
     let mut t = Tiff::new();
     let note = t.blob(&[7; 9]);
     let exif0 = t.ifd(&[(0x927C, UNDEFINED, 9, note), (0xEA1D, SLONG, 1, 100)], 0);
@@ -902,7 +848,6 @@ fn each_set_keeps_its_own_offset_schema() {
 /// and an `OffsetSchema` (100 and 200). With `shared`, both MakerNotes
 /// point at the same bytes.
 fn two_maker_notes(shared: bool) -> Vec<u8> {
-    const SLONG: u16 = 9;
     let mut t = Tiff::new();
     let note0 = t.blob(&[7; 9]);
     let note1 = if shared { note0 } else { t.blob(&[8; 9]) };
@@ -1168,7 +1113,7 @@ fn malformed_offset_schema_is_dropped() {
     // was silently lost on write, since the writer owns OffsetSchema).
     let mut t = Tiff::new();
     let values = t.blob(&[1, 0, 0, 0, 2, 0, 0, 0]);
-    let exif_ifd = t.ifd(&[(0xEA1D, 9, 2, values)], 0);
+    let exif_ifd = t.ifd(&[(0xEA1D, SLONG, 2, values)], 0);
     let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
     let (exif, diagnostics) = read(&t.root(ifd0));
     // Reported for the tag, without an offset.
@@ -1247,9 +1192,8 @@ fn unreferenced_data_is_reported() {
     let mut t = Tiff::new();
     let secret = t.blob(b"\0\0Jane Roe\0\0");
     t.blob(&[0; 6]);
-    let make = t.blob(b"Canon");
-    // `blob` padded the odd-length value with a zero; make it junk.
-    t.0[(make + 5) as usize] = b'!';
+    // The odd-length value, padded with junk rather than a zero.
+    let make = t.raw(b"Canon!");
     let ifd0 = t.ifd(&[(0x010F, ASCII, 5, make)], 0);
     let junk = t.blob(b"!!");
     let data = t.root(ifd0);

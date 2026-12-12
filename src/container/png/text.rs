@@ -21,12 +21,6 @@ pub(super) const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
 pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
 
 impl<I: Input> Png<'_, I> {
-    /// A probe for one operation, reading at most `cap` bytes of raw
-    /// profile text in all.
-    pub(super) fn probe(&mut self, cap: usize) -> Probe<'_, I> {
-        Probe::new(self.input, cap)
-    }
-
     /// If a text chunk is a raw profile under one of `keywords`, returns how
     /// to decode it.
     pub(super) fn raw_profile(

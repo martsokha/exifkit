@@ -44,16 +44,12 @@ fn photo() -> Exif {
     exif
 }
 
-fn has(exif: &Exif, tag: Tag) -> bool {
-    exif.entry(tag).is_some()
-}
-
 #[test]
 fn location_removes_the_gps_ifd_unknown_tags_included() {
     let mut exif = photo();
     assert_eq!(exif.strip(Strip::LOCATION), 2);
     assert!(exif.ifd(IfdKind::GPS).is_none());
-    assert!(has(&exif, Tag::MAKE));
+    assert!(exif.entry(Tag::MAKE).is_some());
 }
 
 #[test]
@@ -82,11 +78,11 @@ fn location_removes_every_page_and_sub_ifd_gps_ifd() {
 fn personal_keeps_the_opt_out_and_takes_serial_numbers() {
     let mut exif = photo();
     assert_eq!(exif.strip(Strip::PERSONAL), 2);
-    assert!(!has(&exif, Tag::ARTIST));
-    assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
-    assert!(has(&exif, Tag::MAKE));
-    assert!(has(&exif, Tag::LEARNING_OPT_OUT_IN));
-    assert!(has(&exif, Tag::COPYRIGHT));
+    assert!(exif.entry(Tag::ARTIST).is_none());
+    assert!(exif.entry(Tag::BODY_SERIAL_NUMBER).is_none());
+    assert!(exif.entry(Tag::MAKE).is_some());
+    assert!(exif.entry(Tag::LEARNING_OPT_OUT_IN).is_some());
+    assert!(exif.entry(Tag::COPYRIGHT).is_some());
 }
 
 #[test]
@@ -96,13 +92,13 @@ fn groups_combine() {
         exif.strip(Strip::DEVICE | Strip::TIME | Strip::THUMBNAIL),
         4
     );
-    assert!(!has(&exif, Tag::MAKE));
-    assert!(!has(&exif, Tag::BODY_SERIAL_NUMBER));
-    assert!(!has(&exif, Tag::DATE_TIME_ORIGINAL));
+    assert!(exif.entry(Tag::MAKE).is_none());
+    assert!(exif.entry(Tag::BODY_SERIAL_NUMBER).is_none());
+    assert!(exif.entry(Tag::DATE_TIME_ORIGINAL).is_none());
     assert!(exif.thumbnail().is_none());
     // IFD1 stays: in a TIFF file it can be a page.
     assert!(exif.ifd(IfdKind::Thumbnail).is_some());
-    assert!(has(&exif, Tag::ARTIST));
+    assert!(exif.entry(Tag::ARTIST).is_some());
 }
 
 #[test]
@@ -223,4 +219,90 @@ fn an_empty_strip_is_no_pages_data() {
     let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
     assert!(ifd1.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_none());
     assert!(ifd1.entry(Tag::STRIP_OFFSETS).is_some());
+}
+
+/// A JPEG's Exif with every kind of preview: IFD0 pointing at a preview by
+/// strips and by a JPEG (one copy repeated), its Exif IFD holding a
+/// misplaced tile reference and a SubIFD, a held thumbnail in IFD1 with its
+/// own Exif IFD, and page 2 with a GPS IFD.
+fn with_previews() -> Exif {
+    let long = |tag, v| Entry::new(tag, Value::Long(alloc::vec![v]));
+    let mut exif = photo();
+    let ifd0 = exif.ifd_mut(IfdKind::Primary);
+    ifd0.entries.extend([
+        long(Tag::STRIP_OFFSETS, 100),
+        long(Tag::STRIP_BYTE_COUNTS, 50),
+        long(Tag::JPEG_INTERCHANGE_FORMAT, 200),
+        long(Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
+    ]);
+    ifd0.duplicates.push(long(Tag::STRIP_OFFSETS, 100));
+    ifd0.normalize();
+    exif.ifd_mut(IfdKind::EXIF)
+        .entries
+        .push(long(Tag::TILE_OFFSETS, 300));
+    exif.insert_ifd(crate::ifd::Ifd::sub_ifd(0, IfdKind::EXIF).unwrap());
+    exif.ifd_mut(IfdKind::Exif(Owner::Thumbnail))
+        .insert(Entry::new(
+            Tag::EXPOSURE_TIME,
+            Value::Rational(alloc::vec![crate::value::Rational::new(1, 2)]),
+        ))
+        .unwrap();
+    exif.ifd_mut(IfdKind::Chain(2))
+        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Short(alloc::vec![8])))
+        .unwrap();
+    exif.ifd_mut(IfdKind::Gps(Owner::Chain(2)));
+    exif
+}
+
+#[test]
+fn previews_go_every_one_and_ifd0s_data_with_them() {
+    let mut exif = with_previews();
+    assert!(exif.has_previews());
+    let removed = exif.remove_previews();
+    let kinds: alloc::vec::Vec<_> = removed.ifds.iter().map(|ifd| ifd.kind()).collect();
+    assert_eq!(
+        kinds,
+        [
+            IfdKind::Thumbnail,
+            IfdKind::Chain(2),
+            IfdKind::Exif(Owner::Thumbnail),
+            IfdKind::Gps(Owner::Chain(2)),
+            IfdKind::SubIfd(0),
+        ]
+    );
+    assert!(removed.thumbnail.is_some());
+    let tags: alloc::vec::Vec<_> = removed.data_references.iter().map(Entry::tag).collect();
+    assert_eq!(
+        tags,
+        [
+            Tag::STRIP_OFFSETS,
+            Tag::STRIP_BYTE_COUNTS,
+            Tag::JPEG_INTERCHANGE_FORMAT,
+            Tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
+            Tag::STRIP_OFFSETS,
+            Tag::TILE_OFFSETS,
+        ]
+    );
+    // IFD1's Compression, IFD1's Exif ExposureTime, page 2's ImageWidth,
+    // and the six references.
+    assert_eq!(removed.entry_count(), 2 + 6);
+    assert!(!exif.has_previews());
+    assert_eq!(exif.unlinked(), None);
+    // IFD0's set keeps everything else.
+    assert!(exif.entry(Tag::MAKE).is_some());
+    assert!(exif.entry(Tag::ORIENTATION).is_some());
+    assert!(exif.ifd(IfdKind::GPS).is_some());
+    // Nothing is left to remove.
+    assert!(exif.remove_previews().is_empty());
+}
+
+#[test]
+fn a_block_without_previews_has_none() {
+    let mut exif = photo();
+    exif.set_thumbnail(None);
+    exif.remove_ifd(IfdKind::Thumbnail);
+    assert!(!exif.has_previews());
+    assert!(exif.remove_previews().is_empty());
+    assert!(Tag::STRIP_OFFSETS.is_data_reference());
+    assert!(!Tag::ORIENTATION.is_data_reference());
 }

@@ -305,9 +305,10 @@ fn render_enum(w: &mut String, e: &Enum, users: &[&Tag], part_of: Option<(&Tag, 
         [] => {
             let (tag, field) = part_of.expect("validated: an unused enum is a field's");
             let summary = format!("Values of the {field} of `{}`.", tag.name);
-            // A field with a line break needs `#[doc]`; any other wraps.
+            // A field with a line break needs an escaped `#[doc]`: it would
+            // end a `///` comment and leave the rest as code. Any other wraps.
             if summary.contains(['\n', '\r']) {
-                doc(w, "    ", &format!(" {summary}"));
+                let _ = writeln!(w, "    #[doc = {:?}]", format!(" {summary}"));
             } else {
                 line(w, &wrapped("    /// ", &summary));
             }
@@ -539,17 +540,6 @@ fn render_keys(table: &Table) -> String {
 fn line(w: &mut String, s: &str) {
     w.push_str(s);
     w.push('\n');
-}
-
-/// Writes one doc comment line of `text`, indented by `indent`: as `///`,
-/// or as an escaped `#[doc = "..."]` if `text` has a line break, which
-/// would end a `///` comment and leave the rest as code.
-fn doc(w: &mut String, indent: &str, text: &str) {
-    if text.contains(['\n', '\r']) {
-        let _ = writeln!(w, "{indent}#[doc = {text:?}]");
-    } else {
-        let _ = writeln!(w, "{indent}///{text}");
-    }
 }
 
 impl Namespace {

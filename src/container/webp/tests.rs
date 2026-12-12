@@ -88,7 +88,6 @@ mod locate {
 
     #[test]
     fn exif_headers_are_skipped_and_reported_at_the_payload() {
-        // An empty IFD0.
         // Every form a JPEG accepts.
         for header in [&b"Exif\0\0"[..], b"Exif\0\x01", b"Exif"] {
             let data = webp(&[chunk(b"EXIF", &[header, EMPTY_TIFF].concat())]);
@@ -144,12 +143,7 @@ mod splice {
     use super::super::*;
     use crate::container::splice;
     use crate::test_util::files::EMPTY_TIFF;
-    use crate::test_util::files::webp::webp;
-
-    fn raw(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let pieces = chunk(fourcc, data.to_vec()).unwrap();
-        pieces.to_vec(&mut crate::container::Slice(&[])).unwrap()
-    }
+    use crate::test_util::files::webp::{chunk, webp};
 
     /// A lossy key frame header for a `w`×`h` image.
     fn vp8(w: u16, h: u16) -> Vec<u8> {
@@ -157,7 +151,7 @@ mod splice {
         data.extend_from_slice(&w.to_le_bytes());
         data.extend_from_slice(&h.to_le_bytes());
         data.extend_from_slice(&[0; 5]);
-        raw(b"VP8 ", &data)
+        chunk(b"VP8 ", &data)
     }
 
     /// A lossless header for a `w`×`h` image, with the alpha hint.
@@ -165,13 +159,13 @@ mod splice {
         let packed = (w - 1) | ((h - 1) << 14) | (u32::from(alpha) << 28);
         let mut data = vec![0x2F];
         data.extend_from_slice(&packed.to_le_bytes());
-        raw(b"VP8L", &data)
+        chunk(b"VP8L", &data)
     }
 
     fn vp8x(flags: u8, w: u32, h: u32) -> Vec<u8> {
         let w = (w - 1).to_le_bytes();
         let h = (h - 1).to_le_bytes();
-        raw(
+        chunk(
             b"VP8X",
             &[flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]],
         )
@@ -187,7 +181,7 @@ mod splice {
             webp(&[
                 vp8x(FLAG_EXIF, 640, 480),
                 vp8(640, 480),
-                raw(b"EXIF", EMPTY_TIFF)
+                chunk(b"EXIF", EMPTY_TIFF)
             ])
         );
     }
@@ -200,14 +194,14 @@ mod splice {
             webp(&[
                 vp8x(FLAG_EXIF | FLAG_ALPHA, 3, 5),
                 vp8l(3, 5, true),
-                raw(b"EXIF", EMPTY_TIFF)
+                chunk(b"EXIF", EMPTY_TIFF)
             ])
         );
     }
 
     #[test]
     fn exif_goes_before_xmp_and_flag_follows() {
-        let xmp = raw(b"XMP ", b"<x/>");
+        let xmp = chunk(b"XMP ", b"<x/>");
         let original = webp(&[vp8x(0x04, 8, 8), vp8l(8, 8, false), xmp.clone()]);
         let out = splice(&original, Some(EMPTY_TIFF)).unwrap();
         assert_eq!(
@@ -215,7 +209,7 @@ mod splice {
             webp(&[
                 vp8x(0x04 | FLAG_EXIF, 8, 8),
                 vp8l(8, 8, false),
-                raw(b"EXIF", EMPTY_TIFF),
+                chunk(b"EXIF", EMPTY_TIFF),
                 xmp.clone()
             ])
         );
@@ -238,8 +232,8 @@ mod splice {
     #[test]
     fn unknown_first_chunk_is_not_converted() {
         // Found by fuzzing: a corrupt `VP6X` header in front of the bitstream.
-        let junk = raw(b"VP6X", &[0; 10]);
-        let original = webp(&[junk, vp8(8, 8), raw(b"EXIF", EMPTY_TIFF)]);
+        let junk = chunk(b"VP6X", &[0; 10]);
+        let original = webp(&[junk, vp8(8, 8), chunk(b"EXIF", EMPTY_TIFF)]);
         assert!(matches!(
             splice(&original, Some(EMPTY_TIFF)),
             Err(Error::Unsupported { .. })
@@ -264,7 +258,7 @@ mod splice {
 
     #[test]
     fn no_canvas_no_conversion() {
-        let original = webp(&[raw(b"VP8 ", &[1; 10])]);
+        let original = webp(&[chunk(b"VP8 ", &[1; 10])]);
         assert!(matches!(
             splice(&original, Some(EMPTY_TIFF)),
             Err(Error::Unsupported { .. })
@@ -275,9 +269,9 @@ mod splice {
     fn extracts_xmp_and_icc_chunks() {
         let data = webp(&[
             vp8x(0x2C, 8, 8),
-            raw(b"ICCP", b"profile"),
+            chunk(b"ICCP", b"profile"),
             vp8l(8, 8, false),
-            raw(b"XMP ", b"<x/>"),
+            chunk(b"XMP ", b"<x/>"),
         ]);
         assert_eq!(
             crate::container::icc_profile(&data).unwrap().as_deref(),

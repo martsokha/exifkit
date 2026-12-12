@@ -132,11 +132,16 @@ mod tests {
     #[cfg(feature = "tiff")]
     fn tiff_extras_come_from_ifd0() {
         // IFD0 with XMLPacket (BYTE) and InterColorProfile (UNDEFINED).
-        let mut tiff = b"II*\0\x08\0\0\0\x02\0".to_vec();
-        tiff.extend_from_slice(&[0xBC, 0x02, 1, 0, 6, 0, 0, 0, 38, 0, 0, 0]);
-        tiff.extend_from_slice(&[0x73, 0x87, 7, 0, 5, 0, 0, 0, 44, 0, 0, 0]);
-        tiff.extend_from_slice(&[0; 4]);
-        tiff.extend_from_slice(b"<x:x/>icc!!");
+        use crate::test_util::files::tiff::{BYTE, Tiff, UNDEFINED};
+
+        let mut t = Tiff::new();
+        let xmp_at = t.blob(b"<x:x/>");
+        let icc_at = t.blob(b"icc!!");
+        let ifd0 = t.ifd(
+            &[(0x02BC, BYTE, 6, xmp_at), (0x8773, UNDEFINED, 5, icc_at)],
+            0,
+        );
+        let tiff = t.root(ifd0);
         assert_eq!(xmp(&tiff).unwrap().as_deref(), Some(&b"<x:x/>"[..]));
         assert_eq!(icc_profile(&tiff).unwrap().as_deref(), Some(&b"icc!!"[..]));
         #[cfg(feature = "std")]

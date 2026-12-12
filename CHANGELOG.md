@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Exif::gps_mut` gives a `GpsMut`, which writes what `Exif::gps` reads:
+  `set_coordinates(51.5, -0.12)` (degrees, minutes and seconds to a
+  ten-thousandth of a second, with the `N`/`S`/`E`/`W` references),
+  `set_destination_coordinates`, `set_altitude`, `set_speed`, `set_track`,
+  `set_image_direction`, `set_destination_bearing`,
+  `set_destination_distance`, `set_status`, `set_measure_mode` and
+  `set_differential`, each with a `remove_` counterpart, and `clear` for
+  the whole GPS IFD. Each writes IFD0's GPS IFD, a value with its
+  reference, and adds the `GPSVersionID` the spec requires if the IFD has
+  none (2.4.0.0 from Exif 3.0, 2.3.0.0 before), and one below 2.4.0.0 is
+  raised to it where `GPSAltitudeRef` takes its 3.0 meaning: when the
+  model is raised across 3.0, or `set_altitude` writes into a 3.0 model. `set_altitude` writes the
+  `GPSAltitudeRef` that means its datum under the model's version, and an
+  ellipsoidal height raises the model to 3.0, as `set` does. Values out of
+  range (a latitude past ±90, a direction of 360, a negative speed, a
+  reserved status) are refused, changing nothing. The value types have
+  constructors: `Altitude::sea_level` and `ellipsoidal`, `Speed::knots`,
+  `kilometers_per_hour` and `miles_per_hour`, `Direction::true_north` and
+  `magnetic`, `Distance::kilometers`, `miles` and `nautical_miles`. (#54)
+- `Exif::remove_image` removes an image with everything that hangs off it:
+  its IFD, its Exif, GPS and Interoperability IFDs, and every SubIFD under
+  them, and returns what went as a `RemovedImages`: the IFDs, and the
+  thumbnail when IFD1 goes, so a caller can report both. Removing IFD1 or a page moves the
+  later pages down one, with their sets, SubIFDs and MakerNotes, so the
+  chain stays linked, and a gap an earlier `remove_ifd` left at that page
+  closes; removing IFD1 removes the thumbnail too. IFD0 is
+  refused. `remove_ifd` still removes one IFD alone. (#56)
+- `ExifReader::decode` reads a bare Exif block, with or without its
+  `Exif\0\0` header: the counterpart of `ExifWriter::encode`. Unlike
+  `read`, it never takes the bytes for a TIFF file, which a block without a
+  header is byte for byte, so the model knows its image's pixels are
+  elsewhere. `container::exif`'s blocks are for it.
+- `Exif::remove_previews` removes every preview of the image the model
+  describes, whatever file it came from, and returns what went, as
+  `RemovedImages`; `Exif::has_previews` tells whether any is left. The
+  model knows from how it was read where the image's pixels are. A JPEG,
+  PNG, WebP, HEIF, JPEG XL or CR3 file, a decoded block or a model built
+  in code keeps them outside the Exif block, so every image in it is a
+  copy: the thumbnail, pages and SubIFDs with their sets, and the strips,
+  tiles or JPEG IFD0's set points at. A TIFF or raw file is its own block,
+  so only an image it marks reduced-resolution (`NewSubfileType` bit 0, or
+  `SubfileType` 2) goes, and the thumbnail; IFD0 stays, even where it is a
+  preview, as in most DNG, NEF and ARW files. Written with the source,
+  the removed images' bytes go too. A bare block with no `Exif\0\0`
+  header is byte for byte a TIFF file, so `read` takes it for one, and
+  `remove_previews` then keeps IFD0's data and unmarked images, as a TIFF
+  needs: decode blocks, such as what `container::exif` returns, with
+  `ExifReader::decode`. `Tag::is_data_reference` is public. (#59)
+
+### Fixed
+
+- A GPS hemisphere reference is one letter, with NUL padding at most, as a
+  unit or north reference is: `GPSLatitudeRef = "NJane Roe"` or `"N\0Jane
+  Roe"` reads as `ValueError::Invalid`, not north, so a coordinate that
+  decodes carries no hidden text. Units, `GPSStatus` and `GPSMeasureMode`
+  refuse text after a NUL too. (#58)
+
+- A TIFF file's Exif, GPS or Interop pointer whose value runs past the end
+  of the file is dropped, as the reader drops it, rather than scanned
+  before a strip: what it leads to is not listed, nor linked into the
+  rewritten file. A file with
+  one is now stripped rather than refused. (#55)
+
 ## [0.1.0] - 2026-12-12
 
 The first release: reading, editing and writing Exif metadata in pure Rust,

@@ -5,43 +5,76 @@ use super::*;
 use crate::diagnostic::{DiagnosticKind, Limit};
 use crate::tag;
 use crate::tag::Tag;
+use crate::test_util::files::tiff::{ASCII, BYTE, Entry as RawEntry, LONG, SHORT, Tiff, UNDEFINED};
 use crate::test_util::files::{EMPTY_TIFF, ORIENTED_TIFF, bx};
 
-/// A little-endian TIFF block with one IFD at offset 8 holding `entries`
-/// (tag, type, count, value in place), then `data`.
-fn tiff(entries: &[(u16, u16, u32, [u8; 4])], data: &[u8]) -> Vec<u8> {
-    let mut out = b"II*\0\x08\0\0\0".to_vec();
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, count, value) in entries {
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(value);
-    }
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(data);
-    out
+/// A TIFF block in `order` with one IFD holding `entries` (tag, type,
+/// count, the four bytes in place).
+fn block(order: ByteOrder, entries: &[(u16, u16, u32, [u8; 4])]) -> Vec<u8> {
+    let mut t = Tiff::in_order(order);
+    let entries: Vec<RawEntry> = entries
+        .iter()
+        .map(|&(tag, ty, count, bytes)| (tag, ty, count, t.inline(bytes)))
+        .collect();
+    let ifd = t.ifd(&entries, 0);
+    t.root(ifd)
 }
 
-/// IFD0: Orientation 6.
-fn cmt1() -> Vec<u8> {
-    ORIENTED_TIFF.to_vec()
+/// A TIFF block in `order` whose one IFD holds `entry` (tag, type), its
+/// value `data` out of line after it.
+fn out_of_line(order: ByteOrder, entry: (u16, u16), data: &[u8]) -> Vec<u8> {
+    let mut t = Tiff::in_order(order);
+    let at = t.blob(data);
+    let count = u32::try_from(data.len()).unwrap();
+    let ifd = t.ifd(&[(entry.0, entry.1, count, at)], 0);
+    t.root(ifd)
 }
+
+/// A MakerNote block: a TIFF block whose IFD holds one entry, its value
+/// out of line after the IFD, at an offset that counts from the block's
+/// header.
+struct Note {
+    block: Vec<u8>,
+    /// Where the IFD, and so the MakerNote, starts.
+    ifd: u32,
+    /// Where the out-of-line value is.
+    value: u32,
+}
+
+/// A [`Note`] in `order` whose entry 0x0006 has type `ty` and `value`.
+fn maker_note(order: ByteOrder, ty: u16, value: &[u8]) -> Note {
+    let mut t = Tiff::in_order(order);
+    let count = u32::try_from(value.len()).unwrap();
+    // The IFD first, as the MakerNote is the block from its IFD on.
+    let ifd = t.ifd(&[(0x0006, ty, count, 0)], 0);
+    let at = t.blob(value);
+    t.patch(Tiff::field(ifd, 0), at);
+    Note {
+        block: t.root(ifd),
+        ifd,
+        value: at,
+    }
+}
+
+const NOTE_VALUE: &[u8] = b"EOS R\0";
 
 /// The Exif IFD: ISO 100.
 fn cmt2() -> Vec<u8> {
-    tiff(&[(0x8827, 3, 1, [100, 0, 0, 0])], &[])
+    block(
+        ByteOrder::LittleEndian,
+        &[(0x8827, SHORT, 1, [100, 0, 0, 0])],
+    )
 }
 
 /// A MakerNote IFD whose one value is out of line, at an offset that
-/// counts from its block's header: 8 + 2 + 12 + 4 = 26.
-fn cmt3() -> Vec<u8> {
-    tiff(&[(0x0006, 2, 6, [26, 0, 0, 0])], b"EOS R\0")
+/// counts from its block's header.
+fn cmt3() -> Note {
+    maker_note(ByteOrder::LittleEndian, ASCII, NOTE_VALUE)
 }
 
 /// The GPS IFD: version 2.3.
 fn cmt4() -> Vec<u8> {
-    tiff(&[(0x0000, 1, 4, [2, 3, 0, 0])], &[])
+    block(ByteOrder::LittleEndian, &[(0x0000, BYTE, 4, [2, 3, 0, 0])])
 }
 
 /// A `THMB` payload, version 0, holding `jpeg`.
@@ -71,9 +104,9 @@ const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xD9];
 fn all() -> Vec<u8> {
     cr3(&[
         bx(b"CNCV", b"CanonCR3_001"),
-        bx(b"CMT1", &cmt1()),
+        bx(b"CMT1", ORIENTED_TIFF),
         bx(b"CMT2", &cmt2()),
-        bx(b"CMT3", &cmt3()),
+        bx(b"CMT3", &cmt3().block),
         bx(b"CMT4", &cmt4()),
         bx(b"THMB", &thmb(JPEG)),
     ])
@@ -110,11 +143,12 @@ fn reads_every_block_into_one_model() {
         .unwrap()
         .entry(Tag::MAKER_NOTE)
         .unwrap();
+    let cmt3 = cmt3();
     assert_eq!(
         note.value(),
-        &crate::value::Value::Undefined(cmt3()[8..].to_vec())
+        &crate::value::Value::Undefined(cmt3.block[cmt3.ifd as usize..].to_vec())
     );
-    assert_eq!(exif.maker_note_offset(), Some(8));
+    assert_eq!(exif.maker_note_offset(), Some(cmt3.ifd));
     assert_eq!(exif.thumbnail(), Some(JPEG));
     assert!(exif.layout.is_none());
     #[cfg(feature = "std")]
@@ -138,16 +172,17 @@ fn the_maker_note_keeps_its_offset_in_a_new_block() {
     let (exif, _) = crate::ExifReader::new().read(&all()).unwrap();
     let block = crate::ExifWriter::new().encode(&exif).unwrap();
     let (back, _) = crate::ExifReader::new().read(&block).unwrap();
-    assert_eq!(back.maker_note_offset(), Some(8));
+    let cmt3 = cmt3();
+    assert_eq!(back.maker_note_offset(), Some(cmt3.ifd));
     assert_eq!(back.offset_schema(), None);
     // So its out-of-line value is where its offset says.
-    assert_eq!(&block[26..32], b"EOS R\0");
+    let value = cmt3.value as usize;
+    assert_eq!(&block[value..value + NOTE_VALUE.len()], NOTE_VALUE);
 }
 
 #[test]
 fn a_maker_note_in_another_byte_order_is_left_out() {
-    let mut big_endian = cmt3();
-    big_endian[..8].copy_from_slice(b"MM\0*\0\0\0\x08");
+    let big_endian = maker_note(ByteOrder::BigEndian, ASCII, NOTE_VALUE).block;
     let data = cr3(&[bx(b"CMT1", EMPTY_TIFF), bx(b"CMT3", &big_endian)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert!(exif.ifd(IfdKind::EXIF).is_none());
@@ -157,7 +192,7 @@ fn a_maker_note_in_another_byte_order_is_left_out() {
 #[test]
 fn broken_and_duplicate_blocks_are_reported() {
     let data = cr3(&[
-        bx(b"CMT1", &cmt1()),
+        bx(b"CMT1", ORIENTED_TIFF),
         bx(b"CMT2", b"not a TIFF block"),
         bx(b"CMT4", &cmt4()),
         bx(b"CMT4", &cmt4()),
@@ -168,20 +203,11 @@ fn broken_and_duplicate_blocks_are_reported() {
     assert!(exif.ifd(IfdKind::GPS).is_some());
     // Each part is read once: a second CMT4 is ignored, and a GPS IFD
     // IFD0 already points to is not replaced.
-    let mut with_gps = cmt1();
-    let gps_at = with_gps.len() as u32;
-    with_gps.splice(8..10, [2u8, 0]);
-    with_gps.splice(
-        22..22,
-        [
-            &0x8825u16.to_le_bytes()[..],
-            &4u16.to_le_bytes(),
-            &1u32.to_le_bytes(),
-            &(gps_at + 12).to_le_bytes(),
-        ]
-        .concat(),
-    );
-    with_gps.extend(cmt4()[8..].to_vec());
+    // IFD0 is cmt1's, with a GPS pointer to cmt4's GPS IFD.
+    let mut t = Tiff::new();
+    let gps = t.ifd(&[(0x0000, BYTE, 4, t.inline([2, 3, 0, 0]))], 0);
+    let ifd0 = t.ifd(&[(0x0112, SHORT, 1, 6), (0x8825, LONG, 1, gps)], 0);
+    let with_gps = t.root(ifd0);
     let data = cr3(&[bx(b"CMT1", &with_gps), bx(b"CMT4", &cmt4())]);
     let (_, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(
@@ -251,37 +277,22 @@ fn a_canon_box_running_past_moov_is_reported() {
     assert!(crate::ExifReader::new().strict(true).read(&data).is_err());
 }
 
-/// `tiff`, big-endian.
-fn tiff_be(entries: &[(u16, u16, u32, [u8; 4])], data: &[u8]) -> Vec<u8> {
-    let mut out = b"MM\0*\0\0\0\x08".to_vec();
-    out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
-    for (tag, ty, count, value) in entries {
-        out.extend_from_slice(&tag.to_be_bytes());
-        out.extend_from_slice(&ty.to_be_bytes());
-        out.extend_from_slice(&count.to_be_bytes());
-        out.extend_from_slice(value);
-    }
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(data);
-    out
-}
-
 /// A little-endian TIFF block whose IFD holds `entry` and a `SubIFDs`
-/// pointer to one SubIFD (ImageWidth 8) after it.
-fn with_sub_ifd(entry: (u16, u16, u32, [u8; 4])) -> Vec<u8> {
-    // Header, count, two entries and the next-IFD offset: 38 bytes.
-    let pointer = (0x014A, 4, 1, [38, 0, 0, 0]);
-    let mut entries = [entry, pointer];
+/// pointer to one SubIFD (ImageWidth 8).
+fn with_sub_ifd(entry: RawEntry) -> Vec<u8> {
+    let mut t = Tiff::new();
+    let sub = t.ifd(&[(0x0100, SHORT, 1, 8)], 0);
+    let mut entries = [entry, (0x014A, LONG, 1, sub)];
     entries.sort_by_key(|e| e.0);
-    let sub = [1, 0, 0x00, 0x01, 3, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0];
-    tiff(&entries, &sub)
+    let ifd = t.ifd(&entries, 0);
+    t.root(ifd)
 }
 
 #[test]
 fn a_disabled_thumbnail_is_not_read() {
     // A thumbnail past `max_metadata`: refused if loaded, skipped if not.
     let jpeg = [&[0xFF, 0xD8][..], &[0; 76], &[0xFF, 0xD9]].concat();
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"THMB", &thmb(&jpeg))]);
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"THMB", &thmb(&jpeg))]);
     let limits = crate::Limits::DEFAULT.max_metadata(64);
     let reader = crate::ExifReader::new().limits(limits);
     assert!(matches!(reader.read(&data), Err(Error::LimitExceeded(_))));
@@ -293,8 +304,8 @@ fn a_disabled_thumbnail_is_not_read() {
 fn the_ifd_blocks_are_joined_before_the_maker_note() {
     // CMT3 before CMT2: the MakerNote must not take the Exif IFD's place.
     let data = cr3(&[
-        bx(b"CMT1", &cmt1()),
-        bx(b"CMT3", &cmt3()),
+        bx(b"CMT1", ORIENTED_TIFF),
+        bx(b"CMT3", &cmt3().block),
         bx(b"CMT2", &cmt2()),
     ]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
@@ -306,33 +317,36 @@ fn the_ifd_blocks_are_joined_before_the_maker_note() {
 
 #[test]
 fn a_maker_note_in_the_exif_block_keeps_its_origin() {
-    // No CMT3: the MakerNote is in CMT2, out of line at 8 + 2 + 24 + 4.
-    let cmt2 = tiff(
-        &[
-            (0x8827, 3, 1, [100, 0, 0, 0]),
-            (0x927C, 7, 6, [38, 0, 0, 0]),
-        ],
-        b"EOS R\0",
-    );
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &cmt2)]);
+    // No CMT3: the MakerNote is in CMT2, out of line after its IFD.
+    let mut t = Tiff::new();
+    let ifd = t.ifd(&[(0x8827, SHORT, 1, 100), (0x927C, UNDEFINED, 6, 0)], 0);
+    let in_cmt2 = t.blob(NOTE_VALUE);
+    t.patch(Tiff::field(ifd, 1), in_cmt2);
+    let cmt2 = t.root(ifd);
+    let cmt3 = cmt3();
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &cmt2)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
-    assert_eq!(exif.maker_note_offset(), Some(38));
+    assert_eq!(exif.maker_note_offset(), Some(in_cmt2));
     // A CMT3 MakerNote replaces it.
     let data = cr3(&[
-        bx(b"CMT1", &cmt1()),
+        bx(b"CMT1", ORIENTED_TIFF),
         bx(b"CMT2", &cmt2),
-        bx(b"CMT3", &cmt3()),
+        bx(b"CMT3", &cmt3.block),
     ]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
-    assert_eq!(exif.maker_note_offset(), Some(8));
+    assert_eq!(exif.maker_note_offset(), Some(cmt3.ifd));
 }
 
 #[test]
 fn a_block_in_the_other_byte_order_is_converted() {
     // A big-endian CMT2 with a UCS-2 UserComment ("中", U+4E2D), out of
-    // line at 26; the model is little-endian, as CMT1 is.
-    let cmt2 = tiff_be(&[(0x9286, 7, 10, [0, 0, 0, 26])], b"UNICODE\0\x4e\x2d");
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &cmt2)]);
+    // line; the model is little-endian, as CMT1 is.
+    let cmt2 = out_of_line(
+        ByteOrder::BigEndian,
+        (0x9286, UNDEFINED),
+        b"UNICODE\0\x4e\x2d",
+    );
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &cmt2)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert_eq!(exif.byte_order(), crate::tiff::ByteOrder::LittleEndian);
     let comment = exif
@@ -348,13 +362,17 @@ fn a_block_in_the_other_byte_order_is_converted() {
 
 #[test]
 fn duplicates_and_byte_text_are_converted_too() {
-    // A big-endian CMT2 with the UserComment twice, out of line at 38,
-    // then once as BYTE text at 26, which the text getter reads too.
+    // A big-endian CMT2 with the UserComment twice, both pointing at one
+    // value out of line, then once as BYTE text, which the text getter
+    // reads too.
     let ucs2 = b"UNICODE\0\x4e\x2d";
-    let entry = |ty| (0x9286, ty, 10, [0, 0, 0, 38]);
-    let twice = tiff_be(&[entry(7), entry(7)], ucs2);
+    let mut t = Tiff::big_endian();
+    let at = t.blob(ucs2);
+    let entry = (0x9286, UNDEFINED, 10, at);
+    let ifd = t.ifd(&[entry, entry], 0);
+    let twice = t.root(ifd);
     let converted = b"UNICODE\0\x2d\x4e".to_vec();
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &twice)]);
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &twice)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     let ifd = exif.ifd(IfdKind::EXIF).unwrap();
     let duplicate = ifd
@@ -365,8 +383,8 @@ fn duplicates_and_byte_text_are_converted_too() {
         duplicate.unwrap().value(),
         &crate::value::Value::Undefined(converted.clone())
     );
-    let byte = tiff_be(&[(0x9286, 1, 10, [0, 0, 0, 26])], ucs2);
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &byte)]);
+    let byte = out_of_line(ByteOrder::BigEndian, (0x9286, BYTE), ucs2);
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &byte)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
@@ -381,14 +399,23 @@ fn the_joined_models_version_decides_the_text_form() {
     // IFD0 declares 3.0 (misplaced there), but the Exif IFD a big-endian
     // CMT2 brings declares a version that does not parse: it is the one
     // the joined model takes, so its text is UTF-16, and swapped.
-    let cmt1 = tiff(
-        &[(0x0112, 3, 1, [6, 0, 0, 0]), (0x9000, 7, 4, *b"0300")],
-        &[],
+    let cmt1 = block(
+        ByteOrder::LittleEndian,
+        &[
+            (0x0112, SHORT, 1, [6, 0, 0, 0]),
+            (0x9000, UNDEFINED, 4, *b"0300"),
+        ],
     );
-    let cmt2 = tiff_be(
-        &[(0x9000, 7, 4, *b"bad!"), (0x9286, 7, 10, [0, 0, 0, 38])],
-        b"UNICODE\0AB",
+    let mut t = Tiff::big_endian();
+    let comment = t.blob(b"UNICODE\0AB");
+    let ifd = t.ifd(
+        &[
+            (0x9000, UNDEFINED, 4, t.inline(*b"bad!")),
+            (0x9286, UNDEFINED, 10, comment),
+        ],
+        0,
     );
+    let cmt2 = t.root(ifd);
     let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert_eq!(exif.exif_version(), None);
@@ -402,9 +429,12 @@ fn the_joined_models_version_decides_the_text_form() {
 fn a_maker_note_tag_in_the_other_byte_order_is_left_out() {
     // A MakerNote in CMT2 cannot be converted to IFD0's byte order: it is
     // left out, as one in CMT3 is. In the same order it stays.
-    let entry = (0x927C, 7, 4, [1, 2, 3, 4]);
-    for (cmt2, kept) in [(tiff_be(&[entry], &[]), false), (tiff(&[entry], &[]), true)] {
-        let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT2", &cmt2)]);
+    let entry = (0x927C, UNDEFINED, 4, [1, 2, 3, 4]);
+    for (cmt2, kept) in [
+        (block(ByteOrder::BigEndian, &[entry]), false),
+        (block(ByteOrder::LittleEndian, &[entry]), true),
+    ] {
+        let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &cmt2)]);
         let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
         let ifd = exif.ifd(IfdKind::EXIF).unwrap();
         assert_eq!(ifd.entry(Tag::MAKER_NOTE).is_some(), kept, "{kept}");
@@ -416,20 +446,14 @@ fn what_is_under_a_duplicate_ifd_is_left_out_with_it() {
     // CMT1's IFD0 points at an Exif IFD; CMT2's Exif IFD, a duplicate, has
     // an Interop IFD under it. That one is the duplicate's, not the kept
     // Exif IFD's, so it goes with it.
-    let exif_ifd = [
-        &[1u8, 0][..],
-        &[0x27, 0x88, 3, 0, 1, 0, 0, 0, 100, 0, 0, 0],
-        &[0; 4],
-    ]
-    .concat();
-    let cmt1 = tiff(&[(0x8769, 4, 1, [26, 0, 0, 0])], &exif_ifd);
-    let interop = [
-        &[1u8, 0][..],
-        &[1, 0, 2, 0, 4, 0, 0, 0, b'R', b'9', b'8', 0],
-        &[0; 4],
-    ]
-    .concat();
-    let cmt2 = tiff(&[(0xA005, 4, 1, [26, 0, 0, 0])], &interop);
+    let mut t = Tiff::new();
+    let exif_ifd = t.ifd(&[(0x8827, SHORT, 1, 100)], 0);
+    let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif_ifd)], 0);
+    let cmt1 = t.root(ifd0);
+    let mut t = Tiff::new();
+    let interop = t.ifd(&[(0x0001, ASCII, 4, t.inline(*b"R98\0"))], 0);
+    let exif_ifd = t.ifd(&[(0xA005, LONG, 1, interop)], 0);
+    let cmt2 = t.root(exif_ifd);
     let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(exif.ifd(IfdKind::INTEROP).is_none());
@@ -461,8 +485,8 @@ fn the_limits_hold_for_the_file_not_each_block() {
             .any(|d| d.kind == DiagnosticKind::LimitExceeded(Limit::Ifds))
     );
     // The MakerNote's copy counts against the allocation budget too.
-    let big = tiff(&[(0x0006, 7, 2000, [26, 0, 0, 0])], &[0x41; 2000]);
-    let data = cr3(&[bx(b"CMT1", &cmt1()), bx(b"CMT3", &big)]);
+    let big = maker_note(ByteOrder::LittleEndian, UNDEFINED, &[0x41; 2000]);
+    let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT3", &big.block)]);
     let limits = crate::Limits::DEFAULT.max_alloc(Some(1000));
     let (exif, diagnostics) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
     assert_eq!(exif.maker_note_offset(), None);
@@ -474,13 +498,13 @@ fn the_limits_hold_for_the_file_not_each_block() {
     // Within the budget, it is kept.
     let limits = crate::Limits::DEFAULT.max_alloc(Some(4000));
     let (exif, _) = crate::ExifReader::new().limits(limits).read(&data).unwrap();
-    assert_eq!(exif.maker_note_offset(), Some(8));
+    assert_eq!(exif.maker_note_offset(), Some(big.ifd));
 }
 
 #[test]
 fn two_blocks_sub_ifds_stay_apart() {
-    let cmt1 = with_sub_ifd((0x0112, 3, 1, [6, 0, 0, 0]));
-    let cmt2 = with_sub_ifd((0x8827, 3, 1, [100, 0, 0, 0]));
+    let cmt1 = with_sub_ifd((0x0112, SHORT, 1, 6));
+    let cmt2 = with_sub_ifd((0x8827, SHORT, 1, 100));
     let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(
@@ -499,9 +523,11 @@ fn a_blocks_diagnostics_name_its_sub_ifds_as_joined() {
     // CMT2's SubIFD 0 holds ISOSpeedRatings, which belongs in that
     // SubIFD's Exif IFD. Joined after CMT1's, it is SubIFD 1, and so it is
     // in the diagnostic.
-    let cmt1 = with_sub_ifd((0x0112, 3, 1, [6, 0, 0, 0]));
-    let sub = [1, 0, 0x27, 0x88, 3, 0, 1, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0];
-    let cmt2 = tiff(&[(0x014A, 4, 1, [26, 0, 0, 0])], &sub);
+    let cmt1 = with_sub_ifd((0x0112, SHORT, 1, 6));
+    let mut t = Tiff::new();
+    let sub = t.ifd(&[(0x8827, SHORT, 1, 100)], 0);
+    let ifd0 = t.ifd(&[(0x014A, LONG, 1, sub)], 0);
+    let cmt2 = t.root(ifd0);
     let data = cr3(&[bx(b"CMT1", &cmt1), bx(b"CMT2", &cmt2)]);
     let (exif, diagnostics) = crate::ExifReader::new().read(&data).unwrap();
     assert!(exif.ifd(IfdKind::SubIfd(1)).is_some());
@@ -525,8 +551,8 @@ fn a_blocks_diagnostics_name_its_sub_ifds_as_joined() {
 fn gps_text_takes_the_files_unicode_form() {
     // Exif 3.0 (in CMT2), so `UNICODE` text is UTF-8: a big-endian GPS
     // block's must not be byte-swapped as UTF-16 would be.
-    let cmt2 = tiff(&[(0x9000, 7, 4, *b"0300")], &[]);
-    let cmt4 = tiff_be(&[(0x001B, 7, 10, [0, 0, 0, 26])], b"UNICODE\0AB");
+    let cmt2 = block(ByteOrder::LittleEndian, &[(0x9000, UNDEFINED, 4, *b"0300")]);
+    let cmt4 = out_of_line(ByteOrder::BigEndian, (0x001B, UNDEFINED), b"UNICODE\0AB");
     let method = |cmt1: &[u8]| {
         let data = cr3(&[bx(b"CMT1", cmt1), bx(b"CMT2", &cmt2), bx(b"CMT4", &cmt4)]);
         let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
@@ -538,19 +564,25 @@ fn gps_text_takes_the_files_unicode_form() {
             .clone()
     };
     let text = crate::value::Value::Undefined(b"UNICODE\0AB".to_vec());
-    assert_eq!(method(&cmt1()), text);
+    assert_eq!(method(ORIENTED_TIFF), text);
     // IFD0 says 2.3 and the Exif IFD 3.0: the model's version is the Exif
     // IFD's, and so is the form.
-    assert_eq!(method(&tiff(&[(0x9000, 7, 4, *b"0230")], &[])), text);
+    assert_eq!(
+        method(&block(
+            ByteOrder::LittleEndian,
+            &[(0x9000, UNDEFINED, 4, *b"0230")]
+        )),
+        text
+    );
 }
 
 #[test]
 fn a_corrupt_ifd_counts_against_the_limit() {
     // CMT2's first entry has an unknown type: its IFD is dropped, but was
     // visited, so with two IFDs allowed CMT4 is not read.
-    let corrupt = tiff(&[(0x8827, 99, 1, [100, 0, 0, 0])], &[]);
+    let corrupt = block(ByteOrder::LittleEndian, &[(0x8827, 99, 1, [100, 0, 0, 0])]);
     let data = cr3(&[
-        bx(b"CMT1", &cmt1()),
+        bx(b"CMT1", ORIENTED_TIFF),
         bx(b"CMT2", &corrupt),
         bx(b"CMT4", &cmt4()),
     ]);
@@ -567,8 +599,6 @@ fn a_corrupt_ifd_counts_against_the_limit() {
 
 #[test]
 fn a_sub_ifds_own_exif_ifd_follows_it_when_renumbered() {
-    use crate::ifd::{Entry, Owner};
-    use crate::value::Value;
     let mut exif = Exif::new();
     exif.ifd_mut(IfdKind::SubIfd(0));
     // Another block's SubIFD 0, with an Exif IFD of its own.
@@ -597,9 +627,6 @@ fn a_sub_ifds_own_exif_ifd_follows_it_when_renumbered() {
 
 #[test]
 fn a_blocks_maker_note_in_another_set_is_tracked_too() {
-    use crate::exif::MakerNoteOrigin;
-    use crate::ifd::Owner;
-    use crate::value::Value;
     let origin = |ifd, start| MakerNoteOrigin {
         ifd,
         range: start..start + 9,

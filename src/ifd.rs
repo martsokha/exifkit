@@ -558,6 +558,51 @@ impl Ifd {
     }
 }
 
+/// What [`Exif::remove_image`] or [`Exif::remove_previews`] took out of the
+/// model: enough to report what went, or to put it back with
+/// [`Exif::insert_ifd`] and [`Exif::set_thumbnail`].
+///
+/// [`Exif::remove_image`]: crate::Exif::remove_image
+/// [`Exif::remove_previews`]: crate::Exif::remove_previews
+/// [`Exif::insert_ifd`]: crate::Exif::insert_ifd
+/// [`Exif::set_thumbnail`]: crate::Exif::set_thumbnail
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemovedImages {
+    /// The IFDs removed, sorted by kind: each image's own, its Exif, GPS
+    /// and Interoperability IFDs, and its SubIFDs.
+    pub ifds: Vec<Ifd>,
+    /// The IFD1 thumbnail the model held, if it went. One the reader did
+    /// not extract is referenced from IFD1 instead, by entries in
+    /// [`RemovedImages::ifds`].
+    pub thumbnail: Option<Vec<u8>>,
+    /// The image-data references [`Exif::remove_previews`] removed from an
+    /// IFD it kept: IFD0's set's (strips, tiles, a JPEG) where the pixels
+    /// are outside the block, or a TIFF's IFD1 JPEG thumbnail's.
+    ///
+    /// [`Exif::remove_previews`]: crate::Exif::remove_previews
+    pub data_references: Vec<Entry>,
+}
+
+impl RemovedImages {
+    /// Whether nothing was removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ifds.is_empty() && self.thumbnail.is_none() && self.data_references.is_empty()
+    }
+
+    /// How many entries went: those of the removed IFDs (their duplicates
+    /// included) and the data references. The thumbnail is not an entry.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.ifds
+            .iter()
+            .map(|ifd| ifd.entries.len() + ifd.duplicates.len())
+            .sum::<usize>()
+            + self.data_references.len()
+    }
+}
+
 /// Where an IFD sorts, compared field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank {
@@ -612,6 +657,29 @@ impl IfdKind {
                 Owner::SubIfd(n) => other.in_set_of(Owner::SubIfd(f(n))),
                 _ => other,
             },
+        }
+    }
+
+    /// This kind with its place in the IFD0 chain mapped by `f`: a page's
+    /// own (IFD1 is place 1, `Chain(n)` place `n`), or that of the page
+    /// whose set an Exif, GPS or Interoperability IFD is in. IFD0 and
+    /// SubIFDs, and their sets, are unchanged, as is a page `f` maps to 0.
+    pub(crate) fn map_chain(self, f: impl Fn(u16) -> u16) -> Self {
+        let page = |owner: Owner| {
+            let place = match owner {
+                Owner::Thumbnail => 1,
+                Owner::Chain(n) => n,
+                other => return other,
+            };
+            match f(place) {
+                0 => owner,
+                1 => Owner::Thumbnail,
+                n => Owner::Chain(n),
+            }
+        };
+        match self {
+            Self::Thumbnail | Self::Chain(_) => page(self.owner()).kind(),
+            other => other.in_set_of(page(other.owner())),
         }
     }
 
