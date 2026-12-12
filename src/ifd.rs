@@ -615,6 +615,29 @@ impl IfdKind {
         }
     }
 
+    /// This kind with its place in the IFD0 chain mapped by `f`: a page's
+    /// own (IFD1 is place 1, `Chain(n)` place `n`), or that of the page
+    /// whose set an Exif, GPS or Interoperability IFD is in. IFD0 and
+    /// SubIFDs, and their sets, are unchanged, as is a page `f` maps to 0.
+    pub(crate) fn map_chain(self, f: impl Fn(u16) -> u16) -> Self {
+        let page = |owner: Owner| {
+            let place = match owner {
+                Owner::Thumbnail => 1,
+                Owner::Chain(n) => n,
+                other => return other,
+            };
+            match f(place) {
+                0 => owner,
+                1 => Owner::Thumbnail,
+                n => Owner::Chain(n),
+            }
+        };
+        match self {
+            Self::Thumbnail | Self::Chain(_) => page(self.owner()).kind(),
+            other => other.in_set_of(page(other.owner())),
+        }
+    }
+
     /// Where an IFD of this kind sorts: by its owner, placed as `owner`
     /// ranks the four kinds of owner (IFD0, IFD1, the chain, SubIFDs), then
     /// the owner itself before its Exif, Interoperability and GPS IFDs.

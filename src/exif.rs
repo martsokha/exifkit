@@ -522,10 +522,122 @@ impl Exif {
     /// removed, the SubIFDs under it, and for IFD1 or a page every later
     /// page. Writing the model then fails with [`Error::UnlinkedIfd`]
     /// naming one, so remove those too, or put the IFD back with
-    /// [`Exif::insert_ifd`].
+    /// [`Exif::insert_ifd`]. To remove an image with everything that hangs
+    /// off it, use [`Exif::remove_image`].
     pub fn remove_ifd(&mut self, kind: IfdKind) -> Option<Ifd> {
         let index = position(&self.ifds, kind).ok()?;
         Some(self.ifds.remove(index))
+    }
+
+    /// Removes the image `owner` with everything that hangs off it, and
+    /// returns the IFDs removed, sorted by kind.
+    ///
+    /// That is the image's own IFD, its Exif, GPS and Interoperability
+    /// IFDs, and every SubIFD under any of them, with its own set and
+    /// SubIFDs, however deep. A SubIFD's number is left free; other SubIFDs
+    /// keep theirs.
+    ///
+    /// Removing IFD1 or a page moves every later page down one, so the IFD0
+    /// chain stays linked: removing IFD3 of five makes IFD4 the new IFD3,
+    /// with its set, its SubIFDs and its MakerNote. Removing IFD1 removes
+    /// the thumbnail too, as it is IFD1's, and makes IFD2 the new IFD1. A
+    /// JPEG that page referenced (`JPEGInterchangeFormat`) stays one of its
+    /// entries, which the writer keeps as it is, and a reader may then take
+    /// for a thumbnail.
+    ///
+    /// Unlike [`Exif::remove_ifd`], this leaves nothing unlinked. An image
+    /// the model does not hold removes nothing, and moves no page.
+    ///
+    /// ```
+    /// use exifkit::Exif;
+    /// use exifkit::ifd::{Ifd, IfdKind, Owner};
+    ///
+    /// let mut exif = Exif::new();
+    /// for kind in [IfdKind::Primary, IfdKind::Thumbnail, IfdKind::Chain(2)] {
+    ///     exif.ifd_mut(kind);
+    /// }
+    /// exif.ifd_mut(IfdKind::Exif(Owner::Thumbnail));
+    /// exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)));
+    ///
+    /// let removed = exif.remove_image(Owner::Thumbnail)?;
+    /// let kinds: Vec<_> = removed.iter().map(Ifd::kind).collect();
+    /// assert_eq!(kinds, [IfdKind::Thumbnail, IfdKind::Exif(Owner::Thumbnail)]);
+    /// // IFD2 and its Exif IFD moved down to IFD1's place.
+    /// let kinds: Vec<_> = exif.ifds().iter().map(Ifd::kind).collect();
+    /// assert_eq!(
+    ///     kinds,
+    ///     [IfdKind::Primary, IfdKind::Thumbnail, IfdKind::Exif(Owner::Thumbnail)]
+    /// );
+    /// # Ok::<(), exifkit::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for [`Owner::Primary`]: every other IFD
+    /// hangs off IFD0. To empty the model, start from [`Exif::new`].
+    pub fn remove_image(&mut self, owner: Owner) -> Result<Vec<Ifd>> {
+        if owner == Owner::Primary {
+            return Err(Error::Unsupported {
+                what: "removing IFD0, which every other IFD hangs off",
+            });
+        }
+        // The sets removed: the image's, then those of the SubIFDs under
+        // an IFD of one already removed, until none is left.
+        let mut owners = alloc::collections::BTreeSet::from([owner]);
+        loop {
+            let under: Vec<Owner> = self
+                .ifds
+                .iter()
+                .filter_map(|ifd| match ifd.kind {
+                    IfdKind::SubIfd(n) => Some((Owner::SubIfd(n), self.written_parent(ifd.kind)?)),
+                    _ => None,
+                })
+                .filter(|(sub, parent)| !owners.contains(sub) && owners.contains(&parent.owner()))
+                .map(|(sub, _)| sub)
+                .collect();
+            if under.is_empty() {
+                break;
+            }
+            owners.extend(under);
+        }
+        let page = match owner {
+            Owner::Thumbnail => Some(1),
+            Owner::Chain(n) => Some(n),
+            Owner::Primary | Owner::SubIfd(_) => None,
+        }
+        .filter(|_| self.ifd(owner.kind()).is_some());
+        let (removed, kept): (Vec<Ifd>, Vec<Ifd>) = core::mem::take(&mut self.ifds)
+            .into_iter()
+            .partition(|ifd| owners.contains(&ifd.kind.owner()));
+        self.ifds = kept;
+        self.maker_notes.retain(|set, _| !owners.contains(set));
+        if owner == Owner::Thumbnail {
+            self.thumbnail = None;
+        }
+        if let Some(page) = page {
+            self.close_chain_gap(page);
+        }
+        Ok(removed)
+    }
+
+    /// Moves every page after the IFD0 chain's place `gap` (1 for IFD1)
+    /// down one, with its set, the parents of the SubIFDs under them and
+    /// their tracked MakerNotes, so the chain is linked again once the page
+    /// at `gap` is gone.
+    fn close_chain_gap(&mut self, gap: u16) {
+        let down = |place: u16| if place > gap { place - 1 } else { place };
+        for ifd in &mut self.ifds {
+            ifd.kind = ifd.kind.map_chain(down);
+            ifd.parent = ifd.parent.map(|parent| parent.map_chain(down));
+        }
+        self.ifds.sort_by_key(|ifd| ifd.kind);
+        self.maker_notes = core::mem::take(&mut self.maker_notes)
+            .into_iter()
+            .map(|(set, mut origin)| {
+                origin.ifd = origin.ifd.map_chain(down);
+                (set.kind().map_chain(down).owner(), origin)
+            })
+            .collect();
     }
 
     /// Inserts an entry into the IFD the spec places its tag in.
@@ -658,6 +770,25 @@ impl Exif {
             info.check(&value).map_err(invalid)?;
         }
         Ok(value)
+    }
+
+    /// Raises the model to Exif 3.0, as [`Exif::set`] does for a value only
+    /// 3.0 can express: the Exif IFD declares 3.0 or higher, and if that
+    /// crosses 3.0, every `GPSAltitudeRef` and `UNICODE` text written before
+    /// it is rewritten to keep its meaning.
+    pub(crate) fn raise_to_version_3(&mut self) {
+        let before = self.exif_version();
+        self.require_version_3();
+        if !is_v3(before) {
+            self.remap_altitude_ref(|_| true);
+            self.transcode_legacy_text(|_, _, _| true);
+        }
+    }
+
+    /// Whether the main image's version ([`Exif::exif_version`]) is Exif
+    /// 3.0 or later.
+    pub(crate) fn is_version_3(&self) -> bool {
+        is_v3(self.exif_version())
     }
 
     /// Makes the Exif IFD declare `ExifVersion` 3.0 or higher, as UNDEFINED
