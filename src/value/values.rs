@@ -330,8 +330,9 @@ mod tests {
     use crate::value::Value;
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn a_value_is_no_larger_than_inline_storage_needs() {
-        // 24 bytes inline and a length, then the variant's tag.
+        // 24 bytes inline and a 64-bit length, then the variant's tag.
         assert_eq!(size_of::<Values<u8>>(), 32);
         assert_eq!(size_of::<Values<Rational>>(), 32);
         assert_eq!(size_of::<Value>(), 40);

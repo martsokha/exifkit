@@ -649,6 +649,24 @@ fn allocation_budget_stops_the_walk() {
 }
 
 #[test]
+fn reserved_entries_are_charged_to_the_budget() {
+    // One 512-byte value, then zero padding (type 0, skipped): room
+    // reserved for every entry counts against the budget with the value.
+    let mut t = Tiff::new();
+    let blob = t.blob(&[0; 512]);
+    let mut entries = vec![(0x9286, UNDEFINED, 512, blob)];
+    entries.extend((0..64).map(|_| (0, 0, 0, 0)));
+    let ifd0 = t.ifd(&entries, 0);
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(core::mem::size_of::<Entry>() + 512);
+    let (_, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+}
+
+#[test]
 fn reference_tracking_is_charged_to_the_budget() {
     // IFD0 holding two 256-value LONG arrays: as strip offsets and lengths,
     // or under private tags, which walk the same but reference nothing.
