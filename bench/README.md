@@ -6,51 +6,83 @@ exifkit against [kamadak-exif](https://crates.io/crates/kamadak-exif) and
 the workspace so it builds against the exifkit next to it.
 
 ```bash
-cargo xtask fixtures              # download the sample corpus, once
-cargo bench -p bench              # every operation
-cargo bench -p bench --bench read # one operation
-cargo bench -p bench -- --test    # run each once, to check they work
+cargo xtask fixtures                          # download the sample corpus, once
+cargo bench -p bench                          # every operation, and footprint
+cargo bench -p bench --bench read             # one operation
+cargo bench -p bench --bench footprint        # allocations and bytes read
+cargo bench -p bench --bench footprint -- read stream  # some operations
+cargo bench -p bench -- --test                # run each once, to check they work
 ```
 
 ## Operations
 
-One file in `benches/` each:
+Defined once, in `src/lib.rs` (`Operation` and `runs`); one file in
+`benches/` times each:
 
-| Bench     | What it measures                                                         | Libraries                          |
-|-----------|--------------------------------------------------------------------------|------------------------------------|
-| `read`    | Parse a file in memory into the library's model                          | all three                          |
-| `edit`    | Read, set `Artist`, write the whole file back to memory                  | exifkit, little_exif               |
-| `encode`  | Encode a model already read into a bare Exif block, from scratch         | exifkit, kamadak-exif              |
-| `remove`  | Remove the Exif data from a file                                         | exifkit, little_exif               |
-| `display` | Format every entry for people to read (units, enumerated values)         | exifkit, kamadak-exif              |
+| Bench     | What it measures                                                           | Runs                                                        |
+|-----------|----------------------------------------------------------------------------|-------------------------------------------------------------|
+| `read`    | Parse a file in memory into the library's model                            | exifkit, exifkit-no-thumbnail, exifkit-always, kamadak-exif, little_exif |
+| `edit`    | Read, set `Artist`, write the whole file back to memory                    | exifkit, little_exif                                        |
+| `write`   | Write a model already read, unedited, back into its file                   | exifkit, exifkit-clean, little_exif                         |
+| `encode`  | Encode a model already read into a bare Exif block                         | exifkit, exifkit-source, kamadak-exif                       |
+| `stream`  | Read from, and write through, a buffered stream rather than a slice        | exifkit-read_from, exifkit-write_stream, kamadak-exif       |
+| `redact`  | Remove location, personal data and previews and write clean; or keep only the blocks the image needs | exifkit, exifkit-blocks          |
+| `remove`  | Remove the Exif data from a file                                           | exifkit, little_exif                                        |
+| `display` | Format every entry for people to read (units, enumerated values)           | exifkit, kamadak-exif                                       |
+
+The variants:
+
+- `exifkit-no-thumbnail`: `load_thumbnail(false)`, the thumbnail not copied.
+- `exifkit-always`: `ImageDataScan::Always`, which reads a JPEG's whole
+  image data to report any Exif block after it; by default exifkit reads
+  the image data only when there is no Exif before it. JPEG only.
+- `exifkit-clean`: `preserve_unreferenced(false)`, the source block's
+  unreferenced bytes not carried over.
+- `exifkit-source`: encodes against the block the model was read from, as a
+  TIFF or raw file's block, which references its image data, must be.
+- `exifkit-read_from`, `exifkit-write_stream`: exifkit's stream API over a
+  `BufReader`, as kamadak-exif reads.
+- `exifkit-blocks`: `container::retain_blocks` keeping what
+  `BlockKind::is_rendering`.
 
 kamadak-exif writes only bare TIFF blocks, and little_exif has neither a
-bare-block writer nor a display of its own. `read` also runs exifkit with
-`ImageDataScan::Always`, which reads a JPEG's whole image data to report
-any Exif block after it; by default exifkit reads the image data only when
-there is no Exif before it.
+bare-block writer, a stream API nor a display of its own.
+
+`footprint` runs the same operations once each, after a first run, under a
+counting allocator, and prints a Markdown table per operation: allocations,
+bytes allocated (a reallocation counts its new size), the peak held at
+once, and for a stream the bytes read from it.
 
 ## Samples
 
 From the corpus (`data/fixtures.toml`), in `src/lib.rs`:
 
-- Three camera JPEGs with small, medium and large Exif blocks, each with a
-  MakerNote: a Canon PowerShot S40, a Nikon with GPS, and a recent Canon.
+- Four camera JPEGs: small, medium and large Exif blocks, each with a
+  MakerNote (a Canon PowerShot S40, a Nikon with GPS, a recent Canon), and
+  a phone's 2 MB photo.
 - A TIFF file, a Nikon Z 9 DNG and a Sony A7 III ARW.
-- A JPEG XL file.
+- Two phones' HEIF files and an AVIF file.
+- A Canon CR3 and a JPEG XL file.
 - A PNG and a WebP file built when the benchmarks start: small corpus
   files that get the Nikon JPEG's metadata merged in, so every format is
   measured on the same camera Exif rather than on a tag or two.
 
 A library runs on a sample only if it handles it: each run is tried once,
 and one that fails is left out of that sample's comparison with a note on
-stderr. On these samples, kamadak-exif cannot read the ARW (a truncated
-field) or JPEG XL, and little_exif cannot read the ARW or the JPEG XL file
-(their Exif IFDs) or write the DNG. exifkit encodes a TIFF or raw file's
-block only against its source, which this bench does not give, and does
-not remove a TIFF file's Exif, which is the file's structure.
+stderr. On these samples:
+
+- kamadak-exif cannot read the ARW (a truncated field), the CR3 or JPEG XL.
+- little_exif cannot read the ARW, the JPEG XL file or the AVIF, nor the
+  phone JPEG's GPS (signed rationals), and cannot write the DNG; it does
+  not handle CR3.
+- exifkit does not write CR3, encodes a TIFF or raw file's block only
+  against its source (`exifkit-source`), and does not remove the Exif or
+  GPS IFD of a TIFF file, which `remove` and `exifkit-blocks` would.
 
 ## Results
+
+These predate the `write`, `stream` and `redact` operations and the HEIF,
+AVIF, CR3 and phone JPEG samples, and are to be rerun.
 
 Mean times on an Apple M1 Max, Rust 1.99.1, kamadak-exif 0.6.2 and
 little_exif 0.6.23, on 2026-12-09. A dash: the library does not do this on

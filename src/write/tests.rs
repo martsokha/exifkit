@@ -1742,8 +1742,9 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
     use crate::test_util::files::tiff::ASCII;
     const KEPT: &[u8] = b"Alice Kept Name\0";
     const PII: &[u8] = b"SECRET PII NAME\0";
-    // IFD0 repeats `Artist` and holds a `Copyright` of an unknown type;
-    // IFD1's strip lies past the end of the file.
+    // IFD0 repeats `Artist`, holds a `Copyright` of an unknown type and a
+    // JPEG preview cut off with the file, as in a truncated raw file; IFD1's
+    // strip lies past the end of the file.
     let mut t = Tiff::new();
     let kept = t.blob(KEPT);
     let pii = t.blob(PII);
@@ -1755,6 +1756,8 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
             (0x0117, LONG, 1, 8),
             (0x013B, ASCII, 16, kept),
             (0x013B, ASCII, 16, pii),
+            (0x0201, LONG, 1, 0x00FF_FF00),
+            (0x0202, LONG, 1, 64),
             (0x8298, 99, 1, 0),
         ],
         ifd1,
@@ -1767,14 +1770,16 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
 
     let mut exif = read.clone();
     assert!(exif.has_unwritable());
-    // The second `Artist`, the `Copyright`, and IFD1's strip pair.
-    assert_eq!(exif.remove_unwritable(), 4);
+    // The second `Artist`, the `Copyright`, IFD0's JPEG pair and IFD1's
+    // strip pair.
+    assert_eq!(exif.remove_unwritable(), 6);
     assert!(!exif.has_unwritable());
     assert_eq!(exif.remove_unwritable(), 0);
     let ifd0 = exif.ifd(IfdKind::Primary).unwrap();
     assert!(ifd0.duplicates().is_empty());
     assert!(ifd0.entry(Tag::COPYRIGHT).is_none());
     assert!(ifd0.entry(Tag::STRIP_OFFSETS).is_some());
+    assert!(ifd0.entry(Tag::JPEG_INTERCHANGE_FORMAT).is_none());
     assert_eq!(
         exif.get(tag::ARTIST).unwrap().as_deref(),
         Some("Alice Kept Name")
@@ -1790,7 +1795,9 @@ fn remove_unwritable_leaves_what_the_writer_writes() {
     assert_eq!(duplicates.len(), 1);
     assert_eq!(duplicates[0].tag(), Tag::ARTIST);
 
-    // The model is now what the writer writes, from it or from the one read.
+    // The model is now what the writer writes, from it or from the one read:
+    // the writer takes it as read from the file, the dangling references it
+    // no longer holds included.
     #[cfg(feature = "tiff")]
     for model in [&exif, &read] {
         let out = ExifWriter::new().write(model, &file).unwrap();

@@ -1,25 +1,12 @@
-//! Remove the Exif data from a file in memory.
-//!
-//! little_exif's `clear_metadata` removes its other metadata too. exifkit
-//! refuses to remove a TIFF file's Exif, which is the file's structure.
+//! The `remove` operation, timed with criterion: see `Operation::Remove` and
+//! `README.md`.
 
-use bench::{compare, samples};
+use bench::{Operation, time};
 use criterion::{Criterion, criterion_group, criterion_main};
-use little_exif::metadata::Metadata;
 
-fn remove(c: &mut Criterion) {
-    let mut group = c.benchmark_group("remove");
-    for sample in &samples() {
-        compare(&mut group, "exifkit", sample, |s| {
-            exifkit::container::remove_exif(&s.data)
-        });
-        compare(&mut group, "little_exif", sample, |s| {
-            let mut out = s.data.clone();
-            Metadata::clear_metadata(&mut out, s.kind).map(|()| out)
-        });
-    }
-    group.finish();
+fn bench(c: &mut Criterion) {
+    time(c, Operation::Remove);
 }
 
-criterion_group!(benches, remove);
+criterion_group!(benches, bench);
 criterion_main!(benches);
