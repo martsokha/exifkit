@@ -112,12 +112,12 @@ fn non_finite_floats_keep_their_bits() {
     let mut exif = Exif::new();
     exif.insert(Entry::new(
         Tag::new(Namespace::Main, 0xC000),
-        Value::Double(alloc::vec![1.5, payload, f64::NEG_INFINITY]),
+        Value::Double([1.5, payload, f64::NEG_INFINITY].into()),
     ))
     .unwrap();
     exif.insert(Entry::new(
         Tag::new(Namespace::Main, 0xC001),
-        Value::Float(alloc::vec![f32::INFINITY, -0.0]),
+        Value::Float([f32::INFINITY, -0.0].into()),
     ))
     .unwrap();
     let json = serde_json::to_value(&exif).unwrap();
@@ -349,12 +349,12 @@ fn a_binary_format_keeps_every_float() {
     let mut exif = photo();
     exif.insert(Entry::new(
         Tag::new(Namespace::Main, 0xC000),
-        Value::Double(alloc::vec![1.5, f64::from_bits(0x7ff8_0000_0000_0001)]),
+        Value::Double([1.5, f64::from_bits(0x7ff8_0000_0000_0001)].into()),
     ))
     .unwrap();
     exif.insert(Entry::new(
         Tag::new(Namespace::Main, 0xC001),
-        Value::Float(alloc::vec![f32::NAN, 0.1]),
+        Value::Float([f32::NAN, 0.1].into()),
     ))
     .unwrap();
     let bytes = postcard::to_allocvec(&exif).unwrap();

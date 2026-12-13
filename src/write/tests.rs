@@ -29,16 +29,16 @@ fn read(data: &[u8]) -> Exif {
 fn camera() -> Exif {
     let mut exif = exif_with(&[
         (Tag::MAKE, Value::ascii("Canon")),
-        (Tag::ORIENTATION, Value::Short(vec![6])),
+        (Tag::ORIENTATION, Value::Short([6].into())),
         (
             Tag::X_RESOLUTION,
-            Value::Rational(vec![Rational::new(72, 1)]),
+            Value::Rational([Rational::new(72, 1)].into()),
         ),
         (
             Tag::EXPOSURE_TIME,
-            Value::Rational(vec![Rational::new(1, 250)]),
+            Value::Rational([Rational::new(1, 250)].into()),
         ),
-        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".into())),
         (Tag::GPS_LATITUDE_REF, Value::ascii("N")),
         (Tag::INTEROPERABILITY_INDEX, Value::ascii("R98")),
     ]);
@@ -84,10 +84,7 @@ fn byte_order_can_be_changed_on_write() {
 fn byte_text_follows_a_change_of_byte_order() {
     // UTF-16 BYTE text, as some writers store it and `get` reads
     // it, written big-endian from a little-endian model.
-    let exif = exif_with(&[(
-        Tag::USER_COMMENT,
-        Value::Byte(b"UNICODE\0\x2D\x4E".to_vec()),
-    )]);
+    let exif = exif_with(&[(Tag::USER_COMMENT, Value::Byte(b"UNICODE\0\x2D\x4E".into()))]);
     let options = ExifWriter::new().byte_order(ByteOrder::BigEndian);
     // Read back with its type reported as not the spec's.
     let (back, _) = ExifReader::new()
@@ -134,7 +131,7 @@ fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
     exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
         .insert(Entry::new(
             Tag::EXPOSURE_TIME,
-            Value::Rational(vec![Rational::new(1, 60)]),
+            Value::Rational([Rational::new(1, 60)].into()),
         ))
         .unwrap();
     refused(&exif, IfdKind::Exif(Owner::Chain(2)));
@@ -161,12 +158,12 @@ fn an_ifd_hanging_off_one_the_model_lacks_is_refused() {
     assert!(exif.thumbnail().is_some());
     exif.remove_ifd(IfdKind::Thumbnail);
     exif.ifd_mut(IfdKind::Chain(2))
-        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long([16].into())))
         .unwrap();
     exif.ifd_mut(IfdKind::Exif(Owner::Chain(2)))
         .insert(Entry::new(
             Tag::EXPOSURE_TIME,
-            Value::Rational(vec![Rational::new(1, 60)]),
+            Value::Rational([Rational::new(1, 60)].into()),
         ))
         .unwrap();
     let back = read(&ExifWriter::new().encode(&exif).unwrap());
@@ -184,7 +181,7 @@ fn an_ifd_built_by_hand_is_inserted_and_written() {
     // under it.
     let mut exif = camera();
     let mut sub = Ifd::sub_ifd(0, IfdKind::EXIF).unwrap();
-    sub.insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long(vec![16])))
+    sub.insert(Entry::new(Tag::IMAGE_WIDTH, Value::Long([16].into())))
         .unwrap();
     assert!(exif.insert_ifd(sub).is_none());
     exif.insert_ifd(Ifd::sub_ifd(1, IfdKind::SubIfd(0)).unwrap());
@@ -342,7 +339,7 @@ fn an_enlarged_anchored_maker_note_moves_the_value_it_runs_into() {
     let mut exif = camera();
     exif.insert(Entry::new(
         Tag::MAKER_NOTE,
-        Value::Undefined(b"0123456789".to_vec()),
+        Value::Undefined(b"0123456789".into()),
     ))
     .unwrap();
     // Written right after the MakerNote, and unchanged: pinned.
@@ -357,7 +354,7 @@ fn an_enlarged_anchored_maker_note_moves_the_value_it_runs_into() {
     let original = exif.maker_note_offset().unwrap();
     exif.insert(Entry::new(
         Tag::MAKER_NOTE,
-        Value::Undefined(b"0123456789zzzzzzzzzz".to_vec()),
+        Value::Undefined(b"0123456789zzzzzzzzzz".into()),
     ))
     .unwrap();
     for policy in [MakerNotePolicy::Anchor, MakerNotePolicy::RequireAnchored] {
@@ -437,7 +434,7 @@ fn thumbnail_round_trips_and_can_be_removed() {
 #[test]
 fn editing_rejects_managed_and_misplaced_tags() {
     let mut exif = camera();
-    let pointer = Entry::new(Tag::EXIF_IFD_POINTER, Value::Long(vec![8]));
+    let pointer = Entry::new(Tag::EXIF_IFD_POINTER, Value::Long([8].into()));
     assert!(matches!(
         exif.insert(pointer),
         Err(Error::InvalidEntry { .. })
@@ -476,11 +473,14 @@ fn written_camera() -> (Vec<u8>, Exif) {
     .unwrap();
     exif.insert(Entry::new(
         Tag::GPS_LATITUDE,
-        Value::Rational(vec![
-            Rational::new(51, 1),
-            Rational::new(30, 1),
-            Rational::new(1234, 100),
-        ]),
+        Value::Rational(
+            [
+                Rational::new(51, 1),
+                Rational::new(30, 1),
+                Rational::new(1234, 100),
+            ]
+            .into(),
+        ),
     ))
     .unwrap();
     let bytes = ExifWriter::new().encode(&exif).unwrap();
@@ -672,9 +672,12 @@ fn data_another_reference_shares_stays() {
     let (source, at) = block_with_ifd1(THUMB, |at| vec![(0x0201, at), (0x0202, len)]);
     let byte = |v: u32| vec![u8::try_from(v).unwrap()];
     let strips: [(Value, Value); 3] = [
-        (Value::Long(vec![at]), Value::Long(vec![len])),
-        (Value::Byte(byte(at)), Value::Byte(byte(len))),
-        (Value::Undefined(byte(at)), Value::Undefined(byte(len))),
+        (Value::Long([at].into()), Value::Long([len].into())),
+        (Value::Byte(byte(at).into()), Value::Byte(byte(len).into())),
+        (
+            Value::Undefined(byte(at).into()),
+            Value::Undefined(byte(len).into()),
+        ),
     ];
     for (offsets, lengths) in strips {
         let what = format!("{offsets:?}");
@@ -713,9 +716,11 @@ fn with_ifd0_strip(
     let (mut exif, _) = ExifReader::new().read(&source).unwrap();
     let ifd0 = exif.ifd_mut(IfdKind::Primary);
     ifd0.entries
-        .push(Entry::new(Tag::STRIP_OFFSETS, Value::Long(vec![at])));
-    ifd0.entries
-        .push(Entry::new(Tag::STRIP_BYTE_COUNTS, Value::Long(vec![len])));
+        .push(Entry::new(Tag::STRIP_OFFSETS, Value::Long([at].into())));
+    ifd0.entries.push(Entry::new(
+        Tag::STRIP_BYTE_COUNTS,
+        Value::Long([len].into()),
+    ));
     ifd0.normalize();
     (source, exif)
 }
@@ -1063,7 +1068,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
         for unit in [u16::from(b'h'), u16::from(b'i')] {
             order.put_u16(&mut bytes, unit);
         }
-        Value::Undefined(bytes)
+        Value::Undefined(bytes.into())
     };
     exif.set_tag(Tag::USER_COMMENT, ucs2(exif.byte_order()))
         .unwrap();
@@ -1078,7 +1083,7 @@ fn numbers_in_undefined_values_survive_a_change_of_byte_order() {
     // here as ASCII, rather than swapped.
     assert_eq!(
         back.entry(Tag::USER_COMMENT).unwrap().value(),
-        &Value::Undefined(b"ASCII\0\0\0hi".to_vec())
+        &Value::Undefined(b"ASCII\0\0\0hi".into())
     );
     // Merged into a model of the other byte order, too.
     let mut target = Exif::new();
@@ -1098,11 +1103,11 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
             .unwrap()
     };
     // Exif 3.0's UTF-8 "é" has no byte order; Exif 2.32's UTF-16 has.
-    let utf8 = Value::Undefined(b"UNICODE\0\xC3\xA9".to_vec());
+    let utf8 = Value::Undefined(b"UNICODE\0\xC3\xA9".into());
     let utf16 = |order: ByteOrder| {
         let mut bytes = b"UNICODE\0".to_vec();
         order.put_u16(&mut bytes, 0xE9);
-        Value::Undefined(bytes)
+        Value::Undefined(bytes.into())
     };
     for (version, stored, swapped) in [
         (&b"0300"[..], utf8.clone(), utf8),
@@ -1113,7 +1118,7 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
         ),
     ] {
         let exif = exif_with(&[
-            (Tag::EXIF_VERSION, Value::Undefined(version.to_vec())),
+            (Tag::EXIF_VERSION, Value::Undefined(version.into())),
             (Tag::USER_COMMENT, stored.clone()),
         ]);
         assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
@@ -1139,9 +1144,9 @@ fn unicode_text_is_converted_only_when_it_is_utf16() {
 fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
     // U+C3A9 as UTF-16 LE, left in a 3.0 model: swapped, its bytes would
     // be UTF-8 "é".
-    let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".to_vec());
+    let stored = Value::Undefined(b"UNICODE\0\xA9\xC3".into());
     let exif = exif_with(&[
-        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".into())),
         (Tag::USER_COMMENT, stored.clone()),
     ]);
     assert_eq!(exif.byte_order(), ByteOrder::LittleEndian);
@@ -1165,14 +1170,14 @@ fn utf16_text_left_in_a_3_0_model_is_written_as_utf8_in_the_other_order() {
     let back = read(&out);
     assert_eq!(
         comment(&back),
-        Value::Undefined("UNICODE\0\u{C3A9}".as_bytes().to_vec())
+        Value::Undefined("UNICODE\0\u{C3A9}".as_bytes().into())
     );
     assert_eq!(text(&back), "\u{C3A9}");
     // UTF-16 that does not decode whole (an odd byte left over) is written
     // as it is, rather than lose that byte.
-    let odd = Value::Undefined(b"UNICODE\0\xFF\xFEA\0\xFF".to_vec());
+    let odd = Value::Undefined(b"UNICODE\0\xFF\xFEA\0\xFF".into());
     let exif = exif_with(&[
-        (Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec())),
+        (Tag::EXIF_VERSION, Value::Undefined(b"0300".into())),
         (Tag::USER_COMMENT, odd.clone()),
     ]);
     let out = ExifWriter::new()
@@ -1253,7 +1258,7 @@ fn a_reference_without_a_length_is_kept_however_long_the_source() {
         let (back, _) = ExifReader::new().read(&out).unwrap();
         assert_eq!(
             back.entry(Tag::STRIP_OFFSETS).map(|e| e.value().clone()),
-            Some(Value::Long(vec![200]))
+            Some(Value::Long([200].into()))
         );
         let again = writer(&out).encode(&back).unwrap();
         assert_eq!(again, out, "{counts:?}");

@@ -64,7 +64,6 @@ impl Value {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::*;
     use crate::value::{Rational, SRational};
@@ -72,19 +71,19 @@ mod tests {
     #[test]
     fn encode_is_the_inverse_of_decode() {
         let values = [
-            Value::Byte(vec![1, 2]),
+            Value::Byte([1, 2].into()),
             Value::ascii("Canon"),
-            Value::Short(vec![1, 0xFFFF]),
-            Value::Long(vec![70_000]),
-            Value::Rational(vec![Rational::new(1, 250)]),
-            Value::SByte(vec![-1]),
-            Value::Undefined(b"0300".to_vec()),
-            Value::SShort(vec![-2]),
-            Value::SLong(vec![-3]),
-            Value::SRational(vec![SRational::new(-1, 3)]),
-            Value::Float(vec![1.5, f32::NAN]),
-            Value::Double(vec![-0.0]),
-            Value::Ifd(vec![8]),
+            Value::Short([1, 0xFFFF].into()),
+            Value::Long([70_000].into()),
+            Value::Rational([Rational::new(1, 250)].into()),
+            Value::SByte([-1].into()),
+            Value::Undefined(b"0300".into()),
+            Value::SShort([-2].into()),
+            Value::SLong([-3].into()),
+            Value::SRational([SRational::new(-1, 3)].into()),
+            Value::Float([1.5, f32::NAN].into()),
+            Value::Double([-0.0].into()),
+            Value::Ifd([8].into()),
             Value::utf8("Ünï"),
         ];
         for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {

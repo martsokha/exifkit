@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::tag::{Layout, StringKind, Tag, TagInfo};
 use crate::tiff::Type;
-use crate::value::{EncodedText, Rational, SRational, Value, ValueError};
+use crate::value::{Element, EncodedText, Rational, SRational, Value, ValueError, Values};
 
 /// Converts a Rust value into the [`Value`] a tag expects, picking its type.
 ///
@@ -38,7 +38,7 @@ fn candidates(tag: Tag, unknown: &'static [Type]) -> &'static [Type] {
 }
 
 /// Every value converted to `T`, or `None` if one does not fit.
-fn narrow<T: TryFrom<i64>>(values: impl Iterator<Item = i64>) -> Option<Vec<T>> {
+fn narrow<T: TryFrom<i64> + Element>(values: impl Iterator<Item = i64>) -> Option<Values<T>> {
     values.map(|v| T::try_from(v).ok()).collect()
 }
 
@@ -54,7 +54,7 @@ fn as_unsigned(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -
             Type::Short => Value::Short(narrow(values)?),
             Type::Long => Value::Long(narrow(values)?),
             Type::Rational => Value::Rational(
-                narrow(values)?
+                narrow::<u32>(values)?
                     .into_iter()
                     .map(|v| Rational::new(v, 1))
                     .collect(),
@@ -74,7 +74,7 @@ fn as_signed(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -> 
             Type::SShort => Value::SShort(narrow(values)?),
             Type::SLong => Value::SLong(narrow(values)?),
             Type::SRational => Value::SRational(
-                narrow(values)?
+                narrow::<i32>(values)?
                     .into_iter()
                     .map(|v| SRational::new(v, 1))
                     .collect(),
@@ -168,22 +168,22 @@ macro_rules! direct_impls {
     ($($t:ty => $variant:ident),*) => {$(
         impl IntoValue for $t {
             fn into_value(self, _: Tag) -> Result<Value, ValueError> {
-                Ok(Value::$variant(alloc::vec![self]))
+                Ok(Value::$variant([self].into()))
             }
         }
         impl IntoValue for &[$t] {
             fn into_value(self, _: Tag) -> Result<Value, ValueError> {
-                Ok(Value::$variant(self.to_vec()))
+                Ok(Value::$variant(self.into()))
             }
         }
         impl IntoValue for Vec<$t> {
             fn into_value(self, _: Tag) -> Result<Value, ValueError> {
-                Ok(Value::$variant(self))
+                Ok(Value::$variant(self.into()))
             }
         }
         impl<const N: usize> IntoValue for [$t; N] {
             fn into_value(self, _: Tag) -> Result<Value, ValueError> {
-                Ok(Value::$variant(self.to_vec()))
+                Ok(Value::$variant(self.into()))
             }
         }
     )*};
@@ -217,7 +217,7 @@ impl IntoValue for &str {
                 }
                 return EncodedText::new(self).into_value(tag);
             }
-            return Ok(Value::Undefined(self.as_bytes().to_vec()));
+            return Ok(Value::Undefined(self.as_bytes().into()));
         }
         // NUL terminates an ASCII value; text cannot contain it.
         if self.contains('\0') {

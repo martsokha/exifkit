@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Value`'s variants hold a `value::Values<T>` instead of a `Vec<T>`: up
+  to 24 bytes of elements inline, without an allocation, which covers
+  nearly every entry (a single number, a date, a GPS coordinate). It is a
+  slice, and converts from a `Vec`, an array, a slice or an iterator and
+  back to a `Vec`: build a value as `Value::Short([1].into())`. Reading a
+  file makes about half the allocations it did.
+- Reading HEIF and AVIF allocates far less: an item's extents, references
+  and property associations are held inline, so a file with many items
+  (an iPhone photo's grid tiles) no longer costs several allocations each.
+
 ### Fixed
 
 - `ExifWriter::write` refused a TIFF or raw file's own model once

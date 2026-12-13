@@ -9,6 +9,8 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use smallvec::SmallVec;
+
 use crate::container::bmff::{BmffBox, Boxes};
 use crate::container::{Input, InputExt, Slice};
 use crate::error::{Error, Result};
@@ -80,7 +82,8 @@ pub(super) struct Location {
     pub(super) method_field: u16,
     pub(super) data_reference_index: u16,
     pub(super) base_offset: u64,
-    pub(super) extents: Vec<Extent>,
+    /// Its extents: nearly always one.
+    pub(super) extents: SmallVec<[Extent; 1]>,
 }
 
 /// One extent of an item's data.
@@ -106,7 +109,8 @@ pub(super) struct Iref {
 pub(super) struct Reference {
     pub(super) kind: [u8; 4],
     pub(super) from: u32,
-    pub(super) to: Vec<u32>,
+    /// The items referred to: one or a few, but every tile of a grid.
+    pub(super) to: SmallVec<[u32; 4]>,
 }
 
 /// The item properties box: the properties (`ipco`) and which items have
@@ -133,8 +137,8 @@ pub(super) struct IpmaEntry {
     /// The item's id.
     pub(super) item: u32,
     /// Its associations, as stored: an essential bit, then the property
-    /// index, in 8 bits or (flag 1) 16.
-    pub(super) associations: Vec<u16>,
+    /// index, in 8 bits or (flag 1) 16; a few, so held inline.
+    pub(super) associations: SmallVec<[u16; 8]>,
 }
 
 impl Ipma {
@@ -544,7 +548,12 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
     };
     let indexed = version >= 1 && index_size > 0;
     let mut extents_left = body.len();
-    let mut items = Vec::new();
+    // An item takes at least 6 bytes: as many as the box can hold.
+    let mut items = Vec::with_capacity(
+        usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .min(body.len() / 6),
+    );
     for _ in 0..count {
         let id = f.id(version == 2)?;
         let method_field = if version >= 1 { f.u16()? } else { 0 };
@@ -552,7 +561,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         let base_offset = f.sized(base_offset_size)?;
         let extent_count = f.u16()?;
         extents_left = extents_left.checked_sub(usize::from(extent_count))?;
-        let mut extents = Vec::new();
+        let mut extents = SmallVec::new();
         for _ in 0..extent_count {
             let index = if indexed { f.sized(index_size)? } else { 0 };
             extents.push(Extent {
@@ -598,7 +607,7 @@ fn parse_iref(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iref>
         let mut r = Fields::plain(slice.get(reference.data.clone()).ok()?);
         let from = r.id(wide)?;
         let count = r.u16()?;
-        let mut to = Vec::new();
+        let mut to = SmallVec::new();
         for _ in 0..count {
             to.push(r.id(wide)?);
         }
@@ -644,7 +653,7 @@ fn parse_iprp(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iprp>
                 };
                 for _ in 0..f.u32()? {
                     let item = f.id(f.version >= 1)?;
-                    let mut indexes = Vec::new();
+                    let mut indexes = SmallVec::new();
                     for _ in 0..f.u8()? {
                         indexes.push(if associations.wide() {
                             f.u16()?

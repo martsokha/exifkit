@@ -1,5 +1,5 @@
+use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::{format, vec};
 
 use crate::ifd::Entry;
 use crate::tag::Tag;
@@ -11,8 +11,8 @@ fn shown(tag: Tag, value: Value) -> String {
 
 #[test]
 fn values_are_shown_in_their_units() {
-    let r = |n, d| Value::Rational(vec![Rational::new(n, d)]);
-    let s = |n, d| Value::SRational(vec![SRational::new(n, d)]);
+    let r = |n, d| Value::Rational([Rational::new(n, d)].into());
+    let s = |n, d| Value::SRational([SRational::new(n, d)].into());
     for (tag, value, expected) in [
         (Tag::EXPOSURE_TIME, r(1, 250), "ExposureTime: 1/250 s"),
         (Tag::EXPOSURE_TIME, r(10, 2500), "ExposureTime: 1/250 s"),
@@ -46,7 +46,7 @@ fn values_are_shown_in_their_units() {
         (Tag::FOCAL_LENGTH, r(43, 10), "FocalLength: 4.3 mm"),
         (
             Tag::FOCAL_LENGTH_IN_35MM_FILM,
-            Value::Short(vec![50]),
+            Value::Short([50].into()),
             "FocalLengthIn35mmFilm: 50 mm",
         ),
         (
@@ -78,7 +78,7 @@ fn values_are_shown_in_their_units() {
         (Tag::BRIGHTNESS_VALUE, s(-2, 1), "BrightnessValue: -2 EV"),
         (
             Tag::FOCAL_LENGTH_IN_35MM_FILM,
-            Value::Short(vec![0]),
+            Value::Short([0].into()),
             "FocalLengthIn35mmFilm: unknown",
         ),
         // A measurement that happens to be negative is still one.
@@ -132,17 +132,17 @@ fn values_a_unit_cannot_show_are_shown_plainly() {
     for (tag, value, expected) in [
         (
             Tag::EXPOSURE_TIME,
-            Value::Rational(vec![Rational::new(1, 0)]),
+            Value::Rational([Rational::new(1, 0)].into()),
             "ExposureTime: 1/0",
         ),
         (
             Tag::FOCAL_LENGTH,
-            Value::Rational(vec![Rational::new(1, 1), Rational::new(2, 1)]),
+            Value::Rational([Rational::new(1, 1), Rational::new(2, 1)].into()),
             "FocalLength: 1/1, 2/1",
         ),
         (
             Tag::LENS_SPECIFICATION,
-            Value::Rational(vec![Rational::new(1, 1)]),
+            Value::Rational([Rational::new(1, 1)].into()),
             "LensSpecification: 1/1",
         ),
     ] {

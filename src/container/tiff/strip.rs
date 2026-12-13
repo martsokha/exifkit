@@ -396,7 +396,6 @@ impl Strip<'_> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
 
     use super::Strip;
     use crate::ExifReader;
@@ -425,7 +424,7 @@ mod tests {
         ] {
             let (mut exif, _) = ExifReader::new().walk(view, header.ifd0_offset);
             assert!(exif.thumbnail().is_some());
-            let copy = Entry::new(tag, Value::Long(vec![value]));
+            let copy = Entry::new(tag, Value::Long([value].into()));
             exif.ifd_mut(IfdKind::Thumbnail)
                 .duplicates
                 .push(copy.clone());

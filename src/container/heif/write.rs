@@ -16,6 +16,8 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use smallvec::{SmallVec, smallvec};
+
 use super::meta::{Extent, Iinf, Iloc, Ipma, Location, Meta, Reference};
 use crate::container::bmff::write::{
     be16, be32, chunk_extents, full_box, len_of, relocate_chunk_offsets, resize, sample_tables,
@@ -64,7 +66,7 @@ impl Target {
         Location {
             method_field,
             base_offset: 0,
-            extents: alloc::vec![Extent {
+            extents: smallvec![Extent {
                 index: 0,
                 offset: at.saturating_sub(origin),
                 length: self.len,
@@ -350,7 +352,7 @@ fn edit(
         refs.push(Reference {
             kind: *b"cdsc",
             from: id,
-            to: alloc::vec![primary],
+            to: smallvec![primary],
         });
     }
     let mut after_iloc = Vec::new();
@@ -388,7 +390,7 @@ fn edit(
             method_field: 0,
             data_reference_index: 0,
             base_offset: 0,
-            extents: Vec::new(),
+            extents: SmallVec::new(),
         });
     }
     let idat = meta.idat.as_ref().map(|b| b.data.start);

@@ -17,7 +17,7 @@ fn edited() -> Exif {
     }
     exif.set_tag(Tag::PIXEL_X_DIMENSION, 4000u32).unwrap();
     exif.set_tag(Tag::PIXEL_Y_DIMENSION, 3000u32).unwrap();
-    exif.set_tag(Tag::SUBJECT_AREA, Value::Short(vec![2000, 1500]))
+    exif.set_tag(Tag::SUBJECT_AREA, Value::Short([2000, 1500].into()))
         .unwrap();
     exif.set_tag(Tag::IMAGE_WIDTH, 4000u32).unwrap();
     exif.set_thumbnail(Some(vec![0xFF, 0xD8, 0xFF, 0xD9]));
@@ -158,7 +158,10 @@ fn an_image_edit_leaves_other_images_alone() {
     let mut exif = edited();
     for kind in [IfdKind::SubIfd(0), IfdKind::Chain(2)] {
         exif.ifd_mut(kind)
-            .insert(Entry::new(Tag::PIXEL_X_DIMENSION, Value::Long(vec![640])))
+            .insert(Entry::new(
+                Tag::PIXEL_X_DIMENSION,
+                Value::Long([640].into()),
+            ))
             .unwrap();
     }
     exif.prepare_for_image_edit(&ImageEdit::new(now())).unwrap();
@@ -170,7 +173,7 @@ fn an_image_edit_leaves_other_images_alone() {
         let ifd = exif.ifd(kind).unwrap();
         assert_eq!(
             ifd.entry(Tag::PIXEL_X_DIMENSION).map(|e| e.value()),
-            Some(&Value::Long(vec![640])),
+            Some(&Value::Long([640].into())),
             "{kind}"
         );
     }

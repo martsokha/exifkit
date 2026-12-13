@@ -594,7 +594,7 @@ mod write {
             meta.iprp.as_ref().unwrap().ipma[0].entries,
             [super::meta::IpmaEntry {
                 item: 1,
-                associations: vec![1]
+                associations: smallvec::smallvec![1]
             }]
         );
         assert_eq!(item_data(&out, 1), PIXELS);

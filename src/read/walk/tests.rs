@@ -972,7 +972,10 @@ fn a_maker_note_over_image_data_is_not_anchored_there() {
     let data = t.root(ifd0);
     let (mut exif, _) = read(&data);
     exif.ifd_mut(IfdKind::EXIF)
-        .insert(Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![9; 9])))
+        .insert(Entry::new(
+            Tag::MAKER_NOTE,
+            Value::Undefined(vec![9; 9].into()),
+        ))
         .unwrap();
     let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
     let (back, _) = read(&out);
@@ -986,7 +989,10 @@ fn a_maker_note_over_image_data_is_not_anchored_there() {
     let note = back
         .ifd(IfdKind::EXIF)
         .and_then(|ifd| ifd.entry(Tag::MAKER_NOTE));
-    assert_eq!(note.map(Entry::value), Some(&Value::Undefined(vec![9; 9])));
+    assert_eq!(
+        note.map(Entry::value),
+        Some(&Value::Undefined(vec![9; 9].into()))
+    );
 }
 
 #[test]
@@ -1135,7 +1141,7 @@ fn a_value_ending_past_4_gib_records_its_range() {
     let stream = crate::test_util::streams::Sparse::new(head, b"<x:x/>!!".to_vec(), 1 << 32);
     let (exif, diagnostics) = ExifReader::new().read_from(stream).unwrap();
     let entry = exif.entry(Tag::XML_PACKET).unwrap();
-    assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
+    assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".into()));
     assert_eq!(entry.at, Some(0xFFFF_FFF8..1 << 32));
     // The gap is read only up to the metadata cap; the rest cannot be
     // shown to be zeros, so it is reported.
@@ -1257,6 +1263,6 @@ fn an_invalid_learning_policy_is_reported_and_kept() {
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidValue]);
     assert_eq!(
         exif.entry(Tag::LEARNING_OPT_OUT_IN).unwrap().value(),
-        &Value::Undefined(payload.to_vec())
+        &Value::Undefined(payload.into())
     );
 }

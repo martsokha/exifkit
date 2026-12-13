@@ -68,11 +68,9 @@ fn merges_subsec_and_offset() {
 
 #[test]
 fn values_that_are_not_text_are_the_wrong_type() {
-    use alloc::vec;
-
     use crate::test_util::internal::exif_with;
     use crate::tiff::Type;
-    let long = Value::Long(vec![1]);
+    let long = Value::Long([1].into());
     let wrong = ValueError::WrongType {
         found: Some(Type::Long),
     };
@@ -80,7 +78,7 @@ fn values_that_are_not_text_are_the_wrong_type() {
     let exif = exif_with(&[(Tag::DATE_TIME_ORIGINAL, long)]);
     assert_eq!(exif.date_time_original(), Err(wrong));
     // Text that is not UTF-8 is still invalid text.
-    let bad = Value::Ascii(b"\xFF\0".to_vec());
+    let bad = Value::Ascii(b"\xFF\0".into());
     assert_eq!(DateTime::from_value(&bad), Err(ValueError::InvalidText));
     let exif = exif_with(&[(Tag::DATE_TIME_ORIGINAL, bad)]);
     assert_eq!(exif.date_time_original(), Err(ValueError::InvalidText));

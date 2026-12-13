@@ -191,7 +191,7 @@ mod tests {
         // Two values, inserted unchecked: the getter refuses them.
         exif.insert(crate::ifd::Entry::new(
             Tag::ORIENTATION,
-            crate::value::Value::Short(alloc::vec![1, 2]),
+            crate::value::Value::Short([1, 2].into()),
         ))
         .unwrap();
         let err = orientation(&exif).unwrap_err();

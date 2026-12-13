@@ -584,6 +584,14 @@ impl<'a, 'o> Walker<'a, 'o> {
         let mut previous: Option<u16> = None;
         let mut unsorted = false;
 
+        // Room for every entry in one allocation, within what the entry
+        // limit and the memory budget left would let the loop charge.
+        let affordable = self.budget.alloc.saturating_sub(self.allocated) / size_of::<Entry>();
+        ifd.entries.reserve(
+            usize::from(raw.len())
+                .min(usize::from(limits.max_entries))
+                .min(affordable),
+        );
         let mut bad_entries = 0usize;
         for (index, entry) in raw.entries().enumerate() {
             if self.stopped {

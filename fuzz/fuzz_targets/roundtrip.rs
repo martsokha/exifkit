@@ -92,7 +92,7 @@ fuzz_target!(|data: &[u8]| {
 fn numbers(entry: Option<&exifkit::ifd::Entry>) -> Option<Vec<u32>> {
     match entry?.value() {
         Value::Short(values) => Some(values.iter().map(|&v| u32::from(v)).collect()),
-        Value::Long(values) => Some(values.clone()),
+        Value::Long(values) => Some(values.to_vec()),
         _ => None,
     }
 }
