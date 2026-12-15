@@ -667,6 +667,42 @@ fn reserved_entries_are_charged_to_the_budget() {
 }
 
 #[test]
+fn a_corrupt_ifd_takes_none_of_the_budget() {
+    // IFD0 → a GPS IFD of `entries` entries, the first of an invalid type,
+    // so no IFD at all, read before an Exif IFD.
+    let block = |entries: usize| {
+        let mut t = Tiff::new();
+        let corrupt: Vec<_> = (0..entries).map(|_| (0x0001, 99, 1, 0)).collect();
+        let gps = t.ifd(&corrupt, 0);
+        let exif = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0300"))], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif), (0x8825, LONG, 1, gps)], 0);
+        t.root(ifd0)
+    };
+    let read = |data: &[u8], max_alloc: usize| {
+        let mut limits = Limits::DEFAULT;
+        limits.max_alloc = Some(max_alloc);
+        let (_, diagnostics) = ExifReader::new().limits(limits).read(data).unwrap();
+        kinds(&diagnostics)
+    };
+    let over = |data: &[u8], max_alloc: usize| {
+        read(data, max_alloc).contains(&DiagnosticKind::LimitExceeded(Limit::Alloc))
+    };
+    // The smallest budget the walk fits in with a one-entry corrupt IFD.
+    let small = block(1);
+    let (mut low, mut high) = (0, 1 << 20);
+    while low < high {
+        let mid = (low + high) / 2;
+        if over(&small, mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    // However many entries it declares, the Exif IFD read after it fits.
+    assert_eq!(read(&block(200), low), [DiagnosticKind::CorruptIfd]);
+}
+
+#[test]
 fn reference_tracking_is_charged_to_the_budget() {
     // IFD0 holding two 256-value LONG arrays: as strip offsets and lengths,
     // or under private tags, which walk the same but reference nothing.

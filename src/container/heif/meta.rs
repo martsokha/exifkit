@@ -68,7 +68,7 @@ pub(super) struct Iloc {
     /// The index size in versions 1 and 2, reserved bits in version 0.
     pub(super) index_size: u8,
     /// The locations, in the order stored, which a rewrite keeps.
-    pub(super) items: Vec<Location>,
+    pub(super) locations: Vec<Location>,
     /// Each location's item id and its index in `items`, sorted: a
     /// lookup by id is a binary search however many items there are.
     by_id: Vec<(u32, usize)>,
@@ -267,7 +267,7 @@ impl Meta {
         let iloc = self.iloc.as_ref()?;
         let first = iloc.by_id.partition_point(|&(item, _)| item < id);
         match iloc.by_id.get(first) {
-            Some(&(item, index)) if item == id => iloc.items.get(index),
+            Some(&(item, index)) if item == id => iloc.locations.get(index),
             _ => None,
         }
     }
@@ -534,15 +534,18 @@ fn parse_iinf(
     let slice = &mut Slice(body);
     let mut entries = Vec::new();
     let mut children = Vec::new();
+    let mut infes = 0usize;
     while let Some(child) = walk.next(slice).ok()? {
         let child_at = shifted(&child, b.data.start);
-        if &child.kind == b"infe"
-            && let Some(infe) = parse_infe(slice.get(child.data.clone()).ok()?, child_at.clone())
-        {
-            if !items.admit(entries.len().saturating_add(1)) {
+        if &child.kind == b"infe" {
+            // Every `infe` counts, a broken one kept as a child too.
+            infes = infes.saturating_add(1);
+            if !items.admit(infes) {
                 return None;
             }
-            entries.push(infe);
+            if let Some(infe) = parse_infe(slice.get(child.data.clone()).ok()?, child_at.clone()) {
+                entries.push(infe);
+            }
         }
         children.push(child_at);
     }
@@ -654,7 +657,7 @@ fn parse_iloc(body: &[u8], b: BmffBox, items: &mut Items) -> Option<Iloc> {
         length_size,
         base_offset_size,
         index_size,
-        items: locations,
+        locations,
         by_id,
     })
 }

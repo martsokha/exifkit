@@ -457,9 +457,9 @@ where
 }
 
 /// The pieces of the file `container` holds, read within `limits`, stripped
-/// with `keep`, and the blocks removed. `keep` sees every block, in order; the blocks that go
-/// with those it rejects ([`Container::dependents`]) go whatever it says. A
-/// file with nothing to remove is copied as it is.
+/// with `keep`, and the blocks removed. `keep` sees every block, in order;
+/// the blocks that go with those it rejects ([`Container::dependents`]) go
+/// whatever it says. A file with nothing to remove is copied as it is.
 #[cfg(feature = "container")]
 pub(super) fn strip<'a, I: Input + 'a>(
     container: &mut impl Container<'a, I>,

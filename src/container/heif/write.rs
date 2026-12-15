@@ -242,7 +242,7 @@ fn edit(
     let mut built: Vec<u32> = meta
         .iloc
         .iter()
-        .flat_map(|iloc| &iloc.items)
+        .flat_map(|iloc| &iloc.locations)
         .filter(|l| l.method() == 2 && owners.binary_search(&l.id).is_err())
         .map(|l| l.id)
         .collect();
@@ -266,7 +266,7 @@ fn edit(
         let others = meta
             .iloc
             .iter()
-            .flat_map(|iloc| &iloc.items)
+            .flat_map(|iloc| &iloc.locations)
             .filter(|l| owners.binary_search(&l.id).is_err());
         for location in others {
             // Items in another file or built from other items own no bytes
@@ -384,7 +384,7 @@ fn edit(
     // on how wide they must be (not on their values). Widening a field only
     // grows it, so this ends.
     let mut locations: Vec<Location> = iloc
-        .items
+        .locations
         .iter()
         .filter(|l| !is_removed(&l.id))
         .cloned()
@@ -591,7 +591,11 @@ pub(super) fn next_id(meta: &Meta) -> Result<u32> {
         .iinf
         .iter()
         .flat_map(|i| i.entries.iter().map(|e| e.id))
-        .chain(meta.iloc.iter().flat_map(|i| i.items.iter().map(|l| l.id)))
+        .chain(
+            meta.iloc
+                .iter()
+                .flat_map(|i| i.locations.iter().map(|l| l.id)),
+        )
         .chain(referenced)
         .chain(meta.primary)
         .collect();

@@ -54,10 +54,9 @@ fn as_unsigned(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -
             Type::Short => Value::Short(narrow(values)?),
             Type::Long => Value::Long(narrow(values)?),
             Type::Rational => Value::Rational(
-                narrow::<u32>(values)?
-                    .into_iter()
-                    .map(|v| Rational::new(v, 1))
-                    .collect(),
+                values
+                    .map(|v| u32::try_from(v).ok().map(|v| Rational::new(v, 1)))
+                    .collect::<Option<_>>()?,
             ),
             _ => return None,
         })
@@ -74,10 +73,9 @@ fn as_signed(candidates: &[Type], values: impl Iterator<Item = i64> + Clone) -> 
             Type::SShort => Value::SShort(narrow(values)?),
             Type::SLong => Value::SLong(narrow(values)?),
             Type::SRational => Value::SRational(
-                narrow::<i32>(values)?
-                    .into_iter()
-                    .map(|v| SRational::new(v, 1))
-                    .collect(),
+                values
+                    .map(|v| i32::try_from(v).ok().map(|v| SRational::new(v, 1)))
+                    .collect::<Option<_>>()?,
             ),
             _ => return None,
         })

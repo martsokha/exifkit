@@ -396,7 +396,6 @@ impl Strip<'_> {
 
 #[cfg(test)]
 mod tests {
-
     use super::Strip;
     use crate::ExifReader;
     use crate::ifd::{Entry, IfdKind};

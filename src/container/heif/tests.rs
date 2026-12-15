@@ -391,6 +391,33 @@ mod read {
     }
 
     #[test]
+    fn a_broken_infe_counts_toward_the_limit() {
+        // An `iinf` of three empty `infe` boxes: none can be read, but each
+        // is kept, so each counts.
+        let infes = [bx(b"infe", &[]), bx(b"infe", &[]), bx(b"infe", &[])].concat();
+        let mut data = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        data.extend(full(
+            b"meta",
+            0,
+            0,
+            &full(b"iinf", 0, 0, &[&[0, 3][..], &infes].concat()),
+        ));
+        let meta = top(&data)[1].clone();
+        let read = |max| {
+            Meta::read(
+                &mut Slice(&data),
+                meta.clone(),
+                &crate::Limits::DEFAULT.max_items(max),
+            )
+        };
+        assert!(matches!(
+            read(2),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Items))
+        ));
+        assert!(read(3).is_ok());
+    }
+
+    #[test]
     #[cfg(feature = "std")]
     fn idat_is_not_read_to_find_exif() {
         // A large grid in `idat`, the Exif item in `mdat`.

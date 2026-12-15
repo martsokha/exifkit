@@ -579,6 +579,19 @@ impl<'a, 'o> Walker<'a, 'o> {
             depth,
             ..
         } = task;
+        // **quirk** (as ExifTool): an invalid type in the first entry means
+        // the offset does not point at a real IFD, except for Sony ILCE
+        // models, whose IFDs can start with an empty entry. Found before any
+        // room is taken for it.
+        if raw
+            .entries()
+            .next()
+            .is_some_and(|entry| entry.ty().is_none())
+            && !self.is_sony_ilce()
+        {
+            self.report_at(DiagnosticKind::CorruptIfd, kind, offset);
+            return None;
+        }
         let limits = self.options.limits;
         let mut thumbnail = ThumbnailRefs::default();
         let mut previous: Option<u16> = None;
@@ -598,18 +611,9 @@ impl<'a, 'o> Walker<'a, 'o> {
             if self.stopped {
                 break;
             }
-            if entry.ty().is_none() {
-                // **quirk** (as ExifTool): an invalid type in the first entry
-                // means the offset does not point at a real IFD, except for
-                // Sony ILCE models, whose IFDs can start with an empty entry.
-                if index == 0 && !self.is_sony_ilce() {
-                    self.report_at(DiagnosticKind::CorruptIfd, kind, offset);
-                    return None;
-                }
-                // Type 0 later on is zero padding, not data.
-                if entry.type_id == 0 {
-                    continue;
-                }
+            // Type 0 anywhere else is zero padding, not data.
+            if entry.ty().is_none() && entry.type_id == 0 {
+                continue;
             }
             if index >= usize::from(limits.max_entries) {
                 self.report_at(DiagnosticKind::LimitExceeded(Limit::Entries), kind, offset);

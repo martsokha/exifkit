@@ -42,9 +42,10 @@ pub struct Limits {
     /// or used as the writer's source, decompressed Exif or XMP (JPEG XL
     /// `brob`, legacy PNG text), inflated PNG chunks, any single value or
     /// thumbnail in the TIFF structure, and the HEIF tables read: a `meta`
-    /// box's item tables together, and each sample table a write moves. A block stored in a longer form is
-    /// allowed what that form takes for a block this size: a legacy PNG raw
-    /// profile, as hex text, about three times it. Fixed rather than scaled
+    /// box's item tables together, and each sample table a write moves. A
+    /// block stored in a longer form is allowed what that form takes for a
+    /// block this size: a legacy PNG raw profile, as hex text, about three
+    /// times it. Fixed rather than scaled
     /// with the file, so neither a small compressed box nor one bogus entry in
     /// a large image can make memory use grow with the image. Default 64 MiB.
     pub max_metadata: usize,

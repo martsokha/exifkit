@@ -306,6 +306,8 @@ impl<T: Element> DoubleEndedIterator for IntoIter<T> {
 
 impl<T: Element> ExactSizeIterator for IntoIter<T> {}
 
+impl<T: Element> core::iter::FusedIterator for IntoIter<T> {}
+
 impl<T: Element + fmt::Debug> fmt::Debug for IntoIter<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.0.as_slice()).finish()
