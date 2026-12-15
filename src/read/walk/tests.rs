@@ -7,7 +7,9 @@ use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
 use crate::ifd::Owner;
 use crate::tag::Orientation;
-use crate::test_util::files::tiff::{ASCII, LONG, RATIONAL, SHORT, SLONG, Tiff, UNDEFINED, UTF8};
+use crate::test_util::files::tiff::{
+    ASCII, BYTE, LONG, RATIONAL, SHORT, SLONG, Tiff, UNDEFINED, UTF8,
+};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
 use crate::{ExifReader, ExifWriter, Limits, tag};
@@ -664,6 +666,25 @@ fn reserved_entries_are_charged_to_the_budget() {
         .read(&t.root(ifd0))
         .unwrap();
     assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+}
+
+#[test]
+fn padding_is_not_charged_past_the_room_reserved() {
+    // Two values with zero padding between: the room for two, and their
+    // bytes, are all the budget they need.
+    let mut t = Tiff::new();
+    let ifd0 = t.ifd(
+        &[(0xC001, BYTE, 1, 7), (0, 0, 0, 0), (0xC002, BYTE, 1, 8)],
+        0,
+    );
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(2 * core::mem::size_of::<Entry>() + 2);
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(exif.ifd(IfdKind::Primary).unwrap().len(), 2);
 }
 
 #[test]

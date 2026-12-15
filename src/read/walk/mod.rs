@@ -598,8 +598,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         let mut unsorted = false;
 
         // Room for every entry in one allocation, within the entry limit and
-        // the budget left, charged up front: an entry past it is charged as
-        // it comes.
+        // the budget left, charged up front.
         let affordable = self.budget.alloc.saturating_sub(self.allocated) / size_of::<Entry>();
         let reserved = usize::from(raw.len())
             .min(usize::from(limits.max_entries))
@@ -619,7 +618,9 @@ impl<'a, 'o> Walker<'a, 'o> {
                 self.report_at(DiagnosticKind::LimitExceeded(Limit::Entries), kind, offset);
                 break;
             }
-            if index >= reserved && !self.charge(size_of::<Entry>(), kind) {
+            // Past the room reserved (by entries held, not read: padding
+            // and pointers take none), each is charged.
+            if ifd.entries.len() >= reserved && !self.charge(size_of::<Entry>(), kind) {
                 break;
             }
             unsorted |= previous.is_some_and(|p| p > entry.tag);
