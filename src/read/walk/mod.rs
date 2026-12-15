@@ -591,7 +591,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         let reserved = usize::from(raw.len())
             .min(usize::from(limits.max_entries))
             .min(affordable);
-        ifd.entries.reserve(reserved);
+        ifd.entries.reserve_exact(reserved);
         self.allocated = self.allocated.saturating_add(reserved * size_of::<Entry>());
         let mut bad_entries = 0usize;
         for (index, entry) in raw.entries().enumerate() {

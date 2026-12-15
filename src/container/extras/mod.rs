@@ -15,6 +15,7 @@ use alloc::borrow::Cow;
 
 use super::dispatch::dispatch;
 use super::{Format, Slice};
+use crate::Limits;
 use crate::error::Result;
 
 /// The XMP packet of a JPEG, TIFF, PNG or WebP file, as stored.
@@ -43,9 +44,9 @@ use crate::error::Result;
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, c => {
+    dispatch!(format, &mut input, Limits::DEFAULT, c => {
         let found = c.xmp()?;
-        found.map(|payload| payload.read_slice(data)).transpose()
+        found.map(|payload| payload.read_slice(data, Limits::DEFAULT.max_metadata)).transpose()
     })
 }
 
@@ -65,9 +66,9 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, c => {
+    dispatch!(format, &mut input, Limits::DEFAULT, c => {
         let found = c.xmp()?;
-        found.map(|payload| payload.decode(c.input())).transpose()
+        found.map(|payload| payload.decode(c.input(), Limits::DEFAULT.max_metadata)).transpose()
     })
 }
 
@@ -92,9 +93,9 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut input = Slice(data);
     let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, c => {
+    dispatch!(format, &mut input, Limits::DEFAULT, c => {
         let found = c.icc()?;
-        found.map(|payload| payload.read_slice(data)).transpose()
+        found.map(|payload| payload.read_slice(data, Limits::DEFAULT.max_metadata)).transpose()
     })
 }
 
@@ -115,9 +116,9 @@ pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
     let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, c => {
+    dispatch!(format, &mut input, Limits::DEFAULT, c => {
         let found = c.icc()?;
-        found.map(|payload| payload.decode(c.input())).transpose()
+        found.map(|payload| payload.decode(c.input(), Limits::DEFAULT.max_metadata)).transpose()
     })
 }
 

@@ -173,18 +173,19 @@ pub(crate) struct Located {
     pub(crate) parts: alloc::vec::Vec<(cr3::Part, Range<u64>)>,
 }
 
-/// Finds the Exif data in any [`Input`] holding a file of `format`. `scan`
-/// says whether a JPEG walk goes on past the scan (see [`ImageDataScan`]);
-/// other formats ignore it.
+/// Finds the Exif data in any [`Input`] holding a file of `format`, within
+/// `limits`. `scan` says whether a JPEG walk goes on past the scan (see
+/// [`ImageDataScan`]); other formats ignore it.
 pub(crate) fn locate_in(
     input: &mut impl Input,
     format: Format,
+    limits: crate::Limits,
     diagnostics: &mut Diagnostics,
     scan: ImageDataScan,
 ) -> Result<Located> {
     #[cfg(not(feature = "container"))]
     let _ = (diagnostics, scan);
-    dispatch!(format, input, c => c.locate(diagnostics, scan))
+    dispatch!(format, input, limits, c => c.locate(diagnostics, scan))
 }
 
 /// The first [`DETECT_LEN`] bytes of any [`Input`] (fewer if it is

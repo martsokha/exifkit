@@ -511,6 +511,10 @@ pub enum Limit {
     ///
     /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
     Metadata,
+    /// Items in a HEIF file's item tables: [`Limits::max_items`].
+    ///
+    /// [`Limits::max_items`]: field@crate::Limits::max_items
+    Items,
 }
 
 impl fmt::Display for Limit {
@@ -522,6 +526,7 @@ impl fmt::Display for Limit {
             Self::SubIfds => "sub-ifds per ifd",
             Self::Alloc => "allocation budget",
             Self::Metadata => "metadata block size",
+            Self::Items => "heif items",
         })
     }
 }

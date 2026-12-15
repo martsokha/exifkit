@@ -41,6 +41,7 @@ struct Item {
 /// HEIF: Exif and XMP as items, the ICC profile as a property.
 pub(crate) struct Heif<'a, I> {
     input: &'a mut I,
+    limits: crate::Limits,
 }
 
 impl<I: Input> Heif<'_, I> {
@@ -60,7 +61,7 @@ impl<I: Input> Heif<'_, I> {
                 // The `meta` box itself may run past the end of the file:
                 // the earlier break is reported.
                 b"meta" => {
-                    let (meta, broken) = Meta::read(self.input, b)?;
+                    let (meta, broken) = Meta::read(self.input, b, &self.limits)?;
                     let broken = [broken, walk.broken()].into_iter().flatten().min();
                     return Ok((Some(meta), broken));
                 }
@@ -143,8 +144,8 @@ impl<I: Input> Heif<'_, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
-    fn open(input: &'a mut I) -> Self {
-        Self { input }
+    fn open(input: &'a mut I, limits: crate::Limits) -> Self {
+        Self { input, limits }
     }
 
     fn input(&mut self) -> &mut I {
@@ -221,7 +222,7 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
     }
 
     fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
-        write::splice(self.input, tiff, true)
+        write::splice(self.input, &self.limits, tiff, true)
     }
 
     /// As the default, but for the bytes an old payload's TIFF header
@@ -230,7 +231,12 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
     fn write(&mut self, exif: &crate::Exif, options: &crate::ExifWriter<'_>) -> Result<Pieces> {
         let located = self.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
         let tiff = options.block_for(exif, self.input, &located)?;
-        write::splice(self.input, Some(tiff), options.preserve_unreferenced)
+        write::splice(
+            self.input,
+            &self.limits,
+            Some(tiff),
+            options.preserve_unreferenced,
+        )
     }
 
     /// The metadata blocks of a HEIF file: each metadata item's data, one
@@ -334,7 +340,7 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
             })
             .map(|item| item.id)
             .collect();
-        write::remove_items(self.input, ids)
+        write::remove_items(self.input, &self.limits, ids)
     }
 
     /// Where the XMP packet is: the `mime` item of content type

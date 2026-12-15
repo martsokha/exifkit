@@ -19,6 +19,7 @@ use core::ops::Range;
 use smallvec::{SmallVec, smallvec};
 
 use super::meta::{Extent, Iinf, Iloc, Ipma, Location, Meta, Reference};
+use crate::Limits;
 use crate::container::bmff::write::{
     be16, be32, chunk_extents, full_box, len_of, relocate_chunk_offsets, resize, sample_tables,
     version_flags,
@@ -85,14 +86,15 @@ struct File {
 }
 
 impl File {
-    /// Reads the file behind `input`.
+    /// Reads the file behind `input`, within `limits`.
     ///
     /// # Errors
     ///
     /// [`Error::Malformed`] for a file whose boxes are cut or malformed, or
     /// which has no `meta` box; [`Error::Unsupported`] for a minimized or
-    /// fragmented file.
-    fn read(input: &mut impl Input) -> Result<Self> {
+    /// fragmented file; and [`Error::LimitExceeded`] for a `meta` box over
+    /// `limits`.
+    fn read(input: &mut impl Input, limits: &Limits) -> Result<Self> {
         let len = input.known_len()?;
         let (top, broken) = Boxes::new(0..len).collect(input)?;
         if let Some(at) = broken {
@@ -114,7 +116,7 @@ impl File {
         let Some(meta_box) = top.iter().find(|b| &b.kind == b"meta") else {
             return Err(Error::malformed(0, "HEIF file without a meta box"));
         };
-        let (meta, broken) = Meta::read(input, meta_box.clone())?;
+        let (meta, broken) = Meta::read(input, meta_box.clone(), limits)?;
         if let Some(at) = broken {
             return Err(Error::malformed(at, "truncated box in HEIF meta box"));
         }
@@ -131,10 +133,11 @@ struct NewExif {
     keep_skipped: bool,
 }
 
-/// Plans the file behind `input` with its Exif item holding `tiff`, or
-/// with no Exif item when `tiff` is `None`. Other Exif items are removed.
-/// The bytes an old payload's TIFF header offset skips (an Exif header,
-/// say) are kept if `keep_skipped`, else zeroed: they are not the model's.
+/// Plans the file behind `input`, read within `limits`, with its Exif item
+/// holding `tiff`, or with no Exif item when `tiff` is `None`. Other Exif
+/// items are removed. The bytes an old payload's TIFF header offset skips
+/// (an Exif header, say) are kept if `keep_skipped`, else zeroed: they are
+/// not the model's.
 ///
 /// # Errors
 ///
@@ -142,10 +145,11 @@ struct NewExif {
 /// primary item to link a new Exif item to.
 pub(super) fn splice(
     input: &mut impl Input,
+    limits: &Limits,
     tiff: Option<Vec<u8>>,
     keep_skipped: bool,
 ) -> Result<Pieces> {
-    let file = File::read(input)?;
+    let file = File::read(input, limits)?;
     let (chosen, others) = super::choose(&file.meta, |e| &e.kind == b"Exif");
     let mut removed: Vec<u32> = others.iter().map(|e| e.id).collect();
     let exif = match tiff {
@@ -159,12 +163,12 @@ pub(super) fn splice(
             None
         }
     };
-    edit(input, &file, removed, exif)
+    edit(input, limits, &file, removed, exif)
 }
 
-/// Plans the file behind `input` without the items `ids`: their `iinf`,
-/// `iloc`, `iref` and `ipma` entries and their data go, and everything
-/// after a change moves with it.
+/// Plans the file behind `input`, read within `limits`, without the items
+/// `ids`: their `iinf`, `iloc`, `iref` and `ipma` entries and their data
+/// go, and everything after a change moves with it.
 ///
 /// # Errors
 ///
@@ -173,18 +177,25 @@ pub(super) fn splice(
 /// data overlaps its structure; [`Error::Unsupported`] for a minimized or
 /// fragmented file, item data the file shares with another item or a
 /// track, builds from other items or keeps in another file, or a last box
-/// that runs to the end of the file when one must follow it; and
+/// that runs to the end of the file when one must follow it;
 /// [`Error::TooLarge`] for an offset or box size that no longer fits its
-/// field.
-pub(super) fn remove_items(input: &mut impl Input, ids: Vec<u32>) -> Result<Pieces> {
-    let file = File::read(input)?;
-    edit(input, &file, ids, None)
+/// field; and [`Error::LimitExceeded`] for a `meta` box or sample table
+/// over `limits`.
+pub(super) fn remove_items(
+    input: &mut impl Input,
+    limits: &Limits,
+    ids: Vec<u32>,
+) -> Result<Pieces> {
+    let file = File::read(input, limits)?;
+    edit(input, limits, &file, ids, None)
 }
 
 /// Plans `file`, read from `input`, without the items `removed`, and with
-/// the new Exif payload `exif`, if any.
+/// the new Exif payload `exif`, if any, reading its sample tables within
+/// `limits`.
 fn edit(
     input: &mut impl Input,
+    limits: &Limits,
     file: &File,
     mut removed: Vec<u32>,
     exif: Option<NewExif>,
@@ -251,7 +262,7 @@ fn edit(
     let tables = sample_tables(input, top)?;
     let freed = [&cut[..], &old[..]].concat();
     if !freed.is_empty() {
-        let mut owned = chunk_extents(input, &tables)?;
+        let mut owned = chunk_extents(input, &tables, limits.max_metadata)?;
         let others = meta
             .iloc
             .iter()
@@ -440,7 +451,9 @@ fn edit(
     let index = edits.relocation();
     let mut patches = Vec::new();
     for table in tables.iter().flat_map(|t| &t.offsets) {
-        if let Some(bytes) = relocate_chunk_offsets(input, table, |at| index.moved(at))? {
+        if let Some(bytes) =
+            relocate_chunk_offsets(input, table, limits.max_metadata, |at| index.moved(at))?
+        {
             patches.push((table.start..table.end, bytes));
         }
     }

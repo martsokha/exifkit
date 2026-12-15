@@ -1052,7 +1052,7 @@ mod extras {
     #[test]
     fn an_input_of_unknown_length_is_an_error() {
         let mut input = Unmeasured(Slice(crate::test_util::files::EMPTY_TIFF));
-        let mut tiff = super::super::Tiff::open(&mut input);
+        let mut tiff = super::super::Tiff::open(&mut input, crate::Limits::DEFAULT);
         assert!(tiff.xmp().is_err());
         assert!(tiff.icc().is_err());
     }

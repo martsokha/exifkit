@@ -252,7 +252,7 @@ fn chunk(fourcc: &[u8; 4], payload: Vec<u8>) -> Result<Pieces> {
 }
 
 impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
-    fn open(input: &'a mut I) -> Self {
+    fn open(input: &'a mut I, _: crate::Limits) -> Self {
         Self { input }
     }
 

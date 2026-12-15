@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Limits::max_items` caps the items a HEIF file's tables declare (item
+  information, locations, references and property associations), 4096 by
+  default, reported as `Limit::Items`: a few bytes each in the file but more
+  in memory, so a `meta` box within `max_metadata` could still build tables
+  many times its size.
+
 ### Changed
 
 - `Value`'s variants hold a `value::Values<T>` instead of a `Vec<T>`: up
@@ -21,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `Limits` of an `ExifReader` or `ExifWriter` now apply to the container
+  as well: a HEIF `meta` box and sample tables, a JPEG XL `brob` box and the
+  text read telling PNG raw profiles apart were held to the default
+  `max_metadata` whatever was set.
 - `ExifWriter::write` refused a TIFF or raw file's own model once
   `Exif::remove_unwritable` had removed a data reference past the end of the
   file, such as a truncated raw file's preview. The check that a model was

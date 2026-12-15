@@ -28,7 +28,7 @@ pub(crate) struct Tiff<'a, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
-    fn open(input: &'a mut I) -> Self {
+    fn open(input: &'a mut I, _: crate::Limits) -> Self {
         Self { input }
     }
 

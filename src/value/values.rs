@@ -240,8 +240,13 @@ impl<T: Element> From<Values<T>> for Vec<T> {
 }
 
 impl<T: Element> FromIterator<T> for Values<T> {
+    /// Takes as much room as the iterator says it holds, no more: a
+    /// `SmallVec` would round it up to a power of two.
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let iter = iter.into_iter();
+        let mut values = Self::with_capacity(iter.size_hint().0);
+        values.extend(iter);
+        values
     }
 }
 
@@ -348,6 +353,12 @@ mod tests {
         assert!(Values::from([Rational::new(1, 1); 4]).0.spilled());
         assert!(!(0..6u32).collect::<Values<u32>>().0.spilled());
         assert!(!Values::<f64>::from(&[0.0; 3][..]).0.spilled());
+    }
+
+    #[test]
+    fn collecting_takes_no_more_room_than_it_needs() {
+        let values: Values<u16> = (0..4097).collect();
+        assert_eq!(values.0.capacity(), 4097);
     }
 
     #[test]

@@ -14,12 +14,6 @@ pub(super) const EXIF_KEYWORD: &[u8] = b"Raw profile type exif";
 /// or XMP.
 pub(super) const APP1_KEYWORD: &[u8] = b"Raw profile type APP1";
 
-/// The most text telling a raw profile's kind reads: what the default
-/// [`Limits::max_metadata`] allows a profile's text.
-///
-/// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
-pub(super) const PROBE_CAP: usize = raw_profile_text_cap(crate::Limits::DEFAULT.max_metadata);
-
 impl<I: Input> Png<'_, I> {
     /// If a text chunk is a raw profile under one of `keywords`, returns how
     /// to decode it.
@@ -91,7 +85,10 @@ impl<'a, I: Input> Probe<'a, I> {
     /// A probe reading `input`, at most `cap` bytes of text in all.
     pub(super) fn new(input: &'a mut I, cap: usize) -> Self {
         Self {
-            png: Png { input },
+            png: Png {
+                input,
+                probe_cap: cap,
+            },
             budget: cap,
         }
     }
@@ -135,8 +132,8 @@ impl<'a, I: Input> Probe<'a, I> {
     /// once its first bytes are decoded, `None` if they cannot be (it is
     /// malformed). Its text is read only as far as those bytes need, so telling
     /// a chunk's kind costs little in any usual profile however large, and
-    /// every byte read is taken from the budget: [`PROBE_CAP`] for one profile,
-    /// what the default [`Limits::max_metadata`] allows its text, or what is
+    /// every byte read is taken from the budget: [`Png::probe_cap`] for one
+    /// profile, what [`Limits::max_metadata`] allows its text, or what is
     /// left of it for several.
     ///
     /// # Errors

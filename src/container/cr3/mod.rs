@@ -78,7 +78,7 @@ impl<I: Input> Cr3<'_, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
-    fn open(input: &'a mut I) -> Self {
+    fn open(input: &'a mut I, _: crate::Limits) -> Self {
         Self { input }
     }
 
