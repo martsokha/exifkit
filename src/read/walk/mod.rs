@@ -605,6 +605,9 @@ impl<'a, 'o> Walker<'a, 'o> {
             .min(affordable);
         ifd.entries.reserve_exact(reserved);
         self.allocated = self.allocated.saturating_add(reserved * size_of::<Entry>());
+        // Every record but padding is charged, whether it ends up an entry,
+        // a duplicate or a thumbnail reference: the reserved room first.
+        let mut charged = 0usize;
         let mut bad_entries = 0usize;
         for (index, entry) in raw.entries().enumerate() {
             if self.stopped {
@@ -618,11 +621,10 @@ impl<'a, 'o> Walker<'a, 'o> {
                 self.report_at(DiagnosticKind::LimitExceeded(Limit::Entries), kind, offset);
                 break;
             }
-            // Past the room reserved (by entries held, not read: padding
-            // and pointers take none), each is charged.
-            if ifd.entries.len() >= reserved && !self.charge(size_of::<Entry>(), kind) {
+            if charged >= reserved && !self.charge(size_of::<Entry>(), kind) {
                 break;
             }
+            charged = charged.saturating_add(1);
             unsorted |= previous.is_some_and(|p| p > entry.tag);
             previous = Some(entry.tag);
             if self.entry(ifd, &mut thumbnail, entry, depth) {

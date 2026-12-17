@@ -688,6 +688,32 @@ fn padding_is_not_charged_past_the_room_reserved() {
 }
 
 #[test]
+fn thumbnail_references_are_charged_like_entries() {
+    // IFD1's thumbnail references (one out of bounds, so they stay as
+    // entries) and two values: four records, room for two.
+    let mut t = Tiff::new();
+    let ifd1 = t.ifd(
+        &[
+            (0x0201, LONG, 1, u32::MAX),
+            (0x0202, LONG, 1, 4),
+            (0xC001, BYTE, 1, 7),
+            (0xC002, BYTE, 1, 8),
+        ],
+        0,
+    );
+    let ifd0 = t.ifd(&[], ifd1);
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(2 * core::mem::size_of::<Entry>() + 10);
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+    assert_eq!(ifd1.len() + ifd1.duplicates().len(), 2);
+}
+
+#[test]
 fn a_corrupt_ifd_takes_none_of_the_budget() {
     // IFD0 → a GPS IFD of `entries` entries, the first of an invalid type,
     // so no IFD at all, read before an Exif IFD.
