@@ -40,21 +40,29 @@ pub struct Limits {
     ///
     /// That covers an Exif block (a TIFF file, walked in place, excepted) read
     /// or used as the writer's source, decompressed Exif or XMP (JPEG XL
-    /// `brob`, legacy PNG text), inflated PNG chunks, and any single value or
-    /// thumbnail in the TIFF structure. A block stored in a longer form is
-    /// allowed what that form takes for a block this size: a legacy PNG raw
-    /// profile, as hex text, about three times it. Fixed rather than scaled
+    /// `brob`, legacy PNG text), inflated PNG chunks, any single value or
+    /// thumbnail in the TIFF structure, and the HEIF tables read: a `meta`
+    /// box's item tables together, and each sample table a write moves. A
+    /// block stored in a longer form is allowed what that form takes for a
+    /// block this size: a legacy PNG raw profile, as hex text, about three
+    /// times it. Fixed rather than scaled
     /// with the file, so neither a small compressed box nor one bogus entry in
     /// a large image can make memory use grow with the image. Default 64 MiB.
     pub max_metadata: usize,
+    /// Maximum number of items a HEIF file's item tables declare: item
+    /// information, locations, references and property associations.
+    ///
+    /// Each takes a few bytes in the file but more in memory, so this keeps
+    /// the tables small whatever the `meta` box declares. Default 4096.
+    pub max_items: u32,
 }
 
 impl Limits {
     /// Limits for untrusted input, generous enough for real files.
     ///
     /// 8 levels of IFD nesting, 256 IFDs, 4096 entries per IFD, 64 SubIFDs per
-    /// IFD, an allocation budget of 4 × the input's length + 64 KiB, and 64 MiB
-    /// for a metadata block.
+    /// IFD, an allocation budget of 4 × the input's length + 64 KiB, 64 MiB
+    /// for a metadata block, and 4096 HEIF items.
     pub const DEFAULT: Self = Self {
         max_depth: 8,
         max_ifds: 256,
@@ -62,6 +70,7 @@ impl Limits {
         max_sub_ifds: 64,
         max_alloc: None,
         max_metadata: 64 * 1024 * 1024,
+        max_items: 4096,
     };
 
     /// Sets [`max_depth`]: how deeply IFD pointers may nest.
@@ -115,6 +124,15 @@ impl Limits {
     #[must_use]
     pub const fn max_metadata(mut self, max_metadata: usize) -> Self {
         self.max_metadata = max_metadata;
+        self
+    }
+
+    /// Sets [`max_items`]: how many items a HEIF file's tables may declare.
+    ///
+    /// [`max_items`]: field@Limits::max_items
+    #[must_use]
+    pub const fn max_items(mut self, max_items: u32) -> Self {
+        self.max_items = max_items;
         self
     }
 

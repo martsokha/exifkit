@@ -454,7 +454,7 @@ impl Exif {
     ///
     /// // A comment misplaced in IFD0, not in the Exif IFD.
     /// let mut exif = Exif::new();
-    /// let comment = Value::Undefined(b"ASCII\0\0\0hello".to_vec());
+    /// let comment = Value::Undefined(b"ASCII\0\0\0hello".into());
     /// exif.ifd_mut(IfdKind::Primary).insert(Entry::new(Tag::USER_COMMENT, comment))?;
     /// assert!(exif.get(tag::USER_COMMENT)?.is_none());
     /// let found = exif.get_in(IfdKind::Primary, tag::USER_COMMENT)?.unwrap();
@@ -778,10 +778,7 @@ impl Exif {
                     && page.entry(Tag::NEW_SUBFILE_TYPE).is_none()
                     && page.entry(Tag::SUBFILE_TYPE).is_none()
                 {
-                    let _ = page.insert(Entry::new(
-                        Tag::NEW_SUBFILE_TYPE,
-                        Value::Long(alloc::vec![0]),
-                    ));
+                    let _ = page.insert(Entry::new(Tag::NEW_SUBFILE_TYPE, Value::Long([0].into())));
                 }
                 // An IFD1 the thumbnail leaves with no image data would be a
                 // TIFF page without any: it goes too, but only as the last
@@ -1144,7 +1141,7 @@ impl Exif {
             .unwrap_or(*b"0300");
         let _ = self.insert(Entry::new(
             Tag::EXIF_VERSION,
-            Value::Undefined(digits.to_vec()),
+            Value::Undefined(digits.into()),
         ));
     }
 
@@ -1170,10 +1167,7 @@ impl Exif {
     fn remap_altitude_ref_in(gps: &mut Ifd) {
         Self::raise_gps_version_in(gps);
         if gps.entry(Tag::GPS_ALTITUDE).is_some() && gps.entry(Tag::GPS_ALTITUDE_REF).is_none() {
-            let _ = gps.insert(Entry::new(
-                Tag::GPS_ALTITUDE_REF,
-                Value::Byte(alloc::vec![2]),
-            ));
+            let _ = gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte([2].into())));
             return;
         }
         for entry in gps
@@ -1214,7 +1208,7 @@ impl Exif {
             && bytes.len() == 4
             && bytes.as_slice() < V2_4.as_slice()
         {
-            entry.value = Value::Byte(V2_4.to_vec());
+            entry.value = Value::Byte(V2_4.into());
         }
     }
 
@@ -1252,7 +1246,7 @@ impl Exif {
                 if let Value::Undefined(bytes) | Value::Byte(bytes) = &mut entry.value
                     && let Some(utf8) = crate::value::utf16_text_as_utf8(bytes, order)
                 {
-                    *bytes = utf8;
+                    *bytes = utf8.into();
                 }
             }
         }
@@ -1491,7 +1485,7 @@ impl Exif {
             && !altitude_ref_from_donor
             && other.entry(Tag::GPS_ALTITUDE_REF).is_none()
         {
-            let implicit = Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(alloc::vec![0]));
+            let implicit = Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte([0].into()));
             altitude_ref_from_donor = self.merge_insert(IfdKind::GPS, implicit);
         }
         // A 3.0 donor's reference of 0 or 1 means ellipsoidal height, which
@@ -1566,7 +1560,7 @@ impl Exif {
             return false;
         }
         let to = Self::merge_target(kind, Tag::EXIF_VERSION);
-        let copy = Entry::new(Tag::EXIF_VERSION, Value::Undefined(digits.to_vec()));
+        let copy = Entry::new(Tag::EXIF_VERSION, Value::Undefined(digits.into()));
         self.merge_insert(to, copy)
     }
 

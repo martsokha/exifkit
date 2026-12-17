@@ -288,7 +288,13 @@ impl ExifReader {
         format: container::Format,
     ) -> Result<(Exif, Diagnostics)> {
         let mut diagnostics = Diagnostics::default();
-        let located = container::locate_in(input, format, &mut diagnostics, self.scan_image_data)?;
+        let located = container::locate_in(
+            input,
+            format,
+            self.limits,
+            &mut diagnostics,
+            self.scan_image_data,
+        )?;
         let Some(block) = located.read_block(input, &self.limits, &mut diagnostics)? else {
             // What made the Exif unreadable (a truncation, say) fails a
             // strict read first.

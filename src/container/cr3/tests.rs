@@ -128,7 +128,7 @@ fn reads_every_block_into_one_model() {
             .unwrap()
             .entry(Tag::PHOTOGRAPHIC_SENSITIVITY)
             .map(|e| e.value().clone()),
-        Some(crate::value::Value::Short(vec![100]))
+        Some(crate::value::Value::Short([100].into()))
     );
     assert!(
         exif.ifd(IfdKind::GPS)
@@ -146,7 +146,7 @@ fn reads_every_block_into_one_model() {
     let cmt3 = cmt3();
     assert_eq!(
         note.value(),
-        &crate::value::Value::Undefined(cmt3.block[cmt3.ifd as usize..].to_vec())
+        &crate::value::Value::Undefined(cmt3.block[cmt3.ifd as usize..].into())
     );
     assert_eq!(exif.maker_note_offset(), Some(cmt3.ifd));
     assert_eq!(exif.thumbnail(), Some(JPEG));
@@ -356,7 +356,7 @@ fn a_block_in_the_other_byte_order_is_converted() {
         .unwrap();
     assert_eq!(
         comment.value(),
-        &crate::value::Value::Undefined(b"UNICODE\0\x2d\x4e".to_vec())
+        &crate::value::Value::Undefined(b"UNICODE\0\x2d\x4e".into())
     );
 }
 
@@ -381,14 +381,14 @@ fn duplicates_and_byte_text_are_converted_too() {
         .find(|e| e.tag() == Tag::USER_COMMENT);
     assert_eq!(
         duplicate.unwrap().value(),
-        &crate::value::Value::Undefined(converted.clone())
+        &crate::value::Value::Undefined(converted.clone().into())
     );
     let byte = out_of_line(ByteOrder::BigEndian, (0x9286, BYTE), ucs2);
     let data = cr3(&[bx(b"CMT1", ORIENTED_TIFF), bx(b"CMT2", &byte)]);
     let (exif, _) = crate::ExifReader::new().read(&data).unwrap();
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
-        &crate::value::Value::Byte(converted)
+        &crate::value::Value::Byte(converted.into())
     );
     let text = exif.get(tag::USER_COMMENT).unwrap().unwrap().text();
     assert_eq!(text.as_deref(), Some("中"));
@@ -421,7 +421,7 @@ fn the_joined_models_version_decides_the_text_form() {
     assert_eq!(exif.exif_version(), None);
     assert_eq!(
         exif.entry(Tag::USER_COMMENT).unwrap().value(),
-        &crate::value::Value::Undefined(b"UNICODE\0BA".to_vec())
+        &crate::value::Value::Undefined(b"UNICODE\0BA".into())
     );
 }
 
@@ -563,7 +563,7 @@ fn gps_text_takes_the_files_unicode_form() {
             .value()
             .clone()
     };
-    let text = crate::value::Value::Undefined(b"UNICODE\0AB".to_vec());
+    let text = crate::value::Value::Undefined(b"UNICODE\0AB".into());
     assert_eq!(method(ORIENTED_TIFF), text);
     // IFD0 says 2.3 and the Exif IFD 3.0: the model's version is the Exif
     // IFD's, and so is the form.
@@ -608,7 +608,7 @@ fn a_sub_ifds_own_exif_ifd_follows_it_when_renumbered() {
         .ifd_mut(IfdKind::Exif(Owner::SubIfd(0)))
         .insert(Entry::new(
             Tag::EXPOSURE_TIME,
-            Value::Rational(vec![crate::value::Rational::new(1, 60)]),
+            Value::Rational([crate::value::Rational::new(1, 60)].into()),
         ))
         .unwrap();
     let adopted = adopt(&mut exif, other, &mut Diagnostics::default(), || {
@@ -632,7 +632,7 @@ fn a_blocks_maker_note_in_another_set_is_tracked_too() {
         range: start..start + 9,
         offset_schema: None,
     };
-    let note = || Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![7; 9]));
+    let note = || Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![7; 9].into()));
     let mut exif = Exif::new();
     exif.ifd_mut(IfdKind::SubIfd(0));
     exif.ifd_mut(IfdKind::EXIF).insert(note()).unwrap();

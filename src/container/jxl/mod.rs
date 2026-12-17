@@ -38,6 +38,7 @@ impl BmffBox {
 /// JPEG XL: Exif in an `Exif` box, or a Brotli-compressed `brob` box.
 pub(crate) struct Jxl<'a, I> {
     input: &'a mut I,
+    limits: crate::Limits,
 }
 
 impl<I: Input> Jxl<'_, I> {
@@ -102,7 +103,7 @@ impl<I: Input> Jxl<'_, I> {
             // is ever held.
             Exif::Brotli => {
                 let range = b.data.start.saturating_add(4)..b.data.end;
-                let payload = decompress(self.input, range, crate::Limits::DEFAULT.max_metadata)?;
+                let payload = decompress(self.input, range, self.limits.max_metadata)?;
                 Ok(u64::try_from(payload.len()).unwrap_or(u64::MAX))
             }
         }
@@ -327,8 +328,8 @@ impl<I: Input> std::io::Read for RangeReader<'_, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Jxl<'a, I> {
-    fn open(input: &'a mut I) -> Self {
-        Self { input }
+    fn open(input: &'a mut I, limits: crate::Limits) -> Self {
+        Self { input, limits }
     }
 
     fn input(&mut self) -> &mut I {

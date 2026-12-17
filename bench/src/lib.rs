@@ -234,6 +234,19 @@ pub fn runs<'a>(operation: Operation, sample: &'a Sample) -> Vec<Run<'a>> {
                     done(exif::Reader::new().read_from_container(&mut Cursor::new(data())))
                 }),
             );
+            // kamadak-exif decodes a value on its first access, exifkit as
+            // it reads: this is its read with every value decoded.
+            add(
+                "kamadak-exif-decoded",
+                Box::new(move || {
+                    let read = exif::Reader::new().read_from_container(&mut Cursor::new(data()));
+                    let exif = read.map_err(debug)?;
+                    for field in exif.fields() {
+                        black_box(&field.value);
+                    }
+                    done(Ok::<_, String>(exif))
+                }),
+            );
             if let Some(kind) = little {
                 add(
                     "little_exif",

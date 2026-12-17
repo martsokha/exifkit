@@ -55,7 +55,6 @@ impl<'a> RawIfd<'a> {
     }
 
     /// Returns how many entries are actually within bounds.
-    #[cfg(test)]
     #[must_use]
     pub(crate) const fn len(&self) -> u16 {
         self.available

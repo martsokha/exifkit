@@ -113,7 +113,7 @@ fn f64s(value: &Value) -> Option<Vec<f64>> {
         Value::Rational(v) => v.iter().map(rational).collect(),
         Value::SRational(v) => v.iter().map(srational).collect(),
         Value::Float(v) => v.iter().copied().map(f64::from).collect(),
-        Value::Double(v) => v.clone(),
+        Value::Double(v) => v.to_vec(),
         _ => return None,
     })
 }

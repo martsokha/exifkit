@@ -25,7 +25,7 @@ fn heif(more: Vec<Item>) -> File {
 
 fn find(data: &[u8]) -> (Located, Diagnostics) {
     let mut diagnostics = Diagnostics::default();
-    let located = Heif::open(&mut Slice(data))
+    let located = Heif::open(&mut Slice(data), crate::Limits::DEFAULT)
         .locate(&mut diagnostics, ImageDataScan::WhenMissing)
         .unwrap();
     (located, diagnostics)
@@ -59,7 +59,9 @@ fn meta_of(file: &[u8]) -> Meta {
         .find(&mut Slice(file), b"meta")
         .unwrap()
         .unwrap();
-    Meta::read(&mut Slice(file), meta_box).unwrap().0
+    Meta::read(&mut Slice(file), meta_box, &crate::Limits::DEFAULT)
+        .unwrap()
+        .0
 }
 
 /// The top-level boxes of `file`.
@@ -261,12 +263,14 @@ mod read {
     #[test]
     fn a_split_item_is_limited_by_its_tiff_block() {
         // The block alone counts, as for an item in one piece: not the
-        // offset, nor the bytes it skips.
+        // offset, nor the bytes it skips. Padded past the `meta` box, whose
+        // tables the limit covers too.
+        let tiff = [ORIENTED_TIFF, &[0; 1024]].concat();
         let mut payload = 6u32.to_be_bytes().to_vec();
         payload.extend_from_slice(b"Exif\0\0");
-        payload.extend_from_slice(ORIENTED_TIFF);
+        payload.extend_from_slice(&tiff);
         let limits = crate::Limits {
-            max_metadata: ORIENTED_TIFF.len(),
+            max_metadata: tiff.len(),
             ..crate::Limits::DEFAULT
         };
         for pieces in [1, 2, 5] {
@@ -327,9 +331,90 @@ mod read {
         data.extend(full(b"meta", 0, 0, &full(b"iloc", 0, 0, &iloc)));
         let meta = top(&data)[1].clone();
         assert!(matches!(
-            Meta::read(&mut Slice(&data), meta),
+            Meta::read(&mut Slice(&data), meta, &crate::Limits::DEFAULT),
             Err(Error::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn tables_of_more_items_than_allowed_are_refused() {
+        // The primary image, the Exif item and an XMP one.
+        let data = heif(vec![
+            Item::exif(2, ORIENTED_TIFF),
+            Item::new(3, b"mime", b"<x:xmpmeta/>"),
+        ])
+        .build();
+        let reader = |max| crate::ExifReader::new().limits(crate::Limits::DEFAULT.max_items(max));
+        assert!(matches!(
+            reader(2).read(&data),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Items))
+        ));
+        let (exif, _) = reader(3).read(&data).unwrap();
+        // The writer reads the file within its own limits.
+        let writer = |max| crate::ExifWriter::new().limits(crate::Limits::DEFAULT.max_items(max));
+        assert!(matches!(
+            writer(2).write(&exif, &data),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Items))
+        ));
+        assert!(writer(3).write(&exif, &data).is_ok());
+        // The reader's `max_metadata` covers the `meta` box too: the Exif
+        // block alone would fit.
+        assert!(ORIENTED_TIFF.len() < 128);
+        let small = crate::Limits::DEFAULT.max_metadata(128);
+        assert!(matches!(
+            crate::ExifReader::new().limits(small).read(&data),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata))
+        ));
+    }
+
+    #[test]
+    fn an_iloc_count_over_the_limit_is_refused_before_its_items() {
+        // Version 2, declaring u32::MAX items, with a base offset size no
+        // item could be read with: the count alone is refused, and no room
+        // is taken for it.
+        let mut iloc = vec![0x44, 0x90];
+        iloc.extend_from_slice(&u32::MAX.to_be_bytes());
+        iloc.extend_from_slice(&[0; 64]);
+        let mut data = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        data.extend(full(b"meta", 0, 0, &full(b"iloc", 2, 0, &iloc)));
+        let meta = top(&data)[1].clone();
+        assert!(matches!(
+            Meta::read(&mut Slice(&data), meta.clone(), &crate::Limits::DEFAULT),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Items))
+        ));
+        // Allowed them, it is malformed at its first item.
+        let unlimited = crate::Limits::DEFAULT.max_items(u32::MAX);
+        assert!(matches!(
+            Meta::read(&mut Slice(&data), meta, &unlimited),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_broken_infe_counts_toward_the_limit() {
+        // An `iinf` of three empty `infe` boxes: none can be read, but each
+        // is kept, so each counts.
+        let infes = [bx(b"infe", &[]), bx(b"infe", &[]), bx(b"infe", &[])].concat();
+        let mut data = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        data.extend(full(
+            b"meta",
+            0,
+            0,
+            &full(b"iinf", 0, 0, &[&[0, 3][..], &infes].concat()),
+        ));
+        let meta = top(&data)[1].clone();
+        let read = |max| {
+            Meta::read(
+                &mut Slice(&data),
+                meta.clone(),
+                &crate::Limits::DEFAULT.max_items(max),
+            )
+        };
+        assert!(matches!(
+            read(2),
+            Err(Error::LimitExceeded(crate::diagnostic::Limit::Items))
+        ));
+        assert!(read(3).is_ok());
     }
 
     #[test]
@@ -594,7 +679,7 @@ mod write {
             meta.iprp.as_ref().unwrap().ipma[0].entries,
             [super::meta::IpmaEntry {
                 item: 1,
-                associations: vec![1]
+                associations: smallvec::smallvec![1]
             }]
         );
         assert_eq!(item_data(&out, 1), PIXELS);

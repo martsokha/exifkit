@@ -48,6 +48,11 @@ const MAX_CHUNK: u32 = 0x7FFF_FFFF;
 /// PNG: Exif in an `eXIf` chunk, or a legacy raw-profile text chunk.
 pub(crate) struct Png<'a, I> {
     input: &'a mut I,
+    /// The most text telling raw profiles apart reads, in all: what
+    /// [`Limits::max_metadata`] allows a profile's text.
+    ///
+    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
+    probe_cap: usize,
 }
 
 /// A chunk's type, data (without length, type and CRC), and where it
@@ -135,9 +140,9 @@ impl<I: Input> Png<'_, I> {
     ///
     /// The walk only notes raw profiles; they are decoded only if there is no
     /// `eXIf` chunk, and only until one is chosen, never to report a duplicate.
-    /// All of them share one budget of `cap` bytes of text read ([`PROBE_CAP`]
-    /// for [`Png::locate`]), so however many a file has, choosing costs at most
-    /// one profile's worth.
+    /// All of them share one budget of `cap` bytes of text read
+    /// ([`Png::probe_cap`] for [`Png::locate`]), so however many a file has,
+    /// choosing costs at most one profile's worth.
     ///
     /// A `Raw profile type exif` whose header (name and length) is malformed
     /// is taken only if nothing else is found, so its error stands then; one
@@ -149,7 +154,6 @@ impl<I: Input> Png<'_, I> {
     /// errors stand then. A limit reached telling an APP1 profile's kind
     /// leaves it unknown: it is taken, and the reader's own budget decides.
     ///
-    /// [`PROBE_CAP`]: text::PROBE_CAP
     /// [`Png::locate`]: Container::locate
     fn locate_with_cap(&mut self, diagnostics: &mut Diagnostics, cap: usize) -> Result<Located> {
         let mut found: Option<Range<u64>> = None;
@@ -543,19 +547,20 @@ impl<I: Input> Png<'_, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
-    fn open(input: &'a mut I) -> Self {
-        Self { input }
+    fn open(input: &'a mut I, limits: crate::Limits) -> Self {
+        Self {
+            input,
+            probe_cap: raw_profile_text_cap(limits.max_metadata),
+        }
     }
 
     fn input(&mut self) -> &mut I {
         self.input
     }
 
-    /// [`Png::locate_with_cap`], within [`PROBE_CAP`].
-    ///
-    /// [`PROBE_CAP`]: text::PROBE_CAP
+    /// [`Png::locate_with_cap`], within [`Png::probe_cap`].
     fn locate(&mut self, diagnostics: &mut Diagnostics, _: ImageDataScan) -> Result<Located> {
-        self.locate_with_cap(diagnostics, text::PROBE_CAP)
+        self.locate_with_cap(diagnostics, self.probe_cap)
     }
 
     /// Plans replacing the `eXIf` chunk with one holding `tiff` (inserting it
@@ -566,24 +571,20 @@ impl<'a, I: Input> Container<'a, I> for Png<'a, I> {
     /// headers and text-chunk keywords are read; with `png-legacy`, so is the
     /// start of a `Raw profile type APP1` payload, decoded to tell Exif from
     /// other data. All such profiles share one budget of text read,
-    /// [`PROBE_CAP`]; spending it before a profile is told apart fails with
-    /// [`Error::LimitExceeded`], so Exif is never left behind unknown. Without
-    /// `png-legacy` such chunks are kept.
-    ///
-    /// [`PROBE_CAP`]: text::PROBE_CAP
+    /// [`Png::probe_cap`]; spending it before a profile is told apart fails
+    /// with [`Error::LimitExceeded`], so Exif is never left behind unknown.
+    /// Without `png-legacy` such chunks are kept.
     fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
-        self.plan_with_cap(tiff, text::PROBE_CAP)
+        self.plan_with_cap(tiff, self.probe_cap)
     }
 
     /// The metadata blocks of a PNG: its ancillary chunks through IEND, then
     /// the bytes after IEND. With `png-legacy`, a `Raw profile type APP1` chunk
     /// is Exif or XMP by the start of its payload, all of them within one
-    /// budget of text read, [`PROBE_CAP`]; one that cannot be told within what
-    /// is left of it is text.
-    ///
-    /// [`PROBE_CAP`]: text::PROBE_CAP
+    /// budget of text read, [`Png::probe_cap`]; one that cannot be told within
+    /// what is left of it is text.
     fn blocks(&mut self) -> Result<Vec<Block>> {
-        self.blocks_with_cap(text::PROBE_CAP)
+        self.blocks_with_cap(self.probe_cap)
     }
 
     /// Where the XMP packet is: the `iTXt` chunk with keyword

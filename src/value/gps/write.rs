@@ -1,7 +1,5 @@
 //! Writing GPS values: [`GpsMut`], which [`Exif::gps_mut`] gives.
 
-use alloc::vec;
-
 use super::{
     Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, GpsMeasureMode, GpsStatus,
     NorthReference, Speed, SpeedUnit,
@@ -133,8 +131,8 @@ impl GpsMut<'_> {
         self.set(
             ALTITUDE,
             [
-                Value::Rational(vec![distance]),
-                Value::Byte(vec![reference]),
+                Value::Rational([distance].into()),
+                Value::Byte([reference].into()),
             ],
         )?;
         // Written with its 3.0 meaning, which only GPS version 2.4 has.
@@ -172,7 +170,10 @@ impl GpsMut<'_> {
             SpeedUnit::Knots => "N",
         };
         let value = rational_of(speed.value).ok_or(out_of_range(Tag::GPS_SPEED))?;
-        self.set(SPEED, [Value::Rational(vec![value]), Value::ascii(letter)])
+        self.set(
+            SPEED,
+            [Value::Rational([value].into()), Value::ascii(letter)],
+        )
     }
 
     /// Removes the speed, with its unit.
@@ -247,7 +248,7 @@ impl GpsMut<'_> {
         let value = rational_of(distance.value).ok_or(out_of_range(Tag::GPS_DEST_DISTANCE))?;
         self.set(
             DISTANCE,
-            [Value::Rational(vec![value]), Value::ascii(letter)],
+            [Value::Rational([value].into()), Value::ascii(letter)],
         )
     }
 
@@ -349,7 +350,10 @@ impl GpsMut<'_> {
         let degrees = rational_of(degrees)
             .filter(|r| r.to_f64().is_some_and(|d| d < 360.0))
             .unwrap_or(Rational::new(0, 1));
-        self.set(tags, [Value::Rational(vec![degrees]), Value::ascii(letter)])
+        self.set(
+            tags,
+            [Value::Rational([degrees].into()), Value::ascii(letter)],
+        )
     }
 
     /// Sets `tags` to `values` in IFD0's GPS IFD, and gives it the
@@ -370,7 +374,7 @@ impl GpsMut<'_> {
             let minor = if self.exif.is_version_3() { 4 } else { 3 };
             self.exif.ifd_mut(IfdKind::GPS).insert(Entry::new(
                 Tag::GPS_VERSION_ID,
-                Value::Byte(vec![2, minor, 0, 0]),
+                Value::Byte([2, minor, 0, 0].into()),
             ))?;
         }
         Ok(())
@@ -419,9 +423,9 @@ fn coordinate_values(tags: [Tag; 4], latitude: f64, longitude: f64) -> Result<[V
     let north = dms(latitude, 90.0).ok_or(out_of_range(lat_tag))?;
     let east = dms(longitude, 180.0).ok_or(out_of_range(lon_tag))?;
     Ok([
-        Value::Rational(north.to_vec()),
+        Value::Rational(north.into()),
         Value::ascii(if latitude < 0.0 { "S" } else { "N" }),
-        Value::Rational(east.to_vec()),
+        Value::Rational(east.into()),
         Value::ascii(if longitude < 0.0 { "W" } else { "E" }),
     ])
 }
@@ -500,7 +504,6 @@ fn dms(degrees: f64, max: f64) -> Option<[Rational; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::*;
@@ -556,11 +559,14 @@ mod tests {
         // references as one-letter ASCII.
         assert_eq!(
             value(&exif, Tag::GPS_LATITUDE),
-            Some(Value::Rational(vec![
-                Rational::new(33, 1),
-                Rational::new(51, 1),
-                Rational::new(5436, 100)
-            ]))
+            Some(Value::Rational(
+                [
+                    Rational::new(33, 1),
+                    Rational::new(51, 1),
+                    Rational::new(5436, 100)
+                ]
+                .into()
+            ))
         );
         assert_eq!(value(&exif, Tag::GPS_LATITUDE_REF), Some(Value::ascii("S")));
         assert_eq!(
@@ -569,7 +575,7 @@ mod tests {
         );
         assert_eq!(
             value(&exif, Tag::GPS_SPEED),
-            Some(Value::Rational(vec![Rational::new(125, 10)]))
+            Some(Value::Rational([Rational::new(125, 10)].into()))
         );
         assert_eq!(value(&exif, Tag::GPS_SPEED_REF), Some(Value::ascii("N")));
         // Everything went in IFD0's GPS IFD.
@@ -731,7 +737,7 @@ mod tests {
         // A 3.0 model's stale 2.3 rises with any altitude it writes, but
         // not with a value whose meaning did not change.
         let mut exif = Exif::new();
-        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".into()))
             .unwrap();
         exif.set_tag(Tag::GPS_VERSION_ID, [2u8, 3, 0, 0]).unwrap();
         exif.gps_mut().set_speed(Speed::knots(1.0)).unwrap();
@@ -744,12 +750,12 @@ mod tests {
         // BYTE form the tag takes; a newer one stays.
         for (found, raised) in [([2, 3, 0, 0], [2, 4, 0, 0]), ([2, 5, 0, 0], [2, 5, 0, 0])] {
             let mut exif = Exif::new();
-            exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+            exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".into()))
                 .unwrap();
             exif.ifd_mut(IfdKind::GPS)
                 .insert(Entry::new(
                     Tag::GPS_VERSION_ID,
-                    Value::Undefined(found.to_vec()),
+                    Value::Undefined(found.into()),
                 ))
                 .unwrap();
             exif.gps_mut()
@@ -757,16 +763,16 @@ mod tests {
                 .unwrap();
             let entry = exif.ifd(IfdKind::GPS).unwrap().entry(Tag::GPS_VERSION_ID);
             let expected = if found == raised {
-                Value::Undefined(found.to_vec())
+                Value::Undefined(found.into())
             } else {
-                Value::Byte(raised.to_vec())
+                Value::Byte(raised.into())
             };
             assert_eq!(entry.map(Entry::value), Some(&expected));
         }
         // Raising the model across 3.0 by `set` raises it too.
         let mut exif = Exif::new();
         exif.gps_mut().set_coordinates(1.0, 2.0).unwrap();
-        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".into()))
             .unwrap();
         assert_eq!(version(&exif), Some([2, 4, 0, 0]));
     }
@@ -812,7 +818,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             value(&exif, Tag::GPS_TRACK),
-            Some(Value::Rational(vec![Rational::new(0, 1)]))
+            Some(Value::Rational([Rational::new(0, 1)].into()))
         );
     }
 
@@ -824,51 +830,51 @@ mod tests {
         exif.gps_mut()
             .set_altitude(Altitude::sea_level(-4.5))
             .unwrap();
-        assert_eq!(reference(&exif), Some(Value::Byte(vec![1])));
+        assert_eq!(reference(&exif), Some(Value::Byte([1].into())));
         assert_eq!(exif.gps().altitude(), Ok(Some(Altitude::sea_level(-4.5))));
         assert_eq!(exif.exif_version(), None);
         // 3.0: sea level is 2 or 3.
         let mut exif = Exif::new();
-        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".to_vec()))
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0300".into()))
             .unwrap();
         exif.gps_mut()
             .set_altitude(Altitude::sea_level(4.5))
             .unwrap();
-        assert_eq!(reference(&exif), Some(Value::Byte(vec![2])));
+        assert_eq!(reference(&exif), Some(Value::Byte([2].into())));
         assert_eq!(exif.gps().altitude(), Ok(Some(Altitude::sea_level(4.5))));
         // An ellipsoidal height raises 2.32 to 3.0, and the page that
         // follows IFD0's version keeps its sea-level meaning.
         let page = IfdKind::Gps(Owner::Chain(2));
         let mut exif = Exif::new();
-        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+        exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".into()))
             .unwrap();
         exif.ifd_mut(IfdKind::Chain(2));
         let gps = exif.ifd_mut(page);
-        gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte(vec![0])))
+        gps.insert(Entry::new(Tag::GPS_ALTITUDE_REF, Value::Byte([0].into())))
             .unwrap();
         gps.insert(Entry::new(
             Tag::GPS_ALTITUDE,
-            Value::Rational(vec![Rational::new(7, 1)]),
+            Value::Rational([Rational::new(7, 1)].into()),
         ))
         .unwrap();
         exif.gps_mut()
             .set_altitude(Altitude::ellipsoidal(-3.0))
             .unwrap();
         assert!(exif.is_version_3());
-        assert_eq!(reference(&exif), Some(Value::Byte(vec![1])));
+        assert_eq!(reference(&exif), Some(Value::Byte([1].into())));
         assert_eq!(exif.gps().altitude(), Ok(Some(Altitude::ellipsoidal(-3.0))));
         assert_eq!(
             exif.ifd(page)
                 .unwrap()
                 .entry(Tag::GPS_ALTITUDE_REF)
                 .map(Entry::value),
-            Some(&Value::Byte(vec![2]))
+            Some(&Value::Byte([2].into()))
         );
         // Sea level again, now under 3.0.
         exif.gps_mut()
             .set_altitude(Altitude::sea_level(-3.0))
             .unwrap();
-        assert_eq!(reference(&exif), Some(Value::Byte(vec![3])));
+        assert_eq!(reference(&exif), Some(Value::Byte([3].into())));
         exif.gps_mut().remove_altitude();
         assert_eq!(exif.gps().altitude(), Ok(None));
         assert_eq!(reference(&exif), None);

@@ -66,7 +66,13 @@ pub fn exif_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Option<V
 fn exif_block(input: &mut impl Input) -> Result<Option<TiffBlock>> {
     let mut diagnostics = Diagnostics::default();
     let format = Format::of(input)?;
-    let located = locate_in(input, format, &mut diagnostics, ImageDataScan::WhenMissing)?;
+    let located = locate_in(
+        input,
+        format,
+        Limits::DEFAULT,
+        &mut diagnostics,
+        ImageDataScan::WhenMissing,
+    )?;
     #[cfg(feature = "cr3")]
     if format == Format::Cr3 {
         return Err(crate::error::Error::Unsupported {

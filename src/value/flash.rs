@@ -220,7 +220,6 @@ impl fmt::Display for Flash {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use alloc::vec;
 
     use super::*;
     use crate::Exif;
@@ -290,15 +289,15 @@ mod tests {
         exif.set_tag(Tag::FLASH, flash).unwrap();
         assert_eq!(
             exif.entry(Tag::FLASH).unwrap().value(),
-            &Value::Short(vec![0x09])
+            &Value::Short([0x09].into())
         );
         assert_eq!(exif.get_tag::<Flash>(Tag::FLASH), Ok(Some(flash)));
         assert_eq!(u16::from(flash), 0x09);
         assert_eq!(Flash::from(0x09), flash);
         // Malformed: two values, or text.
-        exif.set_tag(Tag::FLASH, Value::Short(vec![1, 2]))
+        exif.set_tag(Tag::FLASH, Value::Short([1, 2].into()))
             .unwrap_err();
-        let two = Value::Short(vec![1, 2]);
+        let two = Value::Short([1, 2].into());
         assert_eq!(
             Flash::from_value(&two),
             Err(ValueError::WrongCount { found: 2 })
@@ -313,10 +312,10 @@ mod tests {
     fn entries_display_decoded() {
         use crate::ifd::Entry;
 
-        let entry = Entry::new(Tag::FLASH, Value::Short(vec![0x19]));
+        let entry = Entry::new(Tag::FLASH, Value::Short([0x19].into()));
         assert_eq!(entry.to_string(), "Flash: Flash fired; Auto mode");
         // A value that is not one SHORT shows as stored.
-        let two = Entry::new(Tag::FLASH, Value::Short(vec![1, 2]));
+        let two = Entry::new(Tag::FLASH, Value::Short([1, 2].into()));
         assert_eq!(two.to_string(), "Flash: 1, 2");
     }
 

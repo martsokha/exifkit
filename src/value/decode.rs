@@ -91,7 +91,7 @@ impl Decode for CfaPattern {
 /// UNDEFINED, its repeat sizes in the model's byte order.
 impl Encode for CfaPattern {
     fn encode(self, _: Tag, cx: Context) -> Result<Value, ValueError> {
-        Ok(Value::Undefined(self.to_bytes(cx.order)))
+        Ok(Value::Undefined(self.to_bytes(cx.order).into()))
     }
 }
 
@@ -110,7 +110,7 @@ impl Decode for LearningPolicy {
 /// UNDEFINED, its counts and SHORTs in the model's byte order.
 impl Encode for LearningPolicy {
     fn encode(self, _: Tag, cx: Context) -> Result<Value, ValueError> {
-        Ok(Value::Undefined(self.to_bytes(cx.order)))
+        Ok(Value::Undefined(self.to_bytes(cx.order).into()))
     }
 }
 

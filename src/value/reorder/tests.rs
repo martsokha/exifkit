@@ -7,8 +7,10 @@ use crate::tiff::ByteOrder::{BigEndian, LittleEndian};
 /// What the writer and `merge` do: convert by the tag's layout, if any,
 /// here for a model before Exif 3.0.
 fn reorder(tag: Tag, bytes: &mut Vec<u8>, from: ByteOrder, to: ByteOrder) {
-    if let Some(layout) = tag.info().and_then(TagInfo::layout) {
-        layout.reorder(bytes, from, to, UnicodeForm::Utf16);
+    if let Some(layout) = tag.info().and_then(TagInfo::layout)
+        && let Some(utf8) = layout.reorder(bytes, from, to, UnicodeForm::Utf16)
+    {
+        *bytes = utf8;
     }
 }
 
@@ -74,8 +76,9 @@ fn each_layout_converts_its_numbers_and_only_them() {
 fn unicode_text_is_converted_only_as_utf16() {
     let convert = |bytes: &[u8], unicode| {
         let mut bytes = bytes.to_vec();
-        Layout::Text.reorder(&mut bytes, LittleEndian, BigEndian, unicode);
-        bytes
+        Layout::Text
+            .reorder(&mut bytes, LittleEndian, BigEndian, unicode)
+            .unwrap_or(bytes)
     };
     // UTF-8 "é" in an Exif 3.0 model has no byte order.
     let utf8 = b"UNICODE\0\xC3\xA9";

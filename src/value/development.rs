@@ -123,7 +123,7 @@ mod tests {
         exif.set_tag(Tag::DEVELOPMENT_TYPE, value).unwrap();
         assert_eq!(
             exif.entry(Tag::DEVELOPMENT_TYPE).unwrap().value(),
-            &Value::Short(alloc::vec![0x0101])
+            &Value::Short([0x0101].into())
         );
         assert_eq!(
             exif.get_tag::<DevelopmentType>(Tag::DEVELOPMENT_TYPE),

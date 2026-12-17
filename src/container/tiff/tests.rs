@@ -275,7 +275,7 @@ mod blocks {
             .filter(|e| matches!(e.tag(), Tag::XML_PACKET | Tag::IPTC_NAA))
             .map(|e| e.value().clone())
             .collect();
-        assert_eq!(held, [crate::value::Value::Byte(b"<b:b/>".to_vec())]);
+        assert_eq!(held, [crate::value::Value::Byte(b"<b:b/>".into())]);
     }
 
     #[test]
@@ -338,7 +338,7 @@ mod blocks {
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
             exif.entry(Tag::IPTC_NAA).map(|e| e.value()),
-            Some(&Value::Undefined(b"ab".to_vec()))
+            Some(&Value::Undefined(b"ab".into()))
         );
     }
 
@@ -417,7 +417,7 @@ mod blocks {
         let (exif, _) = crate::ExifReader::new().read(&out).unwrap();
         assert_eq!(
             exif.entry(Tag::XML_PACKET).map(|e| e.value()),
-            Some(&Value::Byte(b"<b:b/>".to_vec()))
+            Some(&Value::Byte(b"<b:b/>".into()))
         );
         // Keeping both copies while rewriting the file cannot be done.
         let data = chain(&[&[
@@ -507,7 +507,7 @@ mod blocks {
             .copies(Tag::XML_PACKET)
             .map(|(_, e)| e.value())
             .collect();
-        assert_eq!(left, [&Value::Byte(b":xmpme".to_vec())]);
+        assert_eq!(left, [&Value::Byte(b":xmpme".into())]);
     }
 
     #[test]
@@ -1052,7 +1052,7 @@ mod extras {
     #[test]
     fn an_input_of_unknown_length_is_an_error() {
         let mut input = Unmeasured(Slice(crate::test_util::files::EMPTY_TIFF));
-        let mut tiff = super::super::Tiff::open(&mut input);
+        let mut tiff = super::super::Tiff::open(&mut input, crate::Limits::DEFAULT);
         assert!(tiff.xmp().is_err());
         assert!(tiff.icc().is_err());
     }
@@ -1359,7 +1359,7 @@ mod own_file {
         source
             .insert(Entry::new(
                 Tag::MAKER_NOTE,
-                Value::Undefined(b"vendor".to_vec()),
+                Value::Undefined(b"vendor".into()),
             ))
             .unwrap();
 

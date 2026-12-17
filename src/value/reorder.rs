@@ -32,22 +32,21 @@ impl Layout {
     /// UTF-16, and swapped it could read as other, UTF-8, text, so it is
     /// rewritten as UTF-8 instead, as it reads. Bytes that do not follow
     /// the layout (so which of them are numbers is unknown) are left as
-    /// they are.
+    /// they are. Swaps in place; returns the UTF-8 text to put in the
+    /// bytes' place when it rewrites them.
+    #[must_use]
     pub(crate) fn reorder(
         self,
-        bytes: &mut Vec<u8>,
+        bytes: &mut [u8],
         from: ByteOrder,
         to: ByteOrder,
         unicode: UnicodeForm,
-    ) {
+    ) -> Option<Vec<u8>> {
         if from == to {
-            return;
+            return None;
         }
         if self == Self::Text && unicode == UnicodeForm::Utf8 {
-            if let Some(utf8) = utf16_fallback_as_utf8(bytes, from) {
-                *bytes = utf8;
-            }
-            return;
+            return utf16_fallback_as_utf8(bytes, from);
         }
         // Every field is found before any is swapped: a layout that does
         // not parse to the end changes nothing.
@@ -60,6 +59,7 @@ impl Layout {
                 }
             }
         }
+        None
     }
 
     /// The runs of numbers in `bytes`, each with its field width, read with
@@ -179,8 +179,9 @@ impl Value {
     ) {
         if let Some(layout) = Layout::of(tag, self.ty())
             && let Self::Undefined(bytes) | Self::Byte(bytes) = self
+            && let Some(utf8) = layout.reorder(bytes, from, to, unicode)
         {
-            layout.reorder(bytes, from, to, unicode);
+            *bytes = utf8.into();
         }
     }
 }

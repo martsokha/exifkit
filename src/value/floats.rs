@@ -128,7 +128,7 @@ impl<'de, F: Float> Deserialize<'de> for Kept<F> {
     }
 }
 
-/// For `Vec<f32>` and `Vec<f64>` fields.
+/// For fields of many `f32` or `f64`.
 pub(crate) mod many {
     use super::*;
 
@@ -139,9 +139,9 @@ pub(crate) mod many {
         s.collect_seq(values.iter().map(|&v| Kept(v)))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>, F: Float>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, F: Float, C: FromIterator<F>>(
         d: D,
-    ) -> Result<Vec<F>, D::Error> {
+    ) -> Result<C, D::Error> {
         Ok(Vec::<Kept<F>>::deserialize(d)?
             .into_iter()
             .map(|v| v.0)
