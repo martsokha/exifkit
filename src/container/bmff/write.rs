@@ -103,11 +103,16 @@ pub(in crate::container) fn sample_tables(
     Ok(tables)
 }
 
-/// The fields of the full box `b` past its version and flags, read within
-/// the metadata cap, and its entry count, the 32 bits after the `fixed`
-/// bytes they start with: its entries follow.
-fn read_table(input: &mut impl Input, b: &BmffBox, fixed: usize) -> Result<(Vec<u8>, usize)> {
-    crate::limits::check_metadata_len(b.len(), crate::Limits::DEFAULT.max_metadata)?;
+/// The fields of the full box `b` past its version and flags, if it is no
+/// longer than `max` bytes, and its entry count, the 32 bits after the
+/// `fixed` bytes they start with: its entries follow.
+fn read_table(
+    input: &mut impl Input,
+    b: &BmffBox,
+    fixed: usize,
+    max: usize,
+) -> Result<(Vec<u8>, usize)> {
+    crate::limits::check_metadata_len(b.len(), max)?;
     let mut fields = input.read_range(b.data.clone())?;
     fields.drain(..fields.len().min(4));
     let count = field(&fields, fixed, 4)
@@ -135,16 +140,19 @@ fn entry(first: usize, size: usize, index: usize, into: usize) -> usize {
 }
 
 /// The file range of every chunk of every track in `tables`: from its
-/// offset, as long as the samples it holds.
+/// offset, as long as the samples it holds. Each table is read whole, if
+/// it is no longer than `max` bytes.
 ///
 /// # Errors
 ///
 /// [`Error::Unsupported`] for a track without the tables that say how long
-/// its chunks are, so what of the file it owns is unknown, and
-/// [`Error::Malformed`] for tables that do not hold their entries.
+/// its chunks are, so what of the file it owns is unknown,
+/// [`Error::Malformed`] for tables that do not hold their entries, and
+/// [`Error::LimitExceeded`] for one longer than `max`.
 pub(in crate::container) fn chunk_extents(
     input: &mut impl Input,
     tables: &[SampleTables],
+    max: usize,
 ) -> Result<Vec<Range<u64>>> {
     let mut extents = Vec::new();
     for track in tables {
@@ -155,10 +163,10 @@ pub(in crate::container) fn chunk_extents(
         };
         let malformed = |b: &BmffBox| Error::malformed(b.start, "malformed sample table");
         // Each table's entries follow its count.
-        let (runs, run_count) = read_table(input, per_chunk, 0)?;
+        let (runs, run_count) = read_table(input, per_chunk, 0, max)?;
         // `stsz`: one size for every sample (then no entries), or 0 and a
         // size each; `stz2`: 3 reserved bytes and the size's width in bits.
-        let (size_fields, samples) = read_table(input, sizes, 4)?;
+        let (size_fields, samples) = read_table(input, sizes, 4, max)?;
         let (constant, size_bits) = match &sizes.kind {
             b"stsz" => (
                 field(&size_fields, 0, 4).ok_or_else(|| malformed(sizes))?,
@@ -193,7 +201,7 @@ pub(in crate::container) fn chunk_extents(
         // Every chunk offset table's offsets, as many as it says it holds.
         let mut offset_tables = Vec::with_capacity(track.offsets.len());
         for table in &track.offsets {
-            let (fields, chunks) = read_table(input, table, 0)?;
+            let (fields, chunks) = read_table(input, table, 0, max)?;
             let width = if &table.kind == b"co64" { 8 } else { 4 };
             let offsets = (0..chunks)
                 .map(|chunk| {
@@ -249,19 +257,22 @@ pub(in crate::container) fn chunk_extents(
     Ok(extents)
 }
 
-/// The chunk offset table `table` with every offset moved as `moved` moves
-/// the bytes, or `None` if none moves.
+/// The chunk offset table `table`, if it is no longer than `max` bytes,
+/// with every offset moved as `moved` moves the bytes, or `None` if none
+/// moves.
 ///
 /// # Errors
 ///
-/// [`Error::TooLarge`] for a 32-bit offset (`stco`) moved past 4 GiB, and
-/// [`Error::Malformed`] for a table that does not hold its entries.
+/// [`Error::TooLarge`] for a 32-bit offset (`stco`) moved past 4 GiB,
+/// [`Error::Malformed`] for a table that does not hold its entries, and
+/// [`Error::LimitExceeded`] for one longer than `max`.
 pub(in crate::container) fn relocate_chunk_offsets(
     input: &mut impl Input,
     table: &BmffBox,
+    max: usize,
     moved: impl Fn(u64) -> u64,
 ) -> Result<Option<Vec<u8>>> {
-    crate::limits::check_metadata_len(table.len(), crate::Limits::DEFAULT.max_metadata)?;
+    crate::limits::check_metadata_len(table.len(), max)?;
     let mut bytes = input.read_range(table.start..table.end)?;
     let malformed = || Error::malformed(table.start, "malformed chunk offset table");
     // The header, version and flags, and entry count.

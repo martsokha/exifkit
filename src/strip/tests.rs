@@ -20,11 +20,11 @@ fn photo() -> Exif {
         exif.set_tag(tag, value).unwrap();
     }
     exif.set_tag(Tag::ORIENTATION, 6u16).unwrap();
-    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".to_vec()))
+    exif.set_tag(Tag::EXIF_VERSION, Value::Undefined(b"0232".into()))
         .unwrap();
     exif.set_tag(
         Tag::LEARNING_OPT_OUT_IN,
-        Value::Undefined(alloc::vec![0, 1, 0, 1]),
+        Value::Undefined([0, 1, 0, 1].into()),
     )
     .unwrap();
     exif.set_tag(Tag::EXPOSURE_TIME, crate::value::Rational::new(1, 250))
@@ -32,12 +32,12 @@ fn photo() -> Exif {
     // An unknown tag in IFD0 and one in the GPS IFD.
     exif.insert(Entry::new(
         Tag::new(Namespace::Main, 0xC000),
-        Value::Short(alloc::vec![1]),
+        Value::Short([1].into()),
     ))
     .unwrap();
     exif.insert(Entry::new(
         Tag::new(Namespace::Gps, 0x0F00),
-        Value::Short(alloc::vec![1]),
+        Value::Short([1].into()),
     ))
     .unwrap();
     exif.set_thumbnail(Some(alloc::vec![0xFF, 0xD8, 0xFF, 0xD9]));
@@ -62,7 +62,7 @@ fn location_removes_every_page_and_sub_ifd_gps_ifd() {
         exif.ifd_mut(IfdKind::Gps(owner))
             .insert(Entry::new(
                 Tag::GPS_LATITUDE_REF,
-                Value::Ascii(b"S\0".to_vec()),
+                Value::Ascii(b"S\0".into()),
             ))
             .unwrap();
     }
@@ -173,7 +173,7 @@ fn a_pages_jpeg_goes_unless_it_is_the_pages_data() {
             (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
         ] {
             ifd1.entries
-                .push(Entry::new(tag, Value::Long(alloc::vec![value])));
+                .push(Entry::new(tag, Value::Long([value].into())));
         }
         ifd1.normalize();
         exif
@@ -212,7 +212,7 @@ fn an_empty_strip_is_no_pages_data() {
         (Tag::JPEG_INTERCHANGE_FORMAT_LENGTH, 20),
     ] {
         ifd1.entries
-            .push(Entry::new(tag, Value::Long(alloc::vec![value])));
+            .push(Entry::new(tag, Value::Long([value].into())));
     }
     ifd1.normalize();
     assert_eq!(exif.strip(Strip::THUMBNAIL), 1);
@@ -226,7 +226,7 @@ fn an_empty_strip_is_no_pages_data() {
 /// misplaced tile reference and a SubIFD, a held thumbnail in IFD1 with its
 /// own Exif IFD, and page 2 with a GPS IFD.
 fn with_previews() -> Exif {
-    let long = |tag, v| Entry::new(tag, Value::Long(alloc::vec![v]));
+    let long = |tag, v| Entry::new(tag, Value::Long([v].into()));
     let mut exif = photo();
     let ifd0 = exif.ifd_mut(IfdKind::Primary);
     ifd0.entries.extend([
@@ -244,11 +244,11 @@ fn with_previews() -> Exif {
     exif.ifd_mut(IfdKind::Exif(Owner::Thumbnail))
         .insert(Entry::new(
             Tag::EXPOSURE_TIME,
-            Value::Rational(alloc::vec![crate::value::Rational::new(1, 2)]),
+            Value::Rational([crate::value::Rational::new(1, 2)].into()),
         ))
         .unwrap();
     exif.ifd_mut(IfdKind::Chain(2))
-        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Short(alloc::vec![8])))
+        .insert(Entry::new(Tag::IMAGE_WIDTH, Value::Short([8].into())))
         .unwrap();
     exif.ifd_mut(IfdKind::Gps(Owner::Chain(2)));
     exif

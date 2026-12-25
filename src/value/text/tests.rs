@@ -139,7 +139,7 @@ fn text_cut_short_by_nul_is_refused() {
         let parsed = EncodedText::parse(bytes, ByteOrder::LittleEndian, form).unwrap();
         assert_eq!(
             parsed.into_value(Tag::USER_COMMENT),
-            Ok(Value::Undefined(bytes.to_vec())),
+            Ok(Value::Undefined(bytes.into())),
             "{bytes:?}"
         );
     }
@@ -164,7 +164,7 @@ fn parsed_text_is_checked_for_nul_as_it_is_read() {
     assert_eq!(parsed.text().as_deref(), Some("\u{C3A9}A"));
     assert_eq!(
         parsed.into_value(Tag::USER_COMMENT),
-        Ok(Value::Undefined(bytes.to_vec()))
+        Ok(Value::Undefined(bytes.into()))
     );
     // The same bytes given as a string are UTF-8, cut by the NUL.
     assert_eq!(
@@ -184,13 +184,13 @@ fn utf16_text_is_stored_as_utf8() {
     .unwrap();
     assert_eq!(parsed.text().as_deref(), Some("中"));
     let value = parsed.into_value(Tag::USER_COMMENT).unwrap();
-    assert_eq!(value, Value::Undefined("UNICODE\0中".as_bytes().to_vec()));
+    assert_eq!(value, Value::Undefined("UNICODE\0中".as_bytes().into()));
     // UTF-8 in its own form keeps its bytes.
     let bytes = "UNICODE\0中".as_bytes();
     let parsed = EncodedText::parse(bytes, ByteOrder::BigEndian, UnicodeForm::Utf8).unwrap();
     assert_eq!(
         parsed.into_value(Tag::USER_COMMENT),
-        Ok(Value::Undefined(bytes.to_vec()))
+        Ok(Value::Undefined(bytes.into()))
     );
 }
 
@@ -221,7 +221,7 @@ fn utf16_that_does_not_decode_whole_is_not_converted() {
             EncodedText::parse(empty, ByteOrder::LittleEndian, UnicodeForm::Utf16).unwrap();
         assert_eq!(
             parsed.into_value(Tag::USER_COMMENT),
-            Ok(Value::Undefined(empty.to_vec()))
+            Ok(Value::Undefined(empty.into()))
         );
     }
     // A byte-order mark and an odd byte is not empty text.

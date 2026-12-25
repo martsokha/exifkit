@@ -19,16 +19,16 @@ cargo bench -p bench -- --test                # run each once, to check they wor
 Defined once, in `src/lib.rs` (`Operation` and `runs`); one file in
 `benches/` times each:
 
-| Bench     | What it measures                                                           | Runs                                                        |
-|-----------|----------------------------------------------------------------------------|-------------------------------------------------------------|
-| `read`    | Parse a file in memory into the library's model                            | exifkit, exifkit-no-thumbnail, exifkit-always, kamadak-exif, little_exif |
-| `edit`    | Read, set `Artist`, write the whole file back to memory                    | exifkit, little_exif                                        |
-| `write`   | Write a model already read, unedited, back into its file                   | exifkit, exifkit-clean, little_exif                         |
-| `encode`  | Encode a model already read into a bare Exif block                         | exifkit, exifkit-source, kamadak-exif                       |
-| `stream`  | Read from, and write through, a buffered stream rather than a slice        | exifkit-read_from, exifkit-write_stream, kamadak-exif       |
-| `redact`  | Remove location, personal data and previews and write clean; or keep only the blocks the image needs | exifkit, exifkit-blocks          |
-| `remove`  | Remove the Exif data from a file                                           | exifkit, little_exif                                        |
-| `display` | Format every entry for people to read (units, enumerated values)           | exifkit, kamadak-exif                                       |
+| Bench     | What it measures                                                                                     | Runs                                                                                           |
+|-----------|------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
+| `read`    | Parse a file in memory into the library's model                                                      | exifkit, exifkit-no-thumbnail, exifkit-always, kamadak-exif, kamadak-exif-decoded, little_exif |
+| `edit`    | Read, set `Artist`, write the whole file back to memory                                              | exifkit, little_exif                                                                           |
+| `write`   | Write a model already read, unedited, back into its file                                             | exifkit, exifkit-clean, little_exif                                                            |
+| `encode`  | Encode a model already read into a bare Exif block                                                   | exifkit, exifkit-source, kamadak-exif                                                          |
+| `stream`  | Read from, and write through, a buffered stream rather than a slice                                  | exifkit-read_from, exifkit-write_stream, kamadak-exif                                          |
+| `redact`  | Remove location, personal data and previews and write clean; or keep only the blocks the image needs | exifkit, exifkit-blocks                                                                        |
+| `remove`  | Remove the Exif data from a file                                                                     | exifkit, little_exif                                                                           |
+| `display` | Format every entry for people to read (units, enumerated values)                                     | exifkit, kamadak-exif                                                                          |
 
 The variants:
 
@@ -36,6 +36,10 @@ The variants:
 - `exifkit-always`: `ImageDataScan::Always`, which reads a JPEG's whole
   image data to report any Exif block after it; by default exifkit reads
   the image data only when there is no Exif before it. JPEG only.
+- `kamadak-exif-decoded`: kamadak-exif's read, then every field accessed.
+  kamadak-exif decodes a value on its first access, so its plain read leaves
+  that work out; exifkit and little_exif decode as they read. This is the
+  like-for-like comparison.
 - `exifkit-clean`: `preserve_unreferenced(false)`, the source block's
   unreferenced bytes not carried over.
 - `exifkit-source`: encodes against the block the model was read from, as a

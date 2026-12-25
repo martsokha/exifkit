@@ -78,7 +78,7 @@ impl<I: Input> Cr3<'_, I> {
 }
 
 impl<'a, I: Input> Container<'a, I> for Cr3<'a, I> {
-    fn open(input: &'a mut I) -> Self {
+    fn open(input: &'a mut I, _: crate::Limits) -> Self {
         Self { input }
     }
 
@@ -234,7 +234,7 @@ pub(crate) fn join(
                 Some(cmt3) if cmt3.order != exif.byte_order() => {}
                 Some(cmt3) if !budget.take(cmt3.note.len()) => diagnostics.push(over_budget),
                 Some(Cmt3 { note, range, .. }) => {
-                    let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.to_vec()));
+                    let entry = Entry::new(Tag::MAKER_NOTE, Value::Undefined(note.into()));
                     if exif.ifd_mut(IfdKind::EXIF).insert(entry).is_ok() {
                         let origin = MakerNoteOrigin {
                             ifd: IfdKind::EXIF,

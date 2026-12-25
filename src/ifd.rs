@@ -164,7 +164,7 @@ impl Entry {
     /// use exifkit::tag::Tag;
     /// use exifkit::value::{Rational, Value};
     ///
-    /// let entry = Entry::new(Tag::F_NUMBER, Value::Rational(vec![Rational::new(71, 10)]));
+    /// let entry = Entry::new(Tag::F_NUMBER, Value::Rational([Rational::new(71, 10)].into()));
     /// assert_eq!(entry.display_value().to_string(), "f/7.1");
     /// assert_eq!(entry.to_string(), "FNumber: f/7.1");
     /// ```

@@ -12,7 +12,7 @@ fn exif(offset: u32, rest: &[u8]) -> Vec<u8> {
 
 fn find(data: &[u8]) -> (Located, Diagnostics) {
     let mut diagnostics = Diagnostics::default();
-    let located = Jxl::open(&mut Slice(data))
+    let located = Jxl::open(&mut Slice(data), crate::Limits::DEFAULT)
         .locate(&mut diagnostics, ImageDataScan::WhenMissing)
         .unwrap();
     (located, diagnostics)

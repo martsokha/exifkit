@@ -5,7 +5,6 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::Limits;
 use crate::container::{Input, Slice};
 use crate::error::Result;
 use crate::limits::check_metadata_len;
@@ -53,22 +52,16 @@ impl Payload {
     }
 
     /// The payload's bytes in `data`: borrowed if they are stored as is, else
-    /// decoded, up to the default [`Limits::max_metadata`] bytes.
-    ///
-    /// [`Limits::max_metadata`]: field@Limits::max_metadata
-    pub(crate) fn read_slice(self, data: &[u8]) -> Result<Cow<'_, [u8]>> {
+    /// decoded, up to `max` bytes.
+    pub(crate) fn read_slice(self, data: &[u8], max: usize) -> Result<Cow<'_, [u8]>> {
         if let Some(bytes) = self.stored_as_is(data) {
             return Ok(Cow::Borrowed(bytes));
         }
-        self.decode(&mut Slice(data)).map(Cow::Owned)
+        self.decode(&mut Slice(data), max).map(Cow::Owned)
     }
 
-    /// Reads and decodes the payload, up to the default
-    /// [`Limits::max_metadata`] bytes.
-    ///
-    /// [`Limits::max_metadata`]: field@Limits::max_metadata
-    pub(crate) fn decode(self, input: &mut impl Input) -> Result<Vec<u8>> {
-        let max = Limits::DEFAULT.max_metadata;
+    /// Reads and decodes the payload, up to `max` bytes.
+    pub(crate) fn decode(self, input: &mut impl Input, max: usize) -> Result<Vec<u8>> {
         match self {
             Self::Plain(ranges) => join(input, &ranges, max),
             // Without `inflate` it fails before anything is read.

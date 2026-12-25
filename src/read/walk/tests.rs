@@ -7,7 +7,9 @@ use crate::diagnostic::{Limit, Severity};
 use crate::error::Error;
 use crate::ifd::Owner;
 use crate::tag::Orientation;
-use crate::test_util::files::tiff::{ASCII, LONG, RATIONAL, SHORT, SLONG, Tiff, UNDEFINED, UTF8};
+use crate::test_util::files::tiff::{
+    ASCII, BYTE, LONG, RATIONAL, SHORT, SLONG, Tiff, UNDEFINED, UTF8,
+};
 use crate::tiff::{ByteOrder, Type};
 use crate::value::Rational;
 use crate::{ExifReader, ExifWriter, Limits, tag};
@@ -649,6 +651,105 @@ fn allocation_budget_stops_the_walk() {
 }
 
 #[test]
+fn reserved_entries_are_charged_to_the_budget() {
+    // One 512-byte value, then zero padding (type 0, skipped): room
+    // reserved for every entry counts against the budget with the value.
+    let mut t = Tiff::new();
+    let blob = t.blob(&[0; 512]);
+    let mut entries = vec![(0x9286, UNDEFINED, 512, blob)];
+    entries.extend((0..64).map(|_| (0, 0, 0, 0)));
+    let ifd0 = t.ifd(&entries, 0);
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(core::mem::size_of::<Entry>() + 512);
+    let (_, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+}
+
+#[test]
+fn padding_is_not_charged_past_the_room_reserved() {
+    // Two values with zero padding between: the room for two, and their
+    // bytes, are all the budget they need.
+    let mut t = Tiff::new();
+    let ifd0 = t.ifd(
+        &[(0xC001, BYTE, 1, 7), (0, 0, 0, 0), (0xC002, BYTE, 1, 8)],
+        0,
+    );
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(2 * core::mem::size_of::<Entry>() + 2);
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(exif.ifd(IfdKind::Primary).unwrap().len(), 2);
+}
+
+#[test]
+fn thumbnail_references_are_charged_like_entries() {
+    // IFD1's thumbnail references (one out of bounds, so they stay as
+    // entries) and two values: four records, room for two.
+    let mut t = Tiff::new();
+    let ifd1 = t.ifd(
+        &[
+            (0x0201, LONG, 1, u32::MAX),
+            (0x0202, LONG, 1, 4),
+            (0xC001, BYTE, 1, 7),
+            (0xC002, BYTE, 1, 8),
+        ],
+        0,
+    );
+    let ifd0 = t.ifd(&[], ifd1);
+    let mut limits = Limits::DEFAULT;
+    limits.max_alloc = Some(2 * core::mem::size_of::<Entry>() + 10);
+    let (exif, diagnostics) = ExifReader::new()
+        .limits(limits)
+        .read(&t.root(ifd0))
+        .unwrap();
+    assert!(diagnostics.contains(DiagnosticKind::LimitExceeded(Limit::Alloc)));
+    let ifd1 = exif.ifd(IfdKind::Thumbnail).unwrap();
+    assert_eq!(ifd1.len() + ifd1.duplicates().len(), 2);
+}
+
+#[test]
+fn a_corrupt_ifd_takes_none_of_the_budget() {
+    // IFD0 → a GPS IFD of `entries` entries, the first of an invalid type,
+    // so no IFD at all, read before an Exif IFD.
+    let block = |entries: usize| {
+        let mut t = Tiff::new();
+        let corrupt: Vec<_> = (0..entries).map(|_| (0x0001, 99, 1, 0)).collect();
+        let gps = t.ifd(&corrupt, 0);
+        let exif = t.ifd(&[(0x9000, UNDEFINED, 4, t.inline(*b"0300"))], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif), (0x8825, LONG, 1, gps)], 0);
+        t.root(ifd0)
+    };
+    let read = |data: &[u8], max_alloc: usize| {
+        let mut limits = Limits::DEFAULT;
+        limits.max_alloc = Some(max_alloc);
+        let (_, diagnostics) = ExifReader::new().limits(limits).read(data).unwrap();
+        kinds(&diagnostics)
+    };
+    let over = |data: &[u8], max_alloc: usize| {
+        read(data, max_alloc).contains(&DiagnosticKind::LimitExceeded(Limit::Alloc))
+    };
+    // The smallest budget the walk fits in with a one-entry corrupt IFD.
+    let small = block(1);
+    let (mut low, mut high) = (0, 1 << 20);
+    while low < high {
+        let mid = (low + high) / 2;
+        if over(&small, mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    // However many entries it declares, the Exif IFD read after it fits.
+    assert_eq!(read(&block(200), low), [DiagnosticKind::CorruptIfd]);
+}
+
+#[test]
 fn reference_tracking_is_charged_to_the_budget() {
     // IFD0 holding two 256-value LONG arrays: as strip offsets and lengths,
     // or under private tags, which walk the same but reference nothing.
@@ -972,7 +1073,10 @@ fn a_maker_note_over_image_data_is_not_anchored_there() {
     let data = t.root(ifd0);
     let (mut exif, _) = read(&data);
     exif.ifd_mut(IfdKind::EXIF)
-        .insert(Entry::new(Tag::MAKER_NOTE, Value::Undefined(vec![9; 9])))
+        .insert(Entry::new(
+            Tag::MAKER_NOTE,
+            Value::Undefined(vec![9; 9].into()),
+        ))
         .unwrap();
     let out = ExifWriter::new().source(&data).encode(&exif).unwrap();
     let (back, _) = read(&out);
@@ -986,7 +1090,10 @@ fn a_maker_note_over_image_data_is_not_anchored_there() {
     let note = back
         .ifd(IfdKind::EXIF)
         .and_then(|ifd| ifd.entry(Tag::MAKER_NOTE));
-    assert_eq!(note.map(Entry::value), Some(&Value::Undefined(vec![9; 9])));
+    assert_eq!(
+        note.map(Entry::value),
+        Some(&Value::Undefined(vec![9; 9].into()))
+    );
 }
 
 #[test]
@@ -1135,7 +1242,7 @@ fn a_value_ending_past_4_gib_records_its_range() {
     let stream = crate::test_util::streams::Sparse::new(head, b"<x:x/>!!".to_vec(), 1 << 32);
     let (exif, diagnostics) = ExifReader::new().read_from(stream).unwrap();
     let entry = exif.entry(Tag::XML_PACKET).unwrap();
-    assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".to_vec()));
+    assert_eq!(entry.value(), &Value::Byte(b"<x:x/>!!".into()));
     assert_eq!(entry.at, Some(0xFFFF_FFF8..1 << 32));
     // The gap is read only up to the metadata cap; the rest cannot be
     // shown to be zeros, so it is reported.
@@ -1257,6 +1364,6 @@ fn an_invalid_learning_policy_is_reported_and_kept() {
     assert_eq!(kinds(&diagnostics), [DiagnosticKind::InvalidValue]);
     assert_eq!(
         exif.entry(Tag::LEARNING_OPT_OUT_IN).unwrap().value(),
-        &Value::Undefined(payload.to_vec())
+        &Value::Undefined(payload.into())
     );
 }

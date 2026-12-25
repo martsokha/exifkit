@@ -26,6 +26,7 @@ use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
+use crate::limits::Limits;
 #[cfg(feature = "container")]
 use crate::read::ImageDataScan;
 
@@ -34,8 +35,8 @@ use crate::read::ImageDataScan;
 /// input's length itself ([`InputExt::known_len`]) where it needs it.
 #[cfg(feature = "container")]
 pub(crate) trait Container<'a, I: Input + 'a>: Sized {
-    /// The file behind `input`.
-    fn open(input: &'a mut I) -> Self;
+    /// The file behind `input`, read within `limits`.
+    fn open(input: &'a mut I, limits: Limits) -> Self;
 
     /// The input the file is read from.
     fn input(&mut self) -> &mut I;
@@ -107,57 +108,58 @@ pub(crate) trait Container<'a, I: Input + 'a>: Sized {
 }
 
 /// Runs `$body` with `$container` bound to the [`Container`] of `$format`
-/// opened on `$input` (a `&mut` to an [`Input`]), or returns the error for
-/// a format this build cannot handle.
+/// opened on `$input` (a `&mut` to an [`Input`]) within `$limits`, or
+/// returns the error for a format this build cannot handle.
 macro_rules! dispatch {
-    ($format:expr, $input:expr, $container:ident => $body:expr) => {{
+    ($format:expr, $input:expr, $limits:expr, $container:ident => $body:expr) => {{
         let input = $input;
+        let limits: $crate::Limits = $limits;
         match $format {
             #[cfg(feature = "jpeg")]
             $crate::container::Format::Jpeg => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::jpeg::Jpeg::open(input);
+                let mut $container = $crate::container::jpeg::Jpeg::open(input, limits);
                 $body
             }
             #[cfg(feature = "png")]
             $crate::container::Format::Png => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::png::Png::open(input);
+                let mut $container = $crate::container::png::Png::open(input, limits);
                 $body
             }
             #[cfg(feature = "webp")]
             $crate::container::Format::WebP => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::webp::WebP::open(input);
+                let mut $container = $crate::container::webp::WebP::open(input, limits);
                 $body
             }
             #[cfg(feature = "jxl")]
             $crate::container::Format::Jxl => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::jxl::Jxl::open(input);
+                let mut $container = $crate::container::jxl::Jxl::open(input, limits);
                 $body
             }
             #[cfg(feature = "heif")]
             $crate::container::Format::Heif => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::heif::Heif::open(input);
+                let mut $container = $crate::container::heif::Heif::open(input, limits);
                 $body
             }
             #[cfg(feature = "cr3")]
             $crate::container::Format::Cr3 => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::cr3::Cr3::open(input);
+                let mut $container = $crate::container::cr3::Cr3::open(input, limits);
                 $body
             }
             #[cfg(feature = "tiff")]
             $crate::container::Format::Tiff => {
                 use $crate::container::dispatch::Container as _;
-                let mut $container = $crate::container::tiff::Tiff::open(input);
+                let mut $container = $crate::container::tiff::Tiff::open(input, limits);
                 $body
             }
             #[allow(unreachable_patterns, reason = "every format may be enabled")]
             format => {
-                let _ = input;
+                let _ = (input, limits);
                 Err(format.unsupported())
             }
         }
@@ -207,7 +209,12 @@ type Planned<'w> = (Pieces, Option<&'w [u8]>, Vec<Block>);
 )]
 fn plan<'w>(input: &mut impl Input, op: Op<'_, 'w>) -> Result<Planned<'w>> {
     let format = Format::of(input)?;
-    dispatch!(format, input, c => match op {
+    // The writer's limits; the others have none to set.
+    let limits = match op {
+        Op::Write(_, options) => options.limits,
+        _ => Limits::DEFAULT,
+    };
+    dispatch!(format, input, limits, c => match op {
         Op::Write(exif, options) => {
             let pieces = c.write(exif, options)?;
             let source = options.source.filter(|_| c.writes_from_source());
@@ -226,7 +233,7 @@ fn plan<'w>(input: &mut impl Input, op: Op<'_, 'w>) -> Result<Planned<'w>> {
         Op::Splice(tiff) => Ok((c.splice(Some(tiff))?, None, Vec::new())),
         Op::RemoveExif => Ok((c.splice(None)?, None, Vec::new())),
         Op::Retain(keep) => {
-            let (pieces, removed) = super::blocks::strip(&mut c, keep)?;
+            let (pieces, removed) = super::blocks::strip(&mut c, &limits, keep)?;
             Ok((pieces, None, removed))
         }
     })

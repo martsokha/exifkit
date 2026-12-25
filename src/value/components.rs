@@ -203,7 +203,6 @@ impl fmt::Display for YCbCrSubSampling {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use alloc::vec;
 
     use super::*;
     use crate::tag::ColorComponent;
@@ -264,20 +263,23 @@ mod tests {
         exif.set(tag::COMPONENTS_CONFIGURATION, ycbcr).unwrap();
         assert_eq!(
             exif.entry(Tag::COMPONENTS_CONFIGURATION).unwrap().value(),
-            &Value::Undefined(vec![1, 2, 3, 0])
+            &Value::Undefined([1, 2, 3, 0].into())
         );
         assert_eq!(exif.get(tag::COMPONENTS_CONFIGURATION), Ok(Some(ycbcr)));
         // A BYTE value is read too; another count or type is not.
-        let byte = Value::Byte(vec![1, 2, 3, 0]);
+        let byte = Value::Byte([1, 2, 3, 0].into());
         assert_eq!(ComponentsConfiguration::from_value(&byte), Ok(ycbcr));
-        for bad in [Value::Undefined(vec![1, 2, 3]), Value::Undefined(vec![])] {
+        for bad in [
+            Value::Undefined([1, 2, 3].into()),
+            Value::Undefined([].into()),
+        ] {
             assert_eq!(
                 ComponentsConfiguration::from_value(&bad),
                 Err(ValueError::Invalid)
             );
         }
         assert!(matches!(
-            ComponentsConfiguration::from_value(&Value::Short(vec![1, 2, 3, 0])),
+            ComponentsConfiguration::from_value(&Value::Short([1, 2, 3, 0].into())),
             Err(ValueError::WrongType { .. })
         ));
     }
@@ -316,17 +318,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             exif.entry(Tag::Y_CB_CR_SUB_SAMPLING).unwrap().value(),
-            &Value::Short(vec![2, 2])
+            &Value::Short([2, 2].into())
         );
         assert_eq!(
             exif.get(tag::Y_CB_CR_SUB_SAMPLING),
             Ok(Some(YCbCrSubSampling::YCbCr420))
         );
-        for bad in [Value::Short(vec![2]), Value::Short(vec![2, 1, 1])] {
+        for bad in [Value::Short([2].into()), Value::Short([2, 1, 1].into())] {
             assert_eq!(YCbCrSubSampling::from_value(&bad), Err(ValueError::Invalid));
         }
         assert_eq!(
-            YCbCrSubSampling::from_value(&Value::Long(vec![2, 70_000])),
+            YCbCrSubSampling::from_value(&Value::Long([2, 70_000].into())),
             Err(ValueError::OutOfRange)
         );
         assert!(matches!(

@@ -11,6 +11,7 @@ on:
       - "tests/**"
       - "data/**"
       - "xtask/**"
+      - "bench/**"
       - "tests/golden/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -25,6 +26,7 @@ on:
       - "tests/**"
       - "data/**"
       - "xtask/**"
+      - "bench/**"
       - "tests/golden/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -311,6 +313,11 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-features
+
+      # Each benchmark run once, unmeasured: they build and every run works
+      # on the corpus (a skip is reported on stderr, not an error).
+      - name: Run benchmarks once
+        run: cargo bench -p bench -- --test
 
   build:
     name: Build

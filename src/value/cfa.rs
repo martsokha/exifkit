@@ -328,21 +328,21 @@ mod tests {
         let stored = pattern.to_bytes(exif.byte_order());
         assert_eq!(
             exif.entry(Tag::CFA_PATTERN).unwrap().value(),
-            &Value::Undefined(stored)
+            &Value::Undefined(stored.into())
         );
         assert_eq!(exif.get(tag::CFA_PATTERN), Ok(Some(pattern)));
 
-        let short = exif_with(&[(Tag::CFA_PATTERN, Value::Short(vec![2, 2]))]);
+        let short = exif_with(&[(Tag::CFA_PATTERN, Value::Short([2, 2].into()))]);
         assert!(matches!(
             short.get(tag::CFA_PATTERN),
             Err(ValueError::WrongType { .. })
         ));
-        let byte = exif_with(&[(Tag::CFA_PATTERN, Value::Byte(vec![1, 0, 1, 0, 6]))]);
+        let byte = exif_with(&[(Tag::CFA_PATTERN, Value::Byte([1, 0, 1, 0, 6].into()))]);
         assert_eq!(
             byte.get(tag::CFA_PATTERN),
             Ok(Some(CfaPattern::new(1, 1, vec![CfaColor::White]).unwrap()))
         );
-        let cut = exif_with(&[(Tag::CFA_PATTERN, Value::Undefined(vec![0, 2]))]);
+        let cut = exif_with(&[(Tag::CFA_PATTERN, Value::Undefined([0, 2].into()))]);
         assert_eq!(cut.get(tag::CFA_PATTERN), Err(ValueError::Invalid));
     }
 }

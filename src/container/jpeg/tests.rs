@@ -22,7 +22,7 @@ mod locate {
 
     fn find_with(data: &[u8], scan: ImageDataScan) -> (Option<Range<u64>>, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let found = Jpeg::open(&mut Slice(data))
+        let found = Jpeg::open(&mut Slice(data), crate::Limits::DEFAULT)
             .locate(&mut diagnostics, scan)
             .unwrap()
             .exif;
@@ -179,7 +179,7 @@ mod locate {
         data.extend_from_slice(&[0xFF, EOI]);
         let read = |scan| {
             let mut input = CountedInput::new(&data);
-            let found = Jpeg::open(&mut input)
+            let found = Jpeg::open(&mut input, crate::Limits::DEFAULT)
                 .locate(&mut Diagnostics::default(), scan)
                 .unwrap();
             assert!(found.exif.is_some());
@@ -237,7 +237,7 @@ mod locate {
         let mut input = CountedInput::new(&data);
         let mut diagnostics = Diagnostics::default();
         assert!(
-            Jpeg::open(&mut input)
+            Jpeg::open(&mut input, crate::Limits::DEFAULT)
                 .locate(&mut diagnostics, ImageDataScan::Always)
                 .unwrap()
                 .exif
@@ -565,7 +565,7 @@ mod splice {
     /// [`mpf_fields`] of every MPF segment of `data`, in file order.
     pub(super) fn all_mpf_fields(data: &[u8]) -> Vec<(u32, u32)> {
         let mut input = Slice(data);
-        let mut jpeg = Jpeg::open(&mut input);
+        let mut jpeg = Jpeg::open(&mut input, crate::Limits::DEFAULT);
         let (segments, _) = jpeg.segments(data.len() as u64, true).unwrap();
         segments
             .iter()
@@ -994,18 +994,20 @@ mod blocks {
         data.extend_from_slice(&[0xE2, 0, 2]);
         let range = 0..data.len() as u64;
         assert_eq!(
-            Jpeg::open(&mut Slice(&data)).marker_in(&range).unwrap(),
+            Jpeg::open(&mut Slice(&data), crate::Limits::DEFAULT)
+                .marker_in(&range)
+                .unwrap(),
             Some(999)
         );
         // Nothing but fill, or no 0xFF before the marker byte: none.
         assert_eq!(
-            Jpeg::open(&mut Slice(&[0xFF; 8]))
+            Jpeg::open(&mut Slice(&[0xFF; 8]), crate::Limits::DEFAULT)
                 .marker_in(&(0..8))
                 .unwrap(),
             None
         );
         assert_eq!(
-            Jpeg::open(&mut Slice(&[0xE2, 0]))
+            Jpeg::open(&mut Slice(&[0xE2, 0]), crate::Limits::DEFAULT)
                 .marker_in(&(0..2))
                 .unwrap(),
             None
@@ -1070,7 +1072,7 @@ mod blocks {
             .collect();
         let mut input = Slice(&data);
         let len = input.known_len().unwrap();
-        let pieces = super::super::Jpeg::open(&mut input)
+        let pieces = super::super::Jpeg::open(&mut input, crate::Limits::DEFAULT)
             .remove_blocks(&listed, &removed)
             .unwrap();
         assert_eq!(pieces.held(), 0);

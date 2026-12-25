@@ -39,6 +39,7 @@ mod reorder;
 mod strings;
 mod text;
 mod units;
+mod values;
 
 pub use self::cfa::CfaPattern;
 pub use self::components::{ComponentsConfiguration, YCbCrSubSampling};
@@ -55,6 +56,7 @@ pub use self::learning::LearningPolicy;
 pub use self::strings::Strings;
 pub use self::text::{Copyright, EncodedText, TextEncoding, UnicodeForm};
 pub(crate) use self::text::{RawCopyright, utf16_fallback_as_utf8, utf16_text_as_utf8};
+pub use self::values::{Element, IntoIter, Values};
 
 /// A rational of numerator and denominator type `$int`: the struct, `new`,
 /// `to_f64` and `Display` as `num/den`.
@@ -117,33 +119,33 @@ rational! {
 #[non_exhaustive]
 pub enum Value {
     /// BYTE values: 8-bit unsigned integers.
-    Byte(Vec<u8>),
+    Byte(Values<u8>),
     /// ASCII text, as stored: the bytes with any NUL terminator.
-    Ascii(Vec<u8>),
+    Ascii(Values<u8>),
     /// SHORT values: 16-bit unsigned integers.
-    Short(Vec<u16>),
+    Short(Values<u16>),
     /// LONG values: 32-bit unsigned integers.
-    Long(Vec<u32>),
+    Long(Values<u32>),
     /// RATIONAL values: unsigned 32-bit numerator over denominator.
-    Rational(Vec<Rational>),
+    Rational(Values<Rational>),
     /// SBYTE values: 8-bit signed integers.
-    SByte(Vec<i8>),
+    SByte(Values<i8>),
     /// UNDEFINED bytes, interpreted by the tag.
-    Undefined(Vec<u8>),
+    Undefined(Values<u8>),
     /// SSHORT values: 16-bit signed integers.
-    SShort(Vec<i16>),
+    SShort(Values<i16>),
     /// SLONG values: 32-bit signed integers.
-    SLong(Vec<i32>),
+    SLong(Values<i32>),
     /// SRATIONAL values: signed 32-bit numerator over denominator.
-    SRational(Vec<SRational>),
+    SRational(Values<SRational>),
     /// FLOAT values: 32-bit IEEE 754 floating point.
-    Float(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f32>),
+    Float(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Values<f32>),
     /// DOUBLE values: 64-bit IEEE 754 floating point.
-    Double(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Vec<f64>),
+    Double(#[cfg_attr(feature = "serde", serde(with = "floats::many"))] Values<f64>),
     /// IFD offsets (type 13) on a tag that is not a known pointer.
-    Ifd(Vec<u32>),
+    Ifd(Values<u32>),
     /// UTF-8 text (Exif 3.0), as stored.
-    Utf8(Vec<u8>),
+    Utf8(Values<u8>),
     /// An entry of a field type this crate does not know.
     ///
     /// Its size, and so its data, cannot be determined; the raw 4-byte value
@@ -201,8 +203,8 @@ impl Eq for Value {}
 
 /// The bytes of `text` followed by a NUL terminator, as text values store
 /// them.
-fn nul_terminated(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(text.len().saturating_add(1));
+fn nul_terminated(text: &str) -> Values<u8> {
+    let mut bytes = Values::with_capacity(text.len().saturating_add(1));
     bytes.extend_from_slice(text.as_bytes());
     bytes.push(0);
     bytes
@@ -300,13 +302,13 @@ impl Value {
     /// ```
     /// use exifkit::value::Value;
     ///
-    /// let artist = Value::Ascii(b"Jane Roe\0Ann Lee\0".to_vec());
+    /// let artist = Value::Ascii(b"Jane Roe\0Ann Lee\0".into());
     /// assert_eq!(artist.text(), Some("Jane Roe"));
     /// let names: Vec<_> = artist.strings().unwrap().collect();
     /// assert_eq!(names, ["Jane Roe", "Ann Lee"]);
     /// assert_eq!(artist.to_string(), "Jane Roe, Ann Lee");
     ///
-    /// assert!(Value::Short(vec![1]).strings().is_none());
+    /// assert!(Value::Short([1].into()).strings().is_none());
     /// ```
     #[must_use]
     pub fn strings(&self) -> Option<Strings<'_>> {
@@ -324,10 +326,10 @@ impl Value {
             data.as_chunks::<N>().0
         }
         match ty {
-            Type::Byte => Self::Byte(data.into_owned()),
-            Type::Ascii => Self::Ascii(data.into_owned()),
-            Type::Undefined => Self::Undefined(data.into_owned()),
-            Type::Utf8 => Self::Utf8(data.into_owned()),
+            Type::Byte => Self::Byte(data.into()),
+            Type::Ascii => Self::Ascii(data.into()),
+            Type::Undefined => Self::Undefined(data.into()),
+            Type::Utf8 => Self::Utf8(data.into()),
             Type::SByte => Self::SByte(data.iter().map(|&b| b.cast_signed()).collect()),
             Type::Short => Self::Short(chunks(&data).iter().map(|&c| order.u16(c)).collect()),
             Type::SShort => Self::SShort(
@@ -742,7 +744,7 @@ impl FromValue for Rational {
 impl FromValue for Vec<Rational> {
     fn from_value(value: &Value) -> Result<Self, ValueError> {
         match value {
-            Value::Rational(v) => Ok(v.clone()),
+            Value::Rational(v) => Ok(v.to_vec()),
             _ => Err(value.wrong_type()),
         }
     }

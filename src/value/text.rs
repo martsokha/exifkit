@@ -462,10 +462,10 @@ impl IntoValue for EncodedText {
             && !self.is_empty_utf16()
         {
             return utf16_text_as_utf8(&self.to_bytes(), self.order)
-                .map(Value::Undefined)
+                .map(|bytes| Value::Undefined(bytes.into()))
                 .ok_or(ValueError::Invalid);
         }
-        Ok(Value::Undefined(self.to_bytes()))
+        Ok(Value::Undefined(self.to_bytes().into()))
     }
 }
 
@@ -635,9 +635,9 @@ impl IntoValue for Copyright {
             });
         }
         Ok(if ascii {
-            Value::Ascii(bytes)
+            Value::Ascii(bytes.into())
         } else {
-            Value::Utf8(bytes)
+            Value::Utf8(bytes.into())
         })
     }
 }

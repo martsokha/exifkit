@@ -197,10 +197,7 @@ fn the_model_reads_and_writes_it_in_its_byte_order() {
     let mut exif = Exif::new();
     exif.set(tag::LEARNING_OPT_OUT_IN, figure_17()).unwrap();
     assert_eq!(exif.get(tag::LEARNING_OPT_OUT_IN), Ok(Some(figure_17())));
-    exif.set_tag(
-        Tag::LEARNING_OPT_OUT_IN,
-        Value::Undefined(alloc::vec![0, 0]),
-    )
-    .unwrap();
+    exif.set_tag(Tag::LEARNING_OPT_OUT_IN, Value::Undefined([0, 0].into()))
+        .unwrap();
     assert_eq!(exif.get(tag::LEARNING_OPT_OUT_IN), Err(ValueError::Invalid));
 }

@@ -61,6 +61,8 @@ jiff = ["dep:jiff"]
 [dependencies]
 # Floating-point math `core` lacks without `std` (`exp2`, for APEX values).
 libm = "0.2"
+# Values held inline when they are few (`value::Values`), and HEIF item tables.
+smallvec = { version = "1.16", features = ["union"] }
 # Optional dependencies, each behind the feature that needs it.
 miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 brotli-decompressor = { version = "6", optional = true }

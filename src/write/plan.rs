@@ -533,7 +533,9 @@ fn written_value(
     } = entry.value().encode(cx.order)?;
     if let Some(layout) = crate::tag::Layout::of(tag, Some(ty)) {
         let unicode = cx.exif.context_in(ifd.kind()).unicode;
-        layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode);
+        if let Some(utf8) = layout.reorder(&mut bytes, cx.exif.byte_order(), cx.order, unicode) {
+            bytes = utf8;
+        }
         // Text rewritten as UTF-8 may have changed length.
         count = u32::try_from(bytes.len()).ok()?;
     }

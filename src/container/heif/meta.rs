@@ -9,8 +9,12 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use smallvec::SmallVec;
+
+use crate::Limits;
 use crate::container::bmff::{BmffBox, Boxes};
 use crate::container::{Input, InputExt, Slice};
+use crate::diagnostic::Limit;
 use crate::error::{Error, Result};
 use crate::limits::check_metadata_len;
 
@@ -64,7 +68,7 @@ pub(super) struct Iloc {
     /// The index size in versions 1 and 2, reserved bits in version 0.
     pub(super) index_size: u8,
     /// The locations, in the order stored, which a rewrite keeps.
-    pub(super) items: Vec<Location>,
+    pub(super) locations: Vec<Location>,
     /// Each location's item id and its index in `items`, sorted: a
     /// lookup by id is a binary search however many items there are.
     by_id: Vec<(u32, usize)>,
@@ -80,7 +84,8 @@ pub(super) struct Location {
     pub(super) method_field: u16,
     pub(super) data_reference_index: u16,
     pub(super) base_offset: u64,
-    pub(super) extents: Vec<Extent>,
+    /// Its extents: nearly always one.
+    pub(super) extents: SmallVec<[Extent; 1]>,
 }
 
 /// One extent of an item's data.
@@ -106,7 +111,8 @@ pub(super) struct Iref {
 pub(super) struct Reference {
     pub(super) kind: [u8; 4],
     pub(super) from: u32,
-    pub(super) to: Vec<u32>,
+    /// The items referred to: one or a few, but every tile of a grid.
+    pub(super) to: SmallVec<[u32; 4]>,
 }
 
 /// The item properties box: the properties (`ipco`) and which items have
@@ -133,8 +139,8 @@ pub(super) struct IpmaEntry {
     /// The item's id.
     pub(super) item: u32,
     /// Its associations, as stored: an essential bit, then the property
-    /// index, in 8 bits or (flag 1) 16.
-    pub(super) associations: Vec<u16>,
+    /// index, in 8 bits or (flag 1) 16; a few, so held inline.
+    pub(super) associations: SmallVec<[u16; 8]>,
 }
 
 impl Ipma {
@@ -178,17 +184,23 @@ impl Location {
 impl Meta {
     /// Reads and parses the `meta` box `b` of `input`, and where a walk stopped
     /// at a broken box, if one did: of its children, or of theirs. What comes
-    /// before is read. Only the children parsed are read, within the default
-    /// [`Limits::max_metadata`] together; `idat`, which may hold image data, is
-    /// not.
+    /// before is read. Only the children parsed are read, within
+    /// [`Limits::max_metadata`] of `limits` together; `idat`, which may hold
+    /// image data, is not.
     ///
     /// # Errors
     ///
-    /// [`Error::LimitExceeded`] for children larger than that, and
-    /// [`Error::Malformed`] for a child whose fields cannot be read.
+    /// [`Error::LimitExceeded`] for children larger than that, or a table of
+    /// more than [`Limits::max_items`] items, and [`Error::Malformed`] for a
+    /// child whose fields cannot be read.
     ///
-    /// [`Limits::max_metadata`]: field@crate::Limits::max_metadata
-    pub(super) fn read(input: &mut impl Input, b: BmffBox) -> Result<(Self, Option<u64>)> {
+    /// [`Limits::max_metadata`]: field@Limits::max_metadata
+    /// [`Limits::max_items`]: field@Limits::max_items
+    pub(super) fn read(
+        input: &mut impl Input,
+        b: BmffBox,
+        limits: &Limits,
+    ) -> Result<(Self, Option<u64>)> {
         // A full box (version and flags first), but for QuickTime's form,
         // which starts with its children.
         let quicktime = input.array::<4>(b.data.start.saturating_add(4))? == Some(*b"hdlr");
@@ -204,6 +216,7 @@ impl Meta {
             iprp: None,
         };
         let mut nested = None;
+        let mut items = Items::new(limits.max_items);
         let mut read = 0u64;
         while let Some(child) = walk.next(input)? {
             match &child.kind {
@@ -215,7 +228,7 @@ impl Meta {
                 _ => continue,
             }
             read = read.saturating_add(child.len());
-            check_metadata_len(read, crate::Limits::DEFAULT.max_metadata)?;
+            check_metadata_len(read, limits.max_metadata)?;
             let body = input.read_range(child.data.clone())?;
             // A box the walk cut at the end of `meta` (the file ends inside
             // it) may not parse: it is left out, its cut already reported.
@@ -224,23 +237,23 @@ impl Meta {
             match &child.kind {
                 b"pitm" => {
                     let id = Fields::full(&body).and_then(|mut f| f.id(f.version >= 1));
-                    meta.primary = parsed(id, cut, child.start, "malformed pitm box")?;
+                    meta.primary = parsed(id, &items, cut, child.start, "malformed pitm box")?;
                 }
                 b"iinf" if meta.iinf.is_none() => {
-                    let iinf = parse_iinf(&body, child.clone(), &mut nested);
-                    meta.iinf = parsed(iinf, cut, child.start, "malformed iinf box")?;
+                    let iinf = parse_iinf(&body, child.clone(), &mut nested, &mut items);
+                    meta.iinf = parsed(iinf, &items, cut, child.start, "malformed iinf box")?;
                 }
                 b"iloc" if meta.iloc.is_none() => {
-                    let iloc = parse_iloc(&body, child.clone());
-                    meta.iloc = parsed(iloc, cut, child.start, "malformed iloc box")?;
+                    let iloc = parse_iloc(&body, child.clone(), &mut items);
+                    meta.iloc = parsed(iloc, &items, cut, child.start, "malformed iloc box")?;
                 }
                 b"iref" if meta.iref.is_none() => {
-                    let iref = parse_iref(&body, child.clone(), &mut nested);
-                    meta.iref = parsed(iref, cut, child.start, "malformed iref box")?;
+                    let iref = parse_iref(&body, child.clone(), &mut nested, &mut items);
+                    meta.iref = parsed(iref, &items, cut, child.start, "malformed iref box")?;
                 }
                 b"iprp" if meta.iprp.is_none() => {
-                    let iprp = parse_iprp(&body, child.clone(), &mut nested);
-                    meta.iprp = parsed(iprp, cut, child.start, "malformed iprp box")?;
+                    let iprp = parse_iprp(&body, child.clone(), &mut nested, &mut items);
+                    meta.iprp = parsed(iprp, &items, cut, child.start, "malformed iprp box")?;
                 }
                 _ => {}
             }
@@ -254,7 +267,7 @@ impl Meta {
         let iloc = self.iloc.as_ref()?;
         let first = iloc.by_id.partition_point(|&(item, _)| item < id);
         match iloc.by_id.get(first) {
-            Some(&(item, index)) if item == id => iloc.items.get(index),
+            Some(&(item, index)) if item == id => iloc.locations.get(index),
             _ => None,
         }
     }
@@ -345,9 +358,17 @@ impl Meta {
     }
 }
 
-/// A child of `meta`, `parsed` or not: left out if the walk `cut` it (the
-/// file ends inside it), else malformed, at `at`.
-fn parsed<T>(parsed: Option<T>, cut: bool, at: u64, reason: &'static str) -> Result<Option<T>> {
+/// A child of `meta`, `parsed` or not: refused if a table declared more
+/// `items` than allowed, left out if the walk `cut` it (the file ends
+/// inside it), else malformed, at `at`.
+fn parsed<T>(
+    parsed: Option<T>,
+    items: &Items,
+    cut: bool,
+    at: u64,
+    reason: &'static str,
+) -> Result<Option<T>> {
+    items.check()?;
     match parsed {
         Some(parsed) => Ok(Some(parsed)),
         None if cut => Ok(None),
@@ -449,6 +470,41 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// The most items one table may declare ([`Limits::max_items`]), and
+/// whether one declared more: a parser that finds it so stops, as for a
+/// malformed box, and [`Items::check`] tells the two apart.
+///
+/// [`Limits::max_items`]: field@Limits::max_items
+struct Items {
+    max: u32,
+    exceeded: bool,
+}
+
+impl Items {
+    const fn new(max: u32) -> Self {
+        Self {
+            max,
+            exceeded: false,
+        }
+    }
+
+    /// Whether a table of `count` items is within the limit; one that is
+    /// not is noted.
+    fn admit(&mut self, count: impl TryInto<u32>) -> bool {
+        let within = count.try_into().is_ok_and(|count| count <= self.max);
+        self.exceeded |= !within;
+        within
+    }
+
+    /// [`Error::LimitExceeded`] if a table declared more items than allowed.
+    fn check(&self) -> Result<()> {
+        if self.exceeded {
+            return Err(Error::LimitExceeded(Limit::Items));
+        }
+        Ok(())
+    }
+}
+
 /// Records, in `nested`, where `walk` (of a payload that starts at `base`)
 /// stopped at a broken box, if it did and nothing earlier has.
 fn note_broken(walk: &Boxes, base: u64, nested: &mut Option<u64>) {
@@ -459,9 +515,14 @@ fn note_broken(walk: &Boxes, base: u64, nested: &mut Option<u64>) {
 }
 
 /// Parses the payload `body` of the `iinf` box `b`, noting a broken `infe`
-/// in `nested`. Its entry count is not needed: the `infe` boxes are what
-/// there is.
-fn parse_iinf(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iinf> {
+/// in `nested`, and more `infe` boxes than `items` allows. Its entry count
+/// is not needed: the `infe` boxes are what there is.
+fn parse_iinf(
+    body: &[u8],
+    b: BmffBox,
+    nested: &mut Option<u64>,
+    items: &mut Items,
+) -> Option<Iinf> {
     let mut f = Fields::full(body)?;
     let _count = if f.version == 0 {
         u32::from(f.u16()?)
@@ -473,12 +534,18 @@ fn parse_iinf(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iinf>
     let slice = &mut Slice(body);
     let mut entries = Vec::new();
     let mut children = Vec::new();
+    let mut infes = 0usize;
     while let Some(child) = walk.next(slice).ok()? {
         let child_at = shifted(&child, b.data.start);
-        if &child.kind == b"infe"
-            && let Some(infe) = parse_infe(slice.get(child.data.clone()).ok()?, child_at.clone())
-        {
-            entries.push(infe);
+        if &child.kind == b"infe" {
+            // Every `infe` counts, a broken one kept as a child too.
+            infes = infes.saturating_add(1);
+            if !items.admit(infes) {
+                return None;
+            }
+            if let Some(infe) = parse_infe(slice.get(child.data.clone()).ok()?, child_at.clone()) {
+                entries.push(infe);
+            }
         }
         children.push(child_at);
     }
@@ -524,10 +591,11 @@ fn parse_infe(body: &[u8], b: BmffBox) -> Option<Infe> {
     })
 }
 
-/// Parses the payload `body` of the `iloc` box `b`. It may hold no more
-/// extents than bytes: with every field 0 bytes wide an extent takes none,
-/// and a small box could declare millions.
-fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
+/// Parses the payload `body` of the `iloc` box `b`, if it declares no more
+/// items than `items` allows. It may hold no more extents than bytes: with
+/// every field 0 bytes wide an extent takes none, and a small box could
+/// declare millions.
+fn parse_iloc(body: &[u8], b: BmffBox, items: &mut Items) -> Option<Iloc> {
     let mut f = Fields::full(body)?;
     let version = f.version;
     if version > 2 {
@@ -542,9 +610,13 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
     } else {
         f.u32()?
     };
+    if !items.admit(count) {
+        return None;
+    }
     let indexed = version >= 1 && index_size > 0;
     let mut extents_left = body.len();
-    let mut items = Vec::new();
+    // An item takes at least 6 bytes: room for as many as the box holds.
+    let mut locations = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(body.len() / 6));
     for _ in 0..count {
         let id = f.id(version == 2)?;
         let method_field = if version >= 1 { f.u16()? } else { 0 };
@@ -552,7 +624,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         let base_offset = f.sized(base_offset_size)?;
         let extent_count = f.u16()?;
         extents_left = extents_left.checked_sub(usize::from(extent_count))?;
-        let mut extents = Vec::new();
+        let mut extents = SmallVec::new();
         for _ in 0..extent_count {
             let index = if indexed { f.sized(index_size)? } else { 0 };
             extents.push(Extent {
@@ -561,7 +633,7 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
                 length: f.sized(length_size)?,
             });
         }
-        items.push(Location {
+        locations.push(Location {
             id,
             method_field,
             data_reference_index,
@@ -571,7 +643,11 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
     }
     // Sorted by id, then by position: the first of an id's locations
     // comes first.
-    let mut by_id: Vec<(u32, usize)> = items.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
+    let mut by_id: Vec<(u32, usize)> = locations
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.id, i))
+        .collect();
     by_id.sort_unstable();
     Some(Iloc {
         b,
@@ -581,14 +657,20 @@ fn parse_iloc(body: &[u8], b: BmffBox) -> Option<Iloc> {
         length_size,
         base_offset_size,
         index_size,
-        items,
+        locations,
         by_id,
     })
 }
 
 /// Parses the payload `body` of the `iref` box `b`, noting a broken
-/// reference box in `nested`.
-fn parse_iref(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iref> {
+/// reference box in `nested`, and more references, or items referred to by
+/// one, than `items` allows.
+fn parse_iref(
+    body: &[u8],
+    b: BmffBox,
+    nested: &mut Option<u64>,
+    items: &mut Items,
+) -> Option<Iref> {
     let f = Fields::full(body)?;
     let wide = f.version >= 1;
     let mut walk = Boxes::new(f.offset()..u64::try_from(body.len()).ok()?);
@@ -598,7 +680,10 @@ fn parse_iref(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iref>
         let mut r = Fields::plain(slice.get(reference.data.clone()).ok()?);
         let from = r.id(wide)?;
         let count = r.u16()?;
-        let mut to = Vec::new();
+        if !items.admit(refs.len().saturating_add(1)) || !items.admit(count) {
+            return None;
+        }
+        let mut to = SmallVec::new();
         for _ in 0..count {
             to.push(r.id(wide)?);
         }
@@ -618,8 +703,14 @@ fn parse_iref(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iref>
 }
 
 /// Parses the payload `body` of the `iprp` box `b`, noting a broken box
-/// in it, or in `ipco`, in `nested`.
-fn parse_iprp(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iprp> {
+/// in it, or in `ipco`, in `nested`, and an `ipma` box of more items than
+/// `items` allows.
+fn parse_iprp(
+    body: &[u8],
+    b: BmffBox,
+    nested: &mut Option<u64>,
+    items: &mut Items,
+) -> Option<Iprp> {
     let at = |child: &BmffBox| shifted(child, b.data.start);
     let slice = &mut Slice(body);
     let mut properties = Vec::new();
@@ -642,9 +733,13 @@ fn parse_iprp(body: &[u8], b: BmffBox, nested: &mut Option<u64>) -> Option<Iprp>
                     flags: f.flags,
                     entries: Vec::new(),
                 };
-                for _ in 0..f.u32()? {
+                let count = f.u32()?;
+                if !items.admit(count) {
+                    return None;
+                }
+                for _ in 0..count {
                     let item = f.id(f.version >= 1)?;
-                    let mut indexes = Vec::new();
+                    let mut indexes = SmallVec::new();
                     for _ in 0..f.u8()? {
                         indexes.push(if associations.wide() {
                             f.u16()?

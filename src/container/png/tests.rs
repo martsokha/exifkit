@@ -17,7 +17,7 @@ mod locate {
 
     fn find(data: &[u8]) -> (Located, Diagnostics) {
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut Slice(data))
+        let located = Png::open(&mut Slice(data), crate::Limits::DEFAULT)
             .locate(&mut diagnostics, ImageDataScan::WhenMissing)
             .unwrap();
         (located, diagnostics)
@@ -332,7 +332,7 @@ mod locate {
             failing: text..end,
         };
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut input)
+        let located = Png::open(&mut input, crate::Limits::DEFAULT)
             .locate(&mut diagnostics, ImageDataScan::WhenMissing)
             .unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
@@ -344,7 +344,7 @@ mod locate {
             failing: (8 + 8 + 32)..(8 + app1.len() - 4) as u64,
         };
         assert!(
-            Png::open(&mut input)
+            Png::open(&mut input, crate::Limits::DEFAULT)
                 .locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)
                 .is_err()
         );
@@ -446,7 +446,7 @@ mod locate {
         // the fallback, but its XMP is not TIFF, so the first error stands.
         let data = png(&[app1_profile(XMP, 200), bad_exif_profile()]);
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut Slice(&data))
+        let located = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
             .locate_with_cap(&mut diagnostics, 100)
             .unwrap();
         assert!(located.fallback.is_some());
@@ -494,7 +494,9 @@ mod locate {
         text.extend_from_slice(b"49492a0008000000\n");
         let data = png(&alloc::vec![chunk(b"tEXt", &text); 10]);
         let mut input = CountedInput::new(&data);
-        let _ = Png::open(&mut input).blocks_with_cap(1000).unwrap();
+        let _ = Png::open(&mut input, crate::Limits::DEFAULT)
+            .blocks_with_cap(1000)
+            .unwrap();
         assert!(input.read < 8 * 1024, "read {} bytes", input.read);
     }
 
@@ -509,12 +511,12 @@ mod locate {
         text.extend_from_slice(b"49492a0008000000\n");
         let data = png(&[chunk(b"tEXt", &text)]);
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut Slice(&data))
+        let located = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
             .locate_with_cap(&mut diagnostics, 100)
             .unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
         // Within the cap, it is known.
-        let located = Png::open(&mut Slice(&data))
+        let located = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
             .locate_with_cap(&mut diagnostics, 1000)
             .unwrap();
         assert_eq!(located.exif.map(|range| range.start), Some(8 + 8));
@@ -540,7 +542,7 @@ mod locate {
         let data = png(&chunks);
         let mut input = CountedInput::new(&data);
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut input)
+        let located = Png::open(&mut input, crate::Limits::DEFAULT)
             .locate(&mut diagnostics, ImageDataScan::WhenMissing)
             .unwrap();
         assert_eq!(located.encoding, Encoding::Raw);
@@ -563,13 +565,13 @@ mod locate {
         let good = spaced_profile(3, b"8\n49492a0008000000\n");
         let data = png(&[bad.clone(), bad.clone(), bad.clone(), good]);
         let mut diagnostics = Diagnostics::default();
-        let located = Png::open(&mut Slice(&data))
+        let located = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
             .locate_with_cap(&mut diagnostics, 1000)
             .unwrap();
         let third = (8 + 2 * bad.len() + 8) as u64;
         assert_eq!(located.exif.map(|range| range.start), Some(third));
         // With a budget for all, the good one is.
-        let located = Png::open(&mut Slice(&data))
+        let located = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
             .locate_with_cap(&mut diagnostics, 2000)
             .unwrap();
         let fourth = (8 + 3 * bad.len() + 8) as u64;
@@ -591,7 +593,9 @@ mod locate {
     fn listing_blocks_shares_one_budget() {
         // 1,000 bytes tell three; the rest, past the budget, are text.
         let data = spaced_app1_profiles();
-        let found = Png::open(&mut Slice(&data)).blocks_with_cap(1000).unwrap();
+        let found = Png::open(&mut Slice(&data), crate::Limits::DEFAULT)
+            .blocks_with_cap(1000)
+            .unwrap();
         let mut expected = alloc::vec![BlockKind::Exif; 3];
         expected.extend([BlockKind::Text; 7]);
         assert_eq!(kinds(&found), expected);
@@ -604,12 +608,12 @@ mod locate {
         // fails rather than keep a profile that may be Exif.
         let data = spaced_app1_profiles();
         assert!(matches!(
-            Png::open(&mut Slice(&data)).plan_with_cap(None, 1000),
+            Png::open(&mut Slice(&data), crate::Limits::DEFAULT).plan_with_cap(None, 1000),
             Err(crate::Error::LimitExceeded(_))
         ));
         // A budget that tells all ten removes all ten.
         let mut input = Slice(&data);
-        let out = Png::open(&mut input)
+        let out = Png::open(&mut input, crate::Limits::DEFAULT)
             .plan_with_cap(None, 100_000)
             .unwrap()
             .to_vec(&mut input)
@@ -713,11 +717,14 @@ mod splice {
         assert_eq!(splice(&original, None).unwrap(), png(&[comment, idat]));
         let mut diagnostics = Diagnostics::default();
         assert!(
-            Png::open(&mut Slice(&splice(&original, None).unwrap()))
-                .locate(&mut diagnostics, ImageDataScan::WhenMissing)
-                .unwrap()
-                .exif
-                .is_none()
+            Png::open(
+                &mut Slice(&splice(&original, None).unwrap()),
+                crate::Limits::DEFAULT
+            )
+            .locate(&mut diagnostics, ImageDataScan::WhenMissing)
+            .unwrap()
+            .exif
+            .is_none()
         );
     }
 

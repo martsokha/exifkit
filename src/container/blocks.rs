@@ -274,20 +274,24 @@ pub fn blocks_from<R: std::io::Read + std::io::Seek>(reader: R) -> Result<Vec<Bl
 /// [`blocks`] over any [`Input`].
 fn blocks_in(input: &mut impl Input) -> Result<Vec<Block>> {
     let format = Format::of(input)?;
-    dispatch!(format, input, c => listed(&mut c))
+    let limits = crate::Limits::DEFAULT;
+    dispatch!(format, input, limits, c => listed(&mut c, &limits))
 }
 
-/// Every metadata block of `container`'s file, each Exif block but the one
-/// a reader takes marked [`BlockKind::DuplicateExif`]. Which one that is,
-/// the reader decides: the block it reads from (a PNG raw profile that
-/// turns out malformed gives way to another), or where its format finds
-/// Exif if reading fails. A block decoded is the one that starts where it
-/// was decoded from; one stored as is, the one that holds it, an Exif
-/// header past it included. A TIFF file's Exif is all of it, so its Exif
-/// and GPS IFDs stay Exif. Without Exif to read, none is a duplicate. Only a file with more than one Exif block is read
-/// for it: a lone one is the one read.
+/// Every metadata block of `container`'s file, read within `limits`, each Exif
+/// block but the one a reader takes marked [`BlockKind::DuplicateExif`]. Which
+/// one that is, the reader decides: the block it reads from (a PNG raw profile
+/// that turns out malformed gives way to another), or where its format finds
+/// Exif if reading fails. A block decoded is the one that starts where it was
+/// decoded from; one stored as is, the one that holds it, an Exif header past
+/// it included. A TIFF file's Exif is all of it, so its Exif and GPS IFDs stay
+/// Exif. Without Exif to read, none is a duplicate. Only a file with more than
+/// one Exif block is read for it: a lone one is the one read.
 #[cfg(feature = "container")]
-fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Vec<Block>> {
+fn listed<'a, I: Input + 'a>(
+    container: &mut impl Container<'a, I>,
+    limits: &crate::Limits,
+) -> Result<Vec<Block>> {
     use super::TiffBlock;
     use crate::diagnostic::Diagnostics;
     use crate::read::ImageDataScan;
@@ -299,9 +303,7 @@ fn listed<'a, I: Input + 'a>(container: &mut impl Container<'a, I>) -> Result<Ve
         return Ok(blocks);
     }
     let located = container.locate(&mut Diagnostics::default(), ImageDataScan::WhenMissing)?;
-    let limits = crate::Limits::DEFAULT;
-    let decoded = match located.read_block(container.input(), &limits, &mut Diagnostics::default())
-    {
+    let decoded = match located.read_block(container.input(), limits, &mut Diagnostics::default()) {
         Ok(None) => return Ok(blocks),
         Ok(Some(TiffBlock::Decoded { at, .. })) => Some(at),
         Ok(Some(TiffBlock::InFile(_))) | Err(_) => None,
@@ -454,16 +456,17 @@ where
     rewrite_stream(src, dst, Op::Retain(&mut keep))
 }
 
-/// The pieces of the file `container` holds stripped with `keep`, and the
-/// blocks removed. `keep` sees every block, in order; the blocks that go
-/// with those it rejects ([`Container::dependents`]) go whatever it says. A
-/// file with nothing to remove is copied as it is.
+/// The pieces of the file `container` holds, read within `limits`, stripped
+/// with `keep`, and the blocks removed. `keep` sees every block, in order;
+/// the blocks that go with those it rejects ([`Container::dependents`]) go
+/// whatever it says. A file with nothing to remove is copied as it is.
 #[cfg(feature = "container")]
 pub(super) fn strip<'a, I: Input + 'a>(
     container: &mut impl Container<'a, I>,
+    limits: &crate::Limits,
     keep: &mut dyn FnMut(&Block) -> bool,
 ) -> Result<(Pieces, Vec<Block>)> {
-    let listed = listed(container)?;
+    let listed = listed(container, limits)?;
     let mut gone: Vec<bool> = listed.iter().map(|block| !keep(block)).collect();
     container.dependents(&listed, &mut gone)?;
     let removed: Vec<Block> = listed
