@@ -205,8 +205,9 @@ const DNG_VERSION: Tag = Tag::new(Namespace::Main, 0xC612);
 /// camera maker's own raw format, whose image can need its MakerNote to
 /// decode (Nikon's linearization curve, Canon's colour data), as a DNG's or
 /// a plain TIFF's never does: one with a raw format's own magic number
-/// (ORF, RW2), a CR2 header, or raw sensor data (a colour filter array or
-/// linear raw image), and no `DNGVersion`.
+/// (ORF, RW2), a CR2 header extension ([`Exif::is_cr2_extension`]), or raw
+/// sensor data (a colour filter array or linear raw image), and no
+/// `DNGVersion`.
 fn is_maker_raw(view: View<'_>, header: Header, exif: &Exif) -> bool {
     if exif
         .ifd(IfdKind::Primary)
@@ -222,7 +223,11 @@ fn is_maker_raw(view: View<'_>, header: Header, exif: &Exif) -> bool {
             ))
         )
     });
-    header.magic != Header::TIFF || view.get(8..10).as_deref() == Some(b"CR") || sensor_data
+    let len = u32::try_from(view.len()).unwrap_or(u32::MAX);
+    let cr2 = view
+        .get(Header::CR2)
+        .is_some_and(|extension| exif.is_cr2_extension(&extension, len));
+    header.magic != Header::TIFF || cr2 || sensor_data
 }
 
 /// Whether `tag` is a pointer to an Exif or a GPS IFD.

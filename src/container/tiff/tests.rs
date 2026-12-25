@@ -1198,6 +1198,95 @@ mod blocks {
     }
 
     #[test]
+    fn a_gps_value_in_image_data_stays_with_its_ifd() {
+        // A GPS value whose bytes a strip references too: the rewrite keeps
+        // them, so the GPS IFD cannot be reported removed.
+        let mut t = Tiff::new();
+        let latitude = t.blob(b"N\0latitude");
+        let gps = t.ifd(&[(0x0001, ASCII, 10, latitude)], 0);
+        let ifd0 = t.ifd(
+            &[
+                (0x0111, LONG, 1, latitude),
+                (0x0117, LONG, 1, 10),
+                (0x8825, LONG, 1, gps),
+            ],
+            0,
+        );
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("image data")
+        ));
+    }
+
+    #[test]
+    fn an_exif_ifd_with_a_second_maker_note_stays() {
+        // Only the first MakerNote is tracked, so the rewrite would keep the
+        // second one's bytes.
+        let mut t = Tiff::new();
+        let first = t.blob(b"maker note!");
+        let second = t.blob(b"other note!");
+        let exif = t.ifd(
+            &[
+                (0x927C, UNDEFINED, 11, first),
+                (0x927C, UNDEFINED, 11, second),
+            ],
+            0,
+        );
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("second MakerNote")
+        ));
+    }
+
+    #[test]
+    fn a_gps_ifd_with_a_value_the_read_dropped_stays() {
+        // A 32-byte value whose last 24 bytes are past the end: the read
+        // drops it, so the 8 bytes in the file are unaccounted for, and the
+        // rewrite would keep them.
+        let mut t = Tiff::new();
+        let gps = t.ifd(&[(0x0002, ASCII, 32, 0)], 0);
+        let ifd0 = t.ifd(&[(0x8825, LONG, 1, gps)], 0);
+        let private = t.blob(b"private!");
+        t.patch(Tiff::field(gps, 0), private);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("dropped by the read")
+        ));
+    }
+
+    #[test]
+    fn pixels_that_look_like_a_cr2_header_are_pixels() {
+        // A plain TIFF whose strip sits at offset 8 and starts like a CR2
+        // header extension naming its Exif IFD: it is no raw file, and a
+        // rewrite keeps every pixel.
+        let mut t = Tiff::new();
+        let strip = t.blob(b"CR\x02\0\0\0\0\0");
+        assert_eq!(strip, 8);
+        let exif = t.ifd(&[(0x829A, LONG, 1, 1)], 0);
+        t.patch(strip + 4, exif);
+        let ifd0 = t.ifd(
+            &[
+                (0x0111, LONG, 1, strip),
+                (0x0117, LONG, 1, 8),
+                (0x8769, LONG, 1, exif),
+            ],
+            0,
+        );
+        let data = t.root(ifd0);
+        let pixels = &data[8..16];
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert_eq!(strip_of(&out), pixels);
+        let (exif, _) = ExifReader::new().read(&data).unwrap();
+        let clean = crate::ExifWriter::new().preserve_unreferenced(false);
+        assert_eq!(strip_of(&clean.write(&exif, &data).unwrap()), pixels);
+    }
+
+    #[test]
     fn an_exif_ifd_with_an_image_under_it_stays() {
         // An Exif IFD whose SubIFDs hold an image: removing the Exif IFD
         // would leave the image unlinked.

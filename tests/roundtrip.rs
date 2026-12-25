@@ -312,6 +312,9 @@ fn writer_keeps_image_data_and_round_trips() {
                 if model(&cleaned) != model(&out) {
                     let _ = writeln!(report, "{name}: a clean write changed the model");
                 }
+                if !cuts && image_data(&cleaned) != image_data(&out) {
+                    let _ = writeln!(report, "{name}: a clean write changed the image data");
+                }
                 if cuts
                     && exifkit::container::remove_exif(&cleaned).ok()
                         != exifkit::container::remove_exif(&out).ok()
@@ -403,7 +406,9 @@ fn strip_leaves_only_rendering_blocks() {
         }
         let name = rel.display();
         // A camera maker's raw file keeps its Exif, which decoding its image
-        // can need; only that is refused.
+        // can need, and so does an Exif IFD with a value whose bytes the
+        // rewrite would keep (a truncated file's, past its end); only those
+        // are refused.
         let strip = |keep_exif: bool| {
             let keep =
                 move |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
@@ -411,7 +416,8 @@ fn strip_leaves_only_rendering_blocks() {
         };
         let (keep, stripped) = match strip(false) {
             (_, Err(exifkit::Error::Unsupported { what }))
-                if format == Some(Format::Tiff) && what.contains("raw file") =>
+                if format == Some(Format::Tiff)
+                    && (what.contains("raw file") || what.contains("rewrite would keep")) =>
             {
                 strip(true)
             }

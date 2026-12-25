@@ -8,7 +8,7 @@ use core::ops::Range;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
 use crate::ifd::{Entry, Ifd, IfdKind};
-use crate::ranges::{merge_ranges, overlaps};
+use crate::ranges::{merge_ranges, overlaps, widen};
 use crate::tag::Tag;
 use crate::tiff::Header;
 
@@ -163,6 +163,23 @@ impl Exif {
             }
         }
         Ok(ranges)
+    }
+
+    /// Whether `extension`, bytes 8 to 16 of the `len`-byte file this model
+    /// was read from ([`Header::CR2`]), is a CR2 header extension: `CR` and
+    /// version 2, before IFD0 and in no image data the model references.
+    /// Image data there (a strip at offset 8) can start with the same bytes.
+    pub(crate) fn is_cr2_extension(&self, extension: &[u8], len: u32) -> bool {
+        let at = Header::CR2;
+        extension.starts_with(b"CR\x02")
+            && self
+                .ifd(IfdKind::Primary)
+                .and_then(Ifd::offset)
+                .is_some_and(|ifd0| u64::from(ifd0) >= at.end)
+            && !self
+                .referenced(len)
+                .iter()
+                .any(|range| overlaps(&widen(range), &at))
     }
 
     /// The source ranges the model's offset/length pairs reference,

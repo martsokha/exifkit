@@ -100,21 +100,20 @@ pub(super) struct Plan<'a> {
     cr2: Option<([u8; 4], IfdKind)>,
 }
 
-/// Where a CR2 file's header extension sits: `CR`, a version, and the
-/// offset of the IFD the raw image is in.
-const CR2_HEADER: Range<u64> = Header::LEN as u64..Header::LEN as u64 + 8;
-
-/// The header extension of the CR2 file `cx` rewrites, if it is one and
-/// the model was read from it: its first 4 bytes, and the IFD its offset
-/// names, if the model holds it. The rewrite moves IFDs, so the offset is
-/// written anew; without such an IFD, the extension is left as the source
-/// has it, kept with the bytes the model does not account for.
+/// The header extension of the CR2 file `cx` rewrites, if it is one
+/// ([`Exif::is_cr2_extension`]) and the model was read from it: its first 4
+/// bytes, and the IFD its offset names, if the model holds it. The rewrite
+/// moves IFDs, so the offset is written anew; without such an IFD, the
+/// extension is left as the source has it, kept with the bytes the model
+/// does not account for.
 fn cr2_header(cx: Context<'_>) -> Option<([u8; 4], IfdKind)> {
-    let bytes = cx.layout_source()?.get(CR2_HEADER)?;
-    let (start, at) = bytes.split_first_chunk::<4>()?;
-    if start[..2] != *b"CR" {
+    let source = cx.layout_source()?;
+    let bytes = source.get(Header::CR2)?;
+    let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
+    if !cx.exif.is_cr2_extension(&bytes, len) {
         return None;
     }
+    let (start, at) = bytes.split_first_chunk::<4>()?;
     let at = cx.exif.byte_order().u32(*at.first_chunk()?);
     let kind = cx
         .exif
@@ -658,7 +657,7 @@ impl<'a> Plan<'a> {
         let cr2 = file.then(|| cr2_header(cx)).flatten();
         let mut copies = merge_ranges(copies);
         if cr2.is_some() {
-            copies = subtract(&copies, &[CR2_HEADER]);
+            copies = subtract(&copies, &[Header::CR2]);
         }
         let mut plan = Self {
             order: cx.order,
@@ -691,7 +690,7 @@ impl<'a> Plan<'a> {
         let mut reserved = self.copies.clone();
         reserved.extend(maker_notes.anchors.iter().cloned());
         if self.cr2.is_some() {
-            reserved.push(CR2_HEADER);
+            reserved.push(Header::CR2);
         }
         let mut allocator = Allocator::new(reserved);
         let mut tables = BTreeMap::new();
@@ -823,7 +822,7 @@ impl<'a> Plan<'a> {
             let at = tables.get(&raw).copied().ok_or(Error::internal())?;
             let mut extension = start.to_vec();
             order.put_u32(&mut extension, at);
-            items.push((CR2_HEADER.start, Piece::Bytes(extension)));
+            items.push((Header::CR2.start, Piece::Bytes(extension)));
         }
         items.extend(
             copies
