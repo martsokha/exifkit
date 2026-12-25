@@ -36,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rewriting a CR2 file kept its header's raw IFD offset (bytes 12–15) as it
+  was while moving that IFD, so the header pointed at the wrong place once
+  an edit changed a table's size, and a write with
+  `preserve_unreferenced(false)` zeroed the header's `CR` marker. The
+  header extension is now written with the raw IFD's new offset.
 - The `Limits` of an `ExifReader` or `ExifWriter` now apply to the container
   as well: a HEIF `meta` box and sample tables, a JPEG XL `brob` box and the
   text read telling PNG raw profiles apart were held to the default

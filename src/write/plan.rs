@@ -95,6 +95,34 @@ pub(super) struct Plan<'a> {
     copies: Vec<Range<u64>>,
     len: u64,
     magic: u16,
+    /// A CR2 file's header extension: `CR`, its version, and the IFD the
+    /// raw image is in, whose new offset follows them.
+    cr2: Option<([u8; 4], IfdKind)>,
+}
+
+/// Where a CR2 file's header extension sits: `CR`, a version, and the
+/// offset of the IFD the raw image is in.
+const CR2_HEADER: Range<u64> = Header::LEN as u64..Header::LEN as u64 + 8;
+
+/// The header extension of the CR2 file `cx` rewrites, if it is one and
+/// the model was read from it: its first 4 bytes, and the IFD its offset
+/// names, if the model holds it. The rewrite moves IFDs, so the offset is
+/// written anew; without such an IFD, the extension is left as the source
+/// has it, kept with the bytes the model does not account for.
+fn cr2_header(cx: Context<'_>) -> Option<([u8; 4], IfdKind)> {
+    let bytes = cx.layout_source()?.get(CR2_HEADER)?;
+    let (start, at) = bytes.split_first_chunk::<4>()?;
+    if start[..2] != *b"CR" {
+        return None;
+    }
+    let at = cx.exif.byte_order().u32(*at.first_chunk()?);
+    let kind = cx
+        .exif
+        .ifds()
+        .iter()
+        .find(|ifd| ifd.offset() == Some(at))?
+        .kind();
+    Some((*start, kind))
 }
 
 /// A pointer tag to write in a parent IFD: its id and the IFDs it lists.
@@ -573,6 +601,7 @@ impl<'a> Plan<'a> {
             exif,
             options,
             options.source.as_ref().map(|s| s as &dyn Source),
+            false,
         )
     }
 
@@ -583,10 +612,15 @@ impl<'a> Plan<'a> {
     /// once here, to compare it with the value written, and again when the
     /// pieces copy it. For a stream the page cache usually absorbs the
     /// second read.
+    ///
+    /// A `file`, a TIFF file rather than a block in another container, may
+    /// be a CR2 file, whose header extension is rewritten to name its raw
+    /// IFD where it goes.
     fn with_source(
         exif: &'a Exif,
         options: &ExifWriter<'_>,
         source: Option<&dyn Source>,
+        file: bool,
     ) -> Result<Self> {
         if let Some(kind) = exif.unlinked() {
             return Err(Error::UnlinkedIfd { kind });
@@ -621,14 +655,20 @@ impl<'a> Plan<'a> {
         if let Some((Some(at), jpeg)) = thumbnail {
             copies.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
         }
+        let cr2 = file.then(|| cr2_header(cx)).flatten();
+        let mut copies = merge_ranges(copies);
+        if cr2.is_some() {
+            copies = subtract(&copies, &[CR2_HEADER]);
+        }
         let mut plan = Self {
             order: cx.order,
             nodes,
             tables: BTreeMap::new(),
             thumbnail: None,
-            copies: merge_ranges(copies),
+            copies,
             len: 0,
             magic: Header::TIFF,
+            cr2,
         };
         plan.place(&maker_notes, thumbnail)?;
         Ok(plan)
@@ -650,6 +690,9 @@ impl<'a> Plan<'a> {
     ) -> Result<()> {
         let mut reserved = self.copies.clone();
         reserved.extend(maker_notes.anchors.iter().cloned());
+        if self.cr2.is_some() {
+            reserved.push(CR2_HEADER);
+        }
         let mut allocator = Allocator::new(reserved);
         let mut tables = BTreeMap::new();
         // Where each tracked MakerNote went, by its IFD.
@@ -767,6 +810,7 @@ impl<'a> Plan<'a> {
             copies,
             len,
             magic,
+            cr2,
         } = self;
         let ifd0 = tables.get(&IfdKind::Primary).copied();
         let header = Header {
@@ -774,6 +818,13 @@ impl<'a> Plan<'a> {
             ..Header::new(order, ifd0.unwrap_or(Header::LEN as u32))
         };
         let mut items = vec![(0, Piece::Bytes(header.to_bytes().to_vec()))];
+        if let Some((start, raw)) = cr2 {
+            // An IFD the model holds is written, so it has a table.
+            let at = tables.get(&raw).copied().ok_or(Error::internal())?;
+            let mut extension = start.to_vec();
+            order.put_u32(&mut extension, at);
+            items.push((CR2_HEADER.start, Piece::Bytes(extension)));
+        }
         items.extend(
             copies
                 .into_iter()
@@ -860,7 +911,7 @@ impl Exif {
         source: &dyn Source,
         magic: u16,
     ) -> Result<Pieces> {
-        Plan::with_source(self, options, Some(source))?
+        Plan::with_source(self, options, Some(source), true)?
             .with_magic(magic)?
             .into_pieces()
     }

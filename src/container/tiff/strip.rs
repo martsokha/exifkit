@@ -297,9 +297,10 @@ impl Strip<'_> {
     /// # Errors
     ///
     /// [`Error::Unsupported`] for the Exif IFD of a camera maker's raw file,
-    /// whose image can need its MakerNote to decode, an IFD that would be
-    /// left unlinked (a SubIFD under a removed Exif IFD), or a block the
-    /// model does not hold.
+    /// whose image can need its MakerNote to decode, an IFD holding an entry
+    /// of an unknown type (whose data, of unknown size, would stay), an IFD
+    /// that would be left unlinked (a SubIFD under a removed Exif IFD), or a
+    /// block the model does not hold.
     fn remove_ifds(&mut self) -> Result<()> {
         let mut any = false;
         for block in self.removed.iter().filter(|b| b.kind == BlockKind::Exif) {
@@ -321,9 +322,9 @@ impl Strip<'_> {
                         what: "removing the Exif IFD of a camera maker's raw file (decoding its image can need the MakerNote)",
                     });
                 }
-                self.exif.remove_ifd(IfdKind::Interop(owner));
+                self.remove_ifd(IfdKind::Interop(owner))?;
             }
-            self.exif.remove_ifd(kind);
+            self.remove_ifd(kind)?;
             any = true;
         }
         if any && self.exif.unlinked().is_some() {
@@ -331,6 +332,28 @@ impl Strip<'_> {
                 what: "removing a TIFF file's Exif IFD with an image under it",
             });
         }
+        Ok(())
+    }
+
+    /// Removes the IFD of `kind` from the model, if it holds one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if it holds an entry of an unknown type: its
+    /// data has no known size, so the rewrite would keep it.
+    fn remove_ifd(&mut self, kind: IfdKind) -> Result<()> {
+        let unknown = self.exif.ifd(kind).is_some_and(|ifd| {
+            ifd.entries()
+                .iter()
+                .chain(ifd.duplicates())
+                .any(|e| matches!(e.value(), Value::Unknown { .. }))
+        });
+        if unknown {
+            return Err(Error::Unsupported {
+                what: "removing an Exif, GPS or Interop IFD with an entry of an unknown type (its data would stay)",
+            });
+        }
+        self.exif.remove_ifd(kind);
         Ok(())
     }
 

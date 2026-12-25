@@ -5,7 +5,7 @@
 //! of a stream are read on demand through a page cache ([`View::with`]), and
 //! the image data (strips and tiles) is copied through by range, never held.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::dispatch::Container;
@@ -107,18 +107,21 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         if going.is_empty() {
             return Ok(());
         }
+        // Each block, and whether only IFDs that go hold it.
+        let key = |block: &Block| (block.range.start, block.range.end, block.kind.sort_key());
         let len = self.input.known_len()?;
-        let found = self.blocks_by_ifd(len)?;
+        let mut held_by_going_only = BTreeMap::new();
+        for (block, ifd) in self.blocks_by_ifd(len)? {
+            *held_by_going_only.entry(key(&block)).or_insert(true) &=
+                going.contains(&u64::from(ifd));
+        }
         for (block, gone) in listed.iter().zip(gone) {
-            if *gone || block.kind == BlockKind::Exif {
-                continue;
+            if !*gone && block.kind != BlockKind::Exif {
+                *gone = held_by_going_only
+                    .get(&key(block))
+                    .copied()
+                    .unwrap_or(false);
             }
-            let mut holders = found
-                .iter()
-                .filter(|(found, _)| found == block)
-                .map(|&(_, ifd)| u64::from(ifd))
-                .peekable();
-            *gone = holders.peek().is_some() && holders.all(|ifd| going.contains(&ifd));
         }
         Ok(())
     }

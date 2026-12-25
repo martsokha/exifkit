@@ -1028,12 +1028,13 @@ mod blocks {
         ));
     }
 
-    /// IFD0 (ImageWidth, Artist, the Exif and GPS pointers, and `ifd0`
-    /// besides), an Exif IFD (ExposureTime, a MakerNote and an Interop
-    /// pointer), its Interop IFD and a GPS IFD, each value of the last three
-    /// its own bytes; and the Exif and GPS IFDs' offsets.
+    /// IFD0 (ImageWidth, a strip, Artist, the Exif and GPS pointers, and
+    /// `ifd0` besides), an Exif IFD (ExposureTime, a MakerNote and an
+    /// Interop pointer), its Interop IFD and a GPS IFD, each value of the
+    /// last three its own bytes; and the Exif and GPS IFDs' offsets.
     fn with_exif_and_gps(ifd0: &[Entry]) -> (Vec<u8>, u32, u32) {
         let mut t = Tiff::new();
+        let strip = t.blob(PIXELS);
         let artist = t.blob(b"Jane Roe\0");
         let exposure = t.blob(&[1, 0, 0, 0, 250, 0, 0, 0]);
         let maker_note = t.blob(b"maker note!");
@@ -1050,6 +1051,8 @@ mod blocks {
         let gps = t.ifd(&[(0x0001, ASCII, 10, latitude)], 0);
         let mut entries = vec![
             (0x0100, SHORT, 1, 64),
+            (0x0111, LONG, 1, strip),
+            (0x0117, LONG, 1, PIXELS.len() as u32),
             (0x013B, ASCII, 9, artist),
             (0x8769, LONG, 1, exif),
             (0x8825, LONG, 1, gps),
@@ -1058,6 +1061,17 @@ mod blocks {
         entries.sort_by_key(|e| e.0);
         let ifd0 = t.ifd(&entries, 0);
         (t.root(ifd0), exif, gps)
+    }
+
+    /// The strip [`with_exif_and_gps`] holds.
+    const PIXELS: &[u8] = b"pixels, not metadata";
+
+    /// The bytes of IFD0's one strip, where `file`'s model says it is.
+    fn strip_of(file: &[u8]) -> &[u8] {
+        let (exif, _) = ExifReader::new().read(file).unwrap();
+        let get = |tag| exif.get_tag::<u32>(tag).unwrap().unwrap() as usize;
+        let at = get(Tag::STRIP_OFFSETS);
+        &file[at..at + get(Tag::STRIP_BYTE_COUNTS)]
     }
 
     #[test]
@@ -1077,6 +1091,7 @@ mod blocks {
                 .entry(Tag::ARTIST)
                 .is_some()
         );
+        assert_eq!(strip_of(&out), PIXELS);
         // Removing Exif is the same strip.
         assert_eq!(crate::container::remove_exif(&data).unwrap(), out);
     }
@@ -1088,6 +1103,7 @@ mod blocks {
         let (out, removed) =
             strip_checked(&data, keep, &[b"N\0latitude"], &[b"maker note!", b"R98"]);
         assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert_eq!(strip_of(&out), PIXELS);
         let (exif, _) = ExifReader::new().read(&out).unwrap();
         assert!(exif.ifd(IfdKind::GPS).is_none());
         assert!(exif.ifd(IfdKind::Interop(Owner::Primary)).is_some());
@@ -1130,6 +1146,55 @@ mod blocks {
         let (out, removed) = strip_checked(&data, not_exif, &[b"iptc!!"], &[b"<x:x/>"]);
         assert_eq!(kinds(&removed), [BlockKind::Iptc, BlockKind::Exif]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Xmp]);
+    }
+
+    #[test]
+    fn a_cr2_header_names_its_raw_ifd_where_it_goes() {
+        // A CR2 header extension naming IFD1, the raw IFD, after IFD0 with
+        // a GPS IFD: removing the GPS IFD moves the tables, and the
+        // extension follows IFD1. A clean write keeps the extension too.
+        let mut t = Tiff::new();
+        let extension = t.blob(b"CR\x02\0\0\0\0\0");
+        assert_eq!(extension, 8);
+        let gps = t.ifd(&[(0x0001, ASCII, 2, t.inline(*b"N\0\0\0"))], 0);
+        let raw = t.ifd(&[(0x0100, SHORT, 1, 16)], 0);
+        let ifd0 = t.ifd(
+            &[
+                (0x0100, SHORT, 1, 64),
+                (0x0101, SHORT, 1, 64),
+                (0x8825, LONG, 1, gps),
+            ],
+            raw,
+        );
+        t.patch(extension + 4, raw);
+        let data = t.root(ifd0);
+        let names_raw_ifd = |file: &[u8]| {
+            let (exif, _) = ExifReader::new().read(file).unwrap();
+            let raw = exif.ifd(IfdKind::Thumbnail).unwrap().offset().unwrap();
+            file[8..12] == *b"CR\x02\0" && file[12..16] == raw.to_le_bytes()
+        };
+        assert!(names_raw_ifd(&data));
+        let (out, removed) = retain_blocks(&data, |b| b.kind != BlockKind::Exif).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert!(names_raw_ifd(&out));
+        assert_ne!(out[12..16], data[12..16], "the raw IFD did not move");
+        let (exif, _) = ExifReader::new().read(&data).unwrap();
+        let clean = crate::ExifWriter::new().preserve_unreferenced(false);
+        assert!(names_raw_ifd(&clean.write(&exif, &data).unwrap()));
+    }
+
+    #[test]
+    fn an_exif_ifd_with_an_entry_of_unknown_type_stays() {
+        // Its data has no known size, so the rewrite would keep it while
+        // reporting the IFD removed.
+        let mut t = Tiff::new();
+        let exif = t.ifd(&[(0x829A, LONG, 1, 1), (0xC000, 99, 1, 0)], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("unknown type")
+        ));
     }
 
     #[test]
