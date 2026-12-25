@@ -364,6 +364,17 @@ fn listed<'a, I: Input + 'a>(
 /// with [`Ifd::retain`] and [`ExifWriter::write`]). In a TIFF file it is in
 /// IFD0, the file's structure, and always stays.
 ///
+/// A TIFF file's Exif blocks are its Exif and GPS IFDs: an Exif IFD goes
+/// with its Interop IFD and MakerNote, and the XMP, IPTC, Photoshop or ICC
+/// tags it holds go with it, unless an IFD that stays holds them too. IFD0
+/// holds the image structure and stays, with its own tags (such as `Make`,
+/// `Artist` or `Copyright`); to remove those, edit the model with
+/// [`Exif::strip`] and write it back. A camera maker's raw file (NEF, CR2,
+/// ARW, ORF, RW2…) keeps its Exif IFD: decoding its image can need the
+/// MakerNote (Nikon's linearization curve, Canon's colour data), so removing
+/// it is refused. A DNG or plain TIFF keeps what rendering needs in IFD0 and
+/// its SubIFDs, so it can lose its Exif IFD, and any file its GPS IFD.
+///
 /// Some blocks depend on others, and go with them whatever `keep` says;
 /// they are reported as removed:
 ///
@@ -388,8 +399,8 @@ fn listed<'a, I: Input + 'a>(
 /// A HEIF ICC profile is a property, which items share by index, so it stays:
 /// rejecting it is refused. In a TIFF file the entries behind the removed
 /// blocks are removed from their IFDs (another page's copy of the same tag
-/// stays) and the file is rewritten as [`ExifWriter::write`] does; its Exif is
-/// its structure, so a TIFF file with an Exif or GPS IFD must keep Exif.
+/// stays), and the removed Exif and GPS IFDs from the model, and the file is
+/// rewritten as [`ExifWriter::write`] does.
 ///
 /// A TIFF strip never loses more than the blocks it reports. A file the rewrite
 /// cannot keep whole is refused instead: one of 4 GiB or more (past what a TIFF
@@ -400,19 +411,21 @@ fn listed<'a, I: Input + 'a>(
 /// part (a further offset to an IFD: only the first is read), an IFD chained
 /// after a SubIFD, Exif, GPS or Interop IFD (the model follows only IFD0's
 /// chain), an IFD too corrupt to read, an IFD reached twice (a SubIFD two IFDs
-/// share, or a loop), an entry of an unknown type (whose size is unknown), or a
-/// tag repeated in one IFD with different values (an IFD holds each tag once).
+/// share, or a loop), an entry of an unknown type (whose size is unknown), a
+/// tag repeated in one IFD with different values (an IFD holds each tag once),
+/// or an Exif IFD going with an image under it (SubIFDs it points to).
 /// A data reference pointing outside the file is dropped, as its data was never
 /// there.
 ///
 /// # Errors
 ///
-/// As [`blocks`], plus [`Error::Unsupported`] for a TIFF file whose Exif or GPS
-/// IFD `keep` would remove, or that the rewrite cannot keep whole, a HEIF ICC
-/// profile `keep` would remove, or HEIF item data the file shares with another
-/// item or keeps elsewhere (as for writing Exif), and the errors of reading and
-/// writing a TIFF file's metadata.
+/// As [`blocks`], plus [`Error::Unsupported`] for a camera maker's raw file
+/// whose Exif IFD `keep` would remove, a TIFF file the rewrite cannot keep
+/// whole, a HEIF ICC profile `keep` would remove, or HEIF item data the file
+/// shares with another item or keeps elsewhere (as for writing Exif), and the
+/// errors of reading and writing a TIFF file's metadata.
 ///
+/// [`Exif::strip`]: crate::Exif::strip
 /// [`Ifd::retain`]: crate::ifd::Ifd::retain
 /// [`ExifWriter::write`]: crate::ExifWriter::write
 /// [`remove_exif`]: crate::container::remove_exif

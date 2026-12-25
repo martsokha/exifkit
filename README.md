@@ -63,8 +63,10 @@ Read, edit and write Exif metadata in pure Rust.
   byte for byte.
 - **Metadata stripping**: list every metadata block of a JPEG, PNG, WebP,
   JPEG XL, HEIF or TIFF file, and remove all but those the image needs to
-  render. A TIFF file's Exif is its structure, so it keeps it; a strip that
-  cannot rewrite a TIFF file whole refuses rather than lose data.
+  render. A TIFF file loses its Exif and GPS IFDs but keeps IFD0, the
+  image's structure; a camera maker's raw file keeps its Exif IFD, which
+  decoding it can need. A strip that cannot rewrite a TIFF file whole
+  refuses rather than lose data.
 - **Privacy presets**: every tag has a category (location, time, device,
   person and so on), so `exif.strip(Strip::LOCATION | Strip::PERSONAL)`
   removes a whole group, and `Exif::retain` filters by any rule. The presets

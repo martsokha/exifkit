@@ -19,13 +19,23 @@ impl<I: Input> Tiff<'_, I> {
     /// and ICC tags of every IFD that can hold them (the IFD0 chain, so
     /// every page, the Exif IFD and SubIFDs), and the Exif and GPS IFDs.
     pub(super) fn metadata_blocks(&mut self, len: u64) -> Result<Vec<Block>> {
-        let mut blocks = View::with(self.input, len, |view, header| blocks_in(view, header, len))?;
+        let mut blocks: Vec<Block> = self
+            .blocks_by_ifd(len)?
+            .into_iter()
+            .map(|(block, _)| block)
+            .collect();
         // In file order, each block once: the same block may be listed from
         // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
         // so blocks are sorted by kind too, which makes repeats adjacent.
         blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
         blocks.dedup();
         Ok(blocks)
+    }
+
+    /// Every metadata block of the `len`-byte file, as often as an IFD
+    /// lists it, with the offset of that IFD, in the order found.
+    pub(super) fn blocks_by_ifd(&mut self, len: u64) -> Result<Vec<(Block, u32)>> {
+        View::with(self.input, len, |view, header| blocks_in(view, header, len))
     }
 }
 
@@ -129,10 +139,9 @@ impl IfdQueue {
     }
 }
 
-/// [`Tiff::metadata_blocks`], over the file behind `reader`, in the order
-/// found. A read that fails ends the walk; [`View::with`] then returns its
-/// error.
-fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
+/// [`Tiff::blocks_by_ifd`], over the file behind `reader`. A read that
+/// fails ends the walk; [`View::with`] then returns its error.
+fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<(Block, u32)>> {
     if RawIfd::parse(reader, header.ifd0_offset).is_none() {
         return Err(Error::malformed(
             u64::from(header.ifd0_offset),
@@ -174,10 +183,11 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
                     if let Some(count) = reader.u16(start) {
                         let start = u64::from(start);
                         let size = 2 + 12 * u64::from(count) + 4;
-                        blocks.push(Block {
+                        let block = Block {
                             kind: BlockKind::Exif,
                             range: start..start.saturating_add(size).min(len),
-                        });
+                        };
+                        blocks.push((block, offset));
                     }
                     continue;
                 }
@@ -191,7 +201,7 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
             if let Ok(range) = entry.span()
                 && range.end <= len
             {
-                blocks.push(Block { kind, range });
+                blocks.push((Block { kind, range }, offset));
             }
         }
     }

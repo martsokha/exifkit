@@ -5,18 +5,20 @@
 //! of a stream are read on demand through a page cache ([`View::with`]), and
 //! the image data (strips and tiles) is copied through by range, never held.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::{Block, Encoding, Format, Input, Located, Pieces, Slice};
+use super::{Block, BlockKind, Encoding, Format, Input, Located, Pieces, Slice};
 use crate::ExifWriter;
 use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
+use crate::ifd::IfdKind;
 use crate::read::ImageDataScan;
-use crate::tag::{Namespace, Tag};
+use crate::tag::{Namespace, PhotometricInterpretation, Tag};
 use crate::tiff::{Header, RawIfd, View};
 
 mod blocks;
@@ -42,9 +44,19 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         Ok(Located::new(Format::Tiff, Some(0..len), Encoding::Raw))
     }
 
-    /// Removing a TIFF file's Exif would remove its structure.
-    fn splice(&mut self, _: Option<Vec<u8>>) -> Result<Pieces> {
-        Err(cannot_remove_exif())
+    /// Removes the Exif blocks, as [`retain_blocks`] does: the Exif and GPS
+    /// IFDs. A TIFF block is not spliced in: Exif is written through the
+    /// model ([`Tiff::write`]).
+    ///
+    /// [`retain_blocks`]: super::retain_blocks
+    fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
+        if tiff.is_some() {
+            return Err(Error::Unsupported {
+                what: "splicing a TIFF block into a TIFF file",
+            });
+        }
+        let not_exif = &mut |block: &Block| block.kind != BlockKind::Exif;
+        super::blocks::strip(self, &crate::Limits::DEFAULT, not_exif).map(|(pieces, _)| pieces)
     }
 
     /// The file is rewritten through the model, with itself as the source:
@@ -83,14 +95,42 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         self.metadata_blocks(len)
     }
 
-    /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
-    /// removed from the model, and the file is rewritten as [`Tiff::write`]
-    /// does.
+    /// The blocks an Exif IFD that goes holds (its XMP, IPTC, Photoshop or
+    /// ICC tag), but for those an IFD that stays holds too.
+    fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
+        let going: BTreeSet<u64> = listed
+            .iter()
+            .zip(&*gone)
+            .filter(|&(block, &gone)| gone && block.kind == BlockKind::Exif)
+            .map(|(block, _)| block.range.start)
+            .collect();
+        if going.is_empty() {
+            return Ok(());
+        }
+        let len = self.input.known_len()?;
+        let found = self.blocks_by_ifd(len)?;
+        for (block, gone) in listed.iter().zip(gone) {
+            if *gone || block.kind == BlockKind::Exif {
+                continue;
+            }
+            let mut holders = found
+                .iter()
+                .filter(|(found, _)| found == block)
+                .map(|&(_, ifd)| u64::from(ifd))
+                .peekable();
+            *gone = holders.peek().is_some() && holders.all(|ifd| going.contains(&ifd));
+        }
+        Ok(())
+    }
+
+    /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) and
+    /// the removed Exif and GPS IFDs are removed from the model, and the file
+    /// is rewritten as [`Tiff::write`] does.
     fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
         addressable(len)?;
         View::with(self.input, len, |view, header| {
-            strip::stripped(view, header.ifd0_offset, listed, removed)?.tiff_pieces(
+            strip::stripped(view, header, listed, removed)?.tiff_pieces(
                 &ExifWriter::new(),
                 &view,
                 header.magic,
@@ -155,12 +195,31 @@ impl<I: Input> Tiff<'_, I> {
     }
 }
 
-/// The error for removing a TIFF file's Exif, which would remove its
-/// structure.
-const fn cannot_remove_exif() -> Error {
-    Error::Unsupported {
-        what: "removing Exif from a TIFF file (its metadata is the file's structure)",
+/// `DNGVersion`, which every DNG file's IFD0 holds.
+const DNG_VERSION: Tag = Tag::new(Namespace::Main, 0xC612);
+
+/// Whether the file `view` reads, with `header` and read into `exif`, is a
+/// camera maker's own raw format, whose image can need its MakerNote to
+/// decode (Nikon's linearization curve, Canon's colour data), as a DNG's or
+/// a plain TIFF's never does: one with a raw format's own magic number
+/// (ORF, RW2), a CR2 header, or raw sensor data (a colour filter array or
+/// linear raw image), and no `DNGVersion`.
+fn is_maker_raw(view: View<'_>, header: Header, exif: &Exif) -> bool {
+    if exif
+        .ifd(IfdKind::Primary)
+        .is_some_and(|ifd| ifd.entry(DNG_VERSION).is_some())
+    {
+        return false;
     }
+    let sensor_data = exif.ifds().iter().any(|ifd| {
+        matches!(
+            exif.get_in(ifd.kind(), crate::tag::PHOTOMETRIC_INTERPRETATION),
+            Ok(Some(
+                PhotometricInterpretation::ColorFilterArray | PhotometricInterpretation::LinearRaw
+            ))
+        )
+    });
+    header.magic != Header::TIFF || view.get(8..10).as_deref() == Some(b"CR") || sensor_data
 }
 
 /// Whether `tag` is a pointer to an Exif or a GPS IFD.

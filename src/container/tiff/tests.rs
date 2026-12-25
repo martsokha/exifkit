@@ -229,13 +229,13 @@ mod blocks {
         let (out, removed) = retain_blocks(&data, rendering).unwrap();
         assert_eq!(kinds(&removed), [Xmp]);
         assert!(blocks(&out).unwrap().is_empty());
-        // An Exif IFD is Exif: it must be kept, and its tags are walked.
+        // An Exif IFD is Exif, and its tags are walked: the IPTC it holds
+        // goes with it.
         let data = chain(&[&[(0x8769, 4, b"")], &[(0x83BB, 7, b"iptc!!")]]);
         assert_eq!(kinds(&blocks(&data).unwrap()), [Exif, Iptc]);
-        assert!(matches!(
-            retain_blocks(&data, rendering),
-            Err(Error::Unsupported { .. })
-        ));
+        let (out, removed) = strip_checked(&data, rendering, &[b"iptc!!"], &[]);
+        assert_eq!(kinds(&removed), [Exif, Iptc]);
+        assert!(blocks(&out).unwrap().is_empty());
         let (out, _) = retain_blocks(&data, with_exif).unwrap();
         assert_eq!(kinds(&blocks(&out).unwrap()), [Exif]);
         // An IFD that points at itself is visited once.
@@ -866,18 +866,16 @@ mod blocks {
     #[test]
     fn an_exif_pointer_stored_as_bytes_is_listed() {
         // IFD0's Exif pointer as one BYTE, as some writers store it and the
-        // model reads it: its Exif IFD is listed, so a strip that rejects
-        // Exif is refused.
+        // model reads it: its Exif IFD is listed, and removed with it.
         let mut t = Tiff::new();
         let empty = t.ifd(&[], 0);
         let pointer = t.inline([u8::try_from(empty).unwrap(), 0, 0, 0]);
         let ifd0 = t.ifd(&[(0x8769, BYTE, 1, pointer)], 0);
         let data = t.root(ifd0);
         assert_eq!(kinds(&blocks(&data).unwrap()), [BlockKind::Exif]);
-        assert!(matches!(
-            retain_blocks(&data, rendering),
-            Err(Error::Unsupported { .. })
-        ));
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert!(blocks(&out).unwrap().is_empty());
     }
 
     #[test]
@@ -1027,6 +1025,125 @@ mod blocks {
         assert!(matches!(
             retain_blocks(&data, |b| b.kind != BlockKind::Xmp),
             Err(Error::Unsupported { .. })
+        ));
+    }
+
+    /// IFD0 (ImageWidth, Artist, the Exif and GPS pointers, and `ifd0`
+    /// besides), an Exif IFD (ExposureTime, a MakerNote and an Interop
+    /// pointer), its Interop IFD and a GPS IFD, each value of the last three
+    /// its own bytes; and the Exif and GPS IFDs' offsets.
+    fn with_exif_and_gps(ifd0: &[Entry]) -> (Vec<u8>, u32, u32) {
+        let mut t = Tiff::new();
+        let artist = t.blob(b"Jane Roe\0");
+        let exposure = t.blob(&[1, 0, 0, 0, 250, 0, 0, 0]);
+        let maker_note = t.blob(b"maker note!");
+        let interop = t.ifd(&[(0x0001, ASCII, 4, t.inline(*b"R98\0"))], 0);
+        let exif = t.ifd(
+            &[
+                (0x829A, 5, 1, exposure),
+                (0x927C, UNDEFINED, 11, maker_note),
+                (0xA005, LONG, 1, interop),
+            ],
+            0,
+        );
+        let latitude = t.blob(b"N\0latitude");
+        let gps = t.ifd(&[(0x0001, ASCII, 10, latitude)], 0);
+        let mut entries = vec![
+            (0x0100, SHORT, 1, 64),
+            (0x013B, ASCII, 9, artist),
+            (0x8769, LONG, 1, exif),
+            (0x8825, LONG, 1, gps),
+        ];
+        entries.extend_from_slice(ifd0);
+        entries.sort_by_key(|e| e.0);
+        let ifd0 = t.ifd(&entries, 0);
+        (t.root(ifd0), exif, gps)
+    }
+
+    #[test]
+    fn the_exif_and_gps_ifds_go_with_their_interop_ifd_and_maker_note() {
+        let (data, _, _) = with_exif_and_gps(&[]);
+        let gone: [&[u8]; 3] = [b"maker note!", b"N\0latitude", b"R98"];
+        let (out, removed) = strip_checked(&data, rendering, &gone, &[b"Jane Roe"]);
+        assert_eq!(kinds(&removed), [BlockKind::Exif, BlockKind::Exif]);
+        assert!(blocks(&out).unwrap().is_empty());
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let kinds: Vec<_> = exif.ifds().iter().map(crate::ifd::Ifd::kind).collect();
+        assert_eq!(kinds, [IfdKind::Primary]);
+        // IFD0's own tags stay, Artist among them.
+        assert!(
+            exif.ifd(IfdKind::Primary)
+                .unwrap()
+                .entry(Tag::ARTIST)
+                .is_some()
+        );
+        // Removing Exif is the same strip.
+        assert_eq!(crate::container::remove_exif(&data).unwrap(), out);
+    }
+
+    #[test]
+    fn the_gps_ifd_goes_alone() {
+        let (data, exif_ifd, _) = with_exif_and_gps(&[]);
+        let keep = |b: &Block| b.kind == BlockKind::Exif && b.range.start == u64::from(exif_ifd);
+        let (out, removed) =
+            strip_checked(&data, keep, &[b"N\0latitude"], &[b"maker note!", b"R98"]);
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        assert!(exif.ifd(IfdKind::GPS).is_none());
+        assert!(exif.ifd(IfdKind::Interop(Owner::Primary)).is_some());
+    }
+
+    #[test]
+    fn a_maker_raw_file_keeps_its_exif_ifd() {
+        // Raw sensor data in IFD0 (a colour filter array): decoding it can
+        // need the MakerNote, so the Exif IFD stays; the GPS IFD can go.
+        let cfa = (0x0106, SHORT, 1, 32803);
+        let (data, exif_ifd, _) = with_exif_and_gps(&[cfa]);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("raw file")
+        ));
+        assert!(matches!(
+            crate::container::remove_exif(&data),
+            Err(Error::Unsupported { what }) if what.contains("raw file")
+        ));
+        let keep = |b: &Block| b.kind == BlockKind::Exif && b.range.start == u64::from(exif_ifd);
+        strip_checked(&data, keep, &[b"N\0latitude"], &[b"maker note!"]);
+        // A DNG keeps what rendering needs outside its Exif IFD.
+        let dng = (0xC612, BYTE, 4, u32::from_le_bytes([1, 4, 0, 0]));
+        let (data, _, _) = with_exif_and_gps(&[cfa, dng]);
+        strip_checked(&data, rendering, &[b"maker note!", b"N\0latitude"], &[]);
+    }
+
+    #[test]
+    fn a_block_another_ifd_holds_too_stays_with_it() {
+        // One XMP packet that IFD0 and the Exif IFD both point at: the
+        // Exif IFD goes, the packet stays with IFD0. One only the Exif IFD
+        // held goes with it.
+        let mut t = Tiff::new();
+        let xmp = t.blob(b"<x:x/>");
+        let iptc = t.blob(b"iptc!!");
+        let exif = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x83BB, UNDEFINED, 6, iptc)], 0);
+        let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        let not_exif = |b: &Block| b.kind != BlockKind::Exif;
+        let (out, removed) = strip_checked(&data, not_exif, &[b"iptc!!"], &[b"<x:x/>"]);
+        assert_eq!(kinds(&removed), [BlockKind::Iptc, BlockKind::Exif]);
+        assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Xmp]);
+    }
+
+    #[test]
+    fn an_exif_ifd_with_an_image_under_it_stays() {
+        // An Exif IFD whose SubIFDs hold an image: removing the Exif IFD
+        // would leave the image unlinked.
+        let mut t = Tiff::new();
+        let sub_ifd = t.ifd(&[(0x0100, SHORT, 1, 8)], 0);
+        let exif = t.ifd(&[(0x014A, LONG, 1, sub_ifd)], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("image under it")
         ));
     }
 }

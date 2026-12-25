@@ -5,19 +5,19 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::cannot_remove_exif;
+use super::is_maker_raw;
 use crate::ExifReader;
 use crate::container::{Block, BlockKind};
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::error::{Error, Result};
 use crate::exif::Exif;
-use crate::ifd::IfdKind;
+use crate::ifd::{Ifd, IfdKind};
 use crate::ranges::{any_overlap, widen};
 use crate::tag::Tag;
 use crate::tiff::{Header, RawIfd, View};
 use crate::value::{FromValue, Value};
 
-/// The model of the TIFF file `reader` reads, IFD0 at `ifd0`, without the
+/// The model of the TIFF file `reader` reads, with `header`, without the
 /// `removed` blocks of those `listed`, ready to write.
 ///
 /// # Errors
@@ -25,17 +25,18 @@ use crate::value::{FromValue, Value};
 /// As [`Diagnostics::check_whole_read`], [`check_links`] and [`Strip::apply`].
 pub(super) fn stripped(
     reader: View<'_>,
-    ifd0: u32,
+    header: Header,
     listed: &[Block],
     removed: &[Block],
 ) -> Result<Exif> {
-    let (exif, diagnostics) = ExifReader::new().walk(reader, ifd0);
+    let (exif, diagnostics) = ExifReader::new().walk(reader, header.ifd0_offset);
     // First: a read that stopped at a limit is refused whatever else holds,
     // and one that did not has read every pointer's values within the
     // limits, which bounds what `check_links` reads of them again.
     diagnostics.check_whole_read()?;
     check_links(reader, &exif)?;
     let strip = Strip {
+        maker_raw: is_maker_raw(reader, header, &exif),
         exif,
         listed,
         removed,
@@ -174,14 +175,15 @@ impl Diagnostics {
 }
 
 /// A strip of a TIFF file: the model it is rewritten from, the blocks the
-/// inventory listed, and those the strip removes (a subsequence of them, in
-/// file order). The file is rewritten from the model, so the strip holds
-/// only if the model removes exactly the removed blocks and keeps every
-/// other one.
+/// inventory listed, those the strip removes (a subsequence of them, in
+/// file order), and whether the file is a camera maker's raw format. The
+/// file is rewritten from the model, so the strip holds only if the model
+/// removes exactly the removed blocks and keeps every other one.
 struct Strip<'a> {
     exif: Exif,
     listed: &'a [Block],
     removed: &'a [Block],
+    maker_raw: bool,
 }
 
 impl Strip<'_> {
@@ -189,18 +191,12 @@ impl Strip<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] if the strip would remove the file's Exif, or
+    /// As [`Strip::remove_ifds`], and [`Error::Unsupported`] if the strip
     /// cannot hold: a block it removes or keeps the model does not hold, or
     /// two different kept copies of a tag in one IFD.
     fn apply(mut self) -> Result<Exif> {
-        if self
-            .removed
-            .iter()
-            .any(|block| block.kind == BlockKind::Exif)
-        {
-            return Err(cannot_remove_exif());
-        }
         self.remove_blocks()?;
+        self.remove_ifds()?;
         self.check_shared_data()?;
         self.keep_one_copy()?;
         self.check_kept()?;
@@ -289,6 +285,53 @@ impl Strip<'_> {
                 what: "stripping a TIFF file whose model does not hold every block it lists",
             })
         }
+    }
+
+    /// Removes the Exif and GPS IFDs that are removed Exif blocks, an Exif
+    /// IFD with its Interop IFD: the writer writes no pointer to an IFD the
+    /// model does not hold. Entries in them that are removed blocks are gone
+    /// already ([`Strip::remove_blocks`]). A MakerNote's origin stays: the
+    /// writer frees its bytes by it, and writes no MakerNote without the
+    /// IFD.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for the Exif IFD of a camera maker's raw file,
+    /// whose image can need its MakerNote to decode, an IFD that would be
+    /// left unlinked (a SubIFD under a removed Exif IFD), or a block the
+    /// model does not hold.
+    fn remove_ifds(&mut self) -> Result<()> {
+        let mut any = false;
+        for block in self.removed.iter().filter(|b| b.kind == BlockKind::Exif) {
+            let Some(kind) = self
+                .exif
+                .ifds()
+                .iter()
+                .filter(|ifd| matches!(ifd.kind(), IfdKind::Exif(_) | IfdKind::Gps(_)))
+                .find(|ifd| ifd.offset().map(u64::from) == Some(block.range.start))
+                .map(Ifd::kind)
+            else {
+                return Err(Error::Unsupported {
+                    what: "stripping a TIFF file whose model does not hold every block it lists",
+                });
+            };
+            if let IfdKind::Exif(owner) = kind {
+                if self.maker_raw {
+                    return Err(Error::Unsupported {
+                        what: "removing the Exif IFD of a camera maker's raw file (decoding its image can need the MakerNote)",
+                    });
+                }
+                self.exif.remove_ifd(IfdKind::Interop(owner));
+            }
+            self.exif.remove_ifd(kind);
+            any = true;
+        }
+        if any && self.exif.unlinked().is_some() {
+            return Err(Error::Unsupported {
+                what: "removing a TIFF file's Exif IFD with an image under it",
+            });
+        }
+        Ok(())
     }
 
     /// Makes sure no removed block shares bytes with image data the model
@@ -431,6 +474,7 @@ mod tests {
                 exif,
                 listed: &[],
                 removed: &[],
+                maker_raw: false,
             };
             strip(exif.clone()).check_writable().unwrap();
             exif.ifd_mut(IfdKind::Thumbnail).duplicates.clear();

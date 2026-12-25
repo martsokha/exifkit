@@ -376,7 +376,7 @@ pub fn runs<'a>(operation: Operation, sample: &'a Sample) -> Vec<Run<'a>> {
                     done(clean.write(&exif, data()))
                 }),
             );
-            // A TIFF file with an Exif or GPS IFD refuses to lose it, and is
+            // A camera maker's raw file refuses to lose its Exif IFD, and is
             // skipped.
             add(
                 "exifkit-blocks",
