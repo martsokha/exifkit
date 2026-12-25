@@ -22,21 +22,28 @@ impl<I: Input> Tiff<'_, I> {
         let mut blocks: Vec<Block> = self
             .blocks_by_ifd(len)?
             .into_iter()
-            .map(|(block, _)| block)
+            .map(|listing| listing.block)
             .collect();
         // In file order, each block once: the same block may be listed from
         // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
         // so blocks are sorted by kind too, which makes repeats adjacent.
-        blocks.sort_by_key(|block| (block.range.start, block.range.end, block.kind.sort_key()));
+        blocks.sort_by_key(Block::sort_key);
         blocks.dedup();
         Ok(blocks)
     }
 
     /// Every metadata block of the `len`-byte file, as often as an IFD
-    /// lists it, with the offset of that IFD, in the order found.
-    pub(super) fn blocks_by_ifd(&mut self, len: u64) -> Result<Vec<(Block, u32)>> {
+    /// lists it, in the order found.
+    pub(super) fn blocks_by_ifd(&mut self, len: u64) -> Result<Vec<Listing>> {
         View::with(self.input, len, |view, header| blocks_in(view, header, len))
     }
+}
+
+/// A metadata block, and the IFD that lists it.
+pub(super) struct Listing {
+    pub(super) block: Block,
+    /// The IFD's offset.
+    pub(super) ifd: u32,
 }
 
 /// The IFDs [`blocks_in`] has still to visit. Offsets are recorded when
@@ -141,7 +148,7 @@ impl IfdQueue {
 
 /// [`Tiff::blocks_by_ifd`], over the file behind `reader`. A read that
 /// fails ends the walk; [`View::with`] then returns its error.
-fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<(Block, u32)>> {
+fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Listing>> {
     if RawIfd::parse(reader, header.ifd0_offset).is_none() {
         return Err(Error::malformed(
             u64::from(header.ifd0_offset),
@@ -187,7 +194,7 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<(Block, u
                             kind: BlockKind::Exif,
                             range: start..start.saturating_add(size).min(len),
                         };
-                        blocks.push((block, offset));
+                        blocks.push(Listing { block, ifd: offset });
                     }
                     continue;
                 }
@@ -201,7 +208,10 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<(Block, u
             if let Ok(range) = entry.span()
                 && range.end <= len
             {
-                blocks.push((Block { kind, range }, offset));
+                blocks.push(Listing {
+                    block: Block { kind, range },
+                    ifd: offset,
+                });
             }
         }
     }

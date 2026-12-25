@@ -8,6 +8,7 @@
 //! rest in write order, stepping over those ranges and the anchored
 //! MakerNote.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -95,33 +96,73 @@ pub(super) struct Plan<'a> {
     copies: Vec<Range<u64>>,
     len: u64,
     magic: u16,
-    /// A CR2 file's header extension: `CR`, its version, and the IFD the
-    /// raw image is in, whose new offset follows them.
-    cr2: Option<([u8; 4], IfdKind)>,
+    /// A CR2 file's header extension, to write naming its raw IFD.
+    cr2: Option<Cr2Header>,
 }
 
-/// The header extension of the CR2 file `cx` rewrites, if it is one
-/// ([`Exif::is_cr2_extension`]) and the model was read from it: its first 4
-/// bytes, and the IFD its offset names, if the model holds it. The rewrite
-/// moves IFDs, so the offset is written anew; without such an IFD, the
-/// extension is left as the source has it, kept with the bytes the model
-/// does not account for.
-fn cr2_header(cx: Context<'_>) -> Option<([u8; 4], IfdKind)> {
-    let source = cx.layout_source()?;
-    let bytes = source.get(Header::CR2)?;
-    let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
-    if !cx.exif.is_cr2_extension(&bytes, len) {
-        return None;
+impl Exif {
+    /// Bytes 8 to 16 of `source`, the file this model was read from
+    /// ([`Header::CR2`]), if they are a CR2 header extension: `CR` and
+    /// version 2, before IFD0 and in no image data the model references.
+    /// Image data there (a strip at offset 8) can start with the same bytes.
+    pub(crate) fn cr2_extension<'s>(&self, source: &'s dyn Source) -> Option<Cow<'s, [u8]>> {
+        let extension = source.get(Header::CR2)?;
+        let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
+        let before_ifd0 = self
+            .ifd(IfdKind::Primary)
+            .and_then(Ifd::offset)
+            .is_some_and(|ifd0| u64::from(ifd0) >= Header::CR2.end);
+        let in_image_data = self
+            .referenced(len)
+            .iter()
+            .any(|range| overlaps(&widen(range), &Header::CR2));
+        (extension.starts_with(b"CR\x02") && before_ifd0 && !in_image_data).then_some(extension)
     }
-    let (start, at) = bytes.split_first_chunk::<4>()?;
-    let at = cx.exif.byte_order().u32(*at.first_chunk()?);
-    let kind = cx
-        .exif
-        .ifds()
-        .iter()
-        .find(|ifd| ifd.offset() == Some(at))?
-        .kind();
-    Some((*start, kind))
+}
+
+/// A CR2 file's header extension, which a rewrite points at its raw IFD
+/// wherever that goes.
+struct Cr2Header {
+    /// `CR` and its version.
+    marker: [u8; 4],
+    /// The IFD the raw image is in.
+    raw: IfdKind,
+}
+
+impl Cr2Header {
+    /// The header extension of the CR2 file `cx` rewrites, if it is one
+    /// ([`Exif::cr2_extension`]), the model was read from it and holds the
+    /// IFD it names. Without such an IFD, the extension is left as the
+    /// source has it, kept with the bytes the model does not account for.
+    fn of(cx: Context<'_>) -> Option<Self> {
+        let extension = cx.exif.cr2_extension(cx.layout_source()?)?;
+        let (marker, at) = extension.split_first_chunk::<4>()?;
+        let at = cx.exif.byte_order().u32(*at.first_chunk()?);
+        let raw = cx
+            .exif
+            .ifds()
+            .iter()
+            .find(|ifd| ifd.offset() == Some(at))?
+            .kind();
+        Some(Self {
+            marker: *marker,
+            raw,
+        })
+    }
+
+    /// The extension, in `order`, naming the raw IFD at its place in
+    /// `tables`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::internal`] if the raw IFD has no table: the model holds it,
+    /// so it is written.
+    fn bytes(self, order: ByteOrder, tables: &BTreeMap<IfdKind, u32>) -> Result<Vec<u8>> {
+        let at = tables.get(&self.raw).copied().ok_or(Error::internal())?;
+        let mut bytes = self.marker.to_vec();
+        order.put_u32(&mut bytes, at);
+        Ok(bytes)
+    }
 }
 
 /// A pointer tag to write in a parent IFD: its id and the IFDs it lists.
@@ -654,7 +695,7 @@ impl<'a> Plan<'a> {
         if let Some((Some(at), jpeg)) = thumbnail {
             copies.push(at..at.saturating_add(u64::try_from(jpeg.len()).unwrap_or(u64::MAX)));
         }
-        let cr2 = file.then(|| cr2_header(cx)).flatten();
+        let cr2 = file.then(|| Cr2Header::of(cx)).flatten();
         let mut copies = merge_ranges(copies);
         if cr2.is_some() {
             copies = subtract(&copies, &[Header::CR2]);
@@ -817,12 +858,8 @@ impl<'a> Plan<'a> {
             ..Header::new(order, ifd0.unwrap_or(Header::LEN as u32))
         };
         let mut items = vec![(0, Piece::Bytes(header.to_bytes().to_vec()))];
-        if let Some((start, raw)) = cr2 {
-            // An IFD the model holds is written, so it has a table.
-            let at = tables.get(&raw).copied().ok_or(Error::internal())?;
-            let mut extension = start.to_vec();
-            order.put_u32(&mut extension, at);
-            items.push((Header::CR2.start, Piece::Bytes(extension)));
+        if let Some(cr2) = cr2 {
+            items.push((Header::CR2.start, Piece::Bytes(cr2.bytes(order, &tables)?)));
         }
         items.extend(
             copies

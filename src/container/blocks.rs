@@ -139,6 +139,15 @@ pub enum BlockKind {
     Trailer,
 }
 
+impl Block {
+    /// A total order on blocks: by where they sit, then by kind, so equal
+    /// blocks end up next to each other.
+    #[cfg(feature = "tiff")]
+    pub(crate) const fn sort_key(&self) -> (u64, u64, (u8, u32)) {
+        (self.range.start, self.range.end, self.kind.sort_key())
+    }
+}
+
 impl BlockKind {
     /// A total order on kinds, for sorting blocks; not part of the API, so
     /// a new kind only needs a place here.

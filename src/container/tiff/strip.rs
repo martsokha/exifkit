@@ -6,7 +6,6 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::is_maker_raw;
 use crate::ExifReader;
 use crate::container::{Block, BlockKind};
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
@@ -36,22 +35,12 @@ pub(super) fn stripped(
     // limits, which bounds what `check_links` reads of them again.
     diagnostics.check_whole_read()?;
     check_links(reader, &exif)?;
-    let dropped = diagnostics
-        .iter()
-        .filter(|d| {
-            matches!(
-                d.kind,
-                DiagnosticKind::OutOfBounds | DiagnosticKind::ValueTooLarge
-            )
-        })
-        .filter_map(|d| d.ifd)
-        .collect();
     let strip = Strip {
-        maker_raw: is_maker_raw(reader, header, &exif),
+        maker_raw: exif.is_maker_raw(reader, header),
         exif,
         listed,
         removed,
-        dropped,
+        dropped: diagnostics.ifds_with_dropped_values(),
         freed: Vec::new(),
     };
     strip.apply()
@@ -185,6 +174,28 @@ impl Diagnostics {
         }
         Ok(())
     }
+
+    /// The IFDs the read dropped a value of: out of bounds, or too large.
+    fn ifds_with_dropped_values(&self) -> BTreeSet<IfdKind> {
+        self.iter()
+            .filter(|d| {
+                matches!(
+                    d.kind,
+                    DiagnosticKind::OutOfBounds | DiagnosticKind::ValueTooLarge
+                )
+            })
+            .filter_map(|d| d.ifd)
+            .collect()
+    }
+}
+
+/// The error for a strip whose model does not hold every block the
+/// inventory lists: the rewrite would leave a removed one's bytes, or lose
+/// a kept one.
+const fn model_lacks_a_block() -> Error {
+    Error::Unsupported {
+        what: "stripping a TIFF file whose model does not hold every block it lists",
+    }
 }
 
 /// A strip of a TIFF file: the model it is rewritten from, the blocks the
@@ -301,9 +312,7 @@ impl Strip<'_> {
         if matched.values().all(|&found| found) {
             Ok(())
         } else {
-            Err(Error::Unsupported {
-                what: "stripping a TIFF file whose model does not hold every block it lists",
-            })
+            Err(model_lacks_a_block())
         }
     }
 
@@ -331,9 +340,7 @@ impl Strip<'_> {
                 .find(|ifd| ifd.offset().map(u64::from) == Some(block.range.start))
                 .map(Ifd::kind)
             else {
-                return Err(Error::Unsupported {
-                    what: "stripping a TIFF file whose model does not hold every block it lists",
-                });
+                return Err(model_lacks_a_block());
             };
             if let IfdKind::Exif(owner) = kind {
                 if self.maker_raw {

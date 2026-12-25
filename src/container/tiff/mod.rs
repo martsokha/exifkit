@@ -108,17 +108,17 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
             return Ok(());
         }
         // Each block, and whether only IFDs that go hold it.
-        let key = |block: &Block| (block.range.start, block.range.end, block.kind.sort_key());
         let len = self.input.known_len()?;
         let mut held_by_going_only = BTreeMap::new();
-        for (block, ifd) in self.blocks_by_ifd(len)? {
-            *held_by_going_only.entry(key(&block)).or_insert(true) &=
-                going.contains(&u64::from(ifd));
+        for listing in self.blocks_by_ifd(len)? {
+            *held_by_going_only
+                .entry(listing.block.sort_key())
+                .or_insert(true) &= going.contains(&u64::from(listing.ifd));
         }
         for (block, gone) in listed.iter().zip(gone) {
             if !*gone && block.kind != BlockKind::Exif {
                 *gone = held_by_going_only
-                    .get(&key(block))
+                    .get(&block.sort_key())
                     .copied()
                     .unwrap_or(false);
             }
@@ -201,33 +201,32 @@ impl<I: Input> Tiff<'_, I> {
 /// `DNGVersion`, which every DNG file's IFD0 holds.
 const DNG_VERSION: Tag = Tag::new(Namespace::Main, 0xC612);
 
-/// Whether the file `view` reads, with `header` and read into `exif`, is a
-/// camera maker's own raw format, whose image can need its MakerNote to
-/// decode (Nikon's linearization curve, Canon's colour data), as a DNG's or
-/// a plain TIFF's never does: one with a raw format's own magic number
-/// (ORF, RW2), a CR2 header extension ([`Exif::is_cr2_extension`]), or raw
-/// sensor data (a colour filter array or linear raw image), and no
-/// `DNGVersion`.
-fn is_maker_raw(view: View<'_>, header: Header, exif: &Exif) -> bool {
-    if exif
-        .ifd(IfdKind::Primary)
-        .is_some_and(|ifd| ifd.entry(DNG_VERSION).is_some())
-    {
-        return false;
+impl Exif {
+    /// Whether this model's file, which `view` reads with `header`, is a
+    /// camera maker's own raw format, whose image can need its MakerNote to
+    /// decode (Nikon's linearization curve, Canon's colour data), as a DNG's
+    /// or a plain TIFF's never does: one with a raw format's own magic
+    /// number (ORF, RW2), a CR2 header extension ([`Exif::cr2_extension`]),
+    /// or raw sensor data (a colour filter array or linear raw image), and
+    /// no `DNGVersion`.
+    fn is_maker_raw(&self, view: View<'_>, header: Header) -> bool {
+        if self
+            .ifd(IfdKind::Primary)
+            .is_some_and(|ifd| ifd.entry(DNG_VERSION).is_some())
+        {
+            return false;
+        }
+        let sensor_data = self.ifds().iter().any(|ifd| {
+            matches!(
+                self.get_in(ifd.kind(), crate::tag::PHOTOMETRIC_INTERPRETATION),
+                Ok(Some(
+                    PhotometricInterpretation::ColorFilterArray
+                        | PhotometricInterpretation::LinearRaw
+                ))
+            )
+        });
+        header.magic != Header::TIFF || self.cr2_extension(&view).is_some() || sensor_data
     }
-    let sensor_data = exif.ifds().iter().any(|ifd| {
-        matches!(
-            exif.get_in(ifd.kind(), crate::tag::PHOTOMETRIC_INTERPRETATION),
-            Ok(Some(
-                PhotometricInterpretation::ColorFilterArray | PhotometricInterpretation::LinearRaw
-            ))
-        )
-    });
-    let len = u32::try_from(view.len()).unwrap_or(u32::MAX);
-    let cr2 = view
-        .get(Header::CR2)
-        .is_some_and(|extension| exif.is_cr2_extension(&extension, len));
-    header.magic != Header::TIFF || cr2 || sensor_data
 }
 
 /// Whether `tag` is a pointer to an Exif or a GPS IFD.
