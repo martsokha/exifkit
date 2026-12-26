@@ -261,7 +261,7 @@ impl Exif {
             self.ifds.retain(|ifd| {
                 let gps = matches!(ifd.kind, IfdKind::Gps(_));
                 if gps {
-                    removed += ifd.entries.len() + ifd.duplicates.len();
+                    removed += ifd.len_with_duplicates();
                 }
                 !gps
             });
@@ -278,11 +278,7 @@ impl Exif {
     /// bytes overlap the page's strips or tiles.
     fn remove_thumbnail(&mut self) -> bool {
         let held = self.thumbnail.take().is_some();
-        let Some(ifd1) = self
-            .ifds
-            .iter_mut()
-            .find(|ifd| ifd.kind == IfdKind::Thumbnail)
-        else {
+        let Some(ifd1) = self.existing_ifd_mut(IfdKind::Thumbnail) else {
             return held;
         };
         if jpeg_is_page_data(ifd1) {

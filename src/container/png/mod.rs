@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::blocks::{Block, BlockKind};
+use super::blocks::Block;
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::input::STEP;
@@ -325,12 +325,20 @@ pub(super) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
             Error::LimitExceeded(crate::diagnostic::Limit::Metadata)
         } else {
-            Error::Malformed {
-                offset: 0,
-                reason: "invalid zlib data in PNG chunk",
-            }
+            Error::invalid_zlib()
         }
     })
+}
+
+impl Error {
+    /// For a PNG chunk's zlib data that does not inflate.
+    #[cfg(feature = "inflate")]
+    const fn invalid_zlib() -> Self {
+        Self::Malformed {
+            offset: 0,
+            reason: "invalid zlib data in PNG chunk",
+        }
+    }
 }
 
 /// A chunk as byte offsets into the file: `start..end` covers length,
@@ -449,13 +457,23 @@ fn exif_chunk(tiff: Vec<u8>) -> Result<Pieces> {
 }
 
 impl<I: Input> Png<'_, I> {
+    /// Makes sure the file starts with the PNG signature.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if it does not.
+    fn check_signature(&mut self) -> Result<()> {
+        if self.input.array::<8>(0)? != Some(SIGNATURE) {
+            return Err(Error::malformed(0, "not a PNG"));
+        }
+        Ok(())
+    }
+
     /// Splits a PNG of `len` bytes into its chunks, through IEND, reading
     /// only chunk headers. Returns them and where the bytes after IEND
     /// (copied verbatim) start.
     fn spans(&mut self, len: u64) -> Result<(Vec<Span>, u64)> {
-        if self.input.array::<8>(0)? != Some(SIGNATURE) {
-            return Err(Error::malformed(0, "not a PNG"));
-        }
+        self.check_signature()?;
         let mut spans = Vec::new();
         let mut chunks = Chunks::new(Some(len));
         while let Some(span) = chunks.next(self.input)? {
@@ -474,9 +492,7 @@ impl<I: Input> Png<'_, I> {
     /// cut at the end of the file, and the walk stopped at a broken header.
     /// Each comes with whether the file ended inside its data.
     fn readable_chunks(&mut self, len: u64) -> Result<Vec<(Chunk, bool)>> {
-        if self.input.array::<8>(0)? != Some(SIGNATURE) {
-            return Err(Error::malformed(0, "not a PNG"));
-        }
+        self.check_signature()?;
         let mut found = Vec::new();
         let mut chunks = Chunks::new(Some(len));
         while let Some(span) = chunks.next(self.input)? {
@@ -536,12 +552,7 @@ impl<I: Input> Png<'_, I> {
                 });
             }
         }
-        if rest < len {
-            blocks.push(Block {
-                kind: BlockKind::Trailer,
-                range: rest..len,
-            });
-        }
+        blocks.extend(Block::trailer(rest, len));
         Ok(blocks)
     }
 }

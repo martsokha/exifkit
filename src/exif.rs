@@ -208,7 +208,7 @@ fn unwritable(ifd: &Ifd, source_len: Option<u64>) -> impl Iterator<Item = Tag> +
     ifd.entries
         .iter()
         .filter(move |entry| {
-            matches!(entry.value, Value::Unknown { .. })
+            entry.value.is_unknown()
                 || source_len
                     .is_some_and(|len| entry.tag.is_data_reference() && ifd.dangles(entry.tag, len))
         })
@@ -295,6 +295,14 @@ impl Exif {
             .and_then(|i| self.ifds.get(i))
     }
 
+    /// The IFD of the given kind, mutably, if the model holds one: unlike
+    /// [`Exif::ifd_mut`], a missing one is left missing.
+    pub(crate) fn existing_ifd_mut(&mut self, kind: IfdKind) -> Option<&mut Ifd> {
+        position(&self.ifds, kind)
+            .ok()
+            .and_then(|i| self.ifds.get_mut(i))
+    }
+
     /// Returns the entry for `tag` in the IFD the spec places it in.
     ///
     /// That is IFD0 for an unknown tag of the main namespace, and where
@@ -350,10 +358,15 @@ impl Exif {
 
     /// Removes `tag` from the main image: IFD0 and the Exif IFD.
     pub(crate) fn remove_from_main(&mut self, tag: Tag) {
+        self.remove_from_main_but(tag, None);
+    }
+
+    /// Removes `tag` from the main image's IFDs but `kept`.
+    fn remove_from_main_but(&mut self, tag: Tag, kept: Option<IfdKind>) {
         for ifd in self
             .ifds
             .iter_mut()
-            .filter(|ifd| PRIMARY_AND_EXIF.contains(&ifd.kind))
+            .filter(|ifd| PRIMARY_AND_EXIF.contains(&ifd.kind) && Some(ifd.kind) != kept)
         {
             ifd.remove(tag);
         }
@@ -745,12 +758,9 @@ impl Exif {
         let previews = self.previews();
         let mut removed = RemovedImages::default();
         if previews.ifd1_jpeg
-            && let Ok(at) = position(&self.ifds, IfdKind::Thumbnail)
-            && let Some(ifd1) = self.ifds.get_mut(at)
+            && let Some(ifd1) = self.existing_ifd_mut(IfdKind::Thumbnail)
         {
-            removed.data_references = take_entries(ifd1, |tag| {
-                tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
-            });
+            removed.data_references = take_entries(ifd1, Tag::is_thumbnail_reference);
         }
         match self.pixels {
             Pixels::Elsewhere => {
@@ -762,8 +772,7 @@ impl Exif {
                 let shifts = ifd1_goes && self.ifd(IfdKind::Chain(2)).is_some();
                 for &owner in previews.images.iter().rev() {
                     if let Ok(images) = self.remove_image(owner) {
-                        removed.ifds.extend(images.ifds);
-                        removed.thumbnail = removed.thumbnail.or(images.thumbnail);
+                        removed.absorb_images(images);
                     }
                 }
                 // A page moved down into IFD1 would be read as an Exif
@@ -771,10 +780,7 @@ impl Exif {
                 // it is marked full-resolution, which is what TIFF readers
                 // take a missing `NewSubfileType` to mean.
                 if shifts
-                    && let Some(page) = self
-                        .ifds
-                        .iter_mut()
-                        .find(|ifd| ifd.kind == IfdKind::Thumbnail)
+                    && let Some(page) = self.existing_ifd_mut(IfdKind::Thumbnail)
                     && page.entry(Tag::NEW_SUBFILE_TYPE).is_none()
                     && page.entry(Tag::SUBFILE_TYPE).is_none()
                 {
@@ -808,8 +814,7 @@ impl Exif {
                     })
                     && let Ok(images) = self.remove_image(Owner::Thumbnail)
                 {
-                    removed.ifds.extend(images.ifds);
-                    removed.thumbnail = removed.thumbnail.or(images.thumbnail);
+                    removed.absorb_images(images);
                 }
                 removed.ifds.sort_by_key(|ifd| ifd.kind);
             }
@@ -856,7 +861,7 @@ impl Exif {
                     .ifds
                     .iter()
                     .filter(|ifd| ifd.namespace() == Namespace::Main)
-                    .flat_map(|ifd| ifd.entries.iter().chain(&ifd.duplicates))
+                    .flat_map(Ifd::all_entries)
                     .any(|entry| entry.tag.is_data_reference()))
     }
 
@@ -887,11 +892,10 @@ impl Exif {
             .ifd(IfdKind::Thumbnail)
             .filter(|_| self.pixels == Pixels::InBlock && !images.contains(&Owner::Thumbnail));
         let ifd1_page_jpeg = page_ifd1.is_some_and(|ifd1| {
-            let only_data = !ifd1.entries.iter().any(|entry| {
-                entry.tag.is_data_reference()
-                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT
-                    && entry.tag != Tag::JPEG_INTERCHANGE_FORMAT_LENGTH
-            });
+            let only_data = !ifd1
+                .entries
+                .iter()
+                .any(|entry| entry.tag.is_data_reference() && !entry.tag.is_thumbnail_reference());
             crate::strip::jpeg_is_page_data(ifd1)
                 || (only_data && self.is_full_resolution(IfdKind::Thumbnail))
         });
@@ -1001,8 +1005,7 @@ impl Exif {
     /// The tag's duplicates in that IFD go too; other IFDs' copies stay. A
     /// missing IFD is left missing, where [`Exif::ifd_mut`] would create it.
     pub fn remove_in(&mut self, ifd: IfdKind, tag: impl Into<Tag>) -> Option<Entry> {
-        let index = position(&self.ifds, ifd).ok()?;
-        self.ifds.get_mut(index)?.remove(tag)
+        self.existing_ifd_mut(ifd)?.remove(tag)
     }
 
     /// Sets `key` to `value` in its tag's IFD and returns the previous value.
@@ -1071,13 +1074,12 @@ impl Exif {
         if v3 {
             self.require_version_3();
         }
-        // Raised across 3.0, by the value or as `ExifVersion` itself.
-        if !is_v3(before) && self.is_version_3() {
-            self.remap_altitude_ref(|_| true);
-            // All but the value just set, which is the caller's.
-            let set = (home(tag), tag);
-            self.transcode_legacy_text(|kind, text, duplicate| duplicate || (kind, text) != set);
-        }
+        // Raised by the value or as `ExifVersion` itself; all text but the
+        // value just set, which is the caller's.
+        let set = (home(tag), tag);
+        self.raised_across_3(before, |kind, text, duplicate| {
+            duplicate || (kind, text) != set
+        });
         Ok(previous.map(Entry::into_value))
     }
 
@@ -1089,10 +1091,9 @@ impl Exif {
     ///
     /// [`Error::InvalidValue`] if the value does not fit the tag.
     pub(crate) fn checked(cx: Context, tag: Tag, value: impl Encode) -> Result<Value> {
-        let invalid = |error| Error::InvalidValue { tag, error };
-        let value = value.encode(tag, cx).map_err(invalid)?;
+        let value = value.encode(tag, cx).map_err(|e| e.with_tag(tag))?;
         if let Some(info) = tag.info() {
-            info.check(&value).map_err(invalid)?;
+            info.check(&value).map_err(|e| e.with_tag(tag))?;
         }
         Ok(value)
     }
@@ -1104,9 +1105,20 @@ impl Exif {
     pub(crate) fn raise_to_version_3(&mut self) {
         let before = self.exif_version();
         self.require_version_3();
-        if !is_v3(before) {
+        self.raised_across_3(before, |_, _, _| true);
+    }
+
+    /// If the model, of version `before`, now is 3.0 or later, rewrites
+    /// what keeps its meaning only below it: every `GPSAltitudeRef`, and
+    /// the `UNICODE` text `legacy` takes ([`Exif::transcode_legacy_text`]).
+    fn raised_across_3(
+        &mut self,
+        before: Option<Version>,
+        legacy: impl FnMut(IfdKind, Tag, bool) -> bool,
+    ) {
+        if !is_v3(before) && self.is_version_3() {
             self.remap_altitude_ref(|_| true);
-            self.transcode_legacy_text(|_, _, _| true);
+            self.transcode_legacy_text(legacy);
         }
     }
 
@@ -1171,9 +1183,7 @@ impl Exif {
             return;
         }
         for entry in gps
-            .entries
-            .iter_mut()
-            .chain(gps.duplicates.iter_mut())
+            .all_entries_mut()
             .filter(|entry| entry.tag == Tag::GPS_ALTITUDE_REF)
         {
             let reference = match &mut entry.value {
@@ -1544,10 +1554,7 @@ impl Exif {
         other: &Self,
         keep: &mut impl FnMut(IfdKind, &Entry) -> bool,
     ) -> bool {
-        let Some((kind, entry)) = [IfdKind::EXIF, IfdKind::Primary]
-            .into_iter()
-            .find_map(|kind| Some((kind, other.ifd(kind)?.entry(Tag::EXIF_VERSION)?)))
-        else {
+        let Some((kind, entry)) = other.version_entry(Owner::Primary) else {
             return false;
         };
         let Some(theirs) = version_of(entry.value()) else {
@@ -1578,13 +1585,7 @@ impl Exif {
         }
         ifd.duplicates.retain(|entry| entry.tag != tag);
         if PRIMARY_AND_EXIF.contains(&to) {
-            for own in self
-                .ifds
-                .iter_mut()
-                .filter(|own| own.kind != to && PRIMARY_AND_EXIF.contains(&own.kind))
-            {
-                own.remove(tag);
-            }
+            self.remove_from_main_but(tag, Some(to));
         }
         true
     }
@@ -1659,10 +1660,15 @@ impl Exif {
     /// else the owner's own. `None` if neither has one, or it is not four
     /// ASCII digits.
     fn version_in(&self, owner: Owner) -> Option<Version> {
-        let entry = [IfdKind::Exif(owner), owner.kind()]
+        version_of(self.version_entry(owner)?.1.value())
+    }
+
+    /// `owner`'s set's `ExifVersion` entry, and the IFD it is in: its Exif
+    /// IFD's, else its own IFD's.
+    fn version_entry(&self, owner: Owner) -> Option<(IfdKind, &Entry)> {
+        [IfdKind::Exif(owner), owner.kind()]
             .into_iter()
-            .find_map(|kind| self.ifd(kind)?.entry(Tag::EXIF_VERSION))?;
-        version_of(entry.value())
+            .find_map(|kind| Some((kind, self.ifd(kind)?.entry(Tag::EXIF_VERSION)?)))
     }
 
     /// Sets or removes the IFD1 JPEG thumbnail.

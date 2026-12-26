@@ -5,7 +5,6 @@
 //! of a stream are read on demand through a page cache ([`View::with`]), and
 //! the image data (strips and tiles) is copied through by range, never held.
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::dispatch::Container;
@@ -95,37 +94,6 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         self.metadata_blocks(len)
     }
 
-    /// The blocks an Exif IFD that goes holds (its XMP, IPTC, Photoshop or
-    /// ICC tag), but for those an IFD that stays holds too.
-    fn dependents(&mut self, listed: &[Block], gone: &mut [bool]) -> Result<()> {
-        let going: BTreeSet<u64> = listed
-            .iter()
-            .zip(&*gone)
-            .filter(|&(block, &gone)| gone && block.kind == BlockKind::Exif)
-            .map(|(block, _)| block.range.start)
-            .collect();
-        if going.is_empty() {
-            return Ok(());
-        }
-        // Each block, and whether only IFDs that go hold it.
-        let len = self.input.known_len()?;
-        let mut held_by_going_only = BTreeMap::new();
-        for listing in self.blocks_by_ifd(len)? {
-            *held_by_going_only
-                .entry(listing.block.sort_key())
-                .or_insert(true) &= going.contains(&u64::from(listing.ifd));
-        }
-        for (block, gone) in listed.iter().zip(gone) {
-            if !*gone && block.kind != BlockKind::Exif {
-                *gone = held_by_going_only
-                    .get(&block.sort_key())
-                    .copied()
-                    .unwrap_or(false);
-            }
-        }
-        Ok(())
-    }
-
     /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) and
     /// the removed Exif and GPS IFDs are removed from the model, and the file
     /// is rewritten as [`Tiff::write`] does.
@@ -187,8 +155,7 @@ impl<I: Input> Tiff<'_, I> {
                 let entry = RawIfd::parse(view, header.ifd0_offset)?
                     .entries()
                     .find(|e| e.tag == tag)?;
-                let span = entry.span().ok()?;
-                (span.end <= len).then_some(Payload::plain(span))
+                entry.span_in_block().map(Payload::plain)
             })())
         });
         match found {
@@ -229,11 +196,6 @@ impl Exif {
     }
 }
 
-/// Whether `tag` is a pointer to an Exif or a GPS IFD.
-const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
-    matches!(tag, Tag::EXIF_IFD_POINTER | Tag::GPS_INFO_IFD_POINTER)
-}
-
 /// Makes sure `exif` was read from the file it is written into: the rewrite
 /// copies the image data by the model's strip and tile offsets, so a model
 /// read from another file (or built from scratch) would fill the image with
@@ -256,8 +218,8 @@ const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
 /// [`Error::Unsupported`] if it was not, or
 /// [`Error::LimitExceeded`] for a reference array past the budget.
 fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits) -> Result<()> {
-    use crate::diagnostic::Limit;
-    use crate::ifd::{Ifd, IfdKind};
+    use crate::ifd::Ifd;
+    use crate::limits::check_metadata_len;
     use crate::value::Value;
 
     // An IFD's references the writer writes: those not dangling past the
@@ -284,11 +246,8 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
             {
                 continue;
             }
-            if entry
-                .byte_len()
-                .is_ok_and(|len| usize::try_from(len).unwrap_or(usize::MAX) > limits.max_metadata)
-            {
-                return Err(Error::LimitExceeded(Limit::Metadata));
+            if let Ok(len) = entry.byte_len() {
+                check_metadata_len(u64::from(len), limits.max_metadata)?;
             }
             if let (Some(ty), Ok(span)) = (entry.ty(), entry.span())
                 && let Some(data) = view.get(span)

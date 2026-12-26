@@ -1132,20 +1132,58 @@ mod blocks {
     }
 
     #[test]
-    fn a_block_another_ifd_holds_too_stays_with_it() {
-        // One XMP packet that IFD0 and the Exif IFD both point at: the
-        // Exif IFD goes, the packet stays with IFD0. One only the Exif IFD
-        // held goes with it.
+    fn a_block_only_a_removed_exif_ifd_holds_goes_only_if_rejected() {
+        // One XMP packet that IFD0 and the Exif IFD both point at, and an
+        // IPTC packet only the Exif IFD holds: the Exif IFD goes only if
+        // the IPTC packet does too; the XMP packet stays with IFD0.
         let mut t = Tiff::new();
         let xmp = t.blob(b"<x:x/>");
         let iptc = t.blob(b"iptc!!");
         let exif = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x83BB, UNDEFINED, 6, iptc)], 0);
         let ifd0 = t.ifd(&[(0x02BC, BYTE, 6, xmp), (0x8769, LONG, 1, exif)], 0);
         let data = t.root(ifd0);
-        let not_exif = |b: &Block| b.kind != BlockKind::Exif;
-        let (out, removed) = strip_checked(&data, not_exif, &[b"iptc!!"], &[b"<x:x/>"]);
+        assert!(matches!(
+            retain_blocks(&data, |b| b.kind != BlockKind::Exif),
+            Err(Error::Unsupported { what }) if what.contains("every block it keeps")
+        ));
+        let keep = |b: &Block| b.kind == BlockKind::Xmp;
+        let (out, removed) = strip_checked(&data, keep, &[b"iptc!!"], &[b"<x:x/>"]);
         assert_eq!(kinds(&removed), [BlockKind::Iptc, BlockKind::Exif]);
         assert_eq!(kinds(&blocks(&out).unwrap()), [BlockKind::Xmp]);
+    }
+
+    #[test]
+    fn an_icc_profile_only_the_exif_ifd_holds_keeps_it() {
+        // Rendering needs the profile, so neither a rendering strip nor
+        // removing Exif may take it with the Exif IFD.
+        let mut t = Tiff::new();
+        let icc = t.blob(b"iccprofile");
+        let exif = t.ifd(&[(0x8773, UNDEFINED, 10, icc)], 0);
+        let ifd0 = t.ifd(&[(0x0100, SHORT, 1, 64), (0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("every block it keeps")
+        ));
+        assert!(matches!(
+            crate::container::remove_exif(&data),
+            Err(Error::Unsupported { what }) if what.contains("every block it keeps")
+        ));
+    }
+
+    #[test]
+    fn an_exif_ifd_referencing_image_data_stays() {
+        // A preview JPEG only the Exif IFD points at: the rewrite would
+        // lose it with the IFD, while reporting only the IFD removed.
+        let mut t = Tiff::new();
+        let jpeg = t.blob(b"\xFF\xD8preview!!\xFF\xD9");
+        let exif = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, 13)], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("references image data")
+        ));
     }
 
     #[test]
@@ -1254,8 +1292,107 @@ mod blocks {
         let data = t.root(ifd0);
         assert!(matches!(
             retain_blocks(&data, rendering),
-            Err(Error::Unsupported { what }) if what.contains("dropped by the read")
+            Err(Error::Unsupported { what }) if what.contains("not all in the file")
         ));
+    }
+
+    #[test]
+    fn an_exif_ifd_with_an_offset_schema_of_unknown_type_stays() {
+        // The model leaves out an `OffsetSchema` it cannot read, but its
+        // data, of no known size, would stay.
+        let mut t = Tiff::new();
+        let private = t.blob(b"private!");
+        let exif = t.ifd(&[(0x829A, LONG, 1, 1), (0xEA1D, 99, 1, private)], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        assert!(matches!(
+            crate::container::remove_exif(&data),
+            Err(Error::Unsupported { what }) if what.contains("unknown type")
+        ));
+    }
+
+    #[test]
+    fn a_malformed_offset_schema_in_image_data_stays_with_its_ifd() {
+        // Two SLONGs the model drops as no valid `OffsetSchema`, in bytes a
+        // strip references: the rewrite keeps them.
+        let mut t = Tiff::new();
+        let strip = t.blob(b"pixels!!");
+        let exif = t.ifd(&[(0xEA1D, 9, 2, strip)], 0);
+        let ifd0 = t.ifd(
+            &[
+                (0x0111, LONG, 1, strip),
+                (0x0117, LONG, 1, 8),
+                (0x8769, LONG, 1, exif),
+            ],
+            0,
+        );
+        let data = t.root(ifd0);
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("image data")
+        ));
+    }
+
+    #[test]
+    fn an_inline_maker_note_goes_with_its_ifd() {
+        // A MakerNote of four bytes is in the Exif IFD's table, not
+        // MakerNote data the rewrite keeps.
+        let mut t = Tiff::new();
+        let exif = t.ifd(&[(0x927C, UNDEFINED, 4, t.inline(*b"note"))], 0);
+        let ifd0 = t.ifd(&[(0x8769, LONG, 1, exif)], 0);
+        let data = t.root(ifd0);
+        let (out, removed) = strip_checked(&data, rendering, &[b"note"], &[]);
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        assert_eq!(crate::container::remove_exif(&data).unwrap(), out);
+    }
+
+    #[test]
+    fn a_gps_value_in_the_thumbnail_stays_with_its_ifd() {
+        // A GPS value inside IFD1's JPEG: the rewrite keeps the thumbnail,
+        // the value's bytes with it.
+        let mut t = Tiff::new();
+        let jpeg = t.blob(b"\xFF\xD8N\0latitude\xFF\xD9");
+        let gps = t.ifd(&[(0x0001, ASCII, 10, jpeg + 2)], 0);
+        let ifd1 = t.ifd(&[(0x0201, LONG, 1, jpeg), (0x0202, LONG, 1, 14)], 0);
+        let ifd0 = t.ifd(&[(0x8825, LONG, 1, gps)], ifd1);
+        let data = t.root(ifd0);
+        assert!(
+            ExifReader::new()
+                .read(&data)
+                .unwrap()
+                .0
+                .thumbnail()
+                .is_some()
+        );
+        assert!(matches!(
+            retain_blocks(&data, rendering),
+            Err(Error::Unsupported { what }) if what.contains("image data")
+        ));
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_cr2_header_is_a_value() {
+        // A plain TIFF whose value at offset 8 starts like a CR2 header
+        // extension naming IFD0: the rewrite keeps the value as it was.
+        let mut t = Tiff::new();
+        let value = t.blob(b"CR\x02\0\0\0\0\0");
+        assert_eq!(value, 8);
+        let gps = t.ifd(&[(0x0001, ASCII, 2, t.inline(*b"N\0\0\0"))], 0);
+        let ifd0 = t.ifd(&[(0x8825, LONG, 1, gps), (0xC000, UNDEFINED, 8, value)], 0);
+        t.patch(value + 4, ifd0);
+        let data = t.root(ifd0);
+        let original = data[8..16].to_vec();
+        let (out, removed) = retain_blocks(&data, rendering).unwrap();
+        assert_eq!(kinds(&removed), [BlockKind::Exif]);
+        let (exif, _) = ExifReader::new().read(&out).unwrap();
+        let entry = exif
+            .ifd(IfdKind::Primary)
+            .unwrap()
+            .entry(Tag::new(crate::tag::Namespace::Main, 0xC000));
+        assert_eq!(
+            entry.unwrap().value(),
+            &crate::value::Value::Undefined(original.into())
+        );
     }
 
     #[test]

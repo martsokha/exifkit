@@ -42,12 +42,7 @@ use crate::error::Result;
 /// [`Error::Unsupported`]: crate::Error::Unsupported
 /// [`Error::Malformed`]: crate::Error::Malformed
 pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
-    let mut input = Slice(data);
-    let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, Limits::DEFAULT, c => {
-        let found = c.xmp()?;
-        found.map(|payload| payload.read_slice(data, Limits::DEFAULT.max_metadata)).transpose()
-    })
+    in_slice(data, Extra::Xmp)
 }
 
 /// [`xmp`], read from a stream: only the walk and the packet are read.
@@ -64,12 +59,7 @@ pub fn xmp(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn xmp_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
-    let mut input = super::Stream::new(reader);
-    let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, Limits::DEFAULT, c => {
-        let found = c.xmp()?;
-        found.map(|payload| payload.decode(c.input(), Limits::DEFAULT.max_metadata)).transpose()
-    })
+    from_stream(reader, Extra::Xmp)
 }
 
 /// The ICC color profile of a JPEG, TIFF, PNG or WebP file, as stored.
@@ -91,12 +81,7 @@ pub fn xmp_from<R: std::io::Read + std::io::Seek>(
 /// [`Error::Malformed`]: crate::Error::Malformed
 /// [`Error::Unsupported`]: crate::Error::Unsupported
 pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
-    let mut input = Slice(data);
-    let format = Format::of(&mut input)?;
-    dispatch!(format, &mut input, Limits::DEFAULT, c => {
-        let found = c.icc()?;
-        found.map(|payload| payload.read_slice(data, Limits::DEFAULT.max_metadata)).transpose()
-    })
+    in_slice(data, Extra::Icc)
 }
 
 /// [`icc_profile`], read from a stream: only the walk and the profile are
@@ -114,11 +99,59 @@ pub fn icc_profile(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 pub fn icc_profile_from<R: std::io::Read + std::io::Seek>(
     reader: R,
 ) -> Result<Option<alloc::vec::Vec<u8>>> {
+    from_stream(reader, Extra::Icc)
+}
+
+/// Which of a file's other metadata to read.
+#[derive(Clone, Copy)]
+enum Extra {
+    Xmp,
+    Icc,
+}
+
+impl Extra {
+    /// Where `container`'s file stores it, if it has one.
+    #[cfg(feature = "container")]
+    fn find<'a, I: super::Input + 'a>(
+        self,
+        container: &mut impl super::dispatch::Container<'a, I>,
+    ) -> Result<Option<payload::Payload>> {
+        match self {
+            Self::Xmp => container.xmp(),
+            Self::Icc => container.icc(),
+        }
+    }
+}
+
+/// The `extra` payload of the file `data` holds, borrowed where it is
+/// stored as is, within the default [`Limits::max_metadata`].
+///
+/// [`Limits::max_metadata`]: field@Limits::max_metadata
+fn in_slice(data: &[u8], extra: Extra) -> Result<Option<Cow<'_, [u8]>>> {
+    #[cfg(not(feature = "container"))]
+    let _ = extra;
+    let mut input = Slice(data);
+    let format = Format::of(&mut input)?;
+    dispatch!(format, &mut input, Limits::DEFAULT, c => {
+        extra.find(&mut c)?.map(|payload| payload.read_slice(data, Limits::DEFAULT.max_metadata)).transpose()
+    })
+}
+
+/// The `extra` payload of the file `reader` reads, within the default
+/// [`Limits::max_metadata`]: only the walk and the payload are read.
+///
+/// [`Limits::max_metadata`]: field@Limits::max_metadata
+#[cfg(feature = "std")]
+fn from_stream<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    extra: Extra,
+) -> Result<Option<alloc::vec::Vec<u8>>> {
+    #[cfg(not(feature = "container"))]
+    let _ = extra;
     let mut input = super::Stream::new(reader);
     let format = Format::of(&mut input)?;
     dispatch!(format, &mut input, Limits::DEFAULT, c => {
-        let found = c.icc()?;
-        found.map(|payload| payload.decode(c.input(), Limits::DEFAULT.max_metadata)).transpose()
+        extra.find(&mut c)?.map(|payload| payload.decode(c.input(), Limits::DEFAULT.max_metadata)).transpose()
     })
 }
 

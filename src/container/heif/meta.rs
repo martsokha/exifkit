@@ -179,6 +179,15 @@ impl Location {
     pub(super) const fn method(&self) -> u16 {
         self.method_field & 0x0F
     }
+
+    /// Where extent `e` starts in `source`, the range the data is read in,
+    /// before it is cut to it.
+    const fn extent_start(&self, source: &Range<u64>, e: &Extent) -> u64 {
+        source
+            .start
+            .saturating_add(self.base_offset)
+            .saturating_add(e.offset)
+    }
 }
 
 impl Meta {
@@ -305,31 +314,20 @@ impl Meta {
                 what: "a HEIF item whose data is in another file",
             });
         }
-        let source = match location.method() {
-            0 => 0..len,
-            1 => self
-                .idat
-                .as_ref()
-                .map(|idat| idat.data.clone())
-                .ok_or(Error::malformed(
-                    self.b.start,
-                    "HEIF item data in a missing idat box",
-                ))?,
-            _ => {
-                return Err(Error::Unsupported {
-                    what: "a HEIF item built from other items (iloc construction method 2)",
-                });
-            }
-        };
+        if location.method() > 1 {
+            return Err(Error::Unsupported {
+                what: "a HEIF item built from other items (iloc construction method 2)",
+            });
+        }
+        let source = self.source(location, len).ok_or(Error::malformed(
+            self.b.start,
+            "HEIF item data in a missing idat box",
+        ))?;
         Ok(location
             .extents
             .iter()
             .map(|e| {
-                let start = source
-                    .start
-                    .saturating_add(location.base_offset)
-                    .saturating_add(e.offset)
-                    .min(source.end);
+                let start = location.extent_start(&source, e).min(source.end);
                 let end = match e.length {
                     0 => source.end,
                     n => start.saturating_add(n).min(source.end),
@@ -343,18 +341,22 @@ impl Meta {
     /// source (the file of `len` bytes, or `idat`), if one was: where its
     /// source ends inside it.
     pub(super) fn cut_at(&self, location: &Location, len: u64) -> Option<u64> {
-        let source = match location.method() {
-            0 => 0..len,
-            1 => self.idat.as_ref()?.data.clone(),
-            _ => return None,
-        };
+        let source = self.source(location, len)?;
         location.extents.iter().find_map(|e| {
-            let at = source
-                .start
-                .saturating_add(location.base_offset)
-                .saturating_add(e.offset);
+            let at = location.extent_start(&source, e);
             (at.saturating_add(e.length) > source.end).then_some(at.min(source.end))
         })
+    }
+
+    /// The range `location`'s data is read in, in a file of `len` bytes:
+    /// the file (construction method 0) or `idat` (1). `None` for data
+    /// built from other items (2), or in an `idat` the file lacks.
+    fn source(&self, location: &Location, len: u64) -> Option<Range<u64>> {
+        match location.method() {
+            0 => Some(0..len),
+            1 => self.idat.as_ref().map(|idat| idat.data.clone()),
+            _ => None,
+        }
     }
 }
 

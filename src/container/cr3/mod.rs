@@ -211,7 +211,7 @@ pub(crate) fn join(
     for (kind, from) in adopted {
         let unicode = exif.context_in(kind).unicode;
         let ifd = exif.ifd_mut(kind);
-        for entry in ifd.entries.iter_mut().chain(&mut ifd.duplicates) {
+        for entry in ifd.all_entries_mut() {
             entry.value.reorder(entry.tag, from, to, unicode);
         }
     }

@@ -29,6 +29,11 @@ pub(crate) fn merge_ranges<T: Copy + Ord>(mut ranges: Vec<Range<T>>) -> Vec<Rang
     ranges
 }
 
+/// The parts of `within` not in `minus`, which is sorted and merged.
+pub(crate) fn complement<T: Copy + Ord>(within: Range<T>, minus: &[Range<T>]) -> Vec<Range<T>> {
+    subtract(core::slice::from_ref(&within), minus)
+}
+
 /// The parts of `from` not in `minus`; both sorted and merged.
 pub(crate) fn subtract<T: Copy + Ord>(from: &[Range<T>], minus: &[Range<T>]) -> Vec<Range<T>> {
     let mut out = Vec::new();

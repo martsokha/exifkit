@@ -15,7 +15,7 @@ use crate::ifd::{Ifd, IfdKind};
 use crate::ranges::{any_overlap, widen};
 use crate::tag::Tag;
 use crate::tiff::{Header, RawIfd, View};
-use crate::value::{FromValue, Value};
+use crate::value::FromValue;
 
 /// The model of the TIFF file `reader` reads, with `header`, without the
 /// `removed` blocks of those `listed`, ready to write.
@@ -35,15 +35,7 @@ pub(super) fn stripped(
     // limits, which bounds what `check_links` reads of them again.
     diagnostics.check_whole_read()?;
     check_links(reader, &exif)?;
-    let strip = Strip {
-        maker_raw: exif.is_maker_raw(reader, header),
-        exif,
-        listed,
-        removed,
-        dropped: diagnostics.ifds_with_dropped_values(),
-        freed: Vec::new(),
-    };
-    strip.apply()
+    Strip::new(exif, reader, header, listed, removed).apply()
 }
 
 /// The tags a TIFF file's blocks are, other than its Exif.
@@ -101,11 +93,10 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
         // namespace, as the reader takes it: 0xA005 in a GPS IFD is GPS
         // data, not an Interop pointer.
         let lost = raw.entries().any(|e| {
-            let target = match Tag::new(ifd.namespace(), e.tag) {
-                Tag::EXIF_IFD_POINTER => IfdKind::Exif(owner),
-                Tag::GPS_INFO_IFD_POINTER => IfdKind::Gps(owner),
-                Tag::INTEROPERABILITY_IFD_POINTER => IfdKind::Interop(owner),
-                _ => return false,
+            // SubIFDs are not of the set, and a table of them is read whole.
+            let target = match Tag::new(ifd.namespace(), e.tag).pointer_target() {
+                Some(IfdKind::SubIfd(_)) | None => return false,
+                Some(target) => target.in_set_of(owner),
             };
             // Only a pointer the reader read: one whose whole value is in
             // the file, as the reader tests it. It dropped any other as
@@ -113,7 +104,7 @@ fn check_links(view: View<'_>, exif: &Exif) -> Result<()> {
             // only such a pointer reaches was never read, so nothing is
             // lost. Every value scanned below is then one the read decoded
             // and charged, which bounds the scan whatever the file holds.
-            if !e.span().is_ok_and(|span| view.contains(&span)) {
+            if e.span_in_block().is_none() {
                 return false;
             }
             let first = e.pointer(0);
@@ -174,27 +165,16 @@ impl Diagnostics {
         }
         Ok(())
     }
-
-    /// The IFDs the read dropped a value of: out of bounds, or too large.
-    fn ifds_with_dropped_values(&self) -> BTreeSet<IfdKind> {
-        self.iter()
-            .filter(|d| {
-                matches!(
-                    d.kind,
-                    DiagnosticKind::OutOfBounds | DiagnosticKind::ValueTooLarge
-                )
-            })
-            .filter_map(|d| d.ifd)
-            .collect()
-    }
 }
 
-/// The error for a strip whose model does not hold every block the
-/// inventory lists: the rewrite would leave a removed one's bytes, or lose
-/// a kept one.
-const fn model_lacks_a_block() -> Error {
-    Error::Unsupported {
-        what: "stripping a TIFF file whose model does not hold every block it lists",
+impl Error {
+    /// For a strip whose model does not hold every block the inventory
+    /// lists: the rewrite would leave a removed one's bytes, or lose a kept
+    /// one.
+    const fn model_lacks_a_block() -> Self {
+        Self::Unsupported {
+            what: "stripping a TIFF file whose model does not hold every block it lists",
+        }
     }
 }
 
@@ -203,21 +183,38 @@ const fn model_lacks_a_block() -> Error {
 /// file order). The file is rewritten from the model, so the strip holds
 /// only if the model removes exactly the removed blocks and keeps every
 /// other one.
-struct Strip<'a> {
+struct Strip<'a, 'v> {
     exif: Exif,
+    /// The file the model was read from.
+    view: View<'v>,
     listed: &'a [Block],
     removed: &'a [Block],
     /// Whether the file is a camera maker's raw format.
     maker_raw: bool,
-    /// The IFDs the read dropped a value of (out of bounds, or too large):
-    /// what of it is in the file the model does not account for, so the
-    /// rewrite would keep it.
-    dropped: BTreeSet<IfdKind>,
     /// Where the values of the IFDs removed sat.
     freed: Vec<Range<u64>>,
 }
 
-impl Strip<'_> {
+impl<'a, 'v> Strip<'a, 'v> {
+    /// The strip of the file `view` reads, with `header`, from its model
+    /// `exif`: the `removed` blocks of those `listed` go.
+    fn new(
+        exif: Exif,
+        view: View<'v>,
+        header: Header,
+        listed: &'a [Block],
+        removed: &'a [Block],
+    ) -> Self {
+        Self {
+            maker_raw: exif.is_maker_raw(view, header),
+            exif,
+            view,
+            listed,
+            removed,
+            freed: Vec::new(),
+        }
+    }
+
     /// The model without the removed blocks, ready to write.
     ///
     /// # Errors
@@ -256,10 +253,7 @@ impl Strip<'_> {
             }
         };
         for ifd in self.exif.ifds() {
-            let unknown = ifd
-                .entries()
-                .iter()
-                .any(|e| matches!(e.value(), Value::Unknown { .. }));
+            let unknown = ifd.entries().iter().any(|e| e.value().is_unknown());
             let lost_copy = ifd
                 .duplicates()
                 .iter()
@@ -312,7 +306,7 @@ impl Strip<'_> {
         if matched.values().all(|&found| found) {
             Ok(())
         } else {
-            Err(model_lacks_a_block())
+            Err(Error::model_lacks_a_block())
         }
     }
 
@@ -340,7 +334,7 @@ impl Strip<'_> {
                 .find(|ifd| ifd.offset().map(u64::from) == Some(block.range.start))
                 .map(Ifd::kind)
             else {
-                return Err(model_lacks_a_block());
+                return Err(Error::model_lacks_a_block());
             };
             if let IfdKind::Exif(owner) = kind {
                 if self.maker_raw {
@@ -365,15 +359,19 @@ impl Strip<'_> {
     /// where its values sat.
     ///
     /// The rewrite keeps the bytes the model does not account for, so an IFD
-    /// is removed only if all of its values' bytes go with it.
+    /// is removed only if all of its values' bytes go with it. They are read
+    /// from its table in the file, since the model leaves out some entries
+    /// it read (pointers, `OffsetSchema`) and some it dropped.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for an IFD holding an entry of an unknown type
-    /// (its data has no known size), a value the read dropped (out of bounds
-    /// or too large: what of it is in the file is unaccounted for), or a
-    /// MakerNote other than the one tracked (a second copy, whose bytes the
-    /// rewrite keeps as MakerNote data).
+    /// [`Error::Unsupported`] for an IFD whose table holds an entry of an
+    /// unknown type (its data has no known size) or one whose value is not
+    /// all in the file (out of bounds or too large: what of it is in the
+    /// file is unaccounted for), or a MakerNote other than the one tracked
+    /// out of line (a second copy, whose bytes the rewrite keeps as
+    /// MakerNote data), and for an IFD referencing image data (strips,
+    /// tiles or a JPEG), which the rewrite would lose with it.
     fn remove_ifd(&mut self, kind: IfdKind) -> Result<()> {
         let Some(ifd) = self.exif.ifd(kind) else {
             return Ok(());
@@ -384,32 +382,60 @@ impl Strip<'_> {
             .values()
             .find(|origin| origin.ifd == kind)
             .map(|origin| widen(&origin.range));
-        let all = || ifd.entries().iter().chain(ifd.duplicates());
-        let unknown = all().any(|e| matches!(e.value(), Value::Unknown { .. }));
-        let untracked_maker_note =
-            all().any(|e| e.tag() == Tag::MAKER_NOTE && e.at.is_some() && e.at != tracked);
-        if unknown || untracked_maker_note || self.dropped.contains(&kind) {
+        // Only a MakerNote out of line is MakerNote data; one inline is in
+        // the table.
+        let untracked_maker_note = ifd
+            .all_entries()
+            .any(|e| e.tag() == Tag::MAKER_NOTE && e.source().is_some() && e.at != tracked);
+        // The model holds the IFD as the walk read it, at an offset whose
+        // table parses.
+        let raw = ifd
+            .offset()
+            .and_then(|offset| RawIfd::parse(self.view, offset));
+        let namespace = ifd.namespace();
+        if raw
+            .iter()
+            .flat_map(RawIfd::entries)
+            .any(|e| Tag::new(namespace, e.tag).is_data_reference())
+        {
             return Err(Error::Unsupported {
-                what: "removing an Exif, GPS or Interop IFD with a value the rewrite would keep (of an unknown type, dropped by the read, or a second MakerNote)",
+                what: "removing an Exif, GPS or Interop IFD that references image data (the rewrite would lose it)",
             });
         }
-        self.freed.extend(all().filter_map(|e| e.at.clone()));
+        let spans: Option<Vec<_>> = raw
+            .iter()
+            .flat_map(RawIfd::entries)
+            .map(|e| e.span_in_block())
+            .collect();
+        let Some(spans) = spans.filter(|_| !untracked_maker_note) else {
+            return Err(Error::Unsupported {
+                what: "removing an Exif, GPS or Interop IFD with a value the rewrite would keep (of an unknown type, not all in the file, or a second MakerNote)",
+            });
+        };
+        self.freed.extend(spans);
         self.exif.remove_ifd(kind);
         Ok(())
     }
 
     /// Makes sure no removed block, nor any value of a removed IFD, shares
     /// bytes with image data the model still references (strips, tiles or
-    /// an unextracted thumbnail). The rewrite keeps those bytes, so the
-    /// metadata in them would stay while being reported removed. Blocks
-    /// overlapping only each other (copies of the same metadata) are fine.
+    /// an unextracted thumbnail) or with the extracted thumbnail. The
+    /// rewrite keeps those bytes, so the metadata in them would stay while
+    /// being reported removed. Blocks overlapping only each other (copies
+    /// of the same metadata) are fine.
     fn check_shared_data(&self) -> Result<()> {
         let len = self
             .exif
             .layout
             .as_ref()
             .map_or(u32::MAX, |layout| layout.len);
-        let data: Vec<_> = self.exif.referenced(len).iter().map(widen).collect();
+        let data: Vec<_> = self
+            .exif
+            .referenced(len)
+            .iter()
+            .map(widen)
+            .chain(self.exif.thumbnail_source())
+            .collect();
         // An empty range shares nothing.
         let shared = self
             .removed
@@ -472,7 +498,7 @@ impl Strip<'_> {
             .ifds()
             .iter()
             .flat_map(|ifd| ifd.entries())
-            .filter(|e| !matches!(e.value(), Value::Unknown { .. }))
+            .filter(|e| !e.value().is_unknown())
             .filter_map(|e| Some((e.tag().id(), e.at.as_ref()?.start, e.at.as_ref()?.end)))
             .collect();
         let ifds: BTreeSet<u64> = self
@@ -536,14 +562,7 @@ mod tests {
             exif.ifd_mut(IfdKind::Thumbnail)
                 .duplicates
                 .push(copy.clone());
-            let strip = |exif| Strip {
-                exif,
-                listed: &[],
-                removed: &[],
-                maker_raw: false,
-                dropped: alloc::collections::BTreeSet::new(),
-                freed: alloc::vec::Vec::new(),
-            };
+            let strip = |exif| Strip::new(exif, view, header, &[], &[]);
             strip(exif.clone()).check_writable().unwrap();
             exif.ifd_mut(IfdKind::Thumbnail).duplicates.clear();
             exif.ifd_mut(IfdKind::Primary).duplicates.push(copy);

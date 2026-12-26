@@ -46,6 +46,16 @@ impl<I: Input> WebP<'_, I> {
             u64::from(u32::from_le_bytes([s0, s1, s2, s3])).saturating_add(8),
         ))
     }
+
+    /// [`WebP::riff_end`], for a walk that needs a WebP.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if the file does not start with a WebP RIFF
+    /// header.
+    fn checked_riff_end(&mut self) -> Result<u64> {
+        self.riff_end()?.ok_or(Error::malformed(0, "not a WebP"))
+    }
 }
 
 /// `VP8X` flag bits.
@@ -160,9 +170,7 @@ impl<I: Input> WebP<'_, I> {
     /// headers. Returns them and where the bytes after the RIFF payload (copied
     /// verbatim) start.
     fn spans(&mut self, len: u64) -> Result<(Vec<Span>, u64)> {
-        let Some(riff_end) = self.riff_end()? else {
-            return Err(Error::malformed(0, "not a WebP"));
-        };
+        let riff_end = self.checked_riff_end()?;
         if riff_end > len {
             return Err(Error::malformed(4, "truncated WebP"));
         }
@@ -222,9 +230,7 @@ impl<I: Input> WebP<'_, I> {
     /// As for Exif, a truncated file is read as far as it goes.
     fn chunk_range(&mut self, fourcc: &[u8; 4]) -> Result<Option<Range<u64>>> {
         let len = self.input.known_len()?;
-        let Some(riff_end) = self.riff_end()? else {
-            return Err(Error::malformed(0, "not a WebP"));
-        };
+        let riff_end = self.checked_riff_end()?;
         let end = riff_end.min(len);
         let mut chunks = Chunks::new(end);
         while let Some(span) = chunks.next(self.input)? {
@@ -377,12 +383,7 @@ impl<'a, I: Input> Container<'a, I> for WebP<'a, I> {
                 range: span.start..span.end,
             })
             .collect();
-        if rest < len {
-            blocks.push(Block {
-                kind: BlockKind::Trailer,
-                range: rest..len,
-            });
-        }
+        blocks.extend(Block::trailer(rest, len));
         Ok(blocks)
     }
 

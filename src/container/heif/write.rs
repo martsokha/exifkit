@@ -28,6 +28,7 @@ use crate::container::bmff::{self, BmffBox, BmffInput, Boxes};
 use crate::container::pieces::Edits;
 use crate::container::{Input, InputExt, Pieces};
 use crate::error::{Error, Result};
+use crate::ranges::any_overlap;
 
 /// The item that holds the new payload.
 struct Target {
@@ -98,12 +99,10 @@ impl File {
         let len = input.known_len()?;
         let (top, broken) = Boxes::new(0..len).collect(input)?;
         if let Some(at) = broken {
-            return Err(Error::malformed(at, "truncated HEIF box"));
+            return Err(Error::truncated_heif(at));
         }
         if top.iter().any(|b| &b.kind == b"mini") {
-            return Err(Error::Unsupported {
-                what: "a minimized HEIF file (mini box)",
-            });
+            return Err(Error::minimized_heif());
         }
         // A fragment says where its samples are itself (`tfhd`, `trun`), an
         // offset possibly absolute: moving data would leave it pointing at
@@ -511,7 +510,6 @@ fn check_freed(
     owned: &[Range<u64>],
 ) -> Result<()> {
     let inside = |outer: &Range<u64>, r: &Range<u64>| outer.start <= r.start && r.end <= outer.end;
-    let overlap = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
     freed.sort_by_key(|r| (r.start, r.end));
     let mut end = 0;
     for range in &freed {
@@ -535,13 +533,8 @@ fn check_freed(
         }
         end = range.end;
     }
-    // `freed` is sorted and its ranges apart: the one an owned range could
-    // overlap is the first that ends past its start.
-    let shared = |e: &Range<u64>| {
-        let first = freed.partition_point(|f| f.end <= e.start);
-        freed.get(first).is_some_and(|f| overlap(e, f))
-    };
-    if owned.iter().any(shared) {
+    // `freed` is sorted and its ranges apart.
+    if owned.iter().any(|range| any_overlap(&freed, range)) {
         return Err(Error::Unsupported {
             what: "HEIF item data shared with another item or a track",
         });

@@ -21,7 +21,7 @@ use crate::container::{Piece, Pieces};
 use crate::error::{Error, Result};
 use crate::exif::{Exif, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind, Rank};
-use crate::ranges::{any_overlap, merge_ranges, overlaps, subtract, widen};
+use crate::ranges::{any_overlap, complement, merge_ranges, overlaps, subtract, widen};
 use crate::tag::{Role, Tag};
 use crate::tiff::{ByteOrder, Header, Type, table_len};
 
@@ -103,8 +103,9 @@ pub(super) struct Plan<'a> {
 impl Exif {
     /// Bytes 8 to 16 of `source`, the file this model was read from
     /// ([`Header::CR2`]), if they are a CR2 header extension: `CR` and
-    /// version 2, before IFD0 and in no image data the model references.
-    /// Image data there (a strip at offset 8) can start with the same bytes.
+    /// version 2, before IFD0 and in no data the model holds there: image
+    /// data it references, the extracted thumbnail or a value. Such data
+    /// there (a strip at offset 8, say) can start with the same bytes.
     pub(crate) fn cr2_extension<'s>(&self, source: &'s dyn Source) -> Option<Cow<'s, [u8]>> {
         let extension = source.get(Header::CR2)?;
         let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
@@ -112,11 +113,19 @@ impl Exif {
             .ifd(IfdKind::Primary)
             .and_then(Ifd::offset)
             .is_some_and(|ifd0| u64::from(ifd0) >= Header::CR2.end);
-        let in_image_data = self
+        let values = self
+            .ifds()
+            .iter()
+            .flat_map(|ifd| ifd.entries().iter().chain(ifd.duplicates()))
+            .filter_map(|e| e.at.clone());
+        let in_data = self
             .referenced(len)
             .iter()
-            .any(|range| overlaps(&widen(range), &Header::CR2));
-        (extension.starts_with(b"CR\x02") && before_ifd0 && !in_image_data).then_some(extension)
+            .map(widen)
+            .chain(self.thumbnail_source())
+            .chain(values)
+            .any(|range| overlaps(&range, &Header::CR2));
+        (extension.starts_with(b"CR\x02") && before_ifd0 && !in_data).then_some(extension)
     }
 }
 
@@ -303,8 +312,7 @@ fn reserved_ranges(cx: Context<'_>) -> Result<Vec<Range<u64>>> {
             free.extend_from_slice(referenced);
             free.extend(exif.maker_notes.values().map(|o| o.range.clone()));
             let free = subtract(&merge_ranges(free), &exif.referenced(layout.len));
-            let block = Header::LEN as u32..layout.len;
-            subtract(core::slice::from_ref(&block), &merge_ranges(free))
+            complement(Header::LEN as u32..layout.len, &merge_ranges(free))
                 .iter()
                 .map(widen)
                 .collect()
@@ -488,12 +496,8 @@ fn written_ifds(exif: &Exif, schema_ifds: impl Iterator<Item = IfdKind>) -> Vec<
 fn pointer_tags(exif: &Exif, written: &[IfdKind]) -> BTreeMap<Rank, Vec<PointerTag>> {
     let mut pointers: BTreeMap<Rank, Vec<PointerTag>> = BTreeMap::new();
     for &kind in written {
-        let tag = match kind {
-            IfdKind::Exif(_) => Tag::EXIF_IFD_POINTER,
-            IfdKind::Gps(_) => Tag::GPS_INFO_IFD_POINTER,
-            IfdKind::Interop(_) => Tag::INTEROPERABILITY_IFD_POINTER,
-            IfdKind::SubIfd(_) => Tag::SUB_IFDS,
-            _ => continue,
+        let Some(tag) = kind.pointer_tag() else {
+            continue;
         };
         let Some(parent) = exif.written_parent(kind) else {
             continue;

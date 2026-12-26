@@ -189,13 +189,8 @@ impl<'a, I: Input> Container<'a, I> for Jpeg<'a, I> {
                 });
             }
         }
-        if let End::Eoi { end } = end
-            && end < len
-        {
-            blocks.push(Block {
-                kind: BlockKind::Trailer,
-                range: end..len,
-            });
+        if let End::Eoi { end } = end {
+            blocks.extend(Block::trailer(end, len));
         }
         Ok(blocks)
     }

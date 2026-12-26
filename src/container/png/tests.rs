@@ -3,6 +3,8 @@ mod locate {
     use alloc::vec::Vec;
 
     use super::super::*;
+    #[cfg(feature = "png-legacy")]
+    use crate::container::BlockKind;
     use crate::container::Slice;
     #[cfg(feature = "png-legacy")]
     use crate::container::blocks::tests::kinds;

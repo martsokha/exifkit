@@ -140,6 +140,20 @@ pub enum BlockKind {
 }
 
 impl Block {
+    /// The bytes after the end of a `len`-byte file's image, from `end`,
+    /// if there are any.
+    #[cfg(any(feature = "jpeg", feature = "png", feature = "webp"))]
+    pub(crate) const fn trailer(end: u64, len: u64) -> Option<Self> {
+        if end < len {
+            Some(Self {
+                kind: BlockKind::Trailer,
+                range: end..len,
+            })
+        } else {
+            None
+        }
+    }
+
     /// A total order on blocks: by where they sit, then by kind, so equal
     /// blocks end up next to each other.
     #[cfg(feature = "tiff")]
@@ -328,7 +342,7 @@ fn listed<'a, I: Input + 'a>(
         // gives an empty range where its payload ends: the block it ends,
         // not the one that starts there.
         None if exif.is_empty() => block.start < exif.start && exif.start <= block.end,
-        None => block.start < exif.end && exif.start < block.end,
+        None => crate::ranges::overlaps(block, &exif),
     };
     for block in blocks.iter_mut().filter(|b| b.kind == BlockKind::Exif) {
         if !taken(&block.range) {
@@ -374,8 +388,8 @@ fn listed<'a, I: Input + 'a>(
 /// IFD0, the file's structure, and always stays.
 ///
 /// A TIFF file's Exif blocks are its Exif and GPS IFDs: an Exif IFD goes
-/// with its Interop IFD and MakerNote, and the XMP, IPTC, Photoshop or ICC
-/// tags it holds go with it, unless an IFD that stays holds them too. IFD0
+/// with its Interop IFD and MakerNote. An XMP, IPTC, Photoshop or ICC tag
+/// only an Exif IFD that goes holds must go too: keeping it is refused. IFD0
 /// holds the image structure and stays, with its own tags (such as `Make`,
 /// `Artist` or `Copyright`); to remove those, edit the model with
 /// [`Exif::strip`] and write it back. A camera maker's raw file (NEF, CR2,
@@ -422,14 +436,17 @@ fn listed<'a, I: Input + 'a>(
 /// chain), an IFD too corrupt to read, an IFD reached twice (a SubIFD two IFDs
 /// share, or a loop), an entry of an unknown type (whose size is unknown), a
 /// tag repeated in one IFD with different values (an IFD holds each tag once),
-/// or an Exif IFD going with an image under it (SubIFDs it points to).
+/// an Exif IFD going with an image under it (SubIFDs it points to), or an
+/// Exif or GPS IFD going with image data it references (strips, tiles or a
+/// JPEG).
 /// A data reference pointing outside the file is dropped, as its data was never
 /// there.
 ///
 /// # Errors
 ///
 /// As [`blocks`], plus [`Error::Unsupported`] for a camera maker's raw file
-/// whose Exif IFD `keep` would remove, a TIFF file the rewrite cannot keep
+/// whose Exif IFD `keep` would remove, a TIFF block `keep` would keep that
+/// only a removed Exif IFD holds, a TIFF file the rewrite cannot keep
 /// whole, a HEIF ICC profile `keep` would remove, or HEIF item data the file
 /// shares with another item or keeps elsewhere (as for writing Exif), and the
 /// errors of reading and writing a TIFF file's metadata.

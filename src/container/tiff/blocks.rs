@@ -5,11 +5,12 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use super::{Tiff, is_exif_or_gps_pointer};
+use super::Tiff;
 use crate::container::{Block, BlockKind, Input};
 use crate::error::{Error, Result};
+use crate::ifd::IfdKind;
 use crate::tag::{Namespace, Tag};
-use crate::tiff::{Header, RawEntry, RawIfd, Type, View};
+use crate::tiff::{Header, RawEntry, RawIfd, Type, View, table_len};
 
 /// Most IFDs [`Tiff::metadata_blocks`] visits: a cap against offset loops.
 pub(super) const MAX_IFDS: usize = 1024;
@@ -19,11 +20,7 @@ impl<I: Input> Tiff<'_, I> {
     /// and ICC tags of every IFD that can hold them (the IFD0 chain, so
     /// every page, the Exif IFD and SubIFDs), and the Exif and GPS IFDs.
     pub(super) fn metadata_blocks(&mut self, len: u64) -> Result<Vec<Block>> {
-        let mut blocks: Vec<Block> = self
-            .blocks_by_ifd(len)?
-            .into_iter()
-            .map(|listing| listing.block)
-            .collect();
+        let mut blocks = View::with(self.input, len, |view, header| blocks_in(view, header, len))?;
         // In file order, each block once: the same block may be listed from
         // several IFDs, with others at the same bytes between (XMP, ICC, XMP),
         // so blocks are sorted by kind too, which makes repeats adjacent.
@@ -31,19 +28,6 @@ impl<I: Input> Tiff<'_, I> {
         blocks.dedup();
         Ok(blocks)
     }
-
-    /// Every metadata block of the `len`-byte file, as often as an IFD
-    /// lists it, in the order found.
-    pub(super) fn blocks_by_ifd(&mut self, len: u64) -> Result<Vec<Listing>> {
-        View::with(self.input, len, |view, header| blocks_in(view, header, len))
-    }
-}
-
-/// A metadata block, and the IFD that lists it.
-pub(super) struct Listing {
-    pub(super) block: Block,
-    /// The IFD's offset.
-    pub(super) ifd: u32,
 }
 
 /// The IFDs [`blocks_in`] has still to visit. Offsets are recorded when
@@ -105,12 +89,9 @@ impl IfdQueue {
         // Read one offset at a time, so memory stays constant however long
         // the table; a table that does not fit in the file is dropped by the
         // model too, so it is skipped.
-        let Ok(span) = entry.span() else {
+        let Some(span) = entry.span_in_block() else {
             return Ok(());
         };
-        if span.end > len {
-            return Ok(());
-        }
         // Each table is read once, however many IFDs share it, and the
         // tables read add up to at most the file: in a well-formed file they
         // do not overlap. Tables that overlap past that make the file
@@ -146,9 +127,10 @@ impl IfdQueue {
     }
 }
 
-/// [`Tiff::blocks_by_ifd`], over the file behind `reader`. A read that
-/// fails ends the walk; [`View::with`] then returns its error.
-fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Listing>> {
+/// Every metadata block of the `len`-byte file behind `reader`, as often as
+/// an IFD lists it, in the order found. A read that fails ends the walk;
+/// [`View::with`] then returns its error.
+fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Block>> {
     if RawIfd::parse(reader, header.ifd0_offset).is_none() {
         return Err(Error::malformed(
             u64::from(header.ifd0_offset),
@@ -170,11 +152,15 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Listing>>
                 Tag::IPTC_NAA => BlockKind::Iptc,
                 Tag::PHOTOSHOP => BlockKind::Photoshop,
                 Tag::INTER_COLOR_PROFILE => BlockKind::Icc,
-                tag if is_exif_or_gps_pointer(tag) => {
+                tag if matches!(
+                    tag.pointer_target(),
+                    Some(IfdKind::Exif(_) | IfdKind::Gps(_))
+                ) =>
+                {
                     // A pointer whose value runs past the file is dropped
                     // by the model unfollowed, as a SubIFDs table is: what
                     // it leads to is not listed.
-                    if !entry.span().is_ok_and(|span| span.end <= len) {
+                    if entry.span_in_block().is_none() {
                         continue;
                     }
                     let Some(start) = entry.pointer(0) else {
@@ -189,12 +175,12 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Listing>>
                     // that fit).
                     if let Some(count) = reader.u16(start) {
                         let start = u64::from(start);
-                        let size = 2 + 12 * u64::from(count) + 4;
+                        let size = table_len(u64::from(count));
                         let block = Block {
                             kind: BlockKind::Exif,
                             range: start..start.saturating_add(size).min(len),
                         };
-                        blocks.push(Listing { block, ifd: offset });
+                        blocks.push(block);
                     }
                     continue;
                 }
@@ -205,13 +191,8 @@ fn blocks_in(reader: View<'_>, header: Header, len: u64) -> Result<Vec<Listing>>
                 _ => continue,
             };
             // A value outside the file is not there; the model drops it too.
-            if let Ok(range) = entry.span()
-                && range.end <= len
-            {
-                blocks.push(Listing {
-                    block: Block { kind, range },
-                    ifd: offset,
-                });
+            if let Some(range) = entry.span_in_block() {
+                blocks.push(Block { kind, range });
             }
         }
     }

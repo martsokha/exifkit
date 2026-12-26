@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 
 use crate::error::Result;
 use crate::exif::Exif;
-use crate::ifd::IfdKind;
 use crate::tag::Tag;
 use crate::value::DateTime;
 
@@ -173,12 +172,8 @@ impl Exif {
         }
         self.set_date_time(edit.time)?;
         // Only the main image's: another page describes other pixels.
-        for ifd in &mut self.ifds {
-            if matches!(ifd.kind(), IfdKind::Primary | IfdKind::EXIF) {
-                for tag in STALE_AFTER_IMAGE_EDIT {
-                    ifd.remove(tag);
-                }
-            }
+        for tag in STALE_AFTER_IMAGE_EDIT {
+            self.remove_from_main(tag);
         }
         for (tag, value) in values {
             self.set_tag(tag, value)?;
