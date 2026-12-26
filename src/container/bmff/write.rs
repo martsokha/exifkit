@@ -115,19 +115,27 @@ fn read_table(
     crate::limits::check_metadata_len(b.len(), max)?;
     let mut fields = input.read_range(b.data.clone())?;
     fields.drain(..fields.len().min(4));
-    let count = field(&fields, fixed, 4)
-        .ok_or_else(|| Error::malformed(b.start, "malformed sample table"))?;
+    let count = field(&fields, fixed, 4).ok_or_else(|| Error::malformed_sample_table(b))?;
     Ok((fields, usize::try_from(count).unwrap_or(usize::MAX)))
+}
+
+impl Error {
+    /// For a sample table `b` whose fields do not hold its entries.
+    fn malformed_sample_table(b: &BmffBox) -> Self {
+        Self::malformed(b.start, "malformed sample table")
+    }
 }
 
 /// The big-endian number of `width` bytes at `at` in `fields`.
 fn field(fields: &[u8], at: usize, width: usize) -> Option<u64> {
-    let bytes = fields.get(at..at.checked_add(width)?)?;
-    Some(
-        bytes
-            .iter()
-            .fold(0u64, |value, &b| (value << 8) | u64::from(b)),
-    )
+    fields.get(at..at.checked_add(width)?).map(be_uint)
+}
+
+/// The big-endian number `bytes` hold, up to 8 of them.
+fn be_uint(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0u64, |value, &b| (value << 8) | u64::from(b))
 }
 
 /// Where entry `index` of a table whose entries are `size` bytes and
@@ -161,7 +169,6 @@ pub(in crate::container) fn chunk_extents(
                 what: "a HEIF track whose sample sizes are not known",
             });
         };
-        let malformed = |b: &BmffBox| Error::malformed(b.start, "malformed sample table");
         // Each table's entries follow its count.
         let (runs, run_count) = read_table(input, per_chunk, 0, max)?;
         // `stsz`: one size for every sample (then no entries), or 0 and a
@@ -169,12 +176,12 @@ pub(in crate::container) fn chunk_extents(
         let (size_fields, samples) = read_table(input, sizes, 4, max)?;
         let (constant, size_bits) = match &sizes.kind {
             b"stsz" => (
-                field(&size_fields, 0, 4).ok_or_else(|| malformed(sizes))?,
+                field(&size_fields, 0, 4).ok_or_else(|| Error::malformed_sample_table(sizes))?,
                 32,
             ),
             _ => (
                 0,
-                field(&size_fields, 3, 1).ok_or_else(|| malformed(sizes))?,
+                field(&size_fields, 3, 1).ok_or_else(|| Error::malformed_sample_table(sizes))?,
             ),
         };
         let size_of = |sample: usize| -> Option<u64> {
@@ -205,7 +212,8 @@ pub(in crate::container) fn chunk_extents(
             let width = if &table.kind == b"co64" { 8 } else { 4 };
             let offsets = (0..chunks)
                 .map(|chunk| {
-                    field(&fields, entry(4, width, chunk, 0), width).ok_or_else(|| malformed(table))
+                    field(&fields, entry(4, width, chunk, 0), width)
+                        .ok_or_else(|| Error::malformed_sample_table(table))
                 })
                 .collect::<Result<Vec<u64>>>()?;
             offset_tables.push(offsets);
@@ -227,10 +235,11 @@ pub(in crate::container) fn chunk_extents(
             {
                 run = run.saturating_add(1);
             }
-            let starts =
-                field(&runs, entry(4, 12, run, 0), 4).ok_or_else(|| malformed(per_chunk))?;
+            let starts = field(&runs, entry(4, 12, run, 0), 4)
+                .ok_or_else(|| Error::malformed_sample_table(per_chunk))?;
             let per = if starts <= number {
-                field(&runs, entry(4, 12, run, 4), 4).ok_or_else(|| malformed(per_chunk))?
+                field(&runs, entry(4, 12, run, 4), 4)
+                    .ok_or_else(|| Error::malformed_sample_table(per_chunk))?
             } else {
                 0
             };
@@ -240,7 +249,8 @@ pub(in crate::container) fn chunk_extents(
             } else {
                 let mut len = 0u64;
                 for i in 0..per {
-                    let size = size_of(sample.saturating_add(i)).ok_or_else(|| malformed(sizes))?;
+                    let size = size_of(sample.saturating_add(i))
+                        .ok_or_else(|| Error::malformed_sample_table(sizes))?;
                     len = len.saturating_add(size);
                 }
                 len
@@ -279,11 +289,7 @@ pub(in crate::container) fn relocate_chunk_offsets(
     let entries = usize::try_from(table.data.start.saturating_sub(table.start))
         .unwrap_or(usize::MAX)
         .saturating_add(8);
-    let count = bytes
-        .get(entries.saturating_sub(4)..entries)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_be_bytes)
-        .ok_or_else(malformed)?;
+    let count = field(&bytes, entries.saturating_sub(4), 4).ok_or_else(malformed)?;
     let width = if &table.kind == b"co64" { 8 } else { 4 };
     let count = usize::try_from(count).unwrap_or(usize::MAX);
     let fields = bytes.get_mut(entries..).unwrap_or_default();
@@ -292,9 +298,7 @@ pub(in crate::container) fn relocate_chunk_offsets(
     }
     let mut changed = false;
     for field in fields.chunks_exact_mut(width).take(count) {
-        let old = field
-            .iter()
-            .fold(0u64, |value, &b| (value << 8) | u64::from(b));
+        let old = be_uint(field);
         let new = moved(old);
         if new != old {
             changed = true;

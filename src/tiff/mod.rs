@@ -247,6 +247,9 @@ pub(crate) struct Header {
 }
 
 impl Header {
+    /// Where a CR2 file's header extension sits, past the header: `CR`, a
+    /// version, and the offset of the IFD the raw image is in.
+    pub(crate) const CR2: core::ops::Range<u64> = Self::LEN as u64..Self::LEN as u64 + 8;
     /// Size of the header, in bytes.
     pub(crate) const LEN: usize = 8;
     /// Olympus ORF (`IIRO` or `MMOR`).

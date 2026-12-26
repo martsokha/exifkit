@@ -158,12 +158,7 @@ impl<'a, I: Input> Text<'a, I> {
             Ok(_) => {}
             Err(miniz_oxide::MZError::Buf) if self.stored.is_empty() => self.ended = true,
             Err(miniz_oxide::MZError::Buf) => {}
-            Err(_) => {
-                return Err(Error::Malformed {
-                    offset: 0,
-                    reason: "invalid zlib data in PNG chunk",
-                });
-            }
+            Err(_) => return Err(Error::invalid_zlib()),
         }
         Ok(())
     }

@@ -180,9 +180,48 @@ fn writer_round_trips_the_corpus() {
     assert!(report.is_empty(), "writer round-trip failures:\n{report}");
 }
 
+/// Every IFD's strips and tiles, as `file`'s own model places them: what a
+/// TIFF rewrite carries over unchanged wherever it puts them. `None` if the
+/// file does not read.
+fn image_data(file: &[u8]) -> Option<Vec<(exifkit::ifd::IfdKind, Vec<u8>)>> {
+    let (exif, _) = ExifReader::new().read(file).ok()?;
+    let numbers = |ifd: &exifkit::ifd::Ifd, tag| -> Option<Vec<usize>> {
+        Some(match ifd.entry(tag)?.value() {
+            Value::Short(v) => v.iter().map(|&n| usize::from(n)).collect(),
+            Value::Long(v) => v.iter().map(|&n| n as usize).collect(),
+            _ => return None,
+        })
+    };
+    let mut images = Vec::new();
+    for ifd in exif.ifds() {
+        for (offsets, counts) in [
+            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
+            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
+        ] {
+            let (Some(at), Some(len)) = (numbers(ifd, offsets), numbers(ifd, counts)) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            for (at, len) in at.into_iter().zip(len) {
+                // A piece past the end of the file is not there to keep,
+                // and the writer drops its reference.
+                bytes.extend_from_slice(file.get(at..at.saturating_add(len)).unwrap_or_default());
+            }
+            if !bytes.is_empty() {
+                images.push((ifd.kind(), bytes));
+            }
+        }
+    }
+    Some(images)
+}
+
 /// Writing into the original file, unedited, gives back the same model, and
 /// every byte outside the Exif data is untouched: stripping Exif from the
-/// original and from the rewrite gives identical files.
+/// original and from the rewrite gives identical files. (Not for TIFF:
+/// removing a TIFF file's Exif rewrites the file from its model, so two
+/// files of one model can come out laid out differently. A TIFF file's
+/// strips and tiles are compared instead, through each file's own model,
+/// after the write and after removing Exif.)
 #[test]
 fn writer_keeps_image_data_and_round_trips() {
     let root = root();
@@ -204,6 +243,10 @@ fn writer_keeps_image_data_and_round_trips() {
             continue;
         };
         let name = rel.display();
+        // Removing Exif cuts it out byte for byte, but from a TIFF file,
+        // which it rewrites.
+        let cuts =
+            exifkit::container::Format::detect(&data) != Some(exifkit::container::Format::Tiff);
         let out = match ExifWriter::new().write(&exif, &data) {
             Ok(out) => out,
             Err(exifkit::Error::Unsupported { .. }) => {
@@ -269,8 +312,12 @@ fn writer_keeps_image_data_and_round_trips() {
                 if model(&cleaned) != model(&out) {
                     let _ = writeln!(report, "{name}: a clean write changed the model");
                 }
-                if exifkit::container::remove_exif(&cleaned).ok()
-                    != exifkit::container::remove_exif(&out).ok()
+                if !cuts && image_data(&cleaned) != image_data(&out) {
+                    let _ = writeln!(report, "{name}: a clean write changed the image data");
+                }
+                if cuts
+                    && exifkit::container::remove_exif(&cleaned).ok()
+                        != exifkit::container::remove_exif(&out).ok()
                 {
                     let _ = writeln!(report, "{name}: a clean write changed bytes outside Exif");
                 }
@@ -302,10 +349,23 @@ fn writer_keeps_image_data_and_round_trips() {
         if extras(&data) != extras(&out) {
             let _ = writeln!(report, "{name}: XMP or ICC changed");
         }
-        if let (Ok(before), Ok(after)) = (
-            exifkit::container::remove_exif(&data),
-            exifkit::container::remove_exif(&out),
-        ) {
+        if !cuts {
+            let images = image_data(&data);
+            if image_data(&out) != images {
+                let _ = writeln!(report, "{name}: the image data changed");
+            }
+            if let Ok(stripped) = exifkit::container::remove_exif(&data)
+                && image_data(&stripped) != images
+            {
+                let _ = writeln!(report, "{name}: removing Exif changed the image data");
+            }
+        }
+        if cuts
+            && let (Ok(before), Ok(after)) = (
+                exifkit::container::remove_exif(&data),
+                exifkit::container::remove_exif(&out),
+            )
+        {
             untouched += 1;
             if before != after {
                 let _ = writeln!(report, "{name}: bytes outside the Exif data changed");
@@ -345,10 +405,25 @@ fn strip_leaves_only_rendering_blocks() {
             continue;
         }
         let name = rel.display();
-        // A TIFF file's Exif is its structure: it is always kept.
-        let keep_exif = format == Some(Format::Tiff);
-        let keep = |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
-        let (out, removed) = match container::retain_blocks(&data, keep) {
+        // A camera maker's raw file keeps its Exif, which decoding its image
+        // can need, and so does an Exif IFD with a value whose bytes the
+        // rewrite would keep (a truncated file's, past its end); only those
+        // are refused.
+        let strip = |keep_exif: bool| {
+            let keep =
+                move |b: &Block| b.kind.is_rendering() || keep_exif && b.kind == BlockKind::Exif;
+            (keep, container::retain_blocks(&data, keep))
+        };
+        let (keep, stripped) = match strip(false) {
+            (_, Err(exifkit::Error::Unsupported { what }))
+                if format == Some(Format::Tiff)
+                    && (what.contains("raw file") || what.contains("rewrite would keep")) =>
+            {
+                strip(true)
+            }
+            stripped => stripped,
+        };
+        let (out, removed) = match stripped {
             Ok(result) => result,
             // Files too broken to walk are refused, not half-stripped.
             Err(exifkit::Error::Malformed { .. }) => continue,

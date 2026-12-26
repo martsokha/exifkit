@@ -31,6 +31,8 @@
 #[macro_use]
 mod macros;
 
+pub(crate) use self::macros::u16_value;
+
 mod enums;
 mod generated;
 mod key;
@@ -128,6 +130,25 @@ impl Tag {
     pub fn is_data_reference(self) -> bool {
         self.info()
             .is_some_and(|info| info.role().is_data_reference())
+    }
+
+    /// Whether this is one of the JPEG thumbnail references:
+    /// `JPEGInterchangeFormat` or `JPEGInterchangeFormatLength`.
+    pub(crate) fn is_thumbnail_reference(self) -> bool {
+        matches!(
+            self,
+            Self::JPEG_INTERCHANGE_FORMAT | Self::JPEG_INTERCHANGE_FORMAT_LENGTH
+        )
+    }
+
+    /// The kind of IFD this tag points to, if it is an IFD pointer: an
+    /// Exif, GPS or Interoperability IFD (in IFD0's set; a reader moves it
+    /// to the pointer's with [`IfdKind::in_set_of`]), or a SubIFD.
+    pub(crate) fn pointer_target(self) -> Option<IfdKind> {
+        match self.info()?.role() {
+            Role::Pointer(target) => Some(target),
+            _ => None,
+        }
     }
 
     /// Looks a tag up by its spec name or its ExifTool alias.

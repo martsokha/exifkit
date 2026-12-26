@@ -1,8 +1,8 @@
 //! Writing GPS values: [`GpsMut`], which [`Exif::gps_mut`] gives.
 
 use super::{
-    Altitude, AltitudeDatum, Direction, Distance, DistanceUnit, GpsMeasureMode, GpsStatus,
-    NorthReference, Speed, SpeedUnit,
+    Altitude, AltitudeDatum, DISTANCE_UNITS, Direction, Distance, GpsMeasureMode, GpsStatus,
+    Letters, MEASURE_MODES, NORTH_REFERENCES, SPEED_UNITS, STATUSES, Speed,
 };
 use crate::error::Result;
 use crate::exif::Exif;
@@ -119,7 +119,8 @@ impl GpsMut<'_> {
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_altitude(&mut self, altitude: Altitude) -> Result<()> {
         let Altitude { meters, datum } = altitude;
-        let distance = rational_of(meters.abs()).ok_or(out_of_range(Tag::GPS_ALTITUDE))?;
+        let distance =
+            rational_of(meters.abs()).ok_or(ValueError::OutOfRange.with_tag(Tag::GPS_ALTITUDE))?;
         if datum == AltitudeDatum::Ellipsoid {
             self.exif.raise_to_version_3();
         }
@@ -137,11 +138,7 @@ impl GpsMut<'_> {
         )?;
         // Written with its 3.0 meaning, which only GPS version 2.4 has.
         if self.exif.is_version_3()
-            && let Ok(at) = self
-                .exif
-                .ifds
-                .binary_search_by_key(&IfdKind::GPS, |ifd| ifd.kind)
-            && let Some(gps) = self.exif.ifds.get_mut(at)
+            && let Some(gps) = self.exif.existing_ifd_mut(IfdKind::GPS)
         {
             Exif::raise_gps_version_in(gps);
         }
@@ -164,16 +161,9 @@ impl GpsMut<'_> {
     ///
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_speed(&mut self, speed: Speed) -> Result<()> {
-        let letter = match speed.unit {
-            SpeedUnit::KilometersPerHour => "K",
-            SpeedUnit::MilesPerHour => "M",
-            SpeedUnit::Knots => "N",
-        };
-        let value = rational_of(speed.value).ok_or(out_of_range(Tag::GPS_SPEED))?;
-        self.set(
-            SPEED,
-            [Value::Rational([value].into()), Value::ascii(letter)],
-        )
+        let value =
+            rational_of(speed.value).ok_or(ValueError::OutOfRange.with_tag(Tag::GPS_SPEED))?;
+        self.set_measure(SPEED, value, speed.unit, SPEED_UNITS)
     }
 
     /// Removes the speed, with its unit.
@@ -240,16 +230,9 @@ impl GpsMut<'_> {
     ///
     /// As [`GpsMut::set_speed`].
     pub fn set_destination_distance(&mut self, distance: Distance) -> Result<()> {
-        let letter = match distance.unit {
-            DistanceUnit::Kilometers => "K",
-            DistanceUnit::Miles => "M",
-            DistanceUnit::NauticalMiles => "N",
-        };
-        let value = rational_of(distance.value).ok_or(out_of_range(Tag::GPS_DEST_DISTANCE))?;
-        self.set(
-            DISTANCE,
-            [Value::Rational([value].into()), Value::ascii(letter)],
-        )
+        let value = rational_of(distance.value)
+            .ok_or(ValueError::OutOfRange.with_tag(Tag::GPS_DEST_DISTANCE))?;
+        self.set_measure(DISTANCE, value, distance.unit, DISTANCE_UNITS)
     }
 
     /// Removes the destination distance, with its unit.
@@ -267,12 +250,8 @@ impl GpsMut<'_> {
     ///
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_status(&mut self, status: GpsStatus) -> Result<()> {
-        let letter = match status {
-            GpsStatus::InProgress => "A",
-            GpsStatus::Interrupted => "V",
-            GpsStatus::Other(_) => return Err(out_of_range(Tag::GPS_STATUS)),
-        };
-        self.set([Tag::GPS_STATUS], [Value::ascii(letter)])
+        let letter = STATUSES.text(Tag::GPS_STATUS, status)?;
+        self.set([Tag::GPS_STATUS], [letter])
     }
 
     /// Removes the receiver status.
@@ -289,12 +268,8 @@ impl GpsMut<'_> {
     ///
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_measure_mode(&mut self, mode: GpsMeasureMode) -> Result<()> {
-        let code = match mode {
-            GpsMeasureMode::TwoDimensional => "2",
-            GpsMeasureMode::ThreeDimensional => "3",
-            GpsMeasureMode::Other(_) => return Err(out_of_range(Tag::GPS_MEASURE_MODE)),
-        };
-        self.set([Tag::GPS_MEASURE_MODE], [Value::ascii(code)])
+        let code = MEASURE_MODES.text(Tag::GPS_MEASURE_MODE, mode)?;
+        self.set([Tag::GPS_MEASURE_MODE], [code])
     }
 
     /// Removes the measurement mode.
@@ -313,7 +288,7 @@ impl GpsMut<'_> {
     /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_differential(&mut self, differential: GpsDifferential) -> Result<()> {
         if let GpsDifferential::Other(_) = differential {
-            return Err(out_of_range(Tag::GPS_DIFFERENTIAL));
+            return Err(ValueError::OutOfRange.with_tag(Tag::GPS_DIFFERENTIAL));
         }
         let value = Exif::checked(self.exif.context(), Tag::GPS_DIFFERENTIAL, differential)?;
         self.set([Tag::GPS_DIFFERENTIAL], [value])
@@ -340,20 +315,27 @@ impl GpsMut<'_> {
         let [tag, _] = tags;
         let Direction { degrees, reference } = direction;
         if !(0.0..360.0).contains(&degrees) {
-            return Err(out_of_range(tag));
+            return Err(ValueError::OutOfRange.with_tag(tag));
         }
-        let letter = match reference {
-            NorthReference::True => "T",
-            NorthReference::Magnetic => "M",
-        };
         // Rounded up to 360, a direction just short of it is north.
         let degrees = rational_of(degrees)
             .filter(|r| r.to_f64().is_some_and(|d| d < 360.0))
             .unwrap_or(Rational::new(0, 1));
-        self.set(
-            tags,
-            [Value::Rational([degrees].into()), Value::ascii(letter)],
-        )
+        self.set_measure(tags, degrees, reference, NORTH_REFERENCES)
+    }
+
+    /// Sets a measure: `tags` are its value and its reference, the letter
+    /// `letters` give `reference`.
+    fn set_measure<T: Copy + PartialEq>(
+        &mut self,
+        tags: [Tag; 2],
+        value: Rational,
+        reference: T,
+        letters: Letters<'_, T>,
+    ) -> Result<()> {
+        let [_, reference_tag] = tags;
+        let letter = letters.text(reference_tag, reference)?;
+        self.set(tags, [Value::Rational([value].into()), letter])
     }
 
     /// Sets `tags` to `values` in IFD0's GPS IFD, and gives it the
@@ -420,8 +402,8 @@ const DISTANCE: [Tag; 2] = [Tag::GPS_DEST_DISTANCE, Tag::GPS_DEST_DISTANCE_REF];
 /// orders them.
 fn coordinate_values(tags: [Tag; 4], latitude: f64, longitude: f64) -> Result<[Value; 4]> {
     let [lat_tag, _, lon_tag, _] = tags;
-    let north = dms(latitude, 90.0).ok_or(out_of_range(lat_tag))?;
-    let east = dms(longitude, 180.0).ok_or(out_of_range(lon_tag))?;
+    let north = dms(latitude, 90.0).ok_or(ValueError::OutOfRange.with_tag(lat_tag))?;
+    let east = dms(longitude, 180.0).ok_or(ValueError::OutOfRange.with_tag(lon_tag))?;
     Ok([
         Value::Rational(north.into()),
         Value::ascii(if latitude < 0.0 { "S" } else { "N" }),
@@ -430,11 +412,21 @@ fn coordinate_values(tags: [Tag; 4], latitude: f64, longitude: f64) -> Result<[V
     ])
 }
 
-/// The error for a value a GPS setter refuses for `tag`.
-const fn out_of_range(tag: Tag) -> crate::Error {
-    crate::Error::InvalidValue {
-        tag,
-        error: ValueError::OutOfRange,
+impl<T: Copy + PartialEq> Letters<'_, T> {
+    /// The one-letter text `tag` holds for `value`, NUL-terminated as
+    /// [`Value::ascii`] writes text.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidValue`] for a value no letter stands for (an `Other`
+    /// code the spec reserves).
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
+    fn text(self, tag: Tag, value: T) -> Result<Value> {
+        let letter = self
+            .letter_of(value)
+            .ok_or(ValueError::OutOfRange.with_tag(tag))?;
+        Ok(Value::Ascii([letter, 0].into()))
     }
 }
 
@@ -448,7 +440,7 @@ fn rational_of(x: f64) -> Option<Rational> {
         return None;
     }
     let mut den = 1_000_000u32;
-    let mut num = loop {
+    let num = loop {
         let scaled = libm::round(x * f64::from(den));
         if scaled <= f64::from(u32::MAX) {
             #[allow(
@@ -463,11 +455,19 @@ fn rational_of(x: f64) -> Option<Rational> {
         }
         den /= 10;
     };
-    while den > 1 && num % 10 == 0 {
-        num /= 10;
-        den /= 10;
+    Some(Rational::decimal(num, den))
+}
+
+impl Rational {
+    /// `num` over `den`, a power of ten, reduced by the powers of ten they
+    /// share.
+    const fn decimal(mut num: u32, mut den: u32) -> Self {
+        while den > 1 && num.is_multiple_of(10) {
+            num /= 10;
+            den /= 10;
+        }
+        Self::new(num, den)
     }
-    Some(Rational::new(num, den))
 }
 
 /// `degrees`' magnitude as degrees, minutes and seconds, the seconds to a
@@ -489,16 +489,10 @@ fn dms(degrees: f64, max: f64) -> Option<[Rational; 3]> {
     let rest = total % (3600 * PER_SECOND);
     let m = whole(rest / (60 * PER_SECOND))?;
     let s = rest % (60 * PER_SECOND);
-    // Reduced as `rational_of` reduces.
-    let (mut num, mut den) = (whole(s)?, whole(PER_SECOND)?);
-    while den > 1 && num % 10 == 0 {
-        num /= 10;
-        den /= 10;
-    }
     Some([
         Rational::new(d, 1),
         Rational::new(m, 1),
-        Rational::new(num, den),
+        Rational::decimal(whole(s)?, whole(PER_SECOND)?),
     ])
 }
 

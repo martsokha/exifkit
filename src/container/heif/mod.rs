@@ -15,7 +15,7 @@ use core::ops::Range;
 
 use self::meta::{Infe, Meta};
 use super::blocks::{Block, BlockKind};
-use super::bmff::Boxes;
+use super::bmff::{BmffBox, Boxes};
 use super::dispatch::Container;
 use super::extras::payload::Payload;
 use super::pieces::Pieces;
@@ -65,11 +65,7 @@ impl<I: Input> Heif<'_, I> {
                     let broken = [broken, walk.broken()].into_iter().flatten().min();
                     return Ok((Some(meta), broken));
                 }
-                b"mini" => {
-                    return Err(Error::Unsupported {
-                        what: "a minimized HEIF file (mini box)",
-                    });
-                }
+                b"mini" => return Err(Error::minimized_heif()),
                 _ => {}
             }
         }
@@ -84,7 +80,7 @@ impl<I: Input> Heif<'_, I> {
     /// or a broken box.
     fn whole_meta(&mut self) -> Result<Option<Meta>> {
         match self.meta()? {
-            (_, Some(at)) => Err(Error::malformed(at, "truncated HEIF box")),
+            (_, Some(at)) => Err(Error::truncated_heif(at)),
             (meta, None) => Ok(meta),
         }
     }
@@ -129,17 +125,22 @@ impl<I: Input> Heif<'_, I> {
     fn profiles(&mut self, meta: &Meta) -> Result<Vec<Range<u64>>> {
         let mut out = Vec::new();
         for property in meta.iprp.iter().flat_map(|iprp| &iprp.properties) {
-            if &property.kind == b"colr"
-                && property.len() >= 4
-                && matches!(
-                    self.input.array::<4>(property.data.start)?.as_ref(),
-                    Some(b"prof" | b"rICC")
-                )
-            {
+            if self.is_profile(property)? {
                 out.push(property.start..property.end);
             }
         }
         Ok(out)
+    }
+
+    /// Whether `property` is an ICC profile: a `colr` property of type
+    /// `prof` or `rICC`.
+    fn is_profile(&mut self, property: &BmffBox) -> Result<bool> {
+        Ok(&property.kind == b"colr"
+            && property.len() >= 4
+            && matches!(
+                self.input.array::<4>(property.data.start)?.as_ref(),
+                Some(b"prof" | b"rICC")
+            ))
     }
 }
 
@@ -383,13 +384,7 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
             .unwrap_or_default();
         let mut first = None;
         for (index, property) in iprp.properties.iter().enumerate() {
-            let is_profile = &property.kind == b"colr"
-                && property.len() >= 4
-                && matches!(
-                    self.input.array::<4>(property.data.start)?.as_ref(),
-                    Some(b"prof" | b"rICC")
-                );
-            if !is_profile {
+            if !self.is_profile(property)? {
                 continue;
             }
             let profile = property.data.start.saturating_add(4)..property.data.end;
@@ -399,6 +394,21 @@ impl<'a, I: Input> Container<'a, I> for Heif<'a, I> {
             first.get_or_insert(profile);
         }
         Ok(first.map(Payload::plain))
+    }
+}
+
+impl Error {
+    /// For a minimized HEIF file (AVIF 1.2): its items are in a `mini` box,
+    /// which this crate does not read.
+    const fn minimized_heif() -> Self {
+        Self::Unsupported {
+            what: "a minimized HEIF file (mini box)",
+        }
+    }
+
+    /// For a HEIF file cut short, or a broken box, at `at`.
+    fn truncated_heif(at: u64) -> Self {
+        Self::malformed(at, "truncated HEIF box")
     }
 }
 

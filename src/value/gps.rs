@@ -356,14 +356,7 @@ impl Gps<'_> {
             return Ok(None);
         };
         let unit = self
-            .unit_reference(
-                Tag::GPS_SPEED_REF,
-                &[
-                    (b'K', SpeedUnit::KilometersPerHour),
-                    (b'M', SpeedUnit::MilesPerHour),
-                    (b'N', SpeedUnit::Knots),
-                ],
-            )?
+            .unit_reference(Tag::GPS_SPEED_REF, SPEED_UNITS)?
             .unwrap_or(SpeedUnit::KilometersPerHour);
         Ok(Some(Speed { value, unit }))
     }
@@ -429,14 +422,7 @@ impl Gps<'_> {
             return Ok(None);
         };
         let unit = self
-            .unit_reference(
-                Tag::GPS_DEST_DISTANCE_REF,
-                &[
-                    (b'K', DistanceUnit::Kilometers),
-                    (b'M', DistanceUnit::Miles),
-                    (b'N', DistanceUnit::NauticalMiles),
-                ],
-            )?
+            .unit_reference(Tag::GPS_DEST_DISTANCE_REF, DISTANCE_UNITS)?
             .unwrap_or(DistanceUnit::Kilometers);
         Ok(Some(Distance { value, unit }))
     }
@@ -450,14 +436,7 @@ impl Gps<'_> {
     ///
     /// Fails if the value is not text, or is more than one letter.
     pub fn status(self) -> Result<Option<GpsStatus>, ValueError> {
-        self.code(
-            Tag::GPS_STATUS,
-            &[
-                (b'A', GpsStatus::InProgress),
-                (b'V', GpsStatus::Interrupted),
-            ],
-            GpsStatus::Other,
-        )
+        self.code(Tag::GPS_STATUS, STATUSES, GpsStatus::Other)
     }
 
     /// The GPS measurement mode: `GPSMeasureMode`.
@@ -469,14 +448,7 @@ impl Gps<'_> {
     ///
     /// Fails if the value is not text, or is more than one character.
     pub fn measure_mode(self) -> Result<Option<GpsMeasureMode>, ValueError> {
-        self.code(
-            Tag::GPS_MEASURE_MODE,
-            &[
-                (b'2', GpsMeasureMode::TwoDimensional),
-                (b'3', GpsMeasureMode::ThreeDimensional),
-            ],
-            GpsMeasureMode::Other,
-        )
+        self.code(Tag::GPS_MEASURE_MODE, MEASURE_MODES, GpsMeasureMode::Other)
     }
 
     /// Whether differential correction was applied: `GPSDifferential`.
@@ -543,7 +515,7 @@ impl Gps<'_> {
                     Some("3") => 3,
                     _ => return Err(ValueError::Invalid),
                 },
-                Some(value) => return Err(ValueError::WrongType { found: value.ty() }),
+                Some(value) => return Err(value.wrong_type()),
             },
         )
     }
@@ -564,10 +536,9 @@ impl Gps<'_> {
         let [d, m, s] = dms.as_slice() else {
             return Err(ValueError::WrongCount { found: dms.len() });
         };
-        let part = |r: &Rational| r.to_f64().ok_or(ValueError::Invalid);
-        let degrees = part(d)? + part(m)? / 60.0 + part(s)? / 3600.0;
+        let degrees = d.try_to_f64()? + m.try_to_f64()? / 60.0 + s.try_to_f64()? / 3600.0;
         let sign = self
-            .reference(reference, &[(positive, 1.0), (negative, -1.0)])?
+            .reference(reference, Letters(&[(positive, 1.0), (negative, -1.0)]))?
             .unwrap_or(1.0);
         Ok(Some(sign * degrees))
     }
@@ -579,13 +550,7 @@ impl Gps<'_> {
             return Ok(None);
         };
         let reference = self
-            .unit_reference(
-                reference,
-                &[
-                    (b'T', NorthReference::True),
-                    (b'M', NorthReference::Magnetic),
-                ],
-            )?
+            .unit_reference(reference, NORTH_REFERENCES)?
             .unwrap_or(NorthReference::True);
         Ok(Some(Direction { degrees, reference }))
     }
@@ -595,54 +560,56 @@ impl Gps<'_> {
     fn real(self, tag: Tag) -> Result<Option<f64>, ValueError> {
         self.exif
             .get(TagOf::<Rational>::new(tag))?
-            .map(|r| r.to_f64().ok_or(ValueError::Invalid))
+            .map(Rational::try_to_f64)
             .transpose()
     }
 
-    /// What a coordinate reference stands for, among `choices` (matched
-    /// ignoring case): one letter, as [`Gps::letter`] reads it. `None` if
+    /// What a coordinate reference stands for, among `letters`: one letter, as [`Gps::letter`] reads it. `None` if
     /// the tag is missing, empty or not text, so the caller applies its
     /// default; [`ValueError::Invalid`] for another letter, or text after
     /// it, which no reading of the coordinate would show.
-    fn reference<T: Copy>(self, tag: Tag, choices: &[(u8, T)]) -> Result<Option<T>, ValueError> {
+    fn reference<T: Copy>(
+        self,
+        tag: Tag,
+        letters: Letters<'_, T>,
+    ) -> Result<Option<T>, ValueError> {
         let Some(value) = self.exif.entry(tag).map(|e| e.value()) else {
             return Ok(None);
         };
         match one_letter(value) {
             Err(ValueError::WrongType { .. }) | Ok(None) => Ok(None),
-            Ok(Some(letter)) => pick(letter, choices).map(Some).ok_or(ValueError::Invalid),
+            Ok(Some(letter)) => letters.pick(letter).map(Some).ok_or(ValueError::Invalid),
             Err(error) => Err(error),
         }
     }
 
-    /// What a unit or north reference stands for, among `choices`
-    /// (matched ignoring case). `None` if the tag is missing or empty, so
+    /// What a unit or north reference stands for, among `letters`. `None` if the tag is missing or empty, so
     /// the caller applies the spec's default; [`ValueError::WrongType`] if
     /// it is not text, and [`ValueError::Invalid`] for more than one
     /// letter or another letter.
     fn unit_reference<T: Copy>(
         self,
         tag: Tag,
-        choices: &[(u8, T)],
+        letters: Letters<'_, T>,
     ) -> Result<Option<T>, ValueError> {
         match self.letter(tag)? {
             None => Ok(None),
-            Some(letter) => pick(letter, choices).map(Some).ok_or(ValueError::Invalid),
+            Some(letter) => letters.pick(letter).map(Some).ok_or(ValueError::Invalid),
         }
     }
 
-    /// What a one-letter text tag stands for, among `choices` (matched
-    /// ignoring case), else `other` with the letter as stored; `None` if
-    /// the tag is missing or empty.
+    /// What a one-letter text tag stands for, among `letters`, else
+    /// `other` with the letter as stored; `None` if the tag is missing or
+    /// empty.
     fn code<T: Copy>(
         self,
         tag: Tag,
-        choices: &[(u8, T)],
+        letters: Letters<'_, T>,
         other: fn(u8) -> T,
     ) -> Result<Option<T>, ValueError> {
         Ok(self
             .letter(tag)?
-            .map(|letter| pick(letter, choices).unwrap_or(other(letter))))
+            .map(|letter| letters.pick(letter).unwrap_or(other(letter))))
     }
 
     /// The one letter of a text tag, as [`one_letter`] reads it; `None` if
@@ -661,23 +628,75 @@ impl Gps<'_> {
 /// would hide.
 fn one_letter(value: &Value) -> Result<Option<u8>, ValueError> {
     let (Value::Ascii(bytes) | Value::Utf8(bytes)) = value else {
-        return Err(ValueError::WrongType { found: value.ty() });
+        return Err(value.wrong_type());
     };
-    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    match bytes.get(..end) {
-        Some([]) | None => Ok(None),
-        Some(&[letter]) => Ok(Some(letter)),
-        Some(_) => Err(ValueError::Invalid),
+    match super::trim_trailing_nuls(bytes) {
+        [] => Ok(None),
+        &[letter] => Ok(Some(letter)),
+        _ => Err(ValueError::Invalid),
     }
 }
 
-/// The choice `letter` names, ignoring case.
-fn pick<T: Copy>(letter: u8, choices: &[(u8, T)]) -> Option<T> {
-    choices
-        .iter()
-        .find(|(choice, _)| choice.eq_ignore_ascii_case(&letter))
-        .map(|&(_, value)| value)
+/// The letters a reference or code is written as, and what each stands
+/// for: one table for reading and writing alike.
+#[derive(Clone, Copy)]
+struct Letters<'a, T>(&'a [(u8, T)]);
+
+impl<T: Copy> Letters<'_, T> {
+    /// What `letter` stands for, ignoring case.
+    fn pick(self, letter: u8) -> Option<T> {
+        self.0
+            .iter()
+            .find(|(choice, _)| choice.eq_ignore_ascii_case(&letter))
+            .map(|&(_, value)| value)
+    }
+
+    /// The letter `value` is written as: the reverse of
+    /// [`Letters::pick`]. `None` for a value none stands for (an `Other`
+    /// code).
+    fn letter_of(self, value: T) -> Option<u8>
+    where
+        T: PartialEq,
+    {
+        self.0
+            .iter()
+            .find(|&&(_, choice)| choice == value)
+            .map(|&(letter, _)| letter)
+    }
 }
+
+/// The letters of `GPSSpeedRef`, and the units they stand for.
+const SPEED_UNITS: Letters<'_, SpeedUnit> = Letters(&[
+    (b'K', SpeedUnit::KilometersPerHour),
+    (b'M', SpeedUnit::MilesPerHour),
+    (b'N', SpeedUnit::Knots),
+]);
+
+/// The letters of `GPSDestDistanceRef`, and the units they stand for.
+const DISTANCE_UNITS: Letters<'_, DistanceUnit> = Letters(&[
+    (b'K', DistanceUnit::Kilometers),
+    (b'M', DistanceUnit::Miles),
+    (b'N', DistanceUnit::NauticalMiles),
+]);
+
+/// The letters of a direction's reference (`GPSTrackRef` and the like),
+/// and the norths they stand for.
+const NORTH_REFERENCES: Letters<'_, NorthReference> = Letters(&[
+    (b'T', NorthReference::True),
+    (b'M', NorthReference::Magnetic),
+]);
+
+/// The letters of `GPSStatus`, and the statuses they stand for.
+const STATUSES: Letters<'_, GpsStatus> = Letters(&[
+    (b'A', GpsStatus::InProgress),
+    (b'V', GpsStatus::Interrupted),
+]);
+
+/// The codes of `GPSMeasureMode`, and the modes they stand for.
+const MEASURE_MODES: Letters<'_, GpsMeasureMode> = Letters(&[
+    (b'2', GpsMeasureMode::TwoDimensional),
+    (b'3', GpsMeasureMode::ThreeDimensional),
+]);
 
 #[cfg(test)]
 mod tests {

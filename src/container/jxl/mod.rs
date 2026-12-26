@@ -280,17 +280,14 @@ pub(super) fn decompress(
             at: range.start,
             end: range.end,
         };
-        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
         let mut out = Vec::new();
         brotli_decompressor::Decompressor::new(reader, 4096)
-            .take(limit.saturating_add(1))
+            .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
             .read_to_end(&mut out)
             .map_err(|_| {
                 Error::malformed(range.start, "invalid Brotli data in JPEG XL brob box")
             })?;
-        if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
-            return Err(Error::LimitExceeded(crate::diagnostic::Limit::Metadata));
-        }
+        crate::limits::check_metadata_len(u64::try_from(out.len()).unwrap_or(u64::MAX), limit)?;
         Ok(out)
     }
     #[cfg(not(feature = "jxl-brob"))]

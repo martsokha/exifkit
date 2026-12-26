@@ -320,11 +320,7 @@ impl TryFrom<IfdRepr> for Ifd {
             }
             // A read follows a pointer instead of keeping it; the writer
             // writes its own.
-            if entry
-                .tag
-                .info()
-                .is_some_and(|info| matches!(info.role(), Role::Pointer(_)))
-            {
+            if entry.tag.pointer_target().is_some() {
                 return Err("an entry is an IFD pointer, which the writer computes");
             }
             // A read gives an unknown value only for a type it cannot decode.
@@ -455,6 +451,21 @@ impl Ifd {
             .and_then(|i| self.entries.get(i))
     }
 
+    /// Every entry, the kept ones and then the duplicates.
+    pub(crate) fn all_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().chain(&self.duplicates)
+    }
+
+    /// Every entry, mutably, the kept ones and then the duplicates.
+    pub(crate) fn all_entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.entries.iter_mut().chain(&mut self.duplicates)
+    }
+
+    /// How many entries there are, duplicates included.
+    pub(crate) fn len_with_duplicates(&self) -> usize {
+        self.entries.len() + self.duplicates.len()
+    }
+
     /// Every copy of `tag`: the kept entry, then its duplicates in file
     /// order.
     pub(crate) fn copies(&self, tag: Tag) -> impl Iterator<Item = &Entry> {
@@ -528,10 +539,10 @@ impl Ifd {
     ///
     /// [`Exif::retain`]: crate::Exif::retain
     pub fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) -> usize {
-        let before = self.entries.len() + self.duplicates.len();
+        let before = self.len_with_duplicates();
         self.entries.retain(&mut keep);
         self.duplicates.retain(keep);
-        before - self.entries.len() - self.duplicates.len()
+        before - self.len_with_duplicates()
     }
 
     /// Sorts entries by tag id and moves repeated tags to `duplicates`,
@@ -589,6 +600,13 @@ pub struct RemovedImages {
 }
 
 impl RemovedImages {
+    /// Adds the IFDs and thumbnail `images` hold, from another removal, to
+    /// these: the thumbnail held first stays.
+    pub(crate) fn absorb_images(&mut self, images: Self) {
+        self.ifds.extend(images.ifds);
+        self.thumbnail = self.thumbnail.take().or(images.thumbnail);
+    }
+
     /// Whether nothing was removed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -602,7 +620,7 @@ impl RemovedImages {
     pub fn entry_count(&self) -> usize {
         self.ifds
             .iter()
-            .map(|ifd| ifd.entries.len() + ifd.duplicates.len())
+            .map(Ifd::len_with_duplicates)
             .sum::<usize>()
             + self.data_references.len()
     }
@@ -678,6 +696,19 @@ impl IfdKind {
             Self::Chain(n) => Owner::Chain(n),
             Self::SubIfd(n) => Owner::SubIfd(n),
             Self::Exif(owner) | Self::Gps(owner) | Self::Interop(owner) => owner,
+        }
+    }
+
+    /// The tag a parent points to an IFD of this kind with: the Exif, GPS
+    /// or Interoperability IFD pointer, or SubIFDs. `None` for an IFD of
+    /// the IFD0 chain, which the one before it links to.
+    pub(crate) const fn pointer_tag(self) -> Option<Tag> {
+        match self {
+            Self::Exif(_) => Some(Tag::EXIF_IFD_POINTER),
+            Self::Gps(_) => Some(Tag::GPS_INFO_IFD_POINTER),
+            Self::Interop(_) => Some(Tag::INTEROPERABILITY_IFD_POINTER),
+            Self::SubIfd(_) => Some(Tag::SUB_IFDS),
+            Self::Primary | Self::Thumbnail | Self::Chain(_) => None,
         }
     }
 

@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::exif::Exif;
 use crate::tag::Tag;
 use crate::value::{FromValue, IntoValue, Value, ValueError};
@@ -519,7 +519,7 @@ impl Exif {
         offset: Tag,
     ) -> Result<()> {
         // Convert everything first, so a failure changes nothing.
-        let invalid = |tag| move |error| Error::InvalidValue { tag, error };
+        let invalid = |tag| move |error: ValueError| error.with_tag(tag);
         let main = value.into_value(date_time).map_err(invalid(date_time))?;
         let subsec_value = value
             .subsec
@@ -551,6 +551,8 @@ impl Exif {
     ///
     /// [`Error::InvalidValue`] if a field is out of range (month 13, say);
     /// nothing is changed then.
+    ///
+    /// [`Error::InvalidValue`]: crate::Error::InvalidValue
     pub fn set_date_time_original(&mut self, value: DateTime) -> Result<()> {
         self.set_date_time_parts(
             value,

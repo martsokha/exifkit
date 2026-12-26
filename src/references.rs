@@ -12,10 +12,18 @@ use crate::ranges::{merge_ranges, overlaps};
 use crate::tag::Tag;
 use crate::tiff::Header;
 
-/// Tag pairs that reference data by offset and length.
-const DATA_PAIRS: [(Tag, Tag); 3] = [
+/// The tag pairs that reference image data by offset and length: strips
+/// and tiles.
+const IMAGE_PAIRS: [(Tag, Tag); 2] = [
     (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
     (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
+];
+
+/// Tag pairs that reference data by offset and length: image data, and a
+/// JPEG thumbnail.
+const DATA_PAIRS: [(Tag, Tag); 3] = [
+    IMAGE_PAIRS[0],
+    IMAGE_PAIRS[1],
     (
         Tag::JPEG_INTERCHANGE_FORMAT,
         Tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
@@ -72,16 +80,13 @@ impl Ifd {
     /// empty strip or tile overlaps nothing.
     pub(crate) fn image_data_overlaps(&self, at: u32, len: u32) -> bool {
         let range = u64::from(at)..u64::from(at) + u64::from(len.max(1));
-        [
-            (Tag::STRIP_OFFSETS, Tag::STRIP_BYTE_COUNTS),
-            (Tag::TILE_OFFSETS, Tag::TILE_BYTE_COUNTS),
-        ]
-        .into_iter()
-        .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
-        .any(|(offsets, lengths)| {
-            lengths.is_none()
-                || spans(offsets, lengths).any(|r| !r.is_empty() && overlaps(&r, &range))
-        })
+        IMAGE_PAIRS
+            .into_iter()
+            .filter_map(|(offsets, lengths)| Some((self.entry(offsets)?, self.entry(lengths))))
+            .any(|(offsets, lengths)| {
+                lengths.is_none()
+                    || spans(offsets, lengths).any(|r| !r.is_empty() && overlaps(&r, &range))
+            })
     }
 
     /// How many ranges [`Exif::referenced`] can collect from this IFD, at
@@ -100,9 +105,15 @@ impl Exif {
     /// writer manages: the offset and length of an extracted thumbnail,
     /// which it writes itself. Strips and tiles in IFD1 are the model's.
     pub(crate) fn is_managed_thumbnail(&self, kind: IfdKind, tag: Tag) -> bool {
-        self.thumbnail().is_some()
-            && kind == IfdKind::Thumbnail
-            && (tag == Tag::JPEG_INTERCHANGE_FORMAT || tag == Tag::JPEG_INTERCHANGE_FORMAT_LENGTH)
+        self.thumbnail().is_some() && kind == IfdKind::Thumbnail && tag.is_thumbnail_reference()
+    }
+
+    /// Where the extracted thumbnail sat in the source, if the model holds
+    /// one read from it: the writer keeps it there when it is unchanged.
+    pub(crate) fn thumbnail_source(&self) -> Option<Range<u64>> {
+        let at = u64::from(self.layout.as_ref()?.thumbnail?);
+        let len = u64::try_from(self.thumbnail()?.len()).ok()?;
+        Some(at..at + len)
     }
 
     /// Every offset/length pair of the model whose two tags are both

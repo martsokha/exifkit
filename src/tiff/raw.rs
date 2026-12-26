@@ -176,6 +176,13 @@ impl<'a> RawEntry<'a> {
         Ok(start..start + u64::from(len))
     }
 
+    /// Where the value is ([`RawEntry::span`]), if all of it is in the
+    /// block: a reader drops a value that is not, unread.
+    #[cfg(feature = "tiff")]
+    pub(crate) fn span_in_block(&self) -> Option<Range<u64>> {
+        self.span().ok().filter(|span| self.reader.contains(span))
+    }
+
     /// The offset at `index` of an IFD pointer entry, decoded by its type:
     /// LONG and IFD, or SHORT, BYTE or UNDEFINED, which some writers use and
     /// the model accepts alike.

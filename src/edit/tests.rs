@@ -2,6 +2,7 @@ use alloc::string::String;
 use alloc::vec;
 
 use super::*;
+use crate::ifd::IfdKind;
 use crate::tag::Rank;
 use crate::value::Value;
 

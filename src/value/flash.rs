@@ -2,9 +2,6 @@
 
 use core::fmt;
 
-use crate::tag::Tag;
-use crate::value::{FromValue, IntoValue, Value, ValueError};
-
 /// Whether the flash's return light was detected.
 ///
 /// Bits 1 and 2 of a [`Flash`] value (section 4.6.6.7.21, Figure 19).
@@ -134,33 +131,7 @@ impl Flash {
     }
 }
 
-/// Splits a stored value, as [`Flash::from_u16`] does.
-impl From<u16> for Flash {
-    fn from(value: u16) -> Self {
-        Self::from_u16(value)
-    }
-}
-
-/// The stored value, as [`Flash::to_u16`] returns it.
-impl From<Flash> for u16 {
-    fn from(value: Flash) -> Self {
-        value.to_u16()
-    }
-}
-
-/// Converts a single SHORT (or any unsigned integer that fits one).
-impl FromValue for Flash {
-    fn from_value(value: &Value) -> Result<Self, ValueError> {
-        u16::from_value(value).map(Self::from_u16)
-    }
-}
-
-/// Converts to a SHORT.
-impl IntoValue for Flash {
-    fn into_value(self, tag: Tag) -> Result<Value, ValueError> {
-        self.to_u16().into_value(tag)
-    }
-}
+crate::tag::u16_value!(Flash);
 
 impl fmt::Display for FlashReturn {
     /// The spec's wording: `Strobe return light detected`.
@@ -223,6 +194,8 @@ mod tests {
 
     use super::*;
     use crate::Exif;
+    use crate::tag::Tag;
+    use crate::value::{FromValue, Value, ValueError};
 
     #[test]
     fn every_field_decodes() {

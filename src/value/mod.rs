@@ -84,6 +84,12 @@ macro_rules! rational {
             pub fn to_f64(self) -> Option<f64> {
                 (self.den != 0).then(|| f64::from(self.num) / f64::from(self.den))
             }
+
+            /// The value as `f64`, for a conversion that needs a number:
+            /// [`ValueError::Invalid`] if the denominator is zero.
+            pub(crate) fn try_to_f64(self) -> Result<f64, ValueError> {
+                self.to_f64().ok_or(ValueError::Invalid)
+            }
         }
 
         impl fmt::Display for $name {
@@ -201,6 +207,21 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+/// `units` without their trailing zeros: text without its NUL padding.
+pub(crate) fn trim_trailing_nuls<T: Copy + Default + PartialEq>(units: &[T]) -> &[T] {
+    let end = units
+        .iter()
+        .rposition(|&unit| unit != T::default())
+        .map_or(0, |at| at + 1);
+    units.get(..end).unwrap_or_default()
+}
+
+/// `bytes` up to their first NUL, or all of them without one: the first of
+/// the strings a text value holds.
+pub(crate) fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap_or_default()
+}
+
 /// The bytes of `text` followed by a NUL terminator, as text values store
 /// them.
 fn nul_terminated(text: &str) -> Values<u8> {
@@ -221,6 +242,12 @@ impl Value {
     #[must_use]
     pub fn utf8(text: &str) -> Self {
         Self::Utf8(nul_terminated(text))
+    }
+
+    /// Whether this is a value of a field type this crate does not know
+    /// ([`Value::Unknown`]): one the writer cannot write.
+    pub(crate) const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
     }
 
     /// Returns the field type, or `None` for [`Value::Unknown`].
@@ -270,10 +297,7 @@ impl Value {
     #[must_use]
     pub fn text_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Ascii(bytes) | Self::Utf8(bytes) => {
-                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                bytes.get(..end)
-            }
+            Self::Ascii(bytes) | Self::Utf8(bytes) => Some(until_nul(bytes)),
             _ => None,
         }
     }
@@ -580,11 +604,10 @@ impl Value {
     /// Fails with [`ValueError::Invalid`] for a zero denominator.
     pub(crate) fn real(&self) -> Result<f64, ValueError> {
         match self {
-            Self::Rational(_) => Rational::from_value(self)?.to_f64(),
-            Self::SRational(_) => SRational::from_value(self)?.to_f64(),
-            _ => return Err(self.wrong_type()),
+            Self::Rational(_) => Rational::from_value(self)?.try_to_f64(),
+            Self::SRational(_) => SRational::from_value(self)?.try_to_f64(),
+            _ => Err(self.wrong_type()),
         }
-        .ok_or(ValueError::Invalid)
     }
 
     /// The text before the first NUL, for a conversion that needs text:
@@ -596,7 +619,7 @@ impl Value {
     }
 
     /// The error for a value of a type a conversion does not take.
-    fn wrong_type(&self) -> ValueError {
+    pub(crate) fn wrong_type(&self) -> ValueError {
         ValueError::WrongType { found: self.ty() }
     }
 

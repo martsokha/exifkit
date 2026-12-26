@@ -24,7 +24,35 @@ macro_rules! tag_enum {
             }
         }
 
-        /// Converts a single BYTE, SHORT, LONG or UNDEFINED value.
+        $crate::tag::u16_value!(@value $name);
+    };
+}
+
+/// The conversions of a type a tag stores as one `u16`, read with
+/// `from_u16` and stored with `to_u16`: `From` both ways, and from and to a
+/// tag's [`Value`]. `@value` writes only the latter, for a type
+/// `enum_type!` gives the former.
+///
+/// [`Value`]: crate::value::Value
+macro_rules! u16_value {
+    ($name:ident) => {
+        impl From<u16> for $name {
+            fn from(value: u16) -> Self {
+                Self::from_u16(value)
+            }
+        }
+
+        impl From<$name> for u16 {
+            fn from(value: $name) -> Self {
+                value.to_u16()
+            }
+        }
+
+        $crate::tag::u16_value!(@value $name);
+    };
+    (@value $name:ident) => {
+        /// Converts a single BYTE, SHORT, LONG or UNDEFINED value that fits a
+        /// `u16`.
         impl $crate::value::FromValue for $name {
             fn from_value(
                 value: &$crate::value::Value,
@@ -34,7 +62,7 @@ macro_rules! tag_enum {
         }
 
         /// Converts to the tag's integer type; [`Exif::set`] checks the value
-        /// is defined.
+        /// against the tag.
         ///
         /// [`Exif::set`]: crate::Exif::set
         impl $crate::value::IntoValue for $name {
@@ -47,6 +75,8 @@ macro_rules! tag_enum {
         }
     };
 }
+
+pub(crate) use u16_value;
 
 /// Defines the values of one field of a tag's value: a `u8` or `u16` enum
 /// with an `Other` variant and its methods, but no conversions from or to a

@@ -104,8 +104,7 @@ impl UnicodeForm {
 /// which is left out. UTF-16 text in the ASCII range has a zero byte in
 /// every code unit, so past its first character it is not taken for UTF-8.
 pub(crate) fn utf8_text(data: &[u8]) -> Option<&str> {
-    let end = data.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
-    let text = core::str::from_utf8(data.get(..end)?).ok()?;
+    let text = core::str::from_utf8(super::trim_trailing_nuls(data)).ok()?;
     (!text.contains('\0')).then_some(text)
 }
 
@@ -289,12 +288,7 @@ impl EncodedText {
                 UnicodeForm::Utf16 => decode_utf16(&self.data, self.order),
             },
             TextEncoding::Ascii | TextEncoding::Undefined | TextEncoding::Invalid => {
-                let end = self
-                    .data
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(self.data.len());
-                match String::from_utf8_lossy(self.data.get(..end).unwrap_or_default()) {
+                match String::from_utf8_lossy(super::until_nul(&self.data)) {
                     Cow::Borrowed(text) => String::from(text),
                     Cow::Owned(text) => text,
                 }
@@ -404,11 +398,7 @@ pub(crate) fn utf16_text_as_utf8(bytes: &[u8], order: ByteOrder) -> Option<Vec<u
     }
     let (units, order) = utf16_units(data, order);
     let units: Vec<u16> = units.iter().map(|&unit| order.u16(unit)).collect();
-    let end = units
-        .iter()
-        .rposition(|&unit| unit != 0)
-        .map_or(0, |at| at + 1);
-    let units = units.get(..end)?;
+    let units = super::trim_trailing_nuls(&units);
     if units.is_empty() || units.contains(&0) {
         return None;
     }

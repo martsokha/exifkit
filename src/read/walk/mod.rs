@@ -10,9 +10,9 @@ use core::ops::Range;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Limit};
 use crate::exif::{Exif, MakerNoteOrigin, SourceLayout};
 use crate::ifd::{Entry, Ifd, IfdKind, Owner, Rank};
-use crate::ranges::{merge_ranges, subtract};
+use crate::ranges::{complement, merge_ranges, subtract};
 use crate::read::ExifReader;
-use crate::tag::{Namespace, Role, Tag};
+use crate::tag::{Namespace, Tag};
 use crate::tiff::{Header, RawEntry, RawIfd, View, table_len};
 use crate::value::{FromValue, Value};
 
@@ -667,9 +667,7 @@ impl<'a, 'o> Walker<'a, 'o> {
         let kind = ifd.kind;
         let tag = Tag::new(ifd.namespace(), raw.tag);
 
-        if let Some(info) = tag.info()
-            && let Role::Pointer(target) = info.role()
-        {
+        if let Some(target) = tag.pointer_target() {
             return self.pointer(kind, tag, raw, target, depth);
         }
 
@@ -988,8 +986,7 @@ fn unreferenced(
     referenced: &[Range<u32>],
     maker_notes: &[Range<u32>],
 ) -> Vec<Range<u32>> {
-    let block = Header::LEN as u32..len;
-    let mut gaps = subtract(core::slice::from_ref(&block), free);
+    let mut gaps = complement(Header::LEN as u32..len, free);
     gaps = subtract(&gaps, referenced);
     gaps = subtract(&gaps, maker_notes);
     for gap in &mut gaps {

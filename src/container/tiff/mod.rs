@@ -9,14 +9,15 @@ use alloc::vec::Vec;
 
 use super::dispatch::Container;
 use super::extras::payload::Payload;
-use super::{Block, Encoding, Format, Input, Located, Pieces, Slice};
+use super::{Block, BlockKind, Encoding, Format, Input, Located, Pieces, Slice};
 use crate::ExifWriter;
 use crate::container::InputExt;
 use crate::diagnostic::Diagnostics;
 use crate::error::{Error, Result};
 use crate::exif::Exif;
+use crate::ifd::IfdKind;
 use crate::read::ImageDataScan;
-use crate::tag::{Namespace, Tag};
+use crate::tag::{Namespace, PhotometricInterpretation, Tag};
 use crate::tiff::{Header, RawIfd, View};
 
 mod blocks;
@@ -42,9 +43,19 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         Ok(Located::new(Format::Tiff, Some(0..len), Encoding::Raw))
     }
 
-    /// Removing a TIFF file's Exif would remove its structure.
-    fn splice(&mut self, _: Option<Vec<u8>>) -> Result<Pieces> {
-        Err(cannot_remove_exif())
+    /// Removes the Exif blocks, as [`retain_blocks`] does: the Exif and GPS
+    /// IFDs. A TIFF block is not spliced in: Exif is written through the
+    /// model ([`Tiff::write`]).
+    ///
+    /// [`retain_blocks`]: super::retain_blocks
+    fn splice(&mut self, tiff: Option<Vec<u8>>) -> Result<Pieces> {
+        if tiff.is_some() {
+            return Err(Error::Unsupported {
+                what: "splicing a TIFF block into a TIFF file",
+            });
+        }
+        let not_exif = &mut |block: &Block| block.kind != BlockKind::Exif;
+        super::blocks::strip(self, &crate::Limits::DEFAULT, not_exif).map(|(pieces, _)| pieces)
     }
 
     /// The file is rewritten through the model, with itself as the source:
@@ -83,14 +94,14 @@ impl<'a, I: Input> Container<'a, I> for Tiff<'a, I> {
         self.metadata_blocks(len)
     }
 
-    /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) are
-    /// removed from the model, and the file is rewritten as [`Tiff::write`]
-    /// does.
+    /// The entries behind the removed blocks (XMP, IPTC, Photoshop, ICC) and
+    /// the removed Exif and GPS IFDs are removed from the model, and the file
+    /// is rewritten as [`Tiff::write`] does.
     fn remove_blocks(&mut self, listed: &[Block], removed: &[Block]) -> Result<Pieces> {
         let len = self.input.known_len()?;
         addressable(len)?;
         View::with(self.input, len, |view, header| {
-            strip::stripped(view, header.ifd0_offset, listed, removed)?.tiff_pieces(
+            strip::stripped(view, header, listed, removed)?.tiff_pieces(
                 &ExifWriter::new(),
                 &view,
                 header.magic,
@@ -144,8 +155,7 @@ impl<I: Input> Tiff<'_, I> {
                 let entry = RawIfd::parse(view, header.ifd0_offset)?
                     .entries()
                     .find(|e| e.tag == tag)?;
-                let span = entry.span().ok()?;
-                (span.end <= len).then_some(Payload::plain(span))
+                entry.span_in_block().map(Payload::plain)
             })())
         });
         match found {
@@ -155,17 +165,35 @@ impl<I: Input> Tiff<'_, I> {
     }
 }
 
-/// The error for removing a TIFF file's Exif, which would remove its
-/// structure.
-const fn cannot_remove_exif() -> Error {
-    Error::Unsupported {
-        what: "removing Exif from a TIFF file (its metadata is the file's structure)",
-    }
-}
+/// `DNGVersion`, which every DNG file's IFD0 holds.
+const DNG_VERSION: Tag = Tag::new(Namespace::Main, 0xC612);
 
-/// Whether `tag` is a pointer to an Exif or a GPS IFD.
-const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
-    matches!(tag, Tag::EXIF_IFD_POINTER | Tag::GPS_INFO_IFD_POINTER)
+impl Exif {
+    /// Whether this model's file, which `view` reads with `header`, is a
+    /// camera maker's own raw format, whose image can need its MakerNote to
+    /// decode (Nikon's linearization curve, Canon's colour data), as a DNG's
+    /// or a plain TIFF's never does: one with a raw format's own magic
+    /// number (ORF, RW2), a CR2 header extension ([`Exif::cr2_extension`]),
+    /// or raw sensor data (a colour filter array or linear raw image), and
+    /// no `DNGVersion`.
+    fn is_maker_raw(&self, view: View<'_>, header: Header) -> bool {
+        if self
+            .ifd(IfdKind::Primary)
+            .is_some_and(|ifd| ifd.entry(DNG_VERSION).is_some())
+        {
+            return false;
+        }
+        let sensor_data = self.ifds().iter().any(|ifd| {
+            matches!(
+                self.get_in(ifd.kind(), crate::tag::PHOTOMETRIC_INTERPRETATION),
+                Ok(Some(
+                    PhotometricInterpretation::ColorFilterArray
+                        | PhotometricInterpretation::LinearRaw
+                ))
+            )
+        });
+        header.magic != Header::TIFF || self.cr2_extension(&view).is_some() || sensor_data
+    }
 }
 
 /// Makes sure `exif` was read from the file it is written into: the rewrite
@@ -190,8 +218,8 @@ const fn is_exif_or_gps_pointer(tag: Tag) -> bool {
 /// [`Error::Unsupported`] if it was not, or
 /// [`Error::LimitExceeded`] for a reference array past the budget.
 fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits) -> Result<()> {
-    use crate::diagnostic::Limit;
-    use crate::ifd::{Ifd, IfdKind};
+    use crate::ifd::Ifd;
+    use crate::limits::check_metadata_len;
     use crate::value::Value;
 
     // An IFD's references the writer writes: those not dangling past the
@@ -218,11 +246,8 @@ fn check_own_file(view: View<'_>, ifd0: u32, exif: &Exif, limits: &crate::Limits
             {
                 continue;
             }
-            if entry
-                .byte_len()
-                .is_ok_and(|len| usize::try_from(len).unwrap_or(usize::MAX) > limits.max_metadata)
-            {
-                return Err(Error::LimitExceeded(Limit::Metadata));
+            if let Ok(len) = entry.byte_len() {
+                check_metadata_len(u64::from(len), limits.max_metadata)?;
             }
             if let (Some(ty), Ok(span)) = (entry.ty(), entry.span())
                 && let Some(data) = view.get(span)

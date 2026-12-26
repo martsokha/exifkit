@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default, reported as `Limit::Items`: a few bytes each in the file but more
   in memory, so a `meta` box within `max_metadata` could still build tables
   many times its size.
+- `container::retain_blocks` and `remove_exif` remove a TIFF file's Exif and
+  GPS IFDs, which they refused: an Exif IFD goes with its Interop IFD and
+  MakerNote, and IFD0, the image's structure, stays with its own tags. A
+  camera maker's raw file (NEF, CR2, ARW, ORF, RW2…) still keeps its Exif
+  IFD, since decoding its image can need the MakerNote; its GPS IFD can go.
+  So `retain_blocks(data, |b| b.kind.is_rendering())` works on TIFF and DNG
+  as on any other format.
 
 ### Changed
 
@@ -29,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rewriting a CR2 file kept its header's raw IFD offset (bytes 12–15) as it
+  was while moving that IFD, so the header pointed at the wrong place once
+  an edit changed a table's size, and a write with
+  `preserve_unreferenced(false)` zeroed the header's `CR` marker. The
+  header extension is now written with the raw IFD's new offset.
 - The `Limits` of an `ExifReader` or `ExifWriter` now apply to the container
   as well: a HEIF `meta` box and sample tables, a JPEG XL `brob` box and the
   text read telling PNG raw profiles apart were held to the default
